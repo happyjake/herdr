@@ -3404,6 +3404,21 @@
           },
           "type": "object"
         },
+        "PanePromptTrailParams": {
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "pictures": {
+              "description": "Include copies of the opening prompt's pictures.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pane_id"
+          ],
+          "type": "object"
+        },
         "PaneReadParams": {
           "properties": {
             "continue_from": {
@@ -7335,7 +7350,7 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/schemas/request/$defs/PaneTarget"
+              "$ref": "#/schemas/request/$defs/PanePromptTrailParams"
             }
           },
           "required": [
@@ -11772,6 +11787,17 @@
               "default": null,
               "description": "The same cleaned prompt as `first`, with room for more of its text.\nAlways serialized. Null when the record holds no prompt at all."
             },
+            "pictures": {
+              "default": null,
+              "description": "Up to the first two pictures of the opening prompt, in record order.\nNull when not requested and empty when no pictures could be served.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/TrailPicture"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "recent": {
               "description": "The last three real prompts, oldest first, each cut to about two\nhundred and forty code points. The first prompt appears here too\nwhile it is still among the last three.",
               "items": {
@@ -14214,6 +14240,43 @@
             "omitted"
           ],
           "type": "object"
+        },
+        "TrailPicture": {
+          "description": "A JPEG copy of an opening prompt picture.",
+          "properties": {
+            "data": {
+              "description": "Standard padded base64, at most 400,000 characters.",
+              "type": "string"
+            },
+            "height": {
+              "description": "Copy height in pixels, at most 768.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "media_type": {
+              "$ref": "#/schemas/success_response/$defs/TrailPictureMediaType"
+            },
+            "width": {
+              "description": "Copy width in pixels, at most 768.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "media_type",
+            "data",
+            "width",
+            "height"
+          ],
+          "type": "object"
+        },
+        "TrailPictureMediaType": {
+          "enum": [
+            "image/jpeg"
+          ],
+          "type": "string"
         },
         "TrailPrompt": {
           "description": "One prompt of a trail.",

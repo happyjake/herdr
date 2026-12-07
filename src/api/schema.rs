@@ -161,7 +161,7 @@ operations::define_operations! {
     AttachmentBegin(AttachmentBeginParams) => "attachment.begin", false, false;
     AttachmentAppend(AttachmentAppendParams) => "attachment.append", false, false;
     AttachmentCommit(AttachmentCommitParams) => "attachment.commit", false, false;
-    PanePromptTrail(PaneTarget) => "pane.prompt_trail", false, false;
+    PanePromptTrail(PanePromptTrailParams) => "pane.prompt_trail", false, false;
     PaneTurnIndex(PaneTarget) => "pane.turn_index", false, false;
     PanePreface(PanePrefaceParams) => "pane.preface", false, false;
     ServerSearchSessions(ServerSearchSessionsParams) => "server.search_sessions", false, false;

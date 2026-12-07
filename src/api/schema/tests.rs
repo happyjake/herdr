@@ -1174,7 +1174,7 @@ fn the_status_event_carries_the_labels_provenance_beside_the_label() {
 }
 
 #[test]
-fn prompt_trail_request_names_the_pane_and_nothing_else() {
+fn prompt_trail_request_names_the_pane_and_can_ask_for_pictures() {
     let json = serde_json::json!({
         "id": "req_trail",
         "method": "pane.prompt_trail",
@@ -1184,8 +1184,21 @@ fn prompt_trail_request_names_the_pane_and_nothing_else() {
     let request: Request = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(
         request.method,
-        Method::PanePromptTrail(PaneTarget {
+        Method::PanePromptTrail(PanePromptTrailParams {
             pane_id: "wG4:p1".into(),
+            pictures: false,
+        })
+    );
+    assert_eq!(serde_json::to_value(request).unwrap(), json);
+
+    let mut json = json;
+    json["params"]["pictures"] = true.into();
+    let request: Request = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        request.method,
+        Method::PanePromptTrail(PanePromptTrailParams {
+            pane_id: "wG4:p1".into(),
+            pictures: true,
         })
     );
     assert_eq!(serde_json::to_value(request).unwrap(), json);
@@ -1209,6 +1222,7 @@ fn a_prompt_trail_result_keeps_every_field_it_has_nothing_to_say_about() {
                     tail: None,
                     omitted: 0,
                 }),
+                pictures: None,
                 recent: vec![TrailPrompt {
                     text: "pin it to the encoder".into(),
                     at: None,
@@ -1237,11 +1251,16 @@ fn a_prompt_trail_result_keeps_every_field_it_has_nothing_to_say_about() {
         json["result"]["trail"].get("summary"),
         Some(&serde_json::Value::Null)
     );
+    assert_eq!(
+        json["result"]["trail"].get("pictures"),
+        Some(&serde_json::Value::Null)
+    );
     let mut legacy = json.clone();
     let legacy_trail = legacy["result"]["trail"].as_object_mut().unwrap();
     legacy_trail.remove("earlier");
     legacy_trail.remove("summary");
     legacy_trail.remove("opening");
+    legacy_trail.remove("pictures");
     let restored: SuccessResponse = serde_json::from_value(legacy).unwrap();
     let mut expected = json.clone();
     expected["result"]["trail"]["opening"] = serde_json::Value::Null;

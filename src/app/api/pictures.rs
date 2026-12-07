@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use crate::api::schema::{PanePictureMediaType, PanePictureParams, ResponseResult};
 use crate::ghostty::{KittyImageFormat, KittyPicturePixels};
 use crate::pane::PictureTerminal;
+use crate::picture_resize::area_average;
 
 use super::responses::{encode_error, encode_success};
 
@@ -197,7 +198,13 @@ fn encode_picture(image: KittyPicturePixels<'_>, width_bucket: u32) -> io::Resul
             let data = if px == image.image_px {
                 Cow::Borrowed(image.data.as_ref())
             } else {
-                Cow::Owned(area_average(&image, px, channels, opaque))
+                Cow::Owned(area_average(
+                    &image.data,
+                    image.image_px,
+                    px,
+                    channels,
+                    opaque,
+                ))
             };
             let mut encoded = Vec::new();
             let media_type = if opaque {
@@ -231,52 +238,6 @@ fn encode_picture(image: KittyPicturePixels<'_>, width_bucket: u32) -> io::Resul
         }
         px = px.map(|edge| (edge / 2).max(1));
     }
-}
-
-/// Integrate the exact source rectangle for each destination pixel.
-/// Coordinates are in units of 1/dst_width and 1/dst_height source pixels.
-/// Use premultiplied RGB while averaging transparent pixels.
-fn area_average(
-    image: &KittyPicturePixels<'_>,
-    dst: [u32; 2],
-    channels: usize,
-    opaque: bool,
-) -> Vec<u8> {
-    let [src_w, src_h] = image.image_px.map(u64::from);
-    let [dst_w, dst_h] = dst.map(u64::from);
-    let area = src_w * src_h;
-    let mut out = Vec::with_capacity((dst_w * dst_h) as usize * channels);
-    for dy in 0..dst_h {
-        let (top, bottom) = (dy * src_h, (dy + 1) * src_h);
-        for dx in 0..dst_w {
-            let (left, right) = (dx * src_w, (dx + 1) * src_w);
-            let mut rgb = [0; 3];
-            let mut alpha = 0;
-            for sy in top / dst_h..bottom.div_ceil(dst_h) {
-                let h = bottom.min((sy + 1) * dst_h) - top.max(sy * dst_h);
-                for sx in left / dst_w..right.div_ceil(dst_w) {
-                    let w = right.min((sx + 1) * dst_w) - left.max(sx * dst_w);
-                    let index = (sy * src_w + sx) as usize * channels;
-                    let pixel = &image.data[index..index + channels];
-                    let weight = w * h * if opaque { 1 } else { u64::from(pixel[3]) };
-                    alpha += weight;
-                    for (sum, channel) in rgb.iter_mut().zip(pixel) {
-                        *sum += u64::from(*channel) * weight;
-                    }
-                }
-            }
-            let divisor = alpha.max(1);
-            out.extend(rgb.map(|sum| ((sum + divisor / 2) / divisor) as u8));
-            if channels == 4 {
-                out.push(if opaque {
-                    255
-                } else {
-                    ((alpha + area / 2) / area) as u8
-                });
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -12,8 +12,9 @@
 //! One deadline covers the whole request: the wait for a turn, the ask to
 //! the app, and the read. Inside it the ask carries its own shorter bound,
 //! so a silent app spends that rather than the request. Two reads run at a
-//! time per server, and the turn is held by the read rather than by the
-//! request waiting on it, because a blocking read cannot be cancelled.
+//! time per server, and the turn is held by the blocking task rather than by
+//! the request waiting on it. Picture copies use the same deadline and
+//! permits, and the text trail is ready before picture work starts.
 //!
 //! A pane with no trail is not a failure. No session, a harness this does
 //! not read, a record that is not on this desk or cannot be read within
@@ -23,17 +24,19 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
 use crate::api::schema::{
-    AgentSessionInfo, ErrorResponse, Method, PanePrefaceParams, PaneReadParams, PaneTarget,
-    Preface, PrefaceReason, PromptTrail, PromptTrailAgent, PromptTrailReason, ReadFormat,
-    ReadSource, Request, ResponseResult, SuccessResponse, TurnIndex,
+    AgentSessionInfo, ErrorResponse, Method, PanePrefaceParams, PanePromptTrailParams,
+    PaneReadParams, PaneTarget, Preface, PrefaceReason, PromptTrail, PromptTrailAgent,
+    PromptTrailReason, ReadFormat, ReadSource, Request, ResponseResult, SuccessResponse,
+    TrailPicture, TurnIndex,
 };
 use crate::api::ApiRequestSender;
+use crate::prompt_trail::TrailWithPictureSources;
 
 /// How long a whole trail request may take before it gives up.
 const TRAIL_DEADLINE: Duration = Duration::from_secs(5);
@@ -102,7 +105,7 @@ enum Answer<T: RecordOutput = PromptTrail> {
 /// Answer `pane.prompt_trail` for one request.
 pub(super) fn handle_prompt_trail(
     request_id: String,
-    params: &PaneTarget,
+    params: &PanePromptTrailParams,
     api_tx: &ApiRequestSender,
 ) -> String {
     if params.pane_id.trim().is_empty() {
@@ -115,17 +118,78 @@ pub(super) fn handle_prompt_trail(
 
     let api_tx = api_tx.clone();
     let pane_id = params.pane_id.clone();
-    let sources = Sources {
-        pane: Box::new(move || ask_for_pane(&pane_id, &api_tx)),
-        home: crate::worktree::home_dir(),
-        record: Box::new(crate::prompt_trail::read),
-    };
-
-    respond(request_id, sources)
+    let pane = Box::new(move || ask_for_pane(&pane_id, &api_tx));
+    let home = crate::worktree::home_dir();
+    if params.pictures {
+        respond_with_pictures(
+            request_id,
+            Sources {
+                pane,
+                home,
+                record: Box::new(crate::prompt_trail::read_for_pictures),
+            },
+        )
+    } else {
+        respond(
+            request_id,
+            Sources {
+                pane,
+                home,
+                record: Box::new(crate::prompt_trail::read),
+            },
+        )
+    }
 }
 
 fn respond<T: RecordOutput>(request_id: String, sources: Sources<T>) -> String {
     encode(request_id, blocking_trail(TRAIL_DEADLINE, sources))
+}
+
+fn respond_with_pictures(request_id: String, sources: Sources<TrailWithPictureSources>) -> String {
+    let deadline = Instant::now() + TRAIL_DEADLINE;
+    let mut answer = blocking_trail(TRAIL_DEADLINE, sources);
+    if let Answer::Trail {
+        trail: Some(read), ..
+    } = &mut answer
+    {
+        let sources = std::mem::take(&mut read.sources);
+        if let (Some(runtime), Some(pictures)) = (
+            runtime().filter(|_| !sources.is_empty()),
+            read.trail.pictures.as_mut(),
+        ) {
+            runtime.block_on(collect_pictures(deadline, sources.copies(), pictures));
+        }
+    }
+    encode(request_id, answer)
+}
+
+async fn collect_pictures(
+    deadline: Instant,
+    copies: impl Iterator<Item = TrailPicture> + Send + 'static,
+    pictures: &mut Vec<TrailPicture>,
+) {
+    // Keep copies delivered before the deadline even if a later one stalls.
+    let _ = tokio::time::timeout_at(deadline.into(), async {
+        let Ok(permit) = Arc::clone(permits()).acquire_owned().await else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            for picture in copies {
+                if tx.send(picture).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(picture) = rx.recv().await {
+            pictures.push(picture);
+        }
+    })
+    .await;
 }
 
 fn encode<T: RecordOutput>(request_id: String, answer: Answer<T>) -> String {
@@ -382,6 +446,21 @@ impl RecordOutput for PromptTrail {
             trail,
             reason,
         }
+    }
+}
+
+impl RecordOutput for TrailWithPictureSources {
+    type Reason = PromptTrailReason;
+    fn supports(agent: PromptTrailAgent) -> bool {
+        PromptTrail::supports(agent)
+    }
+    fn response(
+        pane_id: String,
+        terminal_id: String,
+        read: Option<Self>,
+        reason: Option<PromptTrailReason>,
+    ) -> ResponseResult {
+        PromptTrail::response(pane_id, terminal_id, read.map(|read| read.trail), reason)
     }
 }
 
@@ -810,8 +889,9 @@ mod tests {
         for pane_id in ["", "   ", "\t\n"] {
             let response = handle_prompt_trail(
                 "req_blank".into(),
-                &PaneTarget {
+                &PanePromptTrailParams {
                     pane_id: pane_id.into(),
+                    pictures: false,
                 },
                 &tx,
             );
@@ -1060,6 +1140,109 @@ mod tests {
             })
         );
         assert_eq!(serde_json::to_value(trail_of(&response)).unwrap(), *trail);
+    }
+
+    #[test]
+    fn prompt_trail_serves_requested_pictures_in_the_wire_response() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let fixture = Fixture::new();
+        let mut picture = Vec::new();
+        jpeg_encoder::Encoder::new(&mut picture, 85)
+            .encode(&[150, 60, 9], 1, 1, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "Compare the samples."},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/jpeg", "data": STANDARD.encode(picture)
+                }},
+            ]},
+        });
+        let path = fixture.write("records/trail.jsonl", &line.to_string());
+        let mut identity = session("claude", AgentSessionRefKind::Id, CLAUDE_SESSION);
+        identity.record_path = Some(path.to_str().unwrap().into());
+        let pane = pane_response(pane(Some(identity)));
+        let response = respond_with_pictures(
+            "req_trail".into(),
+            Sources {
+                pane: Box::new(move || pane),
+                home: Some(fixture.root.clone()),
+                record: Box::new(crate::prompt_trail::read_for_pictures),
+            },
+        );
+        let trail = trail_of(&response);
+        assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
+        let copies = trail.pictures.unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!([copies[0].width, copies[0].height], [1, 1]);
+    }
+
+    #[test]
+    fn prompt_trail_with_two_pictures_at_the_bound_fits_a_websocket_message() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::io::Cursor;
+        use tungstenite::protocol::{Message, Role, WebSocket, WebSocketConfig};
+
+        let fixture = Fixture::new();
+        let path = fixture.write(
+            "record.jsonl",
+            &serde_json::json!({
+                "type": "user", "message": {"role": "user", "content": "🪶".repeat(4_301)}
+            })
+            .to_string(),
+        );
+        let mut trail = crate::prompt_trail::read(&path, PromptTrailAgent::Claude).unwrap();
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 85)
+            .encode(&[100, 150, 200], 1, 1, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        // Legal JPEG comment segments bring the generated picture to exactly
+        // the maximum base64 length, independently of the encoder's quality.
+        let mut padding = 300_000 - jpeg.len();
+        let body = jpeg.split_off(2);
+        while padding > 0 {
+            let len = padding.min(60_000);
+            jpeg.extend_from_slice(&[0xff, 0xfe]);
+            jpeg.extend_from_slice(&((len - 2) as u16).to_be_bytes());
+            jpeg.resize(jpeg.len() + len - 4, b'x');
+            padding -= len;
+        }
+        jpeg.extend(body);
+        let data = STANDARD.encode(jpeg);
+        assert_eq!(data.len(), 400_000);
+        trail.pictures = Some(vec![
+            TrailPicture {
+                media_type: crate::api::schema::TrailPictureMediaType::Jpeg,
+                data,
+                width: 1,
+                height: 1,
+            };
+            2
+        ]);
+        let response = encode(
+            "req_trail".into(),
+            Answer::Trail {
+                pane_id: "wG4:p1".into(),
+                terminal_id: "term_beacon".into(),
+                trail: Some(trail.clone()),
+                reason: None,
+            },
+        );
+        let limit = crate::api::server::MAX_INITIAL_REQUEST_BYTES;
+        assert!(response.len() + 1 < limit);
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit));
+        let mut server =
+            WebSocket::from_raw_socket(Cursor::new(Vec::new()), Role::Server, Some(config));
+        server.send(Message::text(response)).unwrap();
+        let mut wire = server.into_inner();
+        wire.set_position(0);
+        let mut client = WebSocket::from_raw_socket(wire, Role::Client, Some(config));
+        let message = client.read().unwrap();
+        assert_eq!(trail_of(message.to_text().unwrap()), trail);
     }
 
     #[test]

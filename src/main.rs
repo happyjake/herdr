@@ -36,6 +36,7 @@ mod noninteractive_process;
 mod pane;
 use ghostty_vt::pane_graphics_files;
 mod persist;
+mod picture_resize;
 mod place_lookup;
 mod platform;
 mod plugin_command;

@@ -865,6 +865,10 @@ pub struct PromptTrail {
     /// Always serialized. Null when the record holds no prompt at all.
     #[serde(default)]
     pub opening: Option<TrailOpening>,
+    /// Up to the first two pictures of the opening prompt, in record order.
+    /// Null when not requested and empty when no pictures could be served.
+    #[serde(default)]
+    pub pictures: Option<Vec<TrailPicture>>,
     /// The last three real prompts, oldest first, each cut to about two
     /// hundred and forty code points. The first prompt appears here too
     /// while it is still among the last three.
@@ -898,6 +902,32 @@ pub struct TrailOpening {
     pub tail: Option<String>,
     /// The number of code points between the cuts, or zero for a whole prompt.
     pub omitted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PanePromptTrailParams {
+    pub pane_id: String,
+    /// Include copies of the opening prompt's pictures.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub pictures: bool,
+}
+
+/// A JPEG copy of an opening prompt picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TrailPicture {
+    pub media_type: TrailPictureMediaType,
+    /// Standard padded base64, at most 400,000 characters.
+    pub data: String,
+    /// Copy width in pixels, at most 768.
+    pub width: u32,
+    /// Copy height in pixels, at most 768.
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum TrailPictureMediaType {
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
 }
 
 /// One prompt of a trail.

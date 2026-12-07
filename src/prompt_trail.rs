@@ -34,6 +34,10 @@ use crate::api::schema::{
     TrailSummaryKind,
 };
 
+mod pictures;
+
+use pictures::OpeningPictures;
+
 /// Largest record this opens. A file past it is a record this server
 /// declines to read rather than one it reads slowly.
 pub(crate) const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
@@ -196,6 +200,28 @@ impl Bounds {
 
 /// Read one record into the trail it holds.
 pub(crate) fn read(path: &Path, agent: PromptTrailAgent) -> Result<PromptTrail, PromptTrailReason> {
+    read_record(path, agent, None)
+}
+
+pub(crate) struct TrailWithPictureSources {
+    pub trail: PromptTrail,
+    pub sources: OpeningPictures,
+}
+
+pub(crate) fn read_for_pictures(
+    path: &Path,
+    agent: PromptTrailAgent,
+) -> Result<TrailWithPictureSources, PromptTrailReason> {
+    let mut sources = OpeningPictures::default();
+    let trail = read_record(path, agent, Some(&mut sources))?;
+    Ok(TrailWithPictureSources { trail, sources })
+}
+
+fn read_record(
+    path: &Path,
+    agent: PromptTrailAgent,
+    sources: Option<&mut OpeningPictures>,
+) -> Result<PromptTrail, PromptTrailReason> {
     let metadata = std::fs::metadata(path).map_err(|_| PromptTrailReason::NoRecord)?;
     if !metadata.is_file() {
         return Err(PromptTrailReason::NoRecord);
@@ -207,13 +233,28 @@ pub(crate) fn read(path: &Path, agent: PromptTrailAgent) -> Result<PromptTrail, 
         return Err(PromptTrailReason::Unreadable);
     }
     let file = std::fs::File::open(path).map_err(|_| PromptTrailReason::Unreadable)?;
-    read_lines(std::io::BufReader::new(file), agent, Bounds::DEFAULT)
+    read_lines_with_sources(
+        std::io::BufReader::new(file),
+        agent,
+        Bounds::DEFAULT,
+        sources,
+    )
 }
 
+#[cfg(test)]
 fn read_lines(
+    reader: impl BufRead,
+    agent: PromptTrailAgent,
+    bounds: Bounds,
+) -> Result<PromptTrail, PromptTrailReason> {
+    read_lines_with_sources(reader, agent, bounds, None)
+}
+
+fn read_lines_with_sources(
     mut reader: impl BufRead,
     agent: PromptTrailAgent,
     bounds: Bounds,
+    mut sources: Option<&mut OpeningPictures>,
 ) -> Result<PromptTrail, PromptTrailReason> {
     let mut first: Option<TrailPrompt> = None;
     // Keep the whole first prompt for title comparison and the opening excerpt.
@@ -250,7 +291,7 @@ fn read_lines(
         }
         // A record's last line is often half written, and a harness may log
         // anything at all; neither is a record this cannot read.
-        let Ok(parsed) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(mut parsed) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         lines_parsed += 1;
@@ -281,17 +322,25 @@ fn read_lines(
             }
         });
         let Some(text) = text else {
+            if let Some(sources) = sources.as_deref_mut() {
+                sources.follow_record(&parsed);
+            }
             continue;
         };
 
         count = count.saturating_add(1);
         newest_at = at;
         if first.is_none() {
+            if let Some(sources) = sources.as_deref_mut() {
+                sources.start(agent, &mut parsed);
+            }
             first = Some(TrailPrompt {
                 text: cut(&text, FIRST_PROMPT_CHARS),
                 at,
             });
             first_whole = text.clone();
+        } else if let Some(sources) = sources.as_deref_mut() {
+            sources.end_opening();
         }
         if recent.len() == RETAINED_PROMPTS {
             recent.remove(0);
@@ -319,6 +368,7 @@ fn read_lines(
         agent,
         first,
         opening,
+        pictures: sources.map(|_| Vec::new()),
         earlier: recent,
         recent: last_three,
         summary: newest_compaction.and_then(|(text, at)| summary_excerpt(agent, &text, at)),
@@ -3074,3 +3124,6 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "prompt_trail/summary_tests.rs"]
 mod summary_tests;
+
+#[cfg(test)]
+mod picture_tests;
