@@ -865,7 +865,7 @@ pub struct PromptTrail {
     /// Always serialized. Null when the record holds no prompt at all.
     #[serde(default)]
     pub opening: Option<TrailOpening>,
-    /// Up to the first two pictures of the opening prompt, in record order.
+    /// Up to the first two inline pictures in the opening prompt, in record order.
     /// Null when not requested and empty when no pictures could be served.
     #[serde(default)]
     pub pictures: Option<Vec<TrailPicture>>,
@@ -907,7 +907,7 @@ pub struct TrailOpening {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PanePromptTrailParams {
     pub pane_id: String,
-    /// Include copies of the opening prompt's pictures.
+    /// Include copies of the opening prompt's inline pictures.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub pictures: bool,
 }
@@ -918,9 +918,9 @@ pub struct TrailPicture {
     pub media_type: TrailPictureMediaType,
     /// Standard padded base64, at most 400,000 characters.
     pub data: String,
-    /// Copy width in pixels, at most 768.
+    /// Copy width as displayed, at most 768 pixels.
     pub width: u32,
-    /// Copy height in pixels, at most 768.
+    /// Copy height as displayed, at most 768 pixels.
     pub height: u32,
 }
 

@@ -1,6 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+//! Picture copies from inline image blocks in the opening prompt.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
@@ -18,14 +16,7 @@ const JPEG_QUALITIES: [u8; 6] = [85, 75, 65, 55, 45, 35];
 
 #[derive(Default)]
 pub(crate) struct OpeningPictures {
-    entries: Vec<PictureSource>,
-    claude_parent: Option<String>,
-}
-
-#[derive(Default)]
-struct PictureSource {
-    inline: Option<String>,
-    path: Option<PathBuf>,
+    entries: Vec<String>,
 }
 
 impl OpeningPictures {
@@ -37,7 +28,6 @@ impl OpeningPictures {
     }
 
     fn start_claude(&mut self, line: &mut Value) {
-        self.claude_parent = claude_id(line);
         let content = match super::block_kind(line) {
             Some("user") => line.pointer_mut("/message/content"),
             Some("attachment") => line.pointer_mut("/attachment/prompt"),
@@ -49,39 +39,9 @@ impl OpeningPictures {
                     .iter_mut()
                     .filter(|block| super::block_kind(block) == Some("image"))
                     .take(MAX_PICTURES)
-                    .map(|block| PictureSource {
-                        inline: claude_inline(block),
-                        path: None,
-                    }),
+                    .filter_map(claude_inline),
             );
         }
-    }
-
-    /// Claude records source paths on a metadata user row after the prompt.
-    /// Follow its parent chain through intervening attachment rows.
-    pub(super) fn follow_record(&mut self, line: &Value) {
-        let Some(parent) = self.claude_parent.as_deref() else {
-            return;
-        };
-        if string(line, "parentUuid") != Some(parent) {
-            return;
-        }
-        if super::block_kind(line) == Some("attachment") {
-            self.claude_parent = claude_id(line);
-            return;
-        }
-        self.end_opening();
-        if let Some(paths) = claude_paths(line) {
-            self.entries
-                .resize_with(self.entries.len().max(paths.len()), PictureSource::default);
-            for (entry, path) in self.entries.iter_mut().zip(paths) {
-                entry.path = path.map(Path::to_owned);
-            }
-        }
-    }
-
-    pub(super) fn end_opening(&mut self) {
-        self.claude_parent = None;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -89,28 +49,15 @@ impl OpeningPictures {
     }
 
     pub(crate) fn copies(self) -> impl Iterator<Item = TrailPicture> {
-        self.entries.into_iter().filter_map(PictureSource::copy)
+        self.entries
+            .into_iter()
+            .filter_map(|data| make_copy(&STANDARD.decode(data).ok()?))
     }
-}
-
-fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key)?.as_str()
-}
-
-fn claude_id(line: &Value) -> Option<String> {
-    string(line, "uuid")
-        .filter(|id| super::safe_file_stem(id))
-        .map(str::to_owned)
 }
 
 fn claude_inline(block: &mut Value) -> Option<String> {
     let source = block.get_mut("source")?;
-    if super::block_kind(source) != Some("base64")
-        || !matches!(
-            string(source, "media_type"),
-            Some("image/png" | "image/jpeg")
-        )
-    {
+    if super::block_kind(source) != Some("base64") {
         return None;
     }
     match source.get_mut("data")?.take() {
@@ -119,72 +66,11 @@ fn claude_inline(block: &mut Value) -> Option<String> {
     }
 }
 
-fn claude_paths(line: &Value) -> Option<Vec<Option<&Path>>> {
-    if super::block_kind(line) != Some("user")
-        || !super::flag(line, "isMeta")
-        || line.pointer("/message/role")?.as_str()? != "user"
-    {
-        return None;
-    }
-    line.pointer("/message/content")?
-        .as_array()?
-        .iter()
-        .take(MAX_PICTURES)
-        .map(|block| {
-            if super::block_kind(block) != Some("text") {
-                return None;
-            }
-            let text = string(block, "text")?.trim();
-            let path = Path::new(text.strip_prefix("[Image: source: ")?.strip_suffix(']')?);
-            Some(path.is_absolute().then_some(path))
-        })
-        .collect()
-}
-
-impl PictureSource {
-    fn copy(self) -> Option<TrailPicture> {
-        if let Some(image) = self
-            .inline
-            .and_then(|data| STANDARD.decode(data).ok())
-            .and_then(|bytes| make_copy(&bytes))
-        {
-            return Some(image);
-        }
-        make_copy(&read_picture_file(&self.path?)?)
-    }
-}
-
-fn read_picture_file(path: &Path) -> Option<Vec<u8>> {
-    #[cfg(test)]
-    FILE_ACCESSES.with(|count| count.set(count.get() + 1));
-    let allowed =
-        |metadata: fs::Metadata| metadata.is_file() && metadata.len() <= MAX_SOURCE_BYTES as u64;
-    if !allowed(fs::metadata(path).ok()?) {
-        return None;
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        // A regular file can be replaced with a FIFO between stat and open.
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    if !allowed(file.metadata().ok()?) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_SOURCE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= MAX_SOURCE_BYTES).then_some(bytes)
-}
-
 struct Pixels {
     size: [u32; 2],
     channels: usize,
     bytes: Vec<u8>,
+    orientation: u16,
 }
 
 fn allowed_size([width, height]: [u32; 2]) -> bool {
@@ -214,6 +100,7 @@ fn decode_png(bytes: &[u8]) -> Option<Pixels> {
         size: [frame.width, frame.height],
         channels: frame.color_type.samples(),
         bytes,
+        orientation: 1,
     })
 }
 
@@ -229,6 +116,14 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Pixels> {
     if !allowed_size(size) {
         return None;
     }
+    // The decoder can return incorrect colours for separate sequential scans.
+    if !info.sof.is_progressive() && first_scan_components(bytes)? < info.components {
+        return None;
+    }
+    let orientation = decoder
+        .exif()
+        .and_then(|data| exif_orientation(data))
+        .unwrap_or(1);
     #[cfg(test)]
     PIXEL_DECODES.with(|count| count.set(count.get() + 1));
     let channels = decoder.output_colorspace()?.num_components();
@@ -237,7 +132,72 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Pixels> {
         size,
         channels,
         bytes,
+        orientation,
     })
+}
+
+fn first_scan_components(bytes: &[u8]) -> Option<u8> {
+    let mut remaining = bytes.strip_prefix(b"\xff\xd8")?;
+    loop {
+        let markers = remaining.strip_prefix(b"\xff")?;
+        let code = markers.iter().position(|byte| *byte != 0xff)?;
+        let (&marker, tail) = markers[code..].split_first()?;
+        match marker {
+            0x01 => {
+                remaining = tail;
+                continue;
+            }
+            0x00 | 0xd0..=0xd9 => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes(tail.get(..2)?.try_into().ok()?) as usize;
+        let (segment, rest) = tail.split_at_checked(len)?;
+        if len < 2 {
+            return None;
+        }
+        if marker == 0xda {
+            return segment.get(2).copied();
+        }
+        remaining = rest;
+    }
+}
+
+/// Orientation is a single SHORT stored inline in the first TIFF directory.
+fn exif_orientation(data: &[u8]) -> Option<u16> {
+    let little = match data.get(..4)? {
+        b"II\x2a\x00" => true,
+        b"MM\x00\x2a" => false,
+        _ => return None,
+    };
+    let short = if little {
+        u16::from_le_bytes
+    } else {
+        u16::from_be_bytes
+    };
+    let long = if little {
+        u32::from_le_bytes
+    } else {
+        u32::from_be_bytes
+    };
+    let offset = long(data.get(4..8)?.try_into().ok()?) as usize;
+    if offset < 8 {
+        return None;
+    }
+    let directory = data.get(offset..)?;
+    let count = short(directory.get(..2)?.try_into().ok()?) as usize;
+    let entries_end = 2 + count * 12;
+    directory.get(entries_end..entries_end + 4)?;
+    for entry in directory[2..entries_end].chunks_exact(12) {
+        if short(entry[..2].try_into().ok()?) != 0x0112 {
+            continue;
+        }
+        if short(entry[2..4].try_into().ok()?) != 3 || long(entry[4..8].try_into().ok()?) != 1 {
+            return None;
+        }
+        let value = short(entry[8..10].try_into().ok()?);
+        return (1..=8).contains(&value).then_some(value);
+    }
+    None
 }
 
 fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
@@ -282,7 +242,7 @@ fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
     } else {
         jpeg_encoder::ColorType::Rgb
     };
-    let [width, height] = size;
+    let ([width, height], data) = orient_copy(size, data, source.channels, source.orientation);
     let mut encoded = Vec::new();
     for quality in JPEG_QUALITIES {
         encoded.clear();
@@ -301,6 +261,41 @@ fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
     None
 }
 
+fn orient_copy(
+    [width, height]: [u32; 2],
+    data: Vec<u8>,
+    channels: usize,
+    orientation: u16,
+) -> ([u32; 2], Vec<u8>) {
+    if orientation == 1 {
+        return ([width, height], data);
+    }
+    let size = if orientation >= 5 {
+        [height, width]
+    } else {
+        [width, height]
+    };
+    let [out_w, out_h] = size;
+    let mut oriented = Vec::with_capacity(data.len());
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let (src_x, src_y) = match orientation {
+                2 => (width - 1 - x, y),
+                3 => (width - 1 - x, height - 1 - y),
+                4 => (x, height - 1 - y),
+                5 => (y, x),
+                6 => (y, height - 1 - x),
+                7 => (width - 1 - y, height - 1 - x),
+                8 => (width - 1 - y, x),
+                _ => (x, y),
+            };
+            let start = (src_y * width + src_x) as usize * channels;
+            oriented.extend_from_slice(&data[start..start + channels]);
+        }
+    }
+    (size, oriented)
+}
+
 fn flatten_white(bytes: &[u8], channels: usize) -> Vec<u8> {
     let mut flattened = Vec::with_capacity(bytes.len() / channels * (channels - 1));
     for pixel in bytes.chunks_exact(channels) {
@@ -314,6 +309,5 @@ fn flatten_white(bytes: &[u8], channels: usize) -> Vec<u8> {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FILE_ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PIXEL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -32,8 +32,19 @@ fn solid(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn jpeg(width: u16, height: u16, pixels: &[u8]) -> Vec<u8> {
+    configured_jpeg(width, height, pixels, |_| {})
+}
+
+fn configured_jpeg(
+    width: u16,
+    height: u16,
+    pixels: &[u8],
+    configure: impl FnOnce(&mut jpeg_encoder::Encoder<&mut Vec<u8>>),
+) -> Vec<u8> {
     let mut bytes = Vec::new();
-    jpeg_encoder::Encoder::new(&mut bytes, 85)
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 85);
+    configure(&mut encoder);
+    encoder
         .encode(pixels, width, height, jpeg_encoder::ColorType::Rgb)
         .unwrap();
     bytes
@@ -65,23 +76,6 @@ fn record(fixture: &FixtureHome, entries: &[Value]) -> PathBuf {
         .collect::<Vec<_>>()
         .join("\n");
     fixture.write("record.jsonl", &jsonl)
-}
-
-fn file_picture(fixture: &FixtureHome, name: &str, picture: &[u8]) -> PathBuf {
-    let path = fixture.path().join(name);
-    std::fs::write(&path, picture).unwrap();
-    path
-}
-
-fn file_sources(parent: &str, paths: &[&Path]) -> Value {
-    let content: Vec<_> = paths
-        .iter()
-        .map(|path| json!({"type": "text", "text": format!("[Image: source: {}]", path.display())}))
-        .collect();
-    json!({
-        "type": "user", "isMeta": true, "parentUuid": parent,
-        "message": {"role": "user", "content": content},
-    })
 }
 
 fn pictured(path: &Path, agent: PromptTrailAgent) -> PromptTrail {
@@ -174,53 +168,234 @@ fn opening_picture_can_belong_to_a_queued_human_prompt() {
 }
 
 #[test]
-fn opening_picture_follows_claudes_source_annotation_for_that_prompt() {
+fn opening_picture_ignores_a_source_path_when_inline_data_is_unreadable() {
     let fixture = FixtureHome::new();
-    let image = file_picture(&fixture, "attached.png", &solid(5, 3));
-    let unrelated = file_picture(&fixture, "unrelated.png", &solid(9, 3));
+    let image = fixture.path().join("source-picture-probe.png");
+    std::fs::write(&image, solid(5, 3)).unwrap();
     let path = record(
         &fixture,
         &[
-            prompt("first", []),
-            file_sources("unrelated", &[&unrelated]),
-            json!({"type": "attachment", "parentUuid": "first", "uuid": "link"}),
-            file_sources("link", &[&image]),
-            prompt("later", []),
-            file_sources("later", &[&unrelated]),
+            prompt("first", [inline("image/png", b"unreadable")]),
+            json!({
+                "type": "user", "isMeta": true, "parentUuid": "first",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": format!("[Image: source: {}]", image.display())}
+                ]},
+            }),
         ],
     );
+    #[cfg(target_os = "linux")]
+    let mut opens = watch_file_opens(&image);
+
     let trail = pictured(&path, PromptTrailAgent::Claude);
-    assert_eq!(trail.count, 2);
-    let pictures = trail.pictures.unwrap();
-    assert_eq!(pictures.len(), 1);
-    assert_eq!([pictures[0].width, pictures[0].height], [5, 3]);
-    decoded(&pictures[0]);
+    assert_eq!(trail.count, 1);
+    assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut events = [0; 256];
+        assert_eq!(
+            opens.read(&mut events).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "opening the trail also opened the named picture"
+        );
+        // Verify that the watch can see an ordinary open of the fixture.
+        let _file = std::fs::File::open(&image).unwrap();
+        assert!(opens.read(&mut events).unwrap() > 0);
+    }
+    assert_eq!(trail.pictures, Some(vec![]));
+}
+
+#[cfg(target_os = "linux")]
+fn watch_file_opens(path: &Path) -> std::fs::File {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // The watch owns its descriptor and monitors open events for one fixture.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let watch = unsafe { std::fs::File::from_raw_fd(fd) };
+    let rc = unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_OPEN) };
+    assert!(rc >= 0, "{}", std::io::Error::last_os_error());
+    watch
 }
 
 #[test]
-fn opening_pictures_skip_unusable_paths_individually() {
+fn opening_pictures_use_byte_signatures_with_any_media_label() {
     let fixture = FixtureHome::new();
-    let image = file_picture(&fixture, "good.png", &solid(5, 1));
-    let large = file_picture(&fixture, "large.png", &solid(3, 1));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&large)
+    let mut unlabelled = inline("image/jpeg", jpeg(6, 1, &[100; 18]));
+    unlabelled["source"]
+        .as_object_mut()
         .unwrap()
-        .set_len(20_000_001)
-        .unwrap();
-    let invalid = file_picture(&fixture, "invalid.png", b"sample text");
-    let missing = fixture.path().join("missing.png");
-    for bad in [&missing, fixture.path(), &large, &invalid] {
-        let path = record(
-            &fixture,
-            &[prompt("first", []), file_sources("first", &[bad, &image])],
+        .remove("media_type");
+    // A 1x1 GIF with a two-entry palette and a single LZW-compressed pixel.
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+    for (blocks, widths) in [
+        (
+            [
+                inline("image/jpeg", solid(4, 1)),
+                inline("image/jpg", jpeg(5, 1, &[100; 15])),
+            ],
+            &[4, 5][..],
+        ),
+        ([unlabelled, inline("image/png", gif)], &[6][..]),
+    ] {
+        let path = record(&fixture, &[prompt("first", blocks)]);
+        let pictures = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+        assert_eq!(pictures.iter().map(|p| p.width).collect::<Vec<_>>(), widths);
+        for picture in pictures {
+            decoded(&picture);
+        }
+    }
+}
+
+const CORNERS: [[u8; 3]; 4] = [[220, 20, 20], [20, 200, 20], [20, 20, 220], [220, 200, 20]];
+const CORNER_SIZE: [u16; 2] = [41, 23];
+
+fn corner_pixels() -> Vec<u8> {
+    let [width, height] = CORNER_SIZE;
+    (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| {
+                CORNERS[usize::from(y >= height / 2) * 2 + usize::from(x >= width / 2)]
+            })
+        })
+        .collect()
+}
+
+fn assert_corners(picture: &crate::api::schema::TrailPicture, expected: [usize; 4]) {
+    let pixels = decoded(picture);
+    let (width, height) = (picture.width as usize, picture.height as usize);
+    for (offset, corner) in [0, width - 1, (height - 1) * width, height * width - 1]
+        .into_iter()
+        .zip(expected)
+    {
+        let actual = &pixels[offset * 3..offset * 3 + 3];
+        assert!(
+            actual
+                .iter()
+                .zip(CORNERS[corner])
+                .all(|(a, b)| a.abs_diff(b) <= 12),
+            "expected corner colour {:?}, got {actual:?}",
+            CORNERS[corner],
         );
-        let trail = pictured(&path, PromptTrailAgent::Claude);
-        assert_eq!(trail.count, 1);
-        assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
-        let pictures = trail.pictures.unwrap();
-        assert_eq!(pictures.len(), 1);
-        assert_eq!(pictures[0].width, 5);
+    }
+}
+
+fn exif_segment(orientation: u16, big_endian: bool) -> Vec<u8> {
+    let short = |n: u16| {
+        if big_endian {
+            n.to_be_bytes()
+        } else {
+            n.to_le_bytes()
+        }
+    };
+    let long = |n: u32| {
+        if big_endian {
+            n.to_be_bytes()
+        } else {
+            n.to_le_bytes()
+        }
+    };
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(if big_endian { *b"MM" } else { *b"II" });
+    app1.extend(short(42));
+    app1.extend(long(8)); // Offset of the first TIFF directory.
+    app1.extend(short(1)); // One entry.
+    app1.extend(short(0x0112)); // Orientation.
+    app1.extend(short(3)); // SHORT value.
+    app1.extend(long(1)); // One value, held inline.
+    app1.extend(short(orientation));
+    app1.extend([0, 0]);
+    app1.extend(long(0)); // No next directory.
+    app1
+}
+
+#[test]
+fn opening_picture_applies_all_eight_jpeg_orientations_to_its_displayed_corners() {
+    let fixture = FixtureHome::new();
+    let [width, height] = CORNER_SIZE;
+    let pixels = corner_pixels();
+    for (index, expected) in [
+        [0, 1, 2, 3],
+        [1, 0, 3, 2],
+        [3, 2, 1, 0],
+        [2, 3, 0, 1],
+        [0, 2, 1, 3],
+        [2, 0, 3, 1],
+        [3, 1, 2, 0],
+        [1, 3, 0, 2],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let orientation = index as u16 + 1;
+        let exif = exif_segment(orientation, orientation.is_multiple_of(2));
+        let jpeg = configured_jpeg(width, height, &pixels, |encoder| {
+            encoder.add_app_segment(1, &exif).unwrap();
+        });
+        let path = record(&fixture, &[prompt("first", [inline("image/jpeg", jpeg)])]);
+        let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+        assert_eq!(copies.len(), 1, "orientation {orientation}");
+        let expected_size = if orientation >= 5 { [23, 41] } else { [41, 23] };
+        assert_eq!(
+            [copies[0].width, copies[0].height],
+            expected_size,
+            "orientation {orientation}"
+        );
+        assert_corners(&copies[0], expected);
+    }
+}
+
+#[test]
+fn opening_picture_ignores_malformed_and_out_of_range_jpeg_orientation() {
+    let fixture = FixtureHome::new();
+    let [width, height] = CORNER_SIZE;
+    let pixels = corner_pixels();
+    let mut malformed = exif_segment(6, false);
+    malformed.truncate(20);
+    for exif in [malformed, exif_segment(9, true)] {
+        let jpeg = configured_jpeg(width, height, &pixels, |encoder| {
+            encoder.add_app_segment(1, &exif).unwrap();
+        });
+        let path = record(&fixture, &[prompt("first", [inline("image/jpeg", jpeg)])]);
+        let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!([copies[0].width, copies[0].height], [41, 23]);
+        assert_corners(&copies[0], [0, 1, 2, 3]);
+    }
+}
+
+#[test]
+fn opening_picture_omits_sequential_jpeg_with_separate_component_scans() {
+    let fixture = FixtureHome::new();
+    let [width, height] = CORNER_SIZE;
+    let pixels = corner_pixels();
+    // The encoder's optimized Huffman tables use one full sequential scan
+    // per component. The other two cases use interleaved baseline and
+    // progressive scans of the same pixels.
+    let split = configured_jpeg(width, height, &pixels, |encoder| {
+        encoder.set_optimized_huffman_tables(true);
+    });
+    let (baseline, sos) = ([0xff, 0xc0], [0xff, 0xda]);
+    assert!(split.windows(2).any(|bytes| bytes == baseline));
+    let scan = split.windows(2).position(|bytes| bytes == sos).unwrap();
+    assert_eq!(split[scan + 4], 1);
+
+    let path = record(&fixture, &[prompt("first", [inline("image/jpeg", split)])]);
+    pictures::PIXEL_DECODES.with(|count| count.set(0));
+    let trail = pictured(&path, PromptTrailAgent::Claude);
+    assert!(trail.pictures.unwrap().is_empty());
+    pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 0));
+
+    for progressive in [false, true] {
+        let jpeg = configured_jpeg(width, height, &pixels, |encoder| {
+            encoder.set_progressive(progressive);
+        });
+        let path = record(&fixture, &[prompt("first", [inline("image/jpeg", jpeg)])]);
+        let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+        assert_eq!(copies.len(), 1, "progressive {progressive}");
+        assert_corners(&copies[0], [0, 1, 2, 3]);
     }
 }
 
@@ -382,31 +557,30 @@ fn opening_picture_refuses_oversized_png_and_jpeg_before_pixel_decoding() {
 }
 
 #[test]
-fn opening_pictures_are_neither_read_nor_decoded_by_a_text_only_request() {
+fn opening_pictures_are_not_decoded_by_a_text_only_request() {
     let fixture = FixtureHome::new();
-    let image = file_picture(&fixture, "attached.png", &solid(5, 3));
     let path = record(
         &fixture,
-        &[
-            prompt("first", [inline("image/png", solid(2, 1))]),
-            file_sources("first", &[&fixture.path().join("missing.png"), &image]),
-        ],
+        &[prompt(
+            "first",
+            [
+                inline("image/png", solid(2, 1)),
+                inline("image/png", solid(5, 3)),
+            ],
+        )],
     );
-    pictures::FILE_ACCESSES.with(|count| count.set(0));
     pictures::PIXEL_DECODES.with(|count| count.set(0));
     let text = read(&path, PromptTrailAgent::Claude).unwrap();
     assert_eq!(
         serde_json::to_value(&text).unwrap().get("pictures"),
         Some(&Value::Null)
     );
-    pictures::FILE_ACCESSES.with(|count| assert_eq!(count.get(), 0));
     pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 0));
 
     let mut with_images = pictured(&path, PromptTrailAgent::Claude);
     let images = with_images.pictures.take().unwrap();
     assert_eq!(images.len(), 2);
     assert_eq!(text, with_images);
-    pictures::FILE_ACCESSES.with(|count| assert_eq!(count.get(), 1));
     pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 2));
 }
 

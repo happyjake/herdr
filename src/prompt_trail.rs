@@ -321,12 +321,7 @@ fn read_lines_with_sources(
                 None
             }
         });
-        let Some(text) = text else {
-            if let Some(sources) = sources.as_deref_mut() {
-                sources.follow_record(&parsed);
-            }
-            continue;
-        };
+        let Some(text) = text else { continue };
 
         count = count.saturating_add(1);
         newest_at = at;
@@ -339,8 +334,6 @@ fn read_lines_with_sources(
                 at,
             });
             first_whole = text.clone();
-        } else if let Some(sources) = sources.as_deref_mut() {
-            sources.end_opening();
         }
         if recent.len() == RETAINED_PROMPTS {
             recent.remove(0);

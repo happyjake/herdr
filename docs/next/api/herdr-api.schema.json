@@ -3410,7 +3410,7 @@
               "type": "string"
             },
             "pictures": {
-              "description": "Include copies of the opening prompt's pictures.",
+              "description": "Include copies of the opening prompt's inline pictures.",
               "type": "boolean"
             }
           },
@@ -11789,7 +11789,7 @@
             },
             "pictures": {
               "default": null,
-              "description": "Up to the first two pictures of the opening prompt, in record order.\nNull when not requested and empty when no pictures could be served.",
+              "description": "Up to the first two inline pictures in the opening prompt, in record order.\nNull when not requested and empty when no pictures could be served.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/TrailPicture"
               },
@@ -14249,7 +14249,7 @@
               "type": "string"
             },
             "height": {
-              "description": "Copy height in pixels, at most 768.",
+              "description": "Copy height as displayed, at most 768 pixels.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -14258,7 +14258,7 @@
               "$ref": "#/schemas/success_response/$defs/TrailPictureMediaType"
             },
             "width": {
-              "description": "Copy width in pixels, at most 768.",
+              "description": "Copy width as displayed, at most 768 pixels.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"

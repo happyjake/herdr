@@ -13,8 +13,9 @@
 //! the app, and the read. Inside it the ask carries its own shorter bound,
 //! so a silent app spends that rather than the request. Two reads run at a
 //! time per server, and the turn is held by the blocking task rather than by
-//! the request waiting on it. Picture copies use the same deadline and
-//! permits, and the text trail is ready before picture work starts.
+//! the request waiting on it. One job makes inline picture copies at a
+//! time, with a separate permit and a blocking slot of its own. The text
+//! trail is ready before picture work starts, within the same deadline.
 //!
 //! A pane with no trail is not a failure. No session, a harness this does
 //! not read, a record that is not on this desk or cannot be read within
@@ -43,6 +44,9 @@ const TRAIL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Trail reads allowed to run at once in this process.
 const CONCURRENT_TRAILS: usize = 2;
+const CONCURRENT_PICTURE_JOBS: usize = 1;
+
+static PICTURE_JOBS: Semaphore = Semaphore::const_new(CONCURRENT_PICTURE_JOBS);
 
 /// How long the app gets to name the pane. Shorter than the whole
 /// request's deadline, so a silent app is the inner bound rather than the
@@ -128,6 +132,7 @@ pub(super) fn handle_prompt_trail(
                 home,
                 record: Box::new(crate::prompt_trail::read_for_pictures),
             },
+            TRAIL_DEADLINE,
         )
     } else {
         respond(
@@ -145,9 +150,13 @@ fn respond<T: RecordOutput>(request_id: String, sources: Sources<T>) -> String {
     encode(request_id, blocking_trail(TRAIL_DEADLINE, sources))
 }
 
-fn respond_with_pictures(request_id: String, sources: Sources<TrailWithPictureSources>) -> String {
-    let deadline = Instant::now() + TRAIL_DEADLINE;
-    let mut answer = blocking_trail(TRAIL_DEADLINE, sources);
+fn respond_with_pictures(
+    request_id: String,
+    sources: Sources<TrailWithPictureSources>,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut answer = blocking_trail(timeout, sources);
     if let Answer::Trail {
         trail: Some(read), ..
     } = &mut answer
@@ -170,7 +179,7 @@ async fn collect_pictures(
 ) {
     // Keep copies delivered before the deadline even if a later one stalls.
     let _ = tokio::time::timeout_at(deadline.into(), async {
-        let Ok(permit) = Arc::clone(permits()).acquire_owned().await else {
+        let Ok(permit) = PICTURE_JOBS.acquire().await else {
             return;
         };
         if Instant::now() >= deadline {
@@ -236,19 +245,16 @@ fn ask_for_pane(pane_id: &str, api_tx: &ApiRequestSender) -> String {
 ///
 /// The API server's connections are plain threads started before the app's
 /// runtime exists, so a trail brings its own rather than borrowing one it
-/// cannot be sure is there. Two workers is the same number as the
-/// concurrency bound, and it is built once, on the first trail a process
-/// ever serves.
+/// cannot be sure is there. It is built once, on the first trail a process
+/// serves.
 fn runtime() -> Option<&'static Runtime> {
     static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(CONCURRENT_TRAILS)
-                // As many blocking threads as there are turns to be had, so
-                // the pool cannot grow past the concurrency bound however
-                // this file is later edited.
-                .max_blocking_threads(CONCURRENT_TRAILS)
+                // Give every admitted read and picture job a blocking slot.
+                .max_blocking_threads(CONCURRENT_TRAILS + CONCURRENT_PICTURE_JOBS)
                 .thread_name("herdr-prompt-trail")
                 .enable_all()
                 .build()
@@ -1142,11 +1148,9 @@ mod tests {
         assert_eq!(serde_json::to_value(trail_of(&response)).unwrap(), *trail);
     }
 
-    #[test]
-    fn prompt_trail_serves_requested_pictures_in_the_wire_response() {
+    fn record_with_picture(fixture: &Fixture) -> PathBuf {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-        let fixture = Fixture::new();
         let mut picture = Vec::new();
         jpeg_encoder::Encoder::new(&mut picture, 85)
             .encode(&[150, 60, 9], 1, 1, jpeg_encoder::ColorType::Rgb)
@@ -1160,23 +1164,110 @@ mod tests {
                 }},
             ]},
         });
-        let path = fixture.write("records/trail.jsonl", &line.to_string());
+        fixture.write("records/trail.jsonl", &line.to_string())
+    }
+
+    fn pane_with_record(path: &std::path::Path) -> String {
         let mut identity = session("claude", AgentSessionRefKind::Id, CLAUDE_SESSION);
         identity.record_path = Some(path.to_str().unwrap().into());
-        let pane = pane_response(pane(Some(identity)));
+        pane_response(pane(Some(identity)))
+    }
+
+    fn picture_sources(fixture: &Fixture, pane: String) -> Sources<TrailWithPictureSources> {
+        Sources {
+            pane: Box::new(move || pane),
+            home: Some(fixture.root.clone()),
+            record: Box::new(crate::prompt_trail::read_for_pictures),
+        }
+    }
+
+    #[test]
+    fn prompt_trail_serves_requested_pictures_in_the_wire_response() {
+        let fixture = Fixture::new();
+        let pane = pane_with_record(&record_with_picture(&fixture));
         let response = respond_with_pictures(
             "req_trail".into(),
-            Sources {
-                pane: Box::new(move || pane),
-                home: Some(fixture.root.clone()),
-                record: Box::new(crate::prompt_trail::read_for_pictures),
-            },
+            picture_sources(&fixture, pane),
+            TRAIL_DEADLINE,
         );
         let trail = trail_of(&response);
         assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
         let copies = trail.pictures.unwrap();
         assert_eq!(copies.len(), 1);
         assert_eq!([copies[0].width, copies[0].height], [1, 1]);
+    }
+
+    #[test]
+    fn prompt_trail_picture_jobs_leave_both_record_reads_available() {
+        use std::sync::mpsc::channel;
+
+        let fixture = Fixture::new();
+        let path = record_with_picture(&fixture);
+        let pane = pane_with_record(&path);
+        let pending =
+            crate::prompt_trail::read_for_pictures(&path, PromptTrailAgent::Claude).unwrap();
+        let (copy_started, copying) = channel();
+        let (release_copy, held_copy) = channel();
+        let first = std::thread::spawn(move || {
+            let copy = std::iter::once_with(move || {
+                copy_started.send(()).unwrap();
+                held_copy.recv_timeout(Duration::from_secs(10)).unwrap();
+                pending.sources.copies().next().unwrap()
+            });
+            let mut pictures = Vec::new();
+            runtime().unwrap().block_on(collect_pictures(
+                Instant::now() + Duration::from_secs(10),
+                copy,
+                &mut pictures,
+            ));
+            pictures
+        });
+        copying
+            .recv_timeout(Duration::from_secs(2))
+            .expect("copy job started");
+
+        let (read_started, reading) = channel();
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let (release, held) = channel();
+                let started = read_started.clone();
+                let sources = fixture.sources_reading(pane.clone(), move |path, agent| {
+                    started.send(()).unwrap();
+                    held.recv_timeout(Duration::from_secs(5)).unwrap();
+                    crate::prompt_trail::read(path, agent)
+                });
+                let request = std::thread::spawn(move || respond("req_text".into(), sources));
+                (request, release)
+            })
+            .collect();
+        for _ in &readers {
+            reading
+                .recv_timeout(Duration::from_secs(2))
+                .expect("both record reads started");
+        }
+        for (_, release) in &readers {
+            release.send(()).unwrap();
+        }
+        for (request, _) in readers {
+            let trail = trail_of(&request.join().unwrap());
+            assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
+            assert_eq!(trail.pictures, None);
+        }
+
+        let timeout = Duration::from_millis(300);
+        let began = Instant::now();
+        let response = respond_with_pictures(
+            "req_waiting_picture".into(),
+            picture_sources(&fixture, pane),
+            timeout,
+        );
+        let trail = trail_of(&response);
+        assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
+        assert_eq!(trail.pictures, Some(vec![]));
+        assert!(began.elapsed() >= timeout);
+
+        release_copy.send(()).unwrap();
+        assert_eq!(first.join().unwrap().len(), 1);
     }
 
     #[test]
