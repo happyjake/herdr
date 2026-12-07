@@ -23,7 +23,35 @@ impl OpeningPictures {
     pub(super) fn start(&mut self, agent: PromptTrailAgent, line: &mut Value) {
         match agent {
             PromptTrailAgent::Claude => self.start_claude(line),
-            PromptTrailAgent::Codex | PromptTrailAgent::Pi | PromptTrailAgent::Agy => {}
+            PromptTrailAgent::Codex => self.start_inline(
+                line.pointer_mut("/payload/content"),
+                "input_image",
+                codex_inline,
+            ),
+            PromptTrailAgent::Pi => {
+                self.start_inline(line.pointer_mut("/message/content"), "image", pi_inline)
+            }
+            PromptTrailAgent::Agy => {
+                // The transcript's media entries hold paths instead of inline picture data.
+            }
+        }
+    }
+
+    fn start_inline(
+        &mut self,
+        content: Option<&mut Value>,
+        kind: &str,
+        extract: fn(&mut Value) -> Option<String>,
+    ) {
+        if let Some(blocks) = content.and_then(Value::as_array_mut) {
+            self.entries.extend(
+                blocks
+                    .iter_mut()
+                    .filter(|block| super::block_kind(block) == Some(kind))
+                    .take(MAX_PICTURES)
+                    .filter_map(extract)
+                    .filter(|data| data.len() <= MAX_SOURCE_BYTES.div_ceil(3) * 4),
+            );
         }
     }
 
@@ -65,6 +93,23 @@ fn claude_inline(block: &mut Value) -> Option<String> {
     }
     match source.get_mut("data")?.take() {
         Value::String(data) if data.len() <= MAX_SOURCE_BYTES.div_ceil(3) * 4 => Some(data),
+        _ => None,
+    }
+}
+
+fn codex_inline(block: &mut Value) -> Option<String> {
+    let Value::String(mut url) = block.get_mut("image_url")?.take() else {
+        return None;
+    };
+    let (header, _) = url.split_once(',')?;
+    header.strip_prefix("data:")?.strip_suffix(";base64")?;
+    url.replace_range(..=header.len(), "");
+    Some(url)
+}
+
+fn pi_inline(block: &mut Value) -> Option<String> {
+    match block.get_mut("data")?.take() {
+        Value::String(data) => Some(data),
         _ => None,
     }
 }

@@ -657,38 +657,300 @@ fn opening_pictures_are_not_decoded_by_a_text_only_request() {
     pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 2));
 }
 
-#[test]
-fn opening_pictures_are_empty_for_unimplemented_harnesses() {
-    let fixture = FixtureHome::new();
-    let image = inline("image/png", solid(2, 1));
-    let cases = [
-        (
-            PromptTrailAgent::Codex,
-            json!({
-                "type": "response_item",
-                "payload": {"type": "message", "role": "user",
-                    "content": [{"type": "input_text", "text": "Read the sample"}, image]}
-            }),
-        ),
-        (
-            PromptTrailAgent::Pi,
-            json!({
-                "type": "message",
-                "message": {"role": "user", "content": [{"type": "text", "text": "Read the sample"}, image]}
-            }),
-        ),
-        (
-            PromptTrailAgent::Agy,
-            json!({
-                "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Read the sample",
-                "images": [image]
-            }),
-        ),
-    ];
-    for (agent, line) in cases {
-        let path = record(&fixture, &[line]);
-        let trail = pictured(&path, agent);
-        assert_eq!(trail.opening.unwrap().head, "Read the sample");
-        assert_eq!(trail.pictures, Some(vec![]));
+fn codex_prompt_row(text: &str, images: impl IntoIterator<Item = Value>) -> Value {
+    let mut content = Vec::new();
+    for (index, image) in images.into_iter().enumerate() {
+        content.extend([
+            json!({"type": "input_text", "text": format!("<image {}>", index + 1)}),
+            image,
+            json!({"type": "input_text", "text": "</image>"}),
+        ]);
     }
+    content.push(json!({"type": "input_text", "text": text}));
+    json!({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": content
+    }})
+}
+
+fn codex_image(media_type: &str, data: &str) -> Value {
+    json!({"type": "input_image", "detail": "high", "image_url": format!("data:{media_type};base64,{data}")})
+}
+
+#[test]
+fn codex_opening_picture_comes_from_the_user_message() {
+    let fixture = FixtureHome::new();
+    let path = record(
+        &fixture,
+        &[codex_prompt_row(
+            "Compare the sample.",
+            [codex_image("image/png", &STANDARD.encode(solid(3, 2)))],
+        )],
+    );
+    let trail = pictured(&path, PromptTrailAgent::Codex);
+    assert_eq!(trail.opening.unwrap().head, "[image] Compare the sample.");
+    let copies = trail.pictures.unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!([copies[0].width, copies[0].height], [3, 2]);
+    decoded(&copies[0]);
+}
+
+fn pi_prompt_row(text: &str, images: impl IntoIterator<Item = Value>) -> Value {
+    let content: Vec<_> = [json!({"type": "text", "text": text})]
+        .into_iter()
+        .chain(images)
+        .collect();
+    json!({"type": "message", "id": "00000001", "parentId": null, "message": {
+        "role": "user", "content": content
+    }})
+}
+
+fn pi_image(media_type: &str, data: &str) -> Value {
+    json!({"type": "image", "mimeType": media_type, "data": data})
+}
+
+#[test]
+fn pi_opening_picture_comes_from_the_user_message() {
+    let fixture = FixtureHome::new();
+    let path = record(
+        &fixture,
+        &[pi_prompt_row(
+            "Compare the sample.",
+            [pi_image("image/png", &STANDARD.encode(solid(3, 2)))],
+        )],
+    );
+    let trail = pictured(&path, PromptTrailAgent::Pi);
+    assert_eq!(trail.opening.unwrap().head, "Compare the sample.");
+    let copies = trail.pictures.unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!([copies[0].width, copies[0].height], [3, 2]);
+    decoded(&copies[0]);
+}
+
+const INLINE_HARNESSES: [PromptTrailAgent; 2] = [PromptTrailAgent::Codex, PromptTrailAgent::Pi];
+
+fn inline_prompt_row(agent: PromptTrailAgent, text: &str, images: &[(&str, &str)]) -> Value {
+    match agent {
+        PromptTrailAgent::Codex => codex_prompt_row(
+            text,
+            images.iter().map(|&(media, data)| codex_image(media, data)),
+        ),
+        PromptTrailAgent::Pi => pi_prompt_row(
+            text,
+            images.iter().map(|&(media, data)| pi_image(media, data)),
+        ),
+        _ => unreachable!("no inline fixture for {agent:?}"),
+    }
+}
+
+#[test]
+fn inline_harnesses_return_empty_pictures_for_a_text_only_opening() {
+    let fixture = FixtureHome::new();
+    for agent in INLINE_HARNESSES {
+        let path = record(&fixture, &[inline_prompt_row(agent, "Start here.", &[])]);
+        let trail = pictured(&path, agent);
+        assert_eq!(trail.opening.unwrap().head, "Start here.");
+        assert_eq!(trail.pictures, Some(vec![]), "{agent:?}");
+    }
+}
+
+#[test]
+fn inline_harnesses_serve_the_first_two_pictures_in_prompt_order() {
+    let fixture = FixtureHome::new();
+    let first = STANDARD.encode(solid(3, 1));
+    let second = STANDARD.encode(jpeg(5, 1, &[100; 15]));
+    let third = STANDARD.encode(solid(7, 1));
+    for agent in INLINE_HARNESSES {
+        let path = record(
+            &fixture,
+            &[inline_prompt_row(
+                agent,
+                "Compare these samples.",
+                &[
+                    // The copy pipeline identifies the image by its bytes.
+                    ("image/jpeg", &first),
+                    ("image/png", &second),
+                    ("image/png", &third),
+                ],
+            )],
+        );
+        let copies = pictured(&path, agent).pictures.unwrap();
+        assert_eq!(
+            copies.iter().map(|copy| copy.width).collect::<Vec<_>>(),
+            [3, 5],
+            "{agent:?}"
+        );
+        for copy in &copies {
+            decoded(copy);
+        }
+    }
+}
+
+#[test]
+fn inline_harnesses_keep_the_trail_and_the_other_picture_when_data_is_broken() {
+    let fixture = FixtureHome::new();
+    let second = STANDARD.encode(solid(5, 2));
+    let third = STANDARD.encode(solid(7, 1));
+    for agent in INLINE_HARNESSES {
+        let path = record(
+            &fixture,
+            &[inline_prompt_row(
+                agent,
+                "Compare these samples.",
+                &[
+                    ("image/png", "bad!"),
+                    ("image/png", &second),
+                    ("image/png", &third),
+                ],
+            )],
+        );
+        let mut trail = pictured(&path, agent);
+        let copies = trail.pictures.take().unwrap();
+        assert_eq!(copies.len(), 1, "{agent:?}");
+        assert_eq!([copies[0].width, copies[0].height], [5, 2]);
+        assert_eq!(trail, read(&path, agent).unwrap());
+    }
+}
+
+#[test]
+fn inline_harnesses_ignore_pictures_from_later_prompts() {
+    let fixture = FixtureHome::new();
+    let data = STANDARD.encode(solid(3, 2));
+    for agent in INLINE_HARNESSES {
+        let mut later = inline_prompt_row(agent, "Compare this sample.", &[("image/png", &data)]);
+        if agent == PromptTrailAgent::Pi {
+            later["id"] = json!("00000002");
+            later["parentId"] = json!("00000001");
+        }
+        let path = record(
+            &fixture,
+            &[inline_prompt_row(agent, "Start here.", &[]), later],
+        );
+        let trail = pictured(&path, agent);
+        assert_eq!(trail.count, 2);
+        assert_eq!(trail.opening.unwrap().head, "Start here.");
+        assert_eq!(trail.pictures, Some(vec![]), "{agent:?}");
+    }
+}
+
+fn pictured_without_opening_path(
+    path: &Path,
+    agent: PromptTrailAgent,
+    image: &Path,
+) -> PromptTrail {
+    assert!(image.is_file());
+    #[cfg(target_os = "linux")]
+    let mut opens = watch_file_opens(image);
+    let trail = pictured(path, agent);
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut events = [0; 256];
+        assert_eq!(
+            opens.read(&mut events).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "opening a {agent:?} trail also opened the named picture"
+        );
+        let _file = std::fs::File::open(image).unwrap();
+        assert!(opens.read(&mut events).unwrap() > 0);
+    }
+    trail
+}
+
+#[test]
+fn codex_opening_pictures_ignore_paths_in_markers_and_events() {
+    let fixture = FixtureHome::new();
+    let image = fixture.path().join("named-picture.png");
+    std::fs::write(&image, solid(5, 3)).unwrap();
+    let path = record(
+        &fixture,
+        &[
+            codex_prompt_row(
+                &format!("Compare <image 1>{}</image>.", image.display()),
+                [],
+            ),
+            json!({"type": "event_msg", "payload": {
+                "type": "user_message", "message": "Compare the sample.",
+                "images": [], "local_images": [image], "text_elements": []
+            }}),
+        ],
+    );
+    let trail = pictured_without_opening_path(&path, PromptTrailAgent::Codex, &image);
+    assert_eq!(trail.opening.unwrap().head, "Compare [image].");
+    assert_eq!(trail.pictures, Some(vec![]));
+}
+
+#[test]
+fn pi_opening_pictures_use_inline_data_beside_a_named_path() {
+    let fixture = FixtureHome::new();
+    let image = fixture.path().join("named-picture.png");
+    std::fs::write(&image, solid(5, 3)).unwrap();
+    let path = record(
+        &fixture,
+        &[pi_prompt_row(
+            &format!("Compare the sample with {}.", image.display()),
+            [
+                pi_image("image/png", &image.to_string_lossy()),
+                pi_image("image/png", &STANDARD.encode(solid(3, 2))),
+            ],
+        )],
+    );
+    let copies = pictured_without_opening_path(&path, PromptTrailAgent::Pi, &image)
+        .pictures
+        .unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!([copies[0].width, copies[0].height], [3, 2]);
+}
+
+fn assert_inline_pictures_are_not_decoded_by_text_only_read(agent: PromptTrailAgent) {
+    let fixture = FixtureHome::new();
+    let data = STANDARD.encode(solid(3, 2));
+    let path = record(
+        &fixture,
+        &[inline_prompt_row(
+            agent,
+            "Compare the sample.",
+            &[("image/png", &data)],
+        )],
+    );
+    pictures::PIXEL_DECODES.with(|count| count.set(0));
+    let text = read(&path, agent).unwrap();
+    assert_eq!(
+        serde_json::to_value(&text).unwrap().get("pictures"),
+        Some(&Value::Null)
+    );
+    pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 0));
+
+    let mut with_picture = pictured(&path, agent);
+    assert_eq!(with_picture.pictures.take().unwrap().len(), 1);
+    pictures::PIXEL_DECODES.with(|count| assert_eq!(count.get(), 1));
+    assert_eq!(text, with_picture);
+}
+
+#[test]
+fn codex_text_only_trails_decode_no_pictures() {
+    assert_inline_pictures_are_not_decoded_by_text_only_read(PromptTrailAgent::Codex);
+}
+
+#[test]
+fn pi_text_only_trails_decode_no_pictures() {
+    assert_inline_pictures_are_not_decoded_by_text_only_read(PromptTrailAgent::Pi);
+}
+
+#[test]
+fn agy_opening_pictures_ignore_media_paths() {
+    let fixture = FixtureHome::new();
+    let image = fixture.path().join("named-picture.png");
+    std::fs::write(&image, solid(5, 3)).unwrap();
+    let path = record(
+        &fixture,
+        &[json!({
+            "type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "status": "DONE",
+            "content": format!("<USER_REQUEST>\nCompare the sample.\n</USER_REQUEST>\n\
+                <ADDITIONAL_METADATA>\nAttached image:\n- {}\n</ADDITIONAL_METADATA>", image.display()),
+            "media": [{"mime_type": "image/png", "uri": image}]
+        })],
+    );
+    let trail = pictured_without_opening_path(&path, PromptTrailAgent::Agy, &image);
+    assert_eq!(trail.opening.unwrap().head, "Compare the sample.");
+    assert_eq!(trail.pictures, Some(vec![]));
 }
