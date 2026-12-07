@@ -31,6 +31,42 @@ fn solid(width: u32, height: u32) -> Vec<u8> {
     )
 }
 
+fn adam7_png([width, height]: [u32; 2], frame_control: bool) -> Vec<u8> {
+    // A 2x2 RGB image uses Adam7 passes 1, 6 and 7. Each row starts
+    // with a zero filter byte. Put those rows in a stored DEFLATE block.
+    let rows = [
+        0, 32, 32, 32, 0, 96, 96, 96, 0, 160, 160, 160, 224, 224, 224,
+    ];
+    let len = rows.len() as u16;
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    zlib.extend(len.to_le_bytes());
+    zlib.extend((!len).to_le_bytes());
+    zlib.extend(rows);
+    let (a, b) = rows.into_iter().fold((1u32, 0u32), |(a, b), byte| {
+        let a = (a + u32::from(byte)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    zlib.extend(((b << 16) | a).to_be_bytes());
+
+    let mut bytes = Vec::new();
+    let mut info = png::Info::with_size(width, height);
+    info.color_type = png::ColorType::Rgb;
+    info.interlaced = true;
+    let mut writer = png::Encoder::with_info(&mut bytes, info)
+        .unwrap()
+        .write_header()
+        .unwrap();
+    if frame_control {
+        let mut control = [0; 26];
+        control[4..8].copy_from_slice(&2u32.to_be_bytes());
+        control[8..12].copy_from_slice(&2u32.to_be_bytes());
+        writer.write_chunk(png::chunk::fcTL, &control).unwrap();
+    }
+    writer.write_chunk(png::chunk::IDAT, &zlib).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
 fn jpeg(width: u16, height: u16, pixels: &[u8]) -> Vec<u8> {
     configured_jpeg(width, height, pixels, |_| {})
 }
@@ -437,6 +473,43 @@ fn opening_pictures_flatten_transparency_onto_white() {
     let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
     assert_eq!(&decoded(&copies[0])[..3], &[255, 255, 255]);
     assert_eq!(&decoded(&copies[1])[..3], &[127, 127, 127]);
+}
+
+#[test]
+fn opening_picture_omits_png_with_frame_control_without_animation() {
+    let fixture = FixtureHome::new();
+    let path = record(
+        &fixture,
+        &[prompt(
+            "first",
+            [
+                inline("image/png", adam7_png([10, 10], true)),
+                inline("image/png", adam7_png([2, 2], true)),
+            ],
+        )],
+    );
+    let trail = pictured(&path, PromptTrailAgent::Claude);
+    assert!(trail.pictures.unwrap().is_empty());
+}
+
+#[test]
+fn opening_picture_keeps_the_pixels_of_a_regular_interlaced_png() {
+    let fixture = FixtureHome::new();
+    let path = record(
+        &fixture,
+        &[prompt(
+            "first",
+            [inline("image/png", adam7_png([2, 2], false))],
+        )],
+    );
+    let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!([copies[0].width, copies[0].height], [2, 2]);
+    let pixels = decoded(&copies[0]);
+    assert_eq!(pixels.len(), 12);
+    for (pixel, shade) in pixels.chunks_exact(3).zip([32, 96, 160, 224]) {
+        assert!(pixel.iter().all(|channel| channel.abs_diff(shade) <= 8));
+    }
 }
 
 #[test]

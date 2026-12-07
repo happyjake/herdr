@@ -1198,6 +1198,61 @@ mod tests {
     }
 
     #[test]
+    fn prompt_trail_keeps_the_next_picture_when_a_decoder_panics() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::json;
+
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 85);
+        encoder.set_progressive(true);
+        encoder
+            .encode(&[100; 64], 8, 8, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        let first_scan = jpeg
+            .windows(2)
+            .position(|bytes| bytes == [0xff, 0xda])
+            .unwrap();
+        // Put the Adobe colour transform after the frame header, where it
+        // disagrees with the frame's one component.
+        let adobe_ycck = *b"\xff\xee\x00\x0eAdobe\x00\x00\x64\x00\x00\x00\x02";
+        jpeg.splice(first_scan..first_scan, adobe_ycck);
+
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 5, 3);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[123; 45])
+            .unwrap();
+
+        let fixture = Fixture::new();
+        let content = json!([
+            {"type": "text", "text": "Compare the samples."},
+            {"type": "image", "source": {"type": "base64", "data": STANDARD.encode(jpeg)}},
+            {"type": "image", "source": {"type": "base64", "data": STANDARD.encode(png)}},
+        ]);
+        let path = fixture.write(
+            "records/trail.jsonl",
+            &json!({
+                "type": "user", "message": {"role": "user", "content": content},
+            })
+            .to_string(),
+        );
+        let response = respond_with_pictures(
+            "req_trail".into(),
+            picture_sources(&fixture, pane_with_record(&path)),
+            TRAIL_DEADLINE,
+        );
+        let trail = trail_of(&response);
+        assert_eq!(trail.opening.unwrap().head, "Compare the samples.");
+        let copies = trail.pictures.unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!([copies[0].width, copies[0].height], [5, 3]);
+        assert!(PICTURE_JOBS.try_acquire().is_ok());
+    }
+
+    #[test]
     fn prompt_trail_picture_jobs_leave_both_record_reads_available() {
         use std::sync::mpsc::channel;
 

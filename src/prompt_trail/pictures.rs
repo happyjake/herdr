@@ -49,9 +49,12 @@ impl OpeningPictures {
     }
 
     pub(crate) fn copies(self) -> impl Iterator<Item = TrailPicture> {
-        self.entries
-            .into_iter()
-            .filter_map(|data| make_copy(&STANDARD.decode(data).ok()?))
+        self.entries.into_iter().filter_map(|data| {
+            // Keep a decoder panic confined to the picture it was copying.
+            std::panic::catch_unwind(move || make_copy(&STANDARD.decode(data).ok()?))
+                .ok()
+                .flatten()
+        })
     }
 }
 
@@ -88,16 +91,20 @@ fn decode_png(bytes: &[u8]) -> Option<Pixels> {
         return None;
     }
     let mut reader = decoder.read_info().ok()?;
-    // The default image in an APNG can differ from its first animation frame.
-    if reader.info().animation_control.is_some() {
+    // Frame control can override the decoded dimensions even without animation.
+    let info = reader.info();
+    if info.animation_control.is_some() || info.frame_control.is_some() {
         return None;
     }
     #[cfg(test)]
     PIXEL_DECODES.with(|count| count.set(count.get() + 1));
     let mut bytes = vec![0; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut bytes).ok()?;
+    if (frame.width, frame.height) != (width, height) {
+        return None;
+    }
     Some(Pixels {
-        size: [frame.width, frame.height],
+        size: [width, height],
         channels: frame.color_type.samples(),
         bytes,
         orientation: 1,
