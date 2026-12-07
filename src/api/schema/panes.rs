@@ -861,6 +861,10 @@ pub struct PromptTrail {
     /// The first real prompt of the conversation, cut to about four hundred
     /// code points. Null when the record holds no prompt at all.
     pub first: Option<TrailPrompt>,
+    /// The same cleaned prompt as `first`, with room for more of its text.
+    /// Always serialized. Null when the record holds no prompt at all.
+    #[serde(default)]
+    pub opening: Option<TrailOpening>,
     /// The last three real prompts, oldest first, each cut to about two
     /// hundred and forty code points. The first prompt appears here too
     /// while it is still among the last three.
@@ -883,6 +887,17 @@ pub struct PromptTrail {
     /// Unix seconds at which the newest real prompt arrived, as the harness
     /// dated it. Null when the record dates nothing.
     pub newest_at: Option<u64>,
+}
+
+/// The opening prompt, whole through 4,300 code points and split above that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TrailOpening {
+    /// The whole prompt, or the first 4,000 code points trimmed at the cut.
+    pub head: String,
+    /// The last 300 code points trimmed at the cut, or null for a whole prompt.
+    pub tail: Option<String>,
+    /// The number of code points between the cuts, or zero for a whole prompt.
+    pub omitted: usize,
 }
 
 /// One prompt of a trail.

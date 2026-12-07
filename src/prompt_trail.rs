@@ -30,7 +30,8 @@ use serde_json::Value;
 
 use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
-    PromptTrail, PromptTrailAgent, PromptTrailReason, TrailPrompt, TrailSummary, TrailSummaryKind,
+    PromptTrail, PromptTrailAgent, PromptTrailReason, TrailOpening, TrailPrompt, TrailSummary,
+    TrailSummaryKind,
 };
 
 /// Largest record this opens. A file past it is a record this server
@@ -48,6 +49,9 @@ pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Code points the first prompt is cut to.
 const FIRST_PROMPT_CHARS: usize = 400;
+
+const OPENING_HEAD_CHARS: usize = 4_000;
+const OPENING_TAIL_CHARS: usize = 300;
 
 /// Code points each recent prompt is cut to.
 const RECENT_PROMPT_CHARS: usize = 240;
@@ -212,8 +216,7 @@ fn read_lines(
     bounds: Bounds,
 ) -> Result<PromptTrail, PromptTrailReason> {
     let mut first: Option<TrailPrompt> = None;
-    // The first prompt whole, only so a title can be judged against what it
-    // would be repeating rather than against a cut of it.
+    // Keep the whole first prompt for title comparison and the opening excerpt.
     let mut first_whole = String::new();
     let mut recent: Vec<TrailPrompt> = Vec::with_capacity(RETAINED_PROMPTS);
     let mut title: Option<String> = None;
@@ -309,11 +312,13 @@ fn read_lines(
     // A title that is the harness's own name, or the first prompt said
     // again, tells a reader nothing the trail does not already carry.
     let title = judged_title(title, &first_whole);
+    let opening = first.as_ref().map(|_| opening_excerpt(first_whole));
     let last_three = recent.split_off(recent.len().saturating_sub(RECENT_PROMPTS));
 
     Ok(PromptTrail {
         agent,
         first,
+        opening,
         earlier: recent,
         recent: last_three,
         summary: newest_compaction.and_then(|(text, at)| summary_excerpt(agent, &text, at)),
@@ -321,6 +326,33 @@ fn read_lines(
         count,
         newest_at,
     })
+}
+
+fn opening_excerpt(text: String) -> TrailOpening {
+    let total = text.chars().count();
+    let kept = OPENING_HEAD_CHARS + OPENING_TAIL_CHARS;
+    if total <= kept {
+        return TrailOpening {
+            head: text,
+            tail: None,
+            omitted: 0,
+        };
+    }
+
+    let head_end = text
+        .char_indices()
+        .nth(OPENING_HEAD_CHARS)
+        .map_or(text.len(), |(index, _)| index);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(OPENING_TAIL_CHARS - 1)
+        .map_or(0, |(index, _)| index);
+    TrailOpening {
+        head: text[..head_end].trim_end().to_owned(),
+        tail: Some(text[tail_start..].trim_start().to_owned()),
+        omitted: total - kept,
+    }
 }
 
 fn compaction_text(agent: PromptTrailAgent, line: &Value) -> Option<String> {
@@ -1545,6 +1577,49 @@ pub(crate) mod tests {
         assert_eq!(trail.earlier[0].at, Some(1772614860));
         assert_eq!(trail.recent[0].text, trail.earlier[0].text);
         assert_eq!(trail.first.unwrap().text, format!("{}…", "界".repeat(400)));
+        assert_eq!(trail.opening.unwrap().head, "界".repeat(500));
+    }
+
+    #[test]
+    fn opening_serves_exactly_4300_code_points_whole() {
+        let text = "🧭".repeat(4300);
+        let record = lines(&[claude_user(&text, "undated")]);
+        let trail =
+            read_lines(record.as_bytes(), PromptTrailAgent::Claude, Bounds::DEFAULT).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(trail).unwrap()["opening"],
+            serde_json::json!({ "head": text, "tail": null, "omitted": 0 })
+        );
+    }
+
+    #[test]
+    fn opening_keeps_4000_head_and_300_tail_code_points_above_the_limit() {
+        let head = "a".repeat(4000);
+        let tail = "z".repeat(300);
+        let record = lines(&[claude_user(&format!("{head}m{tail}"), "undated")]);
+        let trail =
+            read_lines(record.as_bytes(), PromptTrailAgent::Claude, Bounds::DEFAULT).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(trail).unwrap()["opening"],
+            serde_json::json!({ "head": head, "tail": tail, "omitted": 1 })
+        );
+    }
+
+    #[test]
+    fn opening_cuts_astral_characters_on_code_point_boundaries_and_trims_spaces() {
+        let head = "🧭".repeat(3999);
+        let middle = "🪸".repeat(17);
+        let tail = "🌊".repeat(299);
+        let record = lines(&[claude_user(&format!("{head}\n{middle}\t{tail}"), "undated")]);
+        let trail =
+            read_lines(record.as_bytes(), PromptTrailAgent::Claude, Bounds::DEFAULT).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(trail).unwrap()["opening"],
+            serde_json::json!({ "head": head, "tail": tail, "omitted": 17 })
+        );
     }
 
     #[test]
@@ -1844,6 +1919,14 @@ pub(crate) mod tests {
             Some("rewrite the lantern parser so it streams")
         );
         assert_eq!(
+            serde_json::to_value(&trail).unwrap()["opening"],
+            serde_json::json!({
+                "head": "rewrite the lantern parser so it streams",
+                "tail": null,
+                "omitted": 0,
+            })
+        );
+        assert_eq!(
             texts(&trail.recent),
             vec![
                 "rewrite the lantern parser so it streams",
@@ -1893,6 +1976,7 @@ pub(crate) mod tests {
         let trail = read(&record, PromptTrailAgent::Claude).unwrap();
         assert_eq!(trail.count, 2);
         assert_eq!(trail.first.unwrap().text, "/inspect the parser");
+        assert_eq!(trail.opening.unwrap().head, "/inspect the parser");
         assert_eq!(
             texts(&trail.recent),
             vec!["/inspect the parser", "/inspect the cache"]
@@ -2007,6 +2091,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn opening_reads_an_attached_image_as_a_placeholder() {
+        let record = lines(&[serde_json::json!({
+            "type": "response_item",
+            "payload": { "type": "message", "role": "user", "content": [
+                { "type": "input_text", "text": "Compare\n  <image 1>preview.png</image>\twith the original." },
+            ]},
+        })]);
+        let trail =
+            read_lines(record.as_bytes(), PromptTrailAgent::Codex, Bounds::DEFAULT).unwrap();
+
+        assert_eq!(
+            trail.opening.unwrap().head,
+            "Compare [image] with the original."
+        );
+    }
+
+    #[test]
     fn a_pi_record_reads_a_string_turn_and_a_block_turn_alike() {
         let home = FixtureHome::new();
         let record = home.write("records/pi.jsonl", &pi_record_lines());
@@ -2045,6 +2146,10 @@ pub(crate) mod tests {
             assert_eq!(trail.count, 1);
             assert_eq!(
                 trail.first.as_ref().unwrap().text,
+                "/skill:neutral-skill Draw the module map."
+            );
+            assert_eq!(
+                trail.opening.unwrap().head,
                 "/skill:neutral-skill Draw the module map."
             );
             assert_eq!(
@@ -2098,6 +2203,10 @@ pub(crate) mod tests {
         assert_eq!(trail.first, None);
         assert!(trail.recent.is_empty());
         assert_eq!(trail.newest_at, None);
+        assert_eq!(
+            serde_json::to_value(trail).unwrap().get("opening"),
+            Some(&Value::Null)
+        );
     }
 
     #[test]
@@ -2595,6 +2704,7 @@ pub(crate) mod tests {
                 at: Some(1772615700),
             })
         );
+        assert_eq!(trail.opening.unwrap().head, "Explain the relay");
         assert_eq!(
             trail.recent,
             vec![

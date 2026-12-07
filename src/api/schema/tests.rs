@@ -1204,6 +1204,11 @@ fn a_prompt_trail_result_keeps_every_field_it_has_nothing_to_say_about() {
                     text: "why does the beacon relay drop frames".into(),
                     at: Some(1772615700),
                 }),
+                opening: Some(TrailOpening {
+                    head: "why does the beacon relay drop frames".into(),
+                    tail: None,
+                    omitted: 0,
+                }),
                 recent: vec![TrailPrompt {
                     text: "pin it to the encoder".into(),
                     at: None,
@@ -1236,10 +1241,11 @@ fn a_prompt_trail_result_keeps_every_field_it_has_nothing_to_say_about() {
     let legacy_trail = legacy["result"]["trail"].as_object_mut().unwrap();
     legacy_trail.remove("earlier");
     legacy_trail.remove("summary");
-    assert_eq!(
-        serde_json::from_value::<SuccessResponse>(legacy).unwrap(),
-        answered
-    );
+    legacy_trail.remove("opening");
+    let restored: SuccessResponse = serde_json::from_value(legacy).unwrap();
+    let mut expected = json.clone();
+    expected["result"]["trail"]["opening"] = serde_json::Value::Null;
+    assert_eq!(serde_json::to_value(restored).unwrap(), expected);
     assert_eq!(
         serde_json::from_value::<SuccessResponse>(json).unwrap(),
         answered

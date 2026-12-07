@@ -11760,6 +11760,18 @@
                 "null"
               ]
             },
+            "opening": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/TrailOpening"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The same cleaned prompt as `first`, with room for more of its text.\nAlways serialized. Null when the record holds no prompt at all."
+            },
             "recent": {
               "description": "The last three real prompts, oldest first, each cut to about two\nhundred and forty code points. The first prompt appears here too\nwhile it is still among the last three.",
               "items": {
@@ -14173,6 +14185,33 @@
             "focused",
             "pane_count",
             "agent_status"
+          ],
+          "type": "object"
+        },
+        "TrailOpening": {
+          "description": "The opening prompt, whole through 4,300 code points and split above that.",
+          "properties": {
+            "head": {
+              "description": "The whole prompt, or the first 4,000 code points trimmed at the cut.",
+              "type": "string"
+            },
+            "omitted": {
+              "description": "The number of code points between the cuts, or zero for a whole prompt.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "tail": {
+              "description": "The last 300 code points trimmed at the cut, or null for a whole prompt.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "head",
+            "omitted"
           ],
           "type": "object"
         },
