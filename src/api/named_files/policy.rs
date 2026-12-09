@@ -31,8 +31,8 @@ pub(super) struct RejectedPath {
     pub(super) canonical: Option<PathBuf>,
 }
 
-/// The hand-over policy has no answer cache. Every open or export can
-/// construct it afresh and check the stored spelling under the current rules.
+/// Loaded path forms and secret rules. Every open rechecks the stored
+/// spelling and file identity against this policy.
 pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
@@ -43,22 +43,22 @@ pub(crate) struct Policy {
 }
 
 struct Root {
-    spelling: PathBuf,
+    lexical: PathBuf,
     canonical: Option<PathBuf>,
 }
 
 impl Root {
     fn new(spelling: PathBuf) -> Self {
-        let spelling = normalize(&spelling);
-        let canonical = spelling.canonicalize().ok().filter(|root| root.is_dir());
+        let path = PathSpelling::new(&spelling);
+        let canonical = path.canonical().ok().filter(|root| root.is_dir());
         Self {
-            spelling,
+            lexical: path.lexical,
             canonical,
         }
     }
 
     fn forms(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.spelling.as_path()).chain(self.canonical.as_deref())
+        std::iter::once(self.lexical.as_path()).chain(self.canonical.as_deref())
     }
 }
 
@@ -117,6 +117,7 @@ impl Policy {
             .iter()
             .flat_map(Root::forms)
             .map(fold_components)
+            .chain(home.iter().map(|path| fold_components(path)))
             .collect();
         let roots = home_root
             .into_iter()
@@ -223,22 +224,22 @@ impl Policy {
     }
 
     fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
-        let normalized = normalize(spelling);
-        if !normalized.is_absolute()
+        let path = PathSpelling::new(spelling);
+        if !spelling.is_absolute()
+            || !path.lexical.is_absolute()
             || !self
                 .roots
                 .iter()
                 .flat_map(Root::forms)
-                .any(|root| normalized.starts_with(root))
+                .any(|root| ascii_prefix(&path.lexical, root))
             || self.is_secret(spelling)
-            || normalized != spelling && self.is_secret(&normalized)
         {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: None,
             });
         }
-        let canonical = normalized.canonicalize().map_err(|error| RejectedPath {
+        let canonical = path.canonical().map_err(|error| RejectedPath {
             reason: refusal_for_io(error),
             canonical: None,
         })?;
@@ -256,7 +257,7 @@ impl Policy {
         }
         Ok(ListedFile {
             canonical,
-            spelling: normalized,
+            spelling: spelling.to_owned(),
         })
     }
 
@@ -298,7 +299,7 @@ impl Policy {
                 shapes.get(home.len()..).is_some_and(private_library_store)
                     && components.starts_with(home)
             })
-            || extra_secret(path, &components, globs)
+            || extra_secret(path, globs)
     }
 }
 
@@ -310,24 +311,64 @@ fn absolute(path: PathBuf) -> Option<PathBuf> {
     }
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    let mut output = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                output.pop();
+// Keep lexical normalization separate from filesystem resolution. A
+// symlink followed by ".." can name a different path in the two forms.
+struct PathSpelling<'a> {
+    original: &'a Path,
+    lexical: PathBuf,
+}
+
+impl<'a> PathSpelling<'a> {
+    fn new(original: &'a Path) -> Self {
+        let mut lexical = PathBuf::new();
+        for part in original.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    lexical.pop();
+                }
+                _ => lexical.push(part.as_os_str()),
             }
-            _ => output.push(part.as_os_str()),
         }
+        Self { original, lexical }
     }
-    output
+
+    fn canonical(&self) -> std::io::Result<PathBuf> {
+        self.original.canonicalize()
+    }
+}
+
+fn ascii_prefix(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|prefix| {
+        parts
+            .next()
+            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(prefix.as_os_str()))
+    })
 }
 
 fn path_forms(path: PathBuf) -> impl Iterator<Item = PathBuf> {
-    let path = normalize(&path);
-    let canonical = path.canonicalize().ok();
+    let canonical = PathSpelling::new(&path)
+        .canonical()
+        .ok()
+        .or_else(|| canonical_missing_protected_path(&path));
     std::iter::once(path).chain(canonical)
+}
+
+// A protected directory can be absent at startup. Protect its spelling
+// under a resolvable parent too, for example when the home has an OS alias.
+// Only plain missing components can be appended to that parent's real path.
+fn canonical_missing_protected_path(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut parent = path;
+    loop {
+        missing.push(parent.file_name()?);
+        parent = parent.parent()?;
+        if let Ok(mut canonical) = PathSpelling::new(parent).canonical() {
+            canonical.extend(missing.into_iter().rev());
+            return Some(canonical);
+        }
+    }
 }
 
 fn fold_components(path: &Path) -> Vec<String> {
@@ -415,11 +456,9 @@ const SECRET_COMPONENTS: &[&str] = &[
     ".zsh_sessions",
     ".bash_sessions",
     ".fish_sessions",
-    ".htpasswd",
-    ".dockercfg",
-    "kubeconfig",
-    ".envrc",
 ];
+
+const SECRET_FILE_NAMES: &[&str] = &[".htpasswd", ".dockercfg", "kubeconfig", ".envrc"];
 
 const SECRET_TREES: &[&[&str]] = &[
     &[".config", "gcloud"],
@@ -554,6 +593,9 @@ fn browser_store(parents: &[&str]) -> bool {
                     "chromium",
                     "firefox",
                     "microsoft edge",
+                    "microsoftedge",
+                    "brave browser",
+                    "bravebrowser",
                     "vivaldi",
                     "thunderbird",
                     "arc",
@@ -581,8 +623,24 @@ fn browser_store(parents: &[&str]) -> bool {
 }
 
 fn browser_variant(name: &str, product: &str) -> bool {
-    name.strip_prefix(product)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', '-', '.']))
+    name.strip_prefix(product).is_some_and(|suffix| {
+        suffix.is_empty()
+            || suffix.starts_with([' ', '-', '.'])
+            || matches!(
+                suffix,
+                "stable"
+                    | "beta"
+                    | "dev"
+                    | "developer"
+                    | "canary"
+                    | "nightly"
+                    | "snapshot"
+                    | "preview"
+                    | "technologypreview"
+                    | "fortesting"
+                    | "gx"
+            )
+    })
 }
 
 fn private_library_store(path: &[&str]) -> bool {
@@ -603,6 +661,7 @@ fn private_library_store(path: &[&str]) -> bool {
                 | "chatgpt"
                 | "claude"
                 | "com.openai.codex"
+                | "codex"
         ),
         _ => false,
     }
@@ -614,10 +673,10 @@ fn without_backups(mut part: &str) -> &str {
             part = base;
         } else if let Some((base, suffix)) = part.rsplit_once('.') {
             if !base.is_empty()
-                && (matches!(
-                    suffix,
-                    "bak" | "old" | "orig" | "backup" | "save" | "tmp" | "swp"
-                ) || !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+                && (["bak", "old", "orig", "backup", "save", "tmp", "swp"]
+                    .iter()
+                    .any(|backup| suffix.eq_ignore_ascii_case(backup))
+                    || !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
             {
                 part = base;
             } else {
@@ -630,57 +689,75 @@ fn without_backups(mut part: &str) -> &str {
 }
 
 fn secret_component(part: &str, is_file_name: bool) -> bool {
+    let base = part.trim_start_matches('.');
     let (stem, extension) = part.rsplit_once('.').unwrap_or((part, ""));
+    let token_extension = base.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let name = base.split('.').next().unwrap_or_default();
     if SECRET_COMPONENTS.contains(&part)
+        || matches!(name, "credential" | "credentials" | "secret" | "secrets")
         || part == ".env"
         || part.starts_with(".env.")
             && !matches!(extension, "example" | "sample" | "template" | "dist")
-        || (!part.ends_with(".pub")
-            && ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
-                .iter()
-                .any(|key| part.starts_with(key)))
         || SECRET_EXTENSIONS.contains(&extension)
-        || matches!(extension, "env" | "tfvars" | "kubeconfig")
-        || extension == "json" && stem.ends_with(".tfvars")
     {
         return true;
     }
-    let name = part
-        .trim_start_matches('.')
-        .split('.')
-        .next()
-        .unwrap_or_default();
-    matches!(name, "credential" | "credentials" | "secret" | "secrets")
-        || is_file_name
-            && matches!(name, "token" | "tokens")
-            && matches!(
-                extension,
-                "" | "json"
-                    | "yaml"
-                    | "yml"
-                    | "toml"
-                    | "ini"
-                    | "txt"
-                    | "env"
-                    | "cfg"
-                    | "conf"
-                    | "xml"
-                    | "csv"
-                    | "db"
-                    | "sqlite"
-            )
+    is_file_name
+        && (SECRET_FILE_NAMES.contains(&part)
+            || (!part.ends_with(".pub")
+                && ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
+                    .iter()
+                    .any(|key| part.starts_with(key)))
+            || matches!(extension, "env" | "tfvars" | "kubeconfig")
+            || extension == "json" && stem.ends_with(".tfvars")
+            || matches!(name, "token" | "tokens")
+                && matches!(
+                    token_extension,
+                    "" | "json"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "ini"
+                        | "txt"
+                        | "env"
+                        | "cfg"
+                        | "conf"
+                        | "xml"
+                        | "csv"
+                        | "db"
+                        | "sqlite"
+                ))
 }
 
-fn extra_secret(path: &Path, components: &[String], globs: &[regex::Regex]) -> bool {
+fn extra_secret(path: &Path, globs: &[regex::Regex]) -> bool {
     if globs.is_empty() {
         return false;
     }
-    let path = path.to_string_lossy();
+    let matches = |text: &str| globs.iter().any(|glob| glob.is_match(text));
+    let full_path = path.to_string_lossy();
     #[cfg(windows)]
-    let path = path.replace('\\', "/");
-    globs
-        .iter()
-        .any(|glob| glob.is_match(&path) || components.iter().any(|part| glob.is_match(part)))
+    let full_path = full_path.replace('\\', "/");
+    if matches(&full_path) {
+        return true;
+    }
+    let mut stripped_path = PathBuf::new();
+    let mut changed = false;
+    for part in path.iter() {
+        let part = part.to_string_lossy();
+        let stripped = without_backups(&part);
+        if matches(&part) || matches(stripped) {
+            return true;
+        }
+        changed |= stripped.len() != part.len();
+        stripped_path.push(stripped);
+    }
+    if !changed {
+        return false;
+    }
+    let stripped = stripped_path.to_string_lossy();
+    #[cfg(windows)]
+    let stripped = stripped.replace('\\', "/");
+    matches(&stripped)
 }
 
 // Glob stars and question marks stop at a separator; a double star spans

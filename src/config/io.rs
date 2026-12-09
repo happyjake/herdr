@@ -125,7 +125,14 @@ fn normalize_utf8_bom(content: &str) -> String {
 pub(super) fn read_optional_config(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(content) => Ok(Some(normalize_utf8_bom(&content))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }
@@ -144,11 +151,9 @@ impl Config {
             }
             Err(err) => {
                 warn!(err = %err, "config read error, using defaults");
-                return LoadedConfig {
-                    config: Self::default(),
-                    diagnostics: vec![format!("config read error: {err}; using defaults")],
-                    invalid_sections: Vec::new(),
-                };
+                return unreadable_startup_config(format!(
+                    "config read error: {err}; using defaults"
+                ));
             }
         };
 
@@ -180,13 +185,19 @@ impl Config {
             }
             Err(err) => {
                 warn!(err = %err, "config parse error, using defaults");
-                LoadedConfig {
-                    config: Self::default(),
-                    diagnostics: vec![format!("config parse error: {err}; using defaults")],
-                    invalid_sections: Vec::new(),
-                }
+                unreadable_startup_config(format!("config parse error: {err}; using defaults"))
             }
         }
+    }
+}
+
+fn unreadable_startup_config(diagnostic: String) -> LoadedConfig {
+    let mut config = Config::default();
+    config.named_files.enabled = false;
+    LoadedConfig {
+        config,
+        diagnostics: vec![diagnostic],
+        invalid_sections: vec!["named_files".into()],
     }
 }
 
@@ -803,6 +814,40 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_named_files_distinguishes_missing_and_unreadable_config() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "herdr-named-files-config-{}.toml",
+            std::process::id()
+        ));
+        std::env::set_var(CONFIG_PATH_ENV_VAR, &path);
+        let missing = Config::load();
+        std::fs::write(&path, "[named_files\nenabled = true\n").unwrap();
+        let invalid = Config::load();
+        assert!(load_live_config().is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let unreadable = Config::load();
+        assert!(load_live_config().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap();
+            let dangling = Config::load();
+            std::fs::remove_file(&path).unwrap();
+            assert!(!dangling.config.named_files.enabled);
+            assert!(!dangling.diagnostics.is_empty());
+        }
+        std::env::remove_var(CONFIG_PATH_ENV_VAR);
+        assert!(missing.config.named_files.enabled);
+        assert!(missing.diagnostics.is_empty());
+        for loaded in [invalid, unreadable] {
+            assert!(!loaded.config.named_files.enabled);
+            assert!(!loaded.diagnostics.is_empty());
+        }
+    }
 
     #[test]
     fn live_config_rejects_the_named_files_section_for_any_unclosed_glob() {

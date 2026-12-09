@@ -650,3 +650,90 @@ fn named_files_warm_thousand_line_read_cost() {
         delta.len(), median_ms(&mut baseline), median_ms(&mut opt_in), median_ms(&mut delta)
     );
 }
+
+#[test]
+fn named_files_resolves_the_original_configured_agent_directory() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("home");
+    for dir in [
+        "left/share",
+        "right/share",
+        "right/deep",
+        "right/share/sessions",
+    ] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("right/deep"), home.join("left/link")).unwrap();
+    let configured = home.join("left/link/../share");
+    let allowed = [
+        "left/share/auth.json",
+        "right/share/sessions/transcript.jsonl",
+    ];
+    for file in allowed.into_iter().chain(["right/share/auth.json"]) {
+        fs::write(home.join(file), b"fixture").unwrap();
+    }
+    let fixture =
+        NamedFileServer::start_with(base, "", &[("CODEX_HOME", configured.to_str().unwrap())]);
+    let pane = fixture.pane();
+    fixture.print(&pane, "left/share/auth.json\nright/share/auth.json\nright/share/sessions/transcript.jsonl\nrows ready\n");
+    let read = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane, "source":"recent", "named_files":true, "lines":16}),
+    );
+    let parts = read["result"]["read"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mark| mark["parts"][0]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(parts, allowed);
+}
+
+#[test]
+fn named_files_starts_off_after_an_unreadable_config_and_recovers_on_reload() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("home");
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    fs::create_dir_all(&home).unwrap();
+    let child = spawn_herdr_with_launch(
+        Path::new(env!("CARGO_BIN_EXE_herdr")),
+        &config_home,
+        &runtime_dir,
+        Some(&socket_path),
+        None,
+        "theme = 7\n[named_files]\nextra_secrets = ['[z-a]']\n",
+        &[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")],
+    );
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let call = |method, params| unix_request(&socket_path, &request(method, params));
+    let ping = || call("ping", json!({}));
+    let open = || {
+        call(
+            "pane.file.open",
+            json!({"pane_id":"w1:p1","file_id":"f_unlisted"}),
+        )
+    };
+    assert!(ping()["result"]["capabilities"]
+        .get("named_files")
+        .is_none());
+    assert_eq!(open()["error"]["code"], "named_files_off");
+    assert!(wait_for_log_contains(
+        &server_log_path(&config_home),
+        "config parse error",
+        Duration::from_secs(4)
+    ));
+
+    rewrite_herdr_config(
+        &config_home,
+        "[named_files]\nextra_secrets = ['blocked.md']\n",
+    );
+    let result = call("server.reload_config", json!({}));
+    assert_eq!(result["result"]["diagnostics"], json!([]), "{result}");
+    assert!(ping()["result"]["capabilities"]["named_files"].is_object());
+    assert_eq!(open()["error"]["code"], "file_unknown");
+    cleanup_spawned_herdr(child, base);
+}

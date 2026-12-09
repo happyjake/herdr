@@ -1,6 +1,7 @@
 mod finder;
 mod open;
 pub(crate) mod policy;
+mod policy_cache;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -18,8 +19,9 @@ use super::schema::{
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
 pub(super) use open::handle_open;
+use policy::Folders;
 pub(crate) use policy::ListedFile;
-use policy::{Folders, Policy};
+use policy_cache::{PolicyWorker, SnapshotCell};
 
 const MAX_MARKS: usize = 512;
 const MAX_CANDIDATES: usize = 1024;
@@ -39,6 +41,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
 pub(crate) struct SharedNamedFiles {
     listing: Arc<RwLock<Arc<Listing>>>,
     access: Arc<open::OpenState>,
+    policy_worker: PolicyWorker,
 }
 
 impl SharedNamedFiles {
@@ -49,16 +52,30 @@ impl SharedNamedFiles {
                 ..Listing::default()
             }))),
             access: Arc::default(),
+            policy_worker: PolicyWorker::default(),
         }
     }
 
     pub(crate) fn apply_reloaded_config(&self, config: &NamedFilesConfig) {
         let mut current = self.listing.write().unwrap_or_else(PoisonError::into_inner);
-        if current.config != *config {
-            *current = Arc::new(Listing {
-                config: config.clone(),
-                ..Listing::default()
-            });
+        *current = Arc::new(Listing {
+            config: config.clone(),
+            ..Listing::default()
+        });
+        drop(current);
+        self.policy_worker.reload();
+    }
+
+    pub(crate) fn start_policy_worker(&self) {
+        self.policy_worker.start(&self.listing);
+    }
+
+    pub(super) fn wait_for_reloaded_policy(&self) {
+        if self.policy_worker.started() {
+            let current = self.current();
+            if current.config.enabled {
+                current.policy.wait_for_initial();
+            }
         }
     }
 
@@ -157,13 +174,14 @@ pub(super) fn handle_read(
 #[derive(Default)]
 struct Listing {
     config: NamedFilesConfig,
-    answers: Mutex<DiskAnswers>,
+    policy: SnapshotCell,
 }
 
 impl Listing {
     fn list(&self, text: &str, format: ReadFormat, context: &ReadContext) -> Vec<NamedFileMark> {
-        // Warm answers don't need to canonicalize roots or compile globs.
-        let policy = OnceLock::new();
+        let Some(policy) = self.policy.get() else {
+            return Vec::new();
+        };
         let mut read = None;
         let found = find_marks(text, format, |path| {
             let read = read.get_or_insert_with(|| {
@@ -173,14 +191,12 @@ impl Listing {
                     foreground,
                     pane: pane.or_else(|| context.initial_cwd.clone()),
                 });
-                let mut read = ReadAnswers::new(&self.answers, folders);
+                let mut read = ReadAnswers::new(&policy.answers, folders);
                 read.disk_spent = started.elapsed();
                 read
             });
             read.answer(path, Instant::now, |folders| {
-                policy
-                    .get_or_init(|| Policy::for_server(&self.config))
-                    .resolve(path, folders)
+                policy.policy.resolve(path, folders)
             })
         });
 

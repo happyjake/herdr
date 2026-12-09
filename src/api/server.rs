@@ -989,6 +989,20 @@ fn handle_request(
             &live.named_files,
             credentials,
         ),
+        Method::ServerReloadConfig(params) => {
+            let response = dispatch_to_app(
+                Request {
+                    id: request.id,
+                    method: Method::ServerReloadConfig(params),
+                },
+                api_tx,
+                None,
+                response_write_complete,
+                None,
+            );
+            live.named_files.wait_for_reloaded_policy();
+            response
+        }
         // Pure file I/O on the connection thread: no app state involved, so
         // the method behaves identically over every transport and mode.
         Method::AttachmentCreate(params) => {

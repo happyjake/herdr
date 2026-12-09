@@ -162,7 +162,8 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let _permit = self.admit()?;
-        let policy = Policy::for_server(&current.config);
+        let policy = current.policy.get().ok_or(Failure::Refused)?;
+        let policy = &policy.policy;
         let judged = match policy.judge_open(&listed.spelling) {
             Ok(judged) => judged,
             Err(rejected) => {
@@ -177,7 +178,7 @@ impl OpenState {
         trace.size = Some(judged.facts.size);
         let opened = open_judged(&judged)?;
         trace.size = Some(opened.facts.size);
-        read(&judged.canonical, &policy, opened, trace)
+        read(&judged.canonical, policy, opened, trace)
     }
 
     fn preview(

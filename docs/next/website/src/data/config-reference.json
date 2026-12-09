@@ -1666,19 +1666,19 @@
           "key": "named_files.enabled",
           "type": "boolean",
           "default": "true",
-          "description": "Enable file marks on opt-in pane reads and advertise named files in pong. Reloads without restarting the server."
+          "description": "Enable file marks on opt-in pane reads and advertise named files in pong. An unreadable startup config disables named files until a valid config is loaded. Reloads without restarting the server."
         },
         {
           "key": "named_files.extra_roots",
           "type": "list of strings",
           "default": "[]",
-          "description": "Absolute or ~/ directories added to the server home and temporary directories. File and directory symlinks are resolved before comparing paths. Reloads without restarting the server."
+          "description": "Absolute or ~/ directories added to the server home and temporary directories. The server resolves directory symlinks when loading config and refreshes those paths every 30 seconds. Reloads without restarting the server."
         },
         {
           "key": "named_files.extra_secrets",
           "type": "list of strings",
           "default": "[]",
-          "description": "Additional secret globs matched against the full path and each path component, including the resolved symlink target. Globs match names as stored on disk. Built-in secret shapes always apply. An invalid glob keeps the last valid settings, or disables named files at startup. Reloads without restarting the server."
+          "description": "Additional secret globs matched against the full path and each path component, including the resolved symlink target. Globs match names as stored on disk and also match their backup-stripped forms. Built-in secret shapes always apply. An invalid glob keeps the last valid settings, or disables named files at startup. Reloads without restarting the server."
         }
       ]
     },

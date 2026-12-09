@@ -84,6 +84,7 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         "project/.env.local",
         "project/.env.production",
         "project/certs/server.key",
+        "project/certs/.pem",
         "project/deploy/prod.pem",
         "project/app.p12",
         "project/release.keystore",
@@ -112,6 +113,19 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         ".bundle/config",
         ".jfrog/jfrog-cli.conf.v6",
         "project/tokens.json",
+        "project/.token",
+        "project/.tokens",
+        "Library/SafariTechnologyPreview/History.db",
+        "Library/Application Support/Google/ChromeCanary/Default/History",
+        "Library/Application Support/ChromiumDev/Default/History",
+        "Library/Application Support/FirefoxNightly/Profiles/test/prefs.js",
+        "Library/Application Support/MicrosoftEdgeBeta/Default/Preferences",
+        "Library/Application Support/BraveBrowserNightly/Default/Preferences",
+        "Library/Application Support/VivaldiSnapshot/Default/Preferences",
+        "Library/Application Support/ThunderbirdBeta/Profiles/test/prefs.js",
+        "Library/Application Support/ArcCanary/Default/Preferences",
+        "Library/Application Support/OperaDeveloper/Preferences",
+        "Library/Application Support/Codex/conversations.db",
         "project/private.PFX",
         "project/store.jks",
         "Library/Application Support/Google/Chrome Beta/Default/Preferences",
@@ -214,6 +228,16 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         "project/public/id_ed25519.pub",
         "project/public/id_rsa_deploy.pub.bak",
         "project/src/token.ts",
+        "project/src/token.rs",
+        "project/dev.env/README.md",
+        "project/kubeconfig/examples/basic.yaml",
+        "project/kube.kubeconfig/notes.txt",
+        "project/id_rsa_tools/README.md",
+        "project/release.tfvars/test.ts",
+        "project/release.tfvars.json/test.ts",
+        "project/examples/.htpasswd/notes.md",
+        "project/examples/.dockercfg/notes.md",
+        "project/examples/.envrc/notes.md",
         "project/src/tokens.css",
         "project/tokens/theme.css",
         "project/identity/main.rs",
@@ -284,18 +308,133 @@ fn named_files_requires_lexical_and_canonical_area_membership() {
             .canonical,
         report.canonicalize().unwrap()
     );
-    assert_eq!(
-        policy
-            .check_absolute(&base.join("outside/missing/../../home/project/report.md"))
-            .unwrap()
-            .canonical,
-        report.canonicalize().unwrap()
-    );
+    assert!(matches!(
+        policy.check_absolute(&base.join("outside/missing/../../home/project/report.md")),
+        Err(Refusal::Gone)
+    ));
 
     let policy = Policy::new(Some(shortcut.clone()), [], &[], &[], []);
     for path in [shortcut.join("project/report.md"), report] {
         assert!(policy.check_absolute(&path).is_ok(), "{path:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_files_judges_and_stores_the_original_spelling() {
+    let temp = TestDir::new();
+    let home = temp.path();
+    let sibling = plant(home, "report.md");
+    let target = plant(home, "alt/report.md");
+    std::fs::create_dir(home.join("alt/dir")).unwrap();
+    std::os::unix::fs::symlink(home.join("alt/dir"), home.join("link")).unwrap();
+    let policy = Policy::new(Some(home.to_path_buf()), [], &[], &[], []);
+    let spelling = home.join("link/../report.md");
+    let file = policy.check_absolute(&spelling).unwrap();
+    assert_eq!(file.spelling.as_os_str(), spelling.as_os_str());
+    assert_eq!(file.canonical, target);
+    assert_ne!(file.canonical, sibling);
+    assert!(matches!(
+        policy.check_absolute(&home.join("missing/../report.md")),
+        Err(Refusal::Gone)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&home.join("../missing/never.md")),
+        Err(Refusal::Refused)
+    ));
+    assert_eq!(
+        policy
+            .judge_open(&spelling)
+            .unwrap_or_else(|_| panic!("the original spelling should open"))
+            .canonical,
+        target
+    );
+}
+
+#[cfg(unix)]
+fn linked_root(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let left = plant(base, "left/share/report.md")
+        .parent()
+        .unwrap()
+        .to_owned();
+    let right = plant(base, "right/share/report.md")
+        .parent()
+        .unwrap()
+        .to_owned();
+    std::fs::create_dir(base.join("right/deep")).unwrap();
+    std::os::unix::fs::symlink(base.join("right/deep"), base.join("left/link")).unwrap();
+    (base.join("left/link/../share"), left, right)
+}
+
+#[cfg(unix)]
+#[test]
+fn named_files_extra_root_follows_the_original_spelling() {
+    let temp = TestDir::new();
+    let (root, left, right) = linked_root(temp.path());
+    let policy = Policy::new(None, [], &[root.to_string_lossy().into_owned()], &[], []);
+    assert!(policy.check_absolute(&right.join("report.md")).is_ok());
+    assert!(policy.check_absolute(&root.join("report.md")).is_ok());
+    assert!(matches!(
+        policy.check_absolute(&left.join("report.md")),
+        Err(Refusal::Refused)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn named_files_protected_root_follows_the_original_spelling() {
+    let temp = TestDir::new();
+    let (root, left, right) = linked_root(temp.path());
+    let policy = Policy::new(Some(temp.path().to_owned()), [], &[], &[], [root]);
+    assert!(matches!(
+        policy.check_absolute(&right.join("report.md")),
+        Err(Refusal::Refused)
+    ));
+    assert!(policy.check_absolute(&left.join("report.md")).is_ok());
+}
+
+#[test]
+fn named_files_secret_globs_match_the_backup_stripped_name_and_path() {
+    let temp = TestDir::new();
+    let home = temp.path();
+    let backup = plant(home, "project/custom.json.bak");
+    let tree = plant(home, "vault/archive.json.old.2");
+    let safe = plant(home, "project/custom-example.json.bak");
+    let globs = [
+        "custom.json".into(),
+        format!("{}/vault/archive.json", home.display()),
+    ];
+    let policy = Policy::new(Some(home.to_path_buf()), [], &[], &globs, []);
+    assert!(matches!(
+        policy.check_absolute(&backup),
+        Err(Refusal::Refused)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&tree),
+        Err(Refusal::Refused)
+    ));
+    assert!(policy.check_absolute(&safe).is_ok());
+}
+
+#[test]
+fn named_files_lexical_prefix_is_ascii_case_insensitive_and_component_scoped() {
+    let temp = TestDir::new();
+    let root = plant(temp.path(), "left/share/report.md")
+        .parent()
+        .unwrap()
+        .to_owned();
+    let policy = Policy::new(None, [root.clone()], &[], &[], []);
+    let missing = temp.path().join("LEFT/share/missing.md");
+    // NotFound from canonicalization proves that this spelling cleared
+    // preflight on either a case-sensitive or insensitive volume.
+    assert!(matches!(
+        policy.check_absolute(&missing),
+        Err(Refusal::Gone)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&temp.path().join("LEFT/share2/missing.md")),
+        Err(Refusal::Refused)
+    ));
 }
 
 #[test]
@@ -430,5 +569,87 @@ fn named_files_checks_area_file_type_and_configured_shapes() {
         std::os::unix::fs::symlink(base.join("outside"), home.join("extra")).unwrap();
         let policy = Policy::new(Some(home.clone()), [], &["~/extra".into()], &[], []);
         assert!(policy.check_absolute(&extra).is_ok());
+    }
+}
+
+#[test]
+fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending_build() {
+    use crate::{api::named_files::SharedNamedFiles, config::NamedFilesConfig};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let temp = TestDir::new();
+    let home = temp.path().to_owned();
+    let config = NamedFilesConfig::default();
+    let shared = SharedNamedFiles::new(config.clone());
+    let (building, builds) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    shared
+        .policy_worker
+        .start_with(&shared.listing, Duration::from_secs(30), move |_| {
+            building.send(()).unwrap();
+            let _ = proceed.recv_timeout(Duration::from_secs(5));
+            Policy::new(Some(home.clone()), [], &[], &[], [])
+        });
+
+    builds.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (answer, observed) = mpsc::channel();
+    let reader = shared.clone();
+    std::thread::spawn(move || {
+        answer
+            .send(reader.current().policy.get().is_none())
+            .unwrap();
+    });
+    assert!(observed.recv_timeout(Duration::from_secs(2)).unwrap());
+    release.send(()).unwrap();
+    shared.wait_for_reloaded_policy();
+    let current = shared.current();
+    let first = current.policy.get().unwrap();
+    assert!(Arc::ptr_eq(&first, &current.policy.get().unwrap()));
+    assert!(builds.try_recv().is_err());
+
+    shared.apply_reloaded_config(&config);
+    builds.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(shared.current().policy.get().is_none());
+    release.send(()).unwrap();
+    shared.wait_for_reloaded_policy();
+    assert!(!Arc::ptr_eq(
+        &first,
+        &shared.current().policy.get().unwrap()
+    ));
+}
+
+#[test]
+fn named_files_policy_cache_refreshes_a_root_created_after_startup() {
+    use crate::{api::named_files::SharedNamedFiles, config::NamedFilesConfig};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let temp = TestDir::new();
+    let root = temp.path().join("new-root");
+    let config = NamedFilesConfig {
+        extra_roots: vec![root.to_string_lossy().into_owned()],
+        ..NamedFilesConfig::default()
+    };
+    let shared = SharedNamedFiles::new(config);
+    shared
+        .policy_worker
+        .start_with(&shared.listing, Duration::from_millis(50), |config| {
+            Policy::new(None, [], &config.extra_roots, &[], [])
+        });
+    shared.wait_for_reloaded_policy();
+    let listing = shared.current();
+    let before = listing.policy.get().unwrap();
+    let file = plant(&root, "report.md");
+    assert!(before.policy.check_absolute(&file).is_err());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let policy = listing.policy.get().unwrap();
+        if policy.policy.check_absolute(&file).is_ok() {
+            assert!(!Arc::ptr_eq(&before, &policy));
+            break;
+        }
+        assert!(Instant::now() < deadline, "new root was never refreshed");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }

@@ -55,6 +55,7 @@ pub fn run_server() -> io::Result<()> {
             loaded_config.config.named_files.clone(),
         ),
     };
+    live.named_files.start_policy_worker();
 
     // Start the JSON API socket server.
     let _api_server = match api::start_server_with_stop_control(
@@ -243,6 +244,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             auto_close: app.auto_close.status.clone(),
             named_files: app.named_files.clone(),
         };
+        live.named_files.start_policy_worker();
         app.set_server_name(Some(server_name.clone()));
         app.set_server_reach(Some(server_reach.clone()));
         app.set_advertised_endpoint(Some(advertised_endpoint.clone()));
