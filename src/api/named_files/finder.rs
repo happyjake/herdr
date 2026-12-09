@@ -112,6 +112,15 @@ pub(super) struct RowLayout {
     width: usize,
     rail_edge: Option<bool>,
     continuation: bool,
+    numeric_head: NumericHead,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NumericHead {
+    #[default]
+    Other,
+    Suffix,
+    Statement,
 }
 
 impl RowLayout {
@@ -136,12 +145,16 @@ impl RowLayout {
         {
             return Self::default();
         }
+        let head = bounded_row(body);
+        let word = head.split_whitespace().next().unwrap_or_default();
+        let numeric_head = numeric_head(word, &head[word.len()..]);
         Self {
             start,
             end,
             width: row[..end].width(),
             rail_edge: rail.map(|_| inside[end..].width() <= RAIL_PADDING),
-            continuation: continuation_head(bounded_row(body)),
+            continuation: continuation_head(word, numeric_head),
+            numeric_head,
         }
     }
 
@@ -174,6 +187,28 @@ impl RowLayout {
     pub(super) fn can_continue(self) -> bool {
         self.continuation
     }
+
+    pub(super) fn continues_suffix_near_edge(self, next: Self, cols: Option<u16>) -> bool {
+        // A numeric tail can still belong to a suffix one cell short of
+        // the pane edge. Wider gaps still need independent wrap evidence.
+        self.rail_edge.is_none()
+            && self.width != 0
+            && Some(self.width + 1) == cols.map(usize::from)
+            && next.numeric_head == NumericHead::Suffix
+    }
+
+    pub(super) fn uncertain_suffix_end(
+        self,
+        next: Option<Self>,
+        cols: Option<u16>,
+    ) -> Option<usize> {
+        // A numeric statement or list item is independent of the left row.
+        (self.rail_edge.is_none()
+            && self.width != 0
+            && Some(self.width) == cols.map(usize::from)
+            && !next.is_some_and(|row| row.numeric_head == NumericHead::Statement))
+        .then_some(self.end)
+    }
 }
 
 fn skip_gutter(row: &str) -> &str {
@@ -189,17 +224,52 @@ fn skip_gutter(row: &str) -> &str {
     }
 }
 
-fn continuation_head(text: &str) -> bool {
-    let word = text.split_whitespace().next().unwrap_or_default();
-    let label = word.trim_end_matches(['.', ')']);
-    let numbered_bullet = word.len() < text.len()
-        && label.len() < word.len()
-        && !label.is_empty()
-        && label.bytes().all(|byte| byte.is_ascii_digit());
+fn continuation_head(word: &str, numeric: NumericHead) -> bool {
+    let numbered_bullet = numeric == NumericHead::Statement && word.ends_with(['.', ')']);
     !URL_START.is_match(word.trim_start_matches(['[', '(']))
         && !numbered_bullet
         && !matches!(word, "-" | "+" | "–" | "—" | "+++" | "---")
         && !word.starts_with(['*', '•', '●', '◦', '▪', '‣', '·', '>', '#'])
+}
+
+fn closing_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | ','
+            | ':'
+            | ';'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '"'
+            | '\''
+            | '`'
+            | '”'
+            | '’'
+            | '」'
+            | '』'
+            | '，'
+            | '。'
+            | '；'
+            | '！'
+            | '？'
+    )
+}
+
+fn numeric_head(word: &str, remaining: &str) -> NumericHead {
+    let digits = word.trim_end_matches(closing_punctuation);
+    if digits.is_empty() || !digits.bytes().all(|ch| ch.is_ascii_digit()) {
+        NumericHead::Other
+    } else if remaining
+        .trim_start_matches(|ch: char| ch.is_whitespace() || closing_punctuation(ch))
+        .is_empty()
+    {
+        NumericHead::Suffix
+    } else {
+        NumericHead::Statement
+    }
 }
 
 pub(super) struct WrappedText<'a> {
@@ -309,13 +379,12 @@ fn in_word_apostrophe(text: &str, token: regex::Match<'_>, ch: char) -> bool {
 
 fn continues_candidate(left: &str, joined: &Candidate<'_>, second: &str) -> bool {
     let word = second.split_whitespace().next().unwrap_or_default();
-    let rest = second[word.len()..].trim_start_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, ')' | ']' | '"' | '\'' | '`' | '.' | ',' | ';')
-    });
-    let bare = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']']);
-    if joined.at.is_some() && bare.bytes().all(|byte| byte.is_ascii_digit()) && !rest.is_empty() {
+    let rest = &second[word.len()..];
+    if joined.at.is_some() && numeric_head(word, rest) == NumericHead::Statement {
         return false;
     }
+    let rest = rest.trim_start_matches(|ch: char| ch.is_whitespace() || closing_punctuation(ch));
+    let bare = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']']);
     let prose_word = !bare.is_empty()
         && bare.chars().all(char::is_alphabetic)
         && (!rest.is_empty() || word.ends_with(['.', '!', '?']));

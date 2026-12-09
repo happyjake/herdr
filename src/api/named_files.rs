@@ -258,9 +258,7 @@ fn find_marks_with(
     let rows: Vec<_> = text.split('\n').collect();
     let mut layouts = vec![finder::RowLayout::default(); rows.len()];
     let (singles, complete) =
-        find_single_marks(&rows, format, &mut strip, &mut answer, |line, row| {
-            layouts[line] = finder::RowLayout::new(row);
-        });
+        find_single_marks(&rows, &mut layouts, format, cols, &mut strip, &mut answer);
     if !complete || singles.len() == MAX_MARKS {
         return singles;
     }
@@ -283,7 +281,10 @@ fn find_wraps(
     let mut wraps = Vec::new();
     let mut newer_left = None;
     for line in (1..rows.len()).rev() {
-        if !edges[line - 1] || !layouts[line].can_continue() {
+        let left = layouts[line - 1];
+        let right = layouts[line];
+        let at_edge = edges[line - 1];
+        if !right.can_continue() || !(at_edge || left.continues_suffix_near_edge(right, cols)) {
             continue;
         }
         let second = match newer_left.take() {
@@ -291,14 +292,7 @@ fn find_wraps(
             _ => plain_row(rows[line], format, strip),
         };
         let first = plain_row(rows[line - 1], format, strip);
-        let result = confirm_wrap(
-            &first,
-            &second,
-            layouts[line - 1],
-            layouts[line],
-            line,
-            answer,
-        );
+        let result = confirm_wrap(&first, &second, left, right, line, !at_edge, answer);
         match result {
             Ok(Some(mark)) => wraps.push(mark),
             Ok(None) => {}
@@ -311,17 +305,20 @@ fn find_wraps(
 
 fn find_single_marks(
     rows: &[&str],
+    layouts: &mut [finder::RowLayout],
     format: ReadFormat,
+    cols: Option<u16>,
     strip: &mut impl FnMut(&str) -> String,
     answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
-    mut observe: impl FnMut(usize, &str),
 ) -> (Vec<ConfirmedMark>, bool) {
     let mut found = Vec::new();
     let mut complete = true;
     for (line, raw) in rows.iter().enumerate().rev() {
         let row = plain_row(raw, format, strip);
         let row = row.as_ref();
-        observe(line, row);
+        let layout = finder::RowLayout::new(row);
+        layouts[line] = layout;
+        let uncertain_suffix = layout.uncertain_suffix_end(layouts.get(line + 1).copied(), cols);
         let mut confirmed: BTreeMap<_, (_, finder::Candidate<'_>)> = BTreeMap::new();
         let mut exhausted = false;
         'groups: for group in finder::alternatives(row).into_iter().rev() {
@@ -365,7 +362,10 @@ fn find_single_marks(
                 end,
                 text: text.to_owned(),
             };
-            found.push((file, vec![part], candidate.at));
+            let at = candidate
+                .at
+                .filter(|_| uncertain_suffix != Some(candidate.bytes.end));
+            found.push((file, vec![part], at));
         }
         if exhausted || found.len() == MAX_MARKS {
             complete = !exhausted;
@@ -382,6 +382,7 @@ fn confirm_wrap(
     left: finder::RowLayout,
     right: finder::RowLayout,
     line: usize,
+    suffix_only: bool,
     answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
 ) -> Result<Option<ConfirmedMark>, BudgetExhausted> {
     let Some(joined) = finder::wrapped_text(first, second, left, right) else {
@@ -397,7 +398,10 @@ fn confirm_wrap(
             text: text.to_owned(),
         }
     };
-    let mut candidates: Vec<_> = joined.candidates().collect();
+    let mut candidates: Vec<_> = joined
+        .candidates()
+        .filter(|(candidate, _, _)| !suffix_only || candidate.at.is_some())
+        .collect();
     candidates.sort_by_key(|(_, a, b)| {
         std::cmp::Reverse(
             first[a.clone()].encode_utf16().count() + second[b.clone()].encode_utf16().count(),
@@ -930,6 +934,72 @@ mod tests {
         assert_eq!(marks[1].parts.len(), 1);
         assert_eq!(marks[1].parts[0].text, "bar.md");
         assert_ne!(marks[0].id, marks[1].id);
+    }
+
+    #[test]
+    fn named_files_wrap_completes_a_line_number_before_punctuation() {
+        let path = "src/api/named_files/finder.rs";
+        let line = format!("{path}:14");
+        let shorter = format!("{path}:1");
+        for (first, second, prefix, tail) in [
+            (
+                format!("⎿  See the implementation ({line}"),
+                "2)",
+                line.as_str(),
+                "2",
+            ),
+            (at_pane_edge(&line, 60), "2.", line.as_str(), "2"),
+            (at_pane_edge(&shorter, 60), "42,", shorter.as_str(), "42"),
+            (
+                at_pane_edge(&format!("({shorter}"), 60),
+                "42. )",
+                shorter.as_str(),
+                "42",
+            ),
+        ] {
+            let rows = format!("{first}\n{second}");
+            let marks = list_fixture(&rows, 60, &[path]);
+            assert_eq!(marks.len(), 1, "{rows}: {marks:?}");
+            assert_eq!(
+                marks[0]
+                    .parts
+                    .iter()
+                    .map(|part| part.text.as_str())
+                    .collect::<Vec<_>>(),
+                [prefix, tail],
+                "{rows}"
+            );
+            assert_eq!(marks[0].at.as_ref().map(|at| at.line), Some(142), "{rows}");
+        }
+    }
+
+    #[test]
+    fn named_files_numbered_items_are_separate_from_a_line_suffix() {
+        let path = "src/api/named_files/finder.rs";
+        for (line, item) in [(14, "2) run the tests"), (1, "42. Next step")] {
+            let prefix = format!("{path}:{line}");
+            let first = at_pane_edge(&prefix, 60);
+            let rows = format!("{first}\n{item}");
+            let marks = list_fixture(&rows, 60, &[path]);
+            assert_eq!(marks.len(), 1, "{rows}: {marks:?}");
+            assert_eq!(marks[0].parts.len(), 1, "{rows}");
+            assert_eq!(marks[0].parts[0].text, prefix);
+            assert_eq!(marks[0].at.as_ref().map(|at| at.line), Some(line));
+        }
+    }
+
+    #[test]
+    fn named_files_lists_the_file_without_an_uncompleted_edge_suffix() {
+        let path = "src/api/named_files/finder.rs";
+        let prefix = format!("{path}:1844674407370955161");
+        let rows = format!("{}\n60,", at_pane_edge(&prefix, 60));
+        for (cols, expected) in [(60, None), (61, Some(1_844_674_407_370_955_161))] {
+            let marks = list_fixture(&rows, cols, &[path]);
+            assert_eq!(marks.len(), 1, "{marks:?}");
+            assert_eq!(marks[0].parts.len(), 1);
+            assert_eq!(marks[0].parts[0].text, prefix);
+            assert_eq!(marks[0].at.as_ref().map(|at| at.line), expected, "{cols}");
+        }
     }
 
     #[test]
