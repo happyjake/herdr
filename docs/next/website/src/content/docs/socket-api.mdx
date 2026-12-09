@@ -1142,6 +1142,11 @@ Framing differences from the Unix socket:
 
 Clients can detect this without probing: the `ping` response advertises `capabilities.stream_multiplex`. It describes the server, not one connection — the pong payload is identical on every transport — so read it together with the transport you are on: WebSocket honors it, the Unix socket cannot multiplex.
 
+The server gives each WebSocket message up to five seconds to write. For a
+message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded
+up. A 1 MiB message has a 21-second budget. A write that runs out of time
+closes the connection.
+
 Authentication happens at the WebSocket handshake with the configured bearer token. Send an `Authorization: Bearer <token>` header, or a `token` query parameter from clients that cannot set headers:
 
 ```text

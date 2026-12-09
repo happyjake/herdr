@@ -256,6 +256,43 @@ fn named_file_svg_sends_the_whole_document_if_it_fits() {
     assert_eq!(opened["text"]["more_after"], true);
 }
 
+#[test]
+fn named_file_svg_finds_the_root_after_a_long_prolog() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let long_comment = format!("<!-- {} --><svg/>", "x".repeat(8_240));
+    let instructions = "<?xml-stylesheet href='drawing.css'?><?display drawing?><svg/>";
+    let inputs = [
+        ("comment.svg", long_comment.as_str(), "svg", "image/svg+xml"),
+        ("instructions.svg", instructions, "svg", "image/svg+xml"),
+        (
+            "nested.html",
+            "<?display drawing?><html><svg/></html>",
+            "text",
+            "text/html",
+        ),
+        (
+            "qualified.svg",
+            "<v:svg xmlns:v='http://www.w3.org/2000/svg'/>",
+            "text",
+            "text/plain",
+        ),
+    ];
+    for (name, source, _, _) in inputs {
+        fs::write(fixture.home.join(name), source).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &inputs.map(|(name, ..)| name));
+    let mut client = Client::new(&fixture);
+    for (name, source, kind, media_type) in inputs {
+        let reply = client.open(&pane, &marks[name], Value::Null);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], kind, "{name}");
+        assert_eq!(opened["file"]["media_type"], media_type, "{name}");
+        assert_eq!(opened["text"]["content"], source, "{name}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "manual 48-megapixel timing and memory sample"]

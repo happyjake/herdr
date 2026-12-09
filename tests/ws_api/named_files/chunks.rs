@@ -1,10 +1,57 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest as _, Sha256};
+use std::io;
+use std::os::fd::AsRawFd;
+use tungstenite::protocol::Role;
 
 use super::*;
 
 const CHUNK_BYTES: usize = 783_360;
 const FIVE_MIB: usize = 5 * 1024 * 1024;
+const MOBILE_BYTES_PER_SECOND: u64 = 64 * 1024;
+
+struct MobileReader {
+    stream: TcpStream,
+    next_read: Instant,
+}
+
+impl Read for MobileReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        thread::sleep(self.next_read.saturating_duration_since(Instant::now()));
+        let started = Instant::now();
+        let limit = buffer.len().min(8 * 1024);
+        let bytes = self.stream.read(&mut buffer[..limit])?;
+        self.next_read =
+            started + Duration::from_nanos(bytes as u64 * 1_000_000_000 / MOBILE_BYTES_PER_SECOND);
+        Ok(bytes)
+    }
+}
+
+impl Write for MobileReader {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn constrain_receive_buffer(stream: &TcpStream) {
+    // Make the transport encounter backpressure on localhost as it would on
+    // a slow link. The socket otherwise buffers ahead of the reader.
+    let bytes: libc::c_int = 64 * 1024;
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const bytes).cast(),
+            std::mem::size_of_val(&bytes) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+}
 
 fn params(pane: &str, id: &str, version: &str, offset: usize) -> Value {
     json!({"pane_id":pane, "file_id":id, "version":version,"offset":offset})
@@ -54,6 +101,155 @@ fn assert_actor(event: &Value, client: &Client<'_>, local: bool) {
         assert_eq!(event["label"], "Fixture browser");
         assert!(event.get("local").is_none());
     }
+}
+
+fn pipeline_full_chunks(fixture: &NamedFileServer, ws: &mut WsClient) -> Vec<u8> {
+    let pane = fixture.pane();
+    let bytes: Vec<_> = (0..4 * CHUNK_BYTES)
+        .map(|index| ((index / 251) ^ index) as u8)
+        .collect();
+    fs::write(fixture.home.join("export.bin"), &bytes).unwrap();
+    let marks = listed(fixture, &pane, &["export.bin"]);
+    let id = &marks["export.bin"];
+    let opened = ws.request(&request(
+        "pane.file.open",
+        json!({"pane_id": pane, "file_id": id}),
+    ));
+    let version = result(&opened)["file"]["version"].as_str().unwrap();
+    constrain_receive_buffer(ws.websocket.get_ref());
+    for offset in (0..bytes.len()).step_by(CHUNK_BYTES) {
+        ws.send(&request_chunk(params(&pane, id, version, offset)));
+    }
+    bytes
+}
+
+#[test]
+fn named_file_chunks_complete_on_a_websocket_reading_at_mobile_rate() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let mut client = Client::new(&fixture);
+    let expected = pipeline_full_chunks(&fixture, &mut client.ws);
+    let stream = client.ws.websocket.into_inner();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut websocket = WebSocket::from_raw_socket(
+        MobileReader {
+            stream,
+            next_read: Instant::now(),
+        },
+        Role::Client,
+        None,
+    );
+    for offset in (0..expected.len()).step_by(CHUNK_BYTES) {
+        let frame = websocket.read().unwrap_or_else(|err| {
+            panic!("WebSocket closed before receiving chunk at {offset}: {err}")
+        });
+        let Message::Text(payload) = frame else {
+            panic!("expected a chunk text frame at {offset}, got {frame:?}");
+        };
+        let reply = serde_json::from_str(payload.as_str()).unwrap();
+        assert_eq!(
+            chunk_bytes(&reply, offset, expected.len()),
+            expected[offset..offset + CHUNK_BYTES]
+        );
+    }
+}
+
+fn wait_for_write_timeout(fixture: &NamedFileServer, within: Duration) -> bool {
+    let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
+    let found = wait_for_log_contains(&log, "timed out writing websocket api message", within);
+    if !found {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        eprintln!(
+            "server log tail: {}",
+            &text[text.ceil_char_boundary(text.len().saturating_sub(2048))..]
+        );
+    }
+    found
+}
+
+fn drain_disconnected_peer(mut stream: &TcpStream) -> usize {
+    let mut buffered = Vec::new();
+    match stream.read_to_end(&mut buffered) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+        Err(err) => panic!("expected a disconnected WebSocket peer: {err}"),
+    }
+    buffered.len()
+}
+
+#[test]
+fn named_file_chunks_drop_a_websocket_that_stops_reading() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let mut client = Client::new(&fixture);
+    let expected = pipeline_full_chunks(&fixture, &mut client.ws);
+    let mut stream = client.ws.websocket.get_ref();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut first = vec![0_u8; 100 * 1024];
+    stream.read_exact(&mut first).unwrap();
+    let stopped = Instant::now();
+    assert!(wait_for_write_timeout(&fixture, Duration::from_secs(23)));
+    assert!(first.len() + drain_disconnected_peer(stream) < expected.len() / 3 * 4);
+    eprintln!(
+        "stalled chunk connection closed after {:?}",
+        stopped.elapsed()
+    );
+}
+
+#[test]
+fn websocket_small_messages_keep_the_five_second_write_timeout() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let mut client = Client::new(&fixture);
+    let ping = request("ping", json!({}));
+    let baseline = client.ws.request(&ping);
+    assert_eq!(baseline["result"]["type"], "pong");
+    assert!(baseline.to_string().len() < 4096);
+    let stream = client.ws.websocket.get_ref();
+    constrain_receive_buffer(stream);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+
+    // Queue ordinary pings without reading their replies. A single pong
+    // fits into an empty kernel send buffer even if the client never reads.
+    let started = Instant::now();
+    let mut sent = 0;
+    for _ in 0..12_000 {
+        match client.ws.websocket.send(Message::text(ping.as_str())) {
+            Ok(()) => sent += 1,
+            Err(tungstenite::Error::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            Err(err) => panic!("failed to queue ping: {err}"),
+        }
+    }
+    assert!(
+        wait_for_write_timeout(
+            &fixture,
+            Duration::from_secs(8).saturating_sub(started.elapsed())
+        ),
+        "queued {sent} pings in {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    drain_disconnected_peer(client.ws.websocket.get_ref());
+    eprintln!(
+        "stalled ping connection closed after {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

@@ -272,11 +272,9 @@ impl OpenState {
                 None
             }
             Sniffed::Text => {
-                if svg::has_root(&prefix) {
-                    if let Some(reply) = whole_svg(id, &file, &mut opened.file, &prefix)? {
-                        trace.kind = Some(PaneFileKind::Svg);
-                        return Ok(reply);
-                    }
+                if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
+                    trace.kind = Some(PaneFileKind::Svg);
+                    return Ok(reply);
                 }
                 file.kind = PaneFileKind::Text;
                 file.media_type = text_media_type(path).into();
@@ -388,17 +386,17 @@ fn whole_svg(
     id: &str,
     file: &PaneFileInfo,
     descriptor: &mut File,
-    prefix: &[u8],
+    prefix: Vec<u8>,
 ) -> Result<Option<String>, Failure> {
-    if file.size >= MAX_INITIAL_REQUEST_BYTES as u64 {
+    if file.size >= MAX_INITIAL_REQUEST_BYTES as u64 || !svg::could_have_root(&prefix) {
         return Ok(None);
     }
     let bytes = if file.size == prefix.len() as u64 {
-        prefix.to_vec()
+        prefix
     } else {
         text::read_at(descriptor, 0, file.size as usize).map_err(|_| Failure::Refused)?
     };
-    if text::valid_utf8_prefix(&bytes, false).is_none() {
+    if !svg::has_root(&bytes) || bytes.contains(&0) {
         return Ok(None);
     }
     let Ok(content) = String::from_utf8(bytes) else {

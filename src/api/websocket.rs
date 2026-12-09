@@ -20,7 +20,7 @@
 //!   second *streaming* request is refused, with `stream_busy`.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -48,8 +48,10 @@ use crate::ipc::is_connection_closed_error;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-syscall socket timeout during the blocking handshake phase.
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Budget for flushing one outgoing frame to a slow client.
+/// Budget for control frames and small API replies.
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Allow larger API replies to drain at this rate, with the base time as slack.
+const MIN_MESSAGE_WRITE_BYTES_PER_SECOND: usize = 64 * 1024;
 /// How often the idle WebSocket accept loop wakes when checking shutdown.
 /// Incoming client connections still wake `libc::poll` immediately via `POLLIN`.
 const WS_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -1299,16 +1301,10 @@ impl WsTransport {
             },
         }
     }
-}
 
-impl ApiTransport for WsTransport {
-    fn note_events_lost(&mut self) {
-        self.events_lost = true;
-    }
-
-    fn write_message(&mut self, message: &str) -> io::Result<()> {
-        let deadline = Instant::now() + FRAME_WRITE_TIMEOUT;
-        let mut result = self.send_with_deadline(Message::text(message), deadline);
+    fn write_message_nonblocking(&mut self, message: &str) -> io::Result<()> {
+        let deadline = Instant::now() + message_write_budget(message.len());
+        let mut result = self.websocket.send(Message::text(message));
         loop {
             match result {
                 Ok(()) => return Ok(()),
@@ -1318,6 +1314,9 @@ impl ApiTransport for WsTransport {
                         // flushing until the slow client drains it or the
                         // write budget runs out.
                         if Instant::now() >= deadline {
+                            // A partial frame cannot be recovered. Shut down
+                            // the socket so close cannot retry the pending write.
+                            let _ = self.websocket.get_ref().stream.shutdown(Shutdown::Both);
                             return Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "timed out writing websocket api message",
@@ -1325,7 +1324,7 @@ impl ApiTransport for WsTransport {
                         }
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                        result = self.flush_with_deadline(deadline);
+                        result = self.websocket.flush();
                     }
                     WsErrorClass::Closed => {
                         return Err(io::Error::new(
@@ -1337,6 +1336,20 @@ impl ApiTransport for WsTransport {
                 },
             }
         }
+    }
+}
+
+impl ApiTransport for WsTransport {
+    fn note_events_lost(&mut self) {
+        self.events_lost = true;
+    }
+
+    fn write_message(&mut self, message: &str) -> io::Result<()> {
+        // Enforce the deadline even when a TCP receive window stays closed.
+        self.websocket.get_mut().set_nonblocking(true)?;
+        let result = self.write_message_nonblocking(message);
+        let restore = self.websocket.get_mut().set_nonblocking(false);
+        restore_io_result(result, restore)
     }
 
     fn pump_inbound(&mut self) -> io::Result<PeerState> {
@@ -1388,6 +1401,14 @@ impl ApiTransport for WsTransport {
             }
         }
     }
+}
+
+fn message_write_budget(bytes: usize) -> Duration {
+    if bytes <= MIN_MESSAGE_WRITE_BYTES_PER_SECOND {
+        return FRAME_WRITE_TIMEOUT;
+    }
+    FRAME_WRITE_TIMEOUT
+        + Duration::from_secs(bytes.div_ceil(MIN_MESSAGE_WRITE_BYTES_PER_SECOND) as u64)
 }
 
 enum InboundFrame {
