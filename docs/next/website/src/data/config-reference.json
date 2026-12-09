@@ -76,6 +76,18 @@
           "description": "Minimum interval between automatic passes, in seconds. Values below one are treated as one second. A pending age threshold may schedule a later pass."
         },
         {
+          "key": "auto_close.home_age_secs",
+          "type": "integer",
+          "default": "1209600",
+          "description": "Idle age in seconds after which a main-checkout pane loses its exemption from automatic closing."
+        },
+        {
+          "key": "auto_close.pane_cap",
+          "type": "integer",
+          "default": "120",
+          "description": "When the open pane count exceeds this value, the oldest main-checkout panes lose their exemption, up to the number of panes over the cap. Zero disables the cap."
+        },
+        {
           "key": "auto_close.debrief",
           "type": "boolean",
           "default": "true",
