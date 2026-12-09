@@ -1,6 +1,6 @@
 //! Discover path candidates in plain terminal rows without consulting disk.
 
-use std::{ops::Range, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 use regex::Regex;
 use unicode_width::UnicodeWidthStr;
@@ -272,11 +272,72 @@ fn numeric_head(word: &str, remaining: &str) -> NumericHead {
     }
 }
 
+pub(super) struct BoundaryPart<'a> {
+    pub(super) text: Cow<'a, str>,
+    pub(super) utf16_start: usize,
+}
+
+pub(super) struct RowBoundary<'a> {
+    pub(super) head: BoundaryPart<'a>,
+    tail: Option<BoundaryPart<'a>>,
+    head_cut: bool,
+}
+
+impl<'a> RowBoundary<'a> {
+    pub(super) fn new(row: Cow<'a, str>, layout: RowLayout) -> Self {
+        let body = &row[layout.start..layout.end];
+        let utf16_start = row[..layout.start].encode_utf16().count();
+        if body.len() <= MAX_ROW_BYTES {
+            let text = match row {
+                Cow::Borrowed(row) => Cow::Borrowed(&row[layout.start..layout.end]),
+                Cow::Owned(mut row) if row.capacity() <= MAX_ROW_BYTES => {
+                    row.truncate(layout.end);
+                    row.drain(..layout.start);
+                    Cow::Owned(row)
+                }
+                Cow::Owned(row) => Cow::Owned(row[layout.start..layout.end].to_owned()),
+            };
+            return Self {
+                head: BoundaryPart { text, utf16_start },
+                tail: None,
+                head_cut: false,
+            };
+        }
+
+        let head_end = bounded_row(body).len();
+        let mut tail_start = body.ceil_char_boundary(body.len() - MAX_ROW_BYTES);
+        if !body[..tail_start].ends_with(char::is_whitespace) {
+            // Skip the first partial token when the suffix starts within a word.
+            tail_start += body[tail_start..]
+                .find(char::is_whitespace)
+                .unwrap_or(body.len() - tail_start);
+        }
+        let slice = |range: Range<usize>| match &row {
+            Cow::Borrowed(row) => Cow::Borrowed(&row[range]),
+            Cow::Owned(row) => Cow::Owned(row[range].to_owned()),
+        };
+        Self {
+            head: BoundaryPart {
+                text: slice(layout.start..layout.start + head_end),
+                utf16_start,
+            },
+            tail: Some(BoundaryPart {
+                text: slice(layout.start + tail_start..layout.end),
+                utf16_start: utf16_start + body[..tail_start].encode_utf16().count(),
+            }),
+            head_cut: !body[head_end..].starts_with(char::is_whitespace),
+        }
+    }
+
+    pub(super) fn tail(&self) -> &BoundaryPart<'a> {
+        self.tail.as_ref().unwrap_or(&self.head)
+    }
+}
+
 pub(super) struct WrappedText<'a> {
     text: String,
     split: usize,
     first_start: usize,
-    second_start: usize,
     second: &'a str,
     cut_right: bool,
 }
@@ -295,7 +356,7 @@ impl WrappedText<'_> {
                     && continues_candidate(&self.text[start..self.split], &candidate, self.second))
                 .then(|| {
                     let first = start + self.first_start..self.split + self.first_start;
-                    let second = self.second_start..self.second_start + end - self.split;
+                    let second = 0..end - self.split;
                     (candidate, first, second)
                 })
             })
@@ -303,36 +364,25 @@ impl WrappedText<'_> {
 }
 
 pub(super) fn wrapped_text<'a>(
-    first: &str,
-    second: &'a str,
-    left: RowLayout,
-    right: RowLayout,
+    first: &RowBoundary<'_>,
+    second: &'a RowBoundary<'_>,
 ) -> Option<WrappedText<'a>> {
-    let mut first_start = left.start;
-    if left.end - first_start > MAX_ROW_BYTES {
-        first_start = first.ceil_char_boundary(left.end - MAX_ROW_BYTES);
-        if !first[..first_start].ends_with(char::is_whitespace) {
-            // Discard the first partial token after a byte cut.
-            first_start += first[first_start..left.end].find(char::is_whitespace)?;
-        }
+    let left = first.tail().text.as_ref();
+    if left.is_empty() {
+        return None;
     }
-    let left = &first[first_start..left.end];
-    let second = &second[right.start..right.end];
-    let right_text = bounded_row(second);
-    let (tail_start, head_end) = boundary_group(left, right_text);
+    let right = second.head.text.as_ref();
+    let (tail_start, head_end) = boundary_group(left, right);
     let tail = &left[tail_start..];
     let mut text = String::with_capacity(tail.len() + head_end);
     text.push_str(tail);
-    text.push_str(&right_text[..head_end]);
+    text.push_str(&right[..head_end]);
     Some(WrappedText {
         text,
         split: tail.len(),
-        first_start: first_start + tail_start,
-        second_start: right.start,
-        second: right_text,
-        cut_right: head_end == right_text.len()
-            && head_end != second.len()
-            && !second[head_end..].starts_with(char::is_whitespace),
+        first_start: tail_start,
+        second: right,
+        cut_right: head_end == right.len() && second.head_cut,
     })
 }
 
@@ -739,7 +789,8 @@ mod tests {
         let layout = RowLayout::new(&row);
         let layouts = vec![layout; 1000];
         assert!(RowLayout::wrap_edges(&layouts, Some(4080))[0]);
-        let joined = wrapped_text(&row, &row, layout, layout).unwrap();
+        let boundary = RowBoundary::new(Cow::Borrowed(&row), layout);
+        let joined = wrapped_text(&boundary, &boundary).unwrap();
         assert_eq!(joined.text.len(), "a/ba/b".len());
         let (candidate, first, second) = joined.candidates().next().unwrap();
         assert_eq!(candidate.path, "a/ba/b");

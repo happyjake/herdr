@@ -257,29 +257,35 @@ fn find_marks_with(
 ) -> Vec<ConfirmedMark> {
     let rows: Vec<_> = text.split('\n').collect();
     let mut layouts = vec![finder::RowLayout::default(); rows.len()];
-    let (singles, complete) =
-        find_single_marks(&rows, &mut layouts, format, cols, &mut strip, &mut answer);
+    let mut boundaries = Vec::with_capacity(rows.len());
+    let (singles, complete) = find_single_marks(
+        &rows,
+        &mut layouts,
+        &mut boundaries,
+        format,
+        cols,
+        &mut strip,
+        &mut answer,
+    );
     if !complete || singles.len() == MAX_MARKS {
         return singles;
     }
 
+    boundaries.reverse();
     choose_marks(
         singles,
-        find_wraps(&rows, &layouts, format, cols, &mut strip, &mut answer),
+        find_wraps(&boundaries, &layouts, cols, &mut answer),
     )
 }
 
 fn find_wraps(
-    rows: &[&str],
+    rows: &[finder::RowBoundary<'_>],
     layouts: &[finder::RowLayout],
-    format: ReadFormat,
     cols: Option<u16>,
-    strip: &mut impl FnMut(&str) -> String,
     answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
 ) -> Vec<ConfirmedMark> {
     let edges = finder::RowLayout::wrap_edges(layouts, cols);
     let mut wraps = Vec::new();
-    let mut newer_left = None;
     for line in (1..rows.len()).rev() {
         let left = layouts[line - 1];
         let right = layouts[line];
@@ -287,25 +293,19 @@ fn find_wraps(
         if !right.can_continue() || !(at_edge || left.continues_suffix_near_edge(right, cols)) {
             continue;
         }
-        let second = match newer_left.take() {
-            Some((previous, plain)) if previous == line => plain,
-            _ => plain_row(rows[line], format, strip),
-        };
-        let first = plain_row(rows[line - 1], format, strip);
-        let result = confirm_wrap(&first, &second, left, right, line, !at_edge, answer);
-        match result {
+        match confirm_wrap(&rows[line - 1], &rows[line], line, !at_edge, answer) {
             Ok(Some(mark)) => wraps.push(mark),
             Ok(None) => {}
             Err(BudgetExhausted) => break,
         }
-        newer_left = Some((line - 1, first));
     }
     wraps
 }
 
-fn find_single_marks(
-    rows: &[&str],
+fn find_single_marks<'a>(
+    rows: &[&'a str],
     layouts: &mut [finder::RowLayout],
+    boundaries: &mut Vec<finder::RowBoundary<'a>>,
     format: ReadFormat,
     cols: Option<u16>,
     strip: &mut impl FnMut(&str) -> String,
@@ -314,8 +314,8 @@ fn find_single_marks(
     let mut found = Vec::new();
     let mut complete = true;
     for (line, raw) in rows.iter().enumerate().rev() {
-        let row = plain_row(raw, format, strip);
-        let row = row.as_ref();
+        let plain = plain_row(raw, format, strip);
+        let row = plain.as_ref();
         let layout = finder::RowLayout::new(row);
         layouts[line] = layout;
         let uncertain_suffix = layout.uncertain_suffix_end(layouts.get(line + 1).copied(), cols);
@@ -371,26 +371,25 @@ fn find_single_marks(
             complete = !exhausted;
             break;
         }
+        boundaries.push(finder::RowBoundary::new(plain, layout));
     }
     found.reverse();
     (found, complete)
 }
 
 fn confirm_wrap(
-    first: &str,
-    second: &str,
-    left: finder::RowLayout,
-    right: finder::RowLayout,
+    first: &finder::RowBoundary<'_>,
+    second: &finder::RowBoundary<'_>,
     line: usize,
     suffix_only: bool,
     answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
 ) -> Result<Option<ConfirmedMark>, BudgetExhausted> {
-    let Some(joined) = finder::wrapped_text(first, second, left, right) else {
+    let Some(joined) = finder::wrapped_text(first, second) else {
         return Ok(None);
     };
-    let part = |line, row: &str, bytes: std::ops::Range<usize>| {
-        let start = row[..bytes.start].encode_utf16().count();
-        let text = &row[bytes];
+    let part = |line, boundary: &finder::BoundaryPart<'_>, bytes: std::ops::Range<usize>| {
+        let start = boundary.utf16_start + boundary.text[..bytes.start].encode_utf16().count();
+        let text = &boundary.text[bytes];
         NamedFilePart {
             line,
             start,
@@ -398,13 +397,16 @@ fn confirm_wrap(
             text: text.to_owned(),
         }
     };
+    let first = first.tail();
+    let second = &second.head;
     let mut candidates: Vec<_> = joined
         .candidates()
         .filter(|(candidate, _, _)| !suffix_only || candidate.at.is_some())
         .collect();
     candidates.sort_by_key(|(_, a, b)| {
         std::cmp::Reverse(
-            first[a.clone()].encode_utf16().count() + second[b.clone()].encode_utf16().count(),
+            first.text[a.clone()].encode_utf16().count()
+                + second.text[b.clone()].encode_utf16().count(),
         )
     });
     for (candidate, a, b) in candidates {
@@ -750,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn named_files_wrap_review_rows() {
+    fn named_files_wrap_boundary_and_continuation_cases() {
         let edge = |text| at_pane_edge(text, 60);
         let wide_box_content = format!("│{:>59}", "docs/");
         let cases = [
@@ -1035,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn named_files_wrap_probe_shapes() {
+    fn named_files_wrap_preserves_ranges_and_separates_unrelated_rows() {
         let partial = "Saved docs/rep";
         let cases: &[(&str, &str, &str, &[&str])] = &[
             (
@@ -1309,49 +1311,106 @@ mod tests {
 
     #[test]
     fn named_files_wrap_converts_only_needed_ansi_rows() {
-        for lines in [1000, 4096] {
-            let row = format!("\x1b[32m{}\x1b[0m\n", at_pane_edge("output.rs", 69));
-            let text = row.repeat(lines);
-            let sample = |base| {
-                let mut bytes = 0;
-                let mut elapsed = Duration::ZERO;
-                let mut strip = |row: &str| {
-                    bytes += row.len();
-                    let started = Instant::now();
-                    let plain = crate::pane::strip_ansi(row);
-                    elapsed += started.elapsed();
-                    plain
-                };
-                let answer = |path: &str| Ok((path == "output.rs").then(|| listed(path, path)));
-                let marks = if base {
-                    base_single_marks(&text, ReadFormat::Ansi, &mut strip, answer)
-                } else {
-                    find_marks_with(&text, ReadFormat::Ansi, Some(69), &mut strip, answer)
-                };
-                assert_eq!(marks.len(), 512);
-                (bytes, elapsed)
-            };
-            let (base_bytes, _) = sample(true);
-            let (head_bytes, _) = sample(false);
-            assert_eq!(base_bytes, 512 * (row.len() - 1));
-            assert!(head_bytes * 2 <= base_bytes * 3);
-            let mut base_times = Vec::new();
-            let mut head_times = Vec::new();
-            for sample_index in 0..12 {
-                for base in [sample_index % 2 == 0, sample_index % 2 != 0] {
-                    let (_, elapsed) = sample(base);
-                    if base {
-                        base_times.push(elapsed);
+        let mut samples = Vec::new();
+        for (case, content, cols, available, expected_marks) in [
+            (
+                "mark limit",
+                at_pane_edge("output.rs", 69),
+                69,
+                Some("output.rs"),
+                512,
+            ),
+            (
+                "missing file",
+                "Build skipped report/missing.rs".to_owned(),
+                80,
+                None,
+                0,
+            ),
+        ] {
+            for lines in [1000, 4096] {
+                let row = format!("\x1b[32m{content}\x1b[0m\n");
+                let text = row.repeat(lines);
+                let sample = |base| {
+                    let mut bytes = 0;
+                    let mut elapsed = Duration::ZERO;
+                    let mut strip = |row: &str| {
+                        bytes += row.len();
+                        let started = Instant::now();
+                        let plain = crate::pane::strip_ansi(row);
+                        elapsed += started.elapsed();
+                        plain
+                    };
+                    let answer =
+                        |path: &str| Ok((Some(path) == available).then(|| listed(path, path)));
+                    let marks = if base {
+                        base_single_marks(&text, ReadFormat::Ansi, &mut strip, answer)
                     } else {
-                        head_times.push(elapsed);
+                        find_marks_with(&text, ReadFormat::Ansi, Some(cols), &mut strip, answer)
+                    };
+                    assert_eq!(marks.len(), expected_marks, "{case}, {lines} rows");
+                    (bytes, elapsed)
+                };
+                let (base_bytes, _) = sample(true);
+                let (head_bytes, _) = sample(false);
+                let visited = if available.is_some() { 512 } else { lines };
+                assert_eq!(base_bytes, visited * (row.len() - 1));
+                samples.push((case, lines, base_bytes, head_bytes));
+                let mut base_times = Vec::new();
+                let mut head_times = Vec::new();
+                for sample_index in 0..12 {
+                    for base in [sample_index % 2 == 0, sample_index % 2 != 0] {
+                        let (_, elapsed) = sample(base);
+                        if base {
+                            base_times.push(elapsed);
+                        } else {
+                            head_times.push(elapsed);
+                        }
                     }
                 }
+                base_times.sort_unstable();
+                head_times.sort_unstable();
+                println!("ANSI conversion ({case}): {lines} rows, {base_bytes}/{head_bytes} base/head bytes, {:?}/{:?} median base/head",
+                    base_times[6], head_times[6]);
             }
-            base_times.sort_unstable();
-            head_times.sort_unstable();
-            println!("ANSI conversion: {lines} rows, {base_bytes}/{head_bytes} base/head bytes, {:?}/{:?} median base/head",
-                base_times[6], head_times[6]);
         }
+        for (case, lines, base_bytes, head_bytes) in samples {
+            assert!(
+                head_bytes * 2 <= base_bytes * 3,
+                "{case}, {lines} rows: converted {base_bytes} bytes for single rows and {head_bytes} with wraps"
+            );
+        }
+    }
+
+    #[test]
+    fn named_files_bounded_ansi_wrap_keeps_full_row_offsets() {
+        let prefix = format!("界{}{}", "\u{301}".repeat(2050), " ".repeat(51));
+        let rows = format!(
+            "\x1b[32m{prefix}docs/re\x1b[0m\n\x1b[32m│  port.md {}\x1b[0m",
+            "x".repeat(4096)
+        );
+        let marks = find_marks(&rows, ReadFormat::Ansi, Some(60), |path| {
+            Ok((path == "docs/report.md").then(|| listed(path, path)))
+        });
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        let start = prefix.encode_utf16().count();
+        assert_eq!(
+            marks[0].1,
+            [
+                NamedFilePart {
+                    line: 0,
+                    start,
+                    end: start + 7,
+                    text: "docs/re".into(),
+                },
+                NamedFilePart {
+                    line: 1,
+                    start: 3,
+                    end: 10,
+                    text: "port.md".into(),
+                },
+            ]
+        );
     }
 
     #[test]
