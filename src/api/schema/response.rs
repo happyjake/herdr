@@ -8,10 +8,11 @@ use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
 };
 use super::panes::{
-    LayoutDescription, PaneEdgesResult, PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot,
-    PaneMouseRouting, PaneMoveResult, PaneNeighborResult, PanePictureMediaType, PaneProcessInfo,
-    PaneReadResult, PaneResizeResult, PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult,
-    Preface, PrefaceReason, PromptTrail, PromptTrailReason, TurnIndex,
+    LayoutDescription, PaneEdgesResult, PaneFileInfo, PaneFileText, PaneFocusDirectionResult,
+    PaneInfo, PaneLayoutSnapshot, PaneMouseRouting, PaneMoveResult, PaneNeighborResult,
+    PanePictureMediaType, PaneProcessInfo, PaneReadResult, PaneResizeResult, PaneSwapResult,
+    PaneTextPoint, PaneTextRange, PaneZoomResult, Preface, PrefaceReason, PromptTrail,
+    PromptTrailReason, TurnIndex,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -271,6 +272,11 @@ pub enum ResponseResult {
         media_type: PanePictureMediaType,
         px: [u32; 2],
         data_b64: String,
+    },
+    PaneFile {
+        file: PaneFileInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<PaneFileText>,
     },
     PaneSelection {
         pane_id: String,

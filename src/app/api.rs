@@ -1524,6 +1524,23 @@ impl App {
                 return self.handle_pane_flag(request.id, params.pane_id, None)
             }
             Method::PaneRead(params) => return self.handle_pane_read(request.id, params),
+            Method::InternalNamedFile {
+                pane_id,
+                file_id,
+                found,
+            } => {
+                if let Some(file) = self.lookup_named_file(&pane_id, &file_id) {
+                    let _ = found.set(file);
+                }
+                return responses::encode_success(request.id, ResponseResult::Ok {});
+            }
+            Method::PaneFileOpen(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "file open requires a socket request",
+                );
+            }
             Method::PanePicture(_) => {
                 return responses::encode_error(
                     request.id,

@@ -1245,6 +1245,60 @@ pub struct PanePictureParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileOpenParams {
+    pub pane_id: String,
+    pub file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PaneFilePlace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_px: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PaneFilePlace {
+    Edge(PaneFileEdge),
+    Line { line: std::num::NonZeroU64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneFileEdge {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileInfo {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub modified_ms: i64,
+    pub version: String,
+    pub kind: PaneFileKind,
+    pub media_type: String,
+    pub exportable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneFileKind {
+    Text,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileText {
+    pub content: String,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<u64>,
+    pub more_before: bool,
+    pub more_after: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NamedFileMark {
     pub id: String,
     pub parts: Vec<NamedFilePart>,

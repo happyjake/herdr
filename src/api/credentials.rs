@@ -159,6 +159,7 @@ impl Default for RegistryFile {
 pub(crate) struct AuthenticatedCredential {
     pub(crate) credential_id: String,
     pub(crate) tier: CredentialTier,
+    label: Option<String>,
 }
 
 /// What a presented token turned out to be.
@@ -296,11 +297,13 @@ impl SharedCredentialRegistry {
         if let Some(managing) = state.file.managing.as_mut() {
             if constant_time_eq(managing.fingerprint.as_bytes(), fingerprint.as_bytes()) {
                 let id = managing.id.clone();
+                let label = managing.label.clone();
                 managing.last_seen_unix = Some(now);
                 persist_last_seen(&mut state, &id, now);
                 return HandshakeOutcome::Live(AuthenticatedCredential {
                     credential_id: id,
                     tier: CredentialTier::Managing,
+                    label,
                 });
             }
         }
@@ -314,13 +317,14 @@ impl SharedCredentialRegistry {
             })
             .map(|credential| {
                 credential.last_seen_unix = Some(now);
-                credential.id.clone()
+                (credential.id.clone(), credential.label.clone())
             });
-        if let Some(id) = found {
+        if let Some((id, label)) = found {
             persist_last_seen(&mut state, &id, now);
             return HandshakeOutcome::Live(AuthenticatedCredential {
                 credential_id: id,
                 tier: CredentialTier::Limited,
+                label,
             });
         }
 
@@ -804,6 +808,7 @@ enum Actor {
     Connection {
         credential_id: String,
         tier: CredentialTier,
+        label: Option<String>,
     },
     /// A connection that presented a credential this server has revoked.
     ///
@@ -837,6 +842,7 @@ impl CredentialContext {
             actor: Actor::Connection {
                 credential_id: credential.credential_id,
                 tier: credential.tier,
+                label: credential.label,
             },
         }
     }
@@ -858,6 +864,13 @@ impl CredentialContext {
             Actor::LocalSocket => None,
             Actor::Connection { credential_id, .. }
             | Actor::RevokedConnection { credential_id } => Some(credential_id),
+        }
+    }
+
+    pub(crate) fn audit_label(&self) -> Option<&str> {
+        match &self.actor {
+            Actor::Connection { label, .. } => label.as_deref(),
+            _ => None,
         }
     }
 
@@ -899,6 +912,7 @@ impl CredentialContext {
             Actor::Connection {
                 credential_id,
                 tier: CredentialTier::Managing,
+                ..
             } => {
                 self.registry.mark_seen(credential_id);
                 false
@@ -927,6 +941,7 @@ impl CredentialContext {
                 Actor::Connection {
                     credential_id,
                     tier: CredentialTier::Managing,
+                    ..
                 },
                 None,
             ) => {

@@ -1,0 +1,438 @@
+//! Connection-thread access to files already listed by the server.
+
+mod text;
+mod trace;
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use crate::api::credentials::CredentialContext;
+use crate::api::schema::{
+    Method, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileText, Request, ResponseResult,
+    SuccessResponse,
+};
+use crate::api::server::{
+    dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
+};
+use crate::api::ApiRequestSender;
+use crate::platform::named_file::{self, Facts};
+
+use super::policy::{JudgedFile, Policy, Refusal};
+use super::{ListedFile, SharedNamedFiles};
+use trace::{OpenFacts, Trace};
+
+const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
+const FILE_READS: usize = 4;
+const SNIFF_BYTES: usize = 8192;
+
+pub(super) struct OpenState {
+    readers: Semaphore,
+    version_key: OnceLock<Option<[u8; 32]>>,
+    trace: OnceLock<Trace>,
+}
+
+impl Default for OpenState {
+    fn default() -> Self {
+        Self {
+            readers: Semaphore::new(FILE_READS),
+            version_key: OnceLock::new(),
+            trace: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Off,
+    Unknown,
+    Gone,
+    Refused,
+    Busy,
+}
+
+impl Failure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Off => "named_files_off",
+            Self::Unknown => "file_unknown",
+            Self::Gone => "file_gone",
+            Self::Refused => "file_refused",
+            Self::Busy => "file_busy",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Off => "named files are disabled",
+            Self::Unknown => "the file id is unknown for this pane",
+            Self::Gone => "the file is no longer there",
+            Self::Refused => "the server does not hand over that file",
+            Self::Busy => "the server is at its limit of file reads",
+        }
+    }
+}
+
+pub(in crate::api) fn handle_open(
+    id: String,
+    params: PaneFileOpenParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+    credential: &CredentialContext,
+) -> String {
+    let state = &shared.access;
+    let mut facts = OpenFacts::default();
+    let response = state.open(
+        &id,
+        &params,
+        shared,
+        || lookup(api_tx, &params.pane_id, &params.file_id),
+        &mut facts,
+    );
+    let outcome = response
+        .as_ref()
+        .err()
+        .map_or("ok", |failure| failure.code());
+    state.trace.get_or_init(Trace::for_server).open(
+        &params.pane_id,
+        &params.file_id,
+        outcome,
+        credential,
+        facts,
+    );
+    match response {
+        Ok(response) => response,
+        Err(failure) => error_response_json(id, failure.code(), failure.message().into()),
+    }
+}
+
+fn lookup(api_tx: &ApiRequestSender, pane_id: &str, file_id: &str) -> Option<ListedFile> {
+    let found = Arc::new(OnceLock::new());
+    dispatch_to_app_with_timeout(
+        Request {
+            id: String::new(),
+            method: Method::InternalNamedFile {
+                pane_id: pane_id.into(),
+                file_id: file_id.into(),
+                found: found.clone(),
+            },
+        },
+        api_tx,
+        Some(Duration::from_secs(2)),
+    );
+    found.get().cloned()
+}
+
+impl OpenState {
+    fn admit(&self) -> Result<SemaphorePermit<'_>, Failure> {
+        self.readers.try_acquire().map_err(|_| Failure::Busy)
+    }
+
+    fn open(
+        &self,
+        id: &str,
+        params: &PaneFileOpenParams,
+        shared: &SharedNamedFiles,
+        lookup: impl FnOnce() -> Option<ListedFile>,
+        trace: &mut OpenFacts,
+    ) -> Result<String, Failure> {
+        self.with_file(shared, lookup, trace, |path, policy, opened, trace| {
+            self.preview(id, params, path, policy, opened, trace)
+        })
+    }
+
+    fn with_file<T>(
+        &self,
+        shared: &SharedNamedFiles,
+        lookup: impl FnOnce() -> Option<ListedFile>,
+        trace: &mut OpenFacts,
+        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if !shared.enabled() {
+            return Err(Failure::Off);
+        }
+        let listed = lookup().ok_or(Failure::Unknown)?;
+        let current = shared.current();
+        if !current.config.enabled {
+            return Err(Failure::Off);
+        }
+        let _permit = self.admit()?;
+        let policy = Policy::for_server(&current.config);
+        let judged = match policy.judge_open(&listed.spelling) {
+            Ok(judged) => judged,
+            Err(rejected) => {
+                trace.path = rejected.canonical;
+                return Err(match rejected.reason {
+                    Refusal::Gone => Failure::Gone,
+                    Refusal::Refused => Failure::Refused,
+                });
+            }
+        };
+        trace.path = Some(judged.canonical.clone());
+        trace.size = Some(judged.facts.size);
+        let opened = open_judged(&judged)?;
+        trace.size = Some(opened.facts.size);
+        read(&judged.canonical, &policy, opened, trace)
+    }
+
+    fn preview(
+        &self,
+        id: &str,
+        params: &PaneFileOpenParams,
+        path: &Path,
+        policy: &Policy,
+        mut opened: OpenedFile,
+        trace: &mut OpenFacts,
+    ) -> Result<String, Failure> {
+        let prefix = text::read_at(
+            &mut opened.file,
+            0,
+            opened.facts.size.min(SNIFF_BYTES as u64) as usize,
+        )
+        .map_err(|_| Failure::Refused)?;
+        let kind = sniff(&prefix, opened.facts.size);
+        let mut file = PaneFileInfo {
+            name: path
+                .file_name()
+                .ok_or(Failure::Refused)?
+                .to_string_lossy()
+                .into_owned(),
+            path: policy.display_path(path),
+            size: opened.facts.size,
+            modified_ms: opened.facts.modified_ms,
+            version: self.version(opened.facts)?,
+            kind: PaneFileKind::Other,
+            media_type: "application/octet-stream".into(),
+            exportable: opened.facts.size <= MAX_BYTES,
+        };
+
+        let window = match kind {
+            // Raster signatures carry their media type even when there is no
+            // image renderer. The renderer can consume the checked descriptor.
+            Sniffed::Raster(media_type) | Sniffed::Other(media_type) => {
+                file.media_type = media_type.into();
+                None
+            }
+            Sniffed::Text => {
+                file.kind = PaneFileKind::Text;
+                file.media_type = text_media_type(path).into();
+                let budget = content_budget(id, &file)?;
+                text::window(&mut opened.file, file.size, budget, params.place)
+                    .map_err(|_| Failure::Refused)?
+            }
+        };
+        if file.kind == PaneFileKind::Text && window.is_none() {
+            file.kind = PaneFileKind::Other;
+            file.media_type = "application/octet-stream".into();
+        }
+        trace.kind = Some(file.kind);
+        encode(id, file, window)
+    }
+
+    fn version(&self, facts: Facts) -> Result<String, Failure> {
+        let key = self
+            .version_key
+            .get_or_init(|| {
+                let mut key = [0; 32];
+                getrandom::fill(&mut key).ok().map(|()| key)
+            })
+            .as_ref()
+            .ok_or(Failure::Refused)?;
+        Ok(version_for(key, facts))
+    }
+}
+
+fn version_for(key: &[u8; 32], facts: Facts) -> String {
+    let mut hash = Sha256::new();
+    hash.update(key);
+    hash.update(facts.identity.device.to_le_bytes());
+    hash.update(facts.identity.inode.to_le_bytes());
+    hash.update(facts.size.to_le_bytes());
+    hash.update(facts.changed_ns.to_le_bytes());
+    format!("v_{}", URL_SAFE_NO_PAD.encode(&hash.finalize()[..16]))
+}
+
+#[derive(Debug)]
+struct OpenedFile {
+    file: File,
+    facts: Facts,
+}
+
+fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
+    let file = named_file::open_read(&judged.canonical).map_err(|_| Failure::Refused)?;
+    let facts = named_file::descriptor_facts(&file).map_err(|_| Failure::Refused)?;
+    if facts.identity != judged.facts.identity {
+        return Err(Failure::Refused);
+    }
+    Ok(OpenedFile { file, facts })
+}
+
+enum Sniffed {
+    Text,
+    Raster(&'static str),
+    Other(&'static str),
+}
+
+fn sniff(bytes: &[u8], size: u64) -> Sniffed {
+    const RASTER_SIGNATURES: &[(&[u8], &str)] = &[
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+    ];
+    if let Some((_, media_type)) = RASTER_SIGNATURES
+        .iter()
+        .find(|(sig, _)| bytes.starts_with(sig))
+    {
+        return Sniffed::Raster(media_type);
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Sniffed::Raster("image/webp");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Sniffed::Other("application/pdf");
+    }
+    if text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some() {
+        Sniffed::Text
+    } else {
+        Sniffed::Other("application/octet-stream")
+    }
+}
+
+fn text_media_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("md" | "markdown") => "text/markdown",
+        Some("htm" | "html") => "text/html",
+        _ => "text/plain",
+    }
+}
+
+fn content_budget(id: &str, file: &PaneFileInfo) -> Result<usize, Failure> {
+    let maximum_envelope = PaneFileText {
+        content: String::new(),
+        start_byte: u64::MAX,
+        end_byte: u64::MAX,
+        first_line: (file.size <= MAX_BYTES).then_some(u64::MAX),
+        more_before: false,
+        more_after: false,
+    };
+    let overhead = encode(id, file.clone(), Some(maximum_envelope))?.len();
+    // Also leave room for the line feed on the local socket.
+    MAX_INITIAL_REQUEST_BYTES
+        .checked_sub(overhead + 2)
+        .filter(|budget| *budget >= 6)
+        .ok_or(Failure::Refused)
+}
+
+fn encode(id: &str, file: PaneFileInfo, text: Option<PaneFileText>) -> Result<String, Failure> {
+    let reply = serde_json::to_string(&SuccessResponse {
+        id: id.into(),
+        result: ResponseResult::PaneFile { file, text },
+    })
+    .map_err(|_| Failure::Refused)?;
+    (reply.len() < MAX_INITIAL_REQUEST_BYTES)
+        .then_some(reply)
+        .ok_or(Failure::Refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("named-open-{:016x}", u64::from_ne_bytes(random)));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("report.txt");
+        std::fs::write(&path, "fixture").unwrap();
+        (dir, path)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn named_file_open_refuses_a_descriptor_with_the_wrong_identity() {
+        let (dir, path) = fixture();
+        let actual = named_file::inspect(&path).unwrap();
+        let mut judged = JudgedFile {
+            canonical: path,
+            facts: actual,
+        };
+        assert_eq!(
+            open_judged(&judged).unwrap().facts.identity,
+            actual.identity
+        );
+        judged.facts.identity.inode ^= 1;
+        assert_eq!(open_judged(&judged).unwrap_err(), Failure::Refused);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_file_open_does_not_follow_links_in_the_checked_path() {
+        let (dir, path) = fixture();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("inside.txt"), "fixture").unwrap();
+        std::os::unix::fs::symlink(&path, dir.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(sub, dir.join("linked-dir")).unwrap();
+        assert!(named_file::open_read(&dir.join("link.txt")).is_err());
+        assert!(named_file::open_read(&dir.join("linked-dir/inside.txt")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn named_file_open_admits_only_four_simultaneous_reads() {
+        let state = OpenState::default();
+        let claimed: Vec<_> = (0..4).map(|_| state.admit().unwrap()).collect();
+        assert_eq!(
+            state
+                .with_file::<()>(
+                    &SharedNamedFiles::default(),
+                    || Some(ListedFile {
+                        canonical: "placeholder".into(),
+                        spelling: "placeholder".into()
+                    }),
+                    &mut OpenFacts::default(),
+                    |_, _, _, _| panic!("a fifth reader reached the file"),
+                )
+                .unwrap_err(),
+            Failure::Busy
+        );
+        drop(claimed);
+        assert!(state.admit().is_ok());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn named_file_version_is_stable_and_covers_identity_size_and_change_time() {
+        let (dir, path) = fixture();
+        let state = OpenState::default();
+        let facts = named_file::inspect(&path).unwrap();
+        let version = state.version(facts).unwrap();
+        assert_eq!(version, state.version(facts).unwrap());
+        let mut changed = facts;
+        changed.identity.inode ^= 1;
+        assert_ne!(version, state.version(changed).unwrap());
+        let mut changed = facts;
+        changed.size += 1;
+        assert_ne!(version, state.version(changed).unwrap());
+        let mut changed = facts;
+        changed.changed_ns += 1;
+        assert_ne!(version, state.version(changed).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

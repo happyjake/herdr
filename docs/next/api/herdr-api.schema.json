@@ -3110,6 +3110,66 @@
           ],
           "type": "object"
         },
+        "PaneFileEdge": {
+          "enum": [
+            "start",
+            "end"
+          ],
+          "type": "string"
+        },
+        "PaneFileOpenParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "place": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/PaneFilePlace"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "width_px": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id"
+          ],
+          "type": "object"
+        },
+        "PaneFilePlace": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/request/$defs/PaneFileEdge"
+            },
+            {
+              "properties": {
+                "line": {
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "line"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "PaneFocusDirectionParams": {
           "properties": {
             "direction": {
@@ -6790,6 +6850,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.open",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.report_agent",
               "type": "string"
             },
@@ -10013,6 +10089,94 @@
           ],
           "type": "object"
         },
+        "PaneFileInfo": {
+          "properties": {
+            "exportable": {
+              "type": "boolean"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/PaneFileKind"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "modified_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "path",
+            "size",
+            "modified_ms",
+            "version",
+            "kind",
+            "media_type",
+            "exportable"
+          ],
+          "type": "object"
+        },
+        "PaneFileKind": {
+          "enum": [
+            "text",
+            "other"
+          ],
+          "type": "string"
+        },
+        "PaneFileText": {
+          "properties": {
+            "content": {
+              "type": "string"
+            },
+            "end_byte": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "first_line": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "more_after": {
+              "type": "boolean"
+            },
+            "more_before": {
+              "type": "boolean"
+            },
+            "start_byte": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "content",
+            "start_byte",
+            "end_byte",
+            "more_before",
+            "more_after"
+          ],
+          "type": "object"
+        },
         "PaneFlag": {
           "description": "A user-kept to-do. Dates are whole unix seconds.",
           "properties": {
@@ -13092,6 +13256,32 @@
                 "media_type",
                 "px",
                 "data_b64"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "file": {
+                  "$ref": "#/schemas/success_response/$defs/PaneFileInfo"
+                },
+                "text": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PaneFileText"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "pane_file",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "file"
               ],
               "type": "object"
             },

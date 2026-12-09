@@ -33,6 +33,21 @@ fn plant(root: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn named_file_open_policy_fails_closed_with_an_invalid_secret_glob() {
+    let temp = TestDir::new();
+    let path = plant(temp.path(), "report.md");
+    let config = ["[abc".to_owned()];
+    let policy = Policy::new(Some(temp.path().to_owned()), [], &[], &config, []);
+    assert!(matches!(
+        policy.judge_open(&path),
+        Err(RejectedPath {
+            reason: Refusal::Refused,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn named_files_secret_shapes_follow_the_file_through_symlinks() {
     let temp = TestDir::new();
     let home = temp.path().join("home");

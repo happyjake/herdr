@@ -126,6 +126,7 @@ operations::define_operations! {
     PaneSendInput(PaneSendInputParams) => "pane.send_input", false, false;
     PaneRead(PaneReadParams) => "pane.read", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;
+    PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;
@@ -172,6 +173,11 @@ operations::define_operations! {
     @internal {
         // In-process only; absent from wire schemas and advertised operations.
         InternalActiveSessions { deadline: std::time::Instant } => "internal.active_sessions";
+        InternalNamedFile {
+            pane_id: String,
+            file_id: String,
+            found: std::sync::Arc<std::sync::OnceLock<crate::api::named_files::ListedFile>>,
+        } => "internal.named_file";
     }
 }
 

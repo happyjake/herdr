@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.file.open`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1634,6 +1634,49 @@ longest edge is at most 4,096 px. Use the returned `px` as the actual
 dimensions. Before consulting its cache, the server verifies that the pane
 still holds the fingerprint. Treat `picture_not_held` as final for that
 placement. On `picture_busy`, retry with backoff while it is still current.
+
+## Opening a named file
+
+Call `pane.file.open` with the `pane_id` and the `file_id` from a file
+mark. `place` defaults to `"start"`. Pass `"end"` for the last window
+or `{"line": 42}` for a window containing that one-based line. A line
+beyond the end gives the last window. The optional `width_px` is reserved
+for image previews.
+
+A successful reply has `type: "pane_file"` and a `file` object with
+`name`, `path`, `size`, `modified_ms`, `version`, `kind`,
+`media_type`, and `exportable`. The server returns its resolved display
+path, using `~` for its home directory. `size` is in bytes and
+`modified_ms` is Unix milliseconds. The opaque version changes with the
+file's identity, size, or change time. Files up to 64 MiB are exportable.
+
+Text replies carry a `text` object with `content`, `start_byte`,
+`end_byte` (exclusive), `more_before`, and `more_after`. The server
+keeps the complete JSON reply under 1 MiB, splitting within a line on a
+UTF-8 character boundary when necessary. For files up to 64 MiB
+`first_line` gives the one-based line at the start of the window.
+For a larger file, a line request searches the first 64 MiB and
+returns the last window if it cannot find the requested line there.
+
+The server checks the bytes for type. Raster image signatures and PDF
+carry their media type with `kind: "other"`. Other binary files use
+`application/octet-stream`. Text with Markdown or HTML extensions
+carries its corresponding media type. SVG text is returned as text.
+
+| Error code | Meaning |
+| --- | --- |
+| `named_files_off` | The operator turned off named files. |
+| `file_unknown` | The pane no longer exists or the server no longer holds that id for the pane. |
+| `file_gone` | The listed spelling no longer resolves to a file. |
+| `file_refused` | The current path or file type is outside the hand-over policy, or the server could not verify the opened file. |
+| `file_busy` | Four file reads are already in progress. Retry later. |
+
+Every open writes one JSON line to `named-files.log` beside the server
+log. Each line records the time, pane, outcome and either the WebSocket
+credential id and label or `local: true`. Records include the resolved
+path, size, and kind as available. An unknown id records the id itself.
+The trace contains no file content. It rotates at 5 MiB and keeps one
+earlier file as `named-files.log.1`.
 
 ## Waiting for state
 

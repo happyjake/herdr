@@ -982,6 +982,13 @@ fn handle_request(
         Method::PaneRead(params) if params.named_files && live.named_files.enabled() => {
             super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneFileOpen(params) => super::named_files::handle_open(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
         // Pure file I/O on the connection thread: no app state involved, so
         // the method behaves identically over every transport and mode.
         Method::AttachmentCreate(params) => {

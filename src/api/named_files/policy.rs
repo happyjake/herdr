@@ -21,6 +21,16 @@ pub(crate) enum Refusal {
     Refused,
 }
 
+pub(super) struct JudgedFile {
+    pub(super) canonical: PathBuf,
+    pub(super) facts: crate::platform::named_file::Facts,
+}
+
+pub(super) struct RejectedPath {
+    pub(super) reason: Refusal,
+    pub(super) canonical: Option<PathBuf>,
+}
+
 /// The hand-over policy has no answer cache. Every open or export can
 /// construct it afresh and check the stored spelling under the current rules.
 pub(crate) struct Policy {
@@ -171,6 +181,48 @@ impl Policy {
     }
 
     pub(crate) fn check_absolute(&self, spelling: &Path) -> Result<ListedFile, Refusal> {
+        let resolved = self
+            .resolve_absolute(spelling)
+            .map_err(|rejected| rejected.reason)?;
+        // Reject a final link if it appeared after canonicalization.
+        if !resolved
+            .canonical
+            .symlink_metadata()
+            .map_err(refusal_for_io)?
+            .is_file()
+        {
+            return Err(Refusal::Refused);
+        }
+        Ok(resolved)
+    }
+
+    pub(super) fn judge_open(&self, spelling: &Path) -> Result<JudgedFile, RejectedPath> {
+        let resolved = self.resolve_absolute(spelling)?;
+        match crate::platform::named_file::inspect(&resolved.canonical) {
+            Ok(facts) => Ok(JudgedFile {
+                canonical: resolved.canonical,
+                facts,
+            }),
+            Err(error) => Err(RejectedPath {
+                reason: refusal_for_io(error),
+                canonical: Some(resolved.canonical),
+            }),
+        }
+    }
+
+    pub(super) fn display_path(&self, canonical: &Path) -> String {
+        let home = self
+            .home
+            .as_ref()
+            .and_then(|_| self.roots.first())
+            .and_then(|root| root.canonical.as_ref());
+        match home.and_then(|home| canonical.strip_prefix(home).ok()) {
+            Some(relative) => Path::new("~").join(relative).to_string_lossy().into_owned(),
+            None => canonical.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
         let normalized = normalize(spelling);
         if !normalized.is_absolute()
             || !self
@@ -181,9 +233,15 @@ impl Policy {
             || self.is_secret(spelling)
             || normalized != spelling && self.is_secret(&normalized)
         {
-            return Err(Refusal::Refused);
+            return Err(RejectedPath {
+                reason: Refusal::Refused,
+                canonical: None,
+            });
         }
-        let canonical = normalized.canonicalize().map_err(refusal_for_io)?;
+        let canonical = normalized.canonicalize().map_err(|error| RejectedPath {
+            reason: refusal_for_io(error),
+            canonical: None,
+        })?;
         if !self
             .roots
             .iter()
@@ -191,16 +249,10 @@ impl Policy {
             .any(|root| canonical.starts_with(root))
             || self.is_secret(&canonical)
         {
-            return Err(Refusal::Refused);
-        }
-        // Reject a final symlink if it appeared between canonicalizing and
-        // checking the file type. A future open still needs its own validation.
-        if !canonical
-            .symlink_metadata()
-            .map_err(refusal_for_io)?
-            .is_file()
-        {
-            return Err(Refusal::Refused);
+            return Err(RejectedPath {
+                reason: Refusal::Refused,
+                canonical: Some(canonical),
+            });
         }
         Ok(ListedFile {
             canonical,

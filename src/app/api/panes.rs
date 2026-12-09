@@ -1861,15 +1861,13 @@ impl App {
         )
     }
 
-    // The file-open handler will resolve a mark against the live pane here.
-    #[allow(dead_code)]
     pub(crate) fn lookup_named_file(
         &self,
         pane: &str,
         file: &str,
     ) -> Option<crate::api::named_files::ListedFile> {
-        let pane = self.resolve_pane_command_target("", pane).ok()?;
-        self.named_file_panes.get(&pane.pane_id)?.lookup(file)
+        let (_, pane) = self.parse_current_public_pane_id(pane)?;
+        self.named_file_panes.get(&pane)?.lookup(file)
     }
 
     /// Herdr's own integrations report the agent running in the pane, and

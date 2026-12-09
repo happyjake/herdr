@@ -1,4 +1,5 @@
 mod finder;
+mod open;
 pub(crate) mod policy;
 
 use std::{
@@ -16,6 +17,7 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
+pub(super) use open::handle_open;
 pub(crate) use policy::ListedFile;
 use policy::{Folders, Policy};
 
@@ -34,18 +36,24 @@ pub(crate) fn capability() -> NamedFilesCapability {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SharedNamedFiles(Arc<RwLock<Arc<Listing>>>);
+pub(crate) struct SharedNamedFiles {
+    listing: Arc<RwLock<Arc<Listing>>>,
+    access: Arc<open::OpenState>,
+}
 
 impl SharedNamedFiles {
     pub(crate) fn new(config: NamedFilesConfig) -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(Listing {
-            config,
-            ..Listing::default()
-        }))))
+        Self {
+            listing: Arc::new(RwLock::new(Arc::new(Listing {
+                config,
+                ..Listing::default()
+            }))),
+            access: Arc::default(),
+        }
     }
 
     pub(crate) fn apply_reloaded_config(&self, config: &NamedFilesConfig) {
-        let mut current = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.listing.write().unwrap_or_else(PoisonError::into_inner);
         if current.config != *config {
             *current = Arc::new(Listing {
                 config: config.clone(),
@@ -55,7 +63,7 @@ impl SharedNamedFiles {
     }
 
     fn current(&self) -> Arc<Listing> {
-        self.0
+        self.listing
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

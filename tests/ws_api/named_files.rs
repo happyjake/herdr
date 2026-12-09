@@ -2,6 +2,9 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[path = "named_files/open.rs"]
+mod open;
+
 struct NamedFileServer {
     server: Option<WsTestServer>,
     home: PathBuf,
