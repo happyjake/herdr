@@ -708,6 +708,44 @@ mod tests {
     }
 
     #[test]
+    fn named_files_wraps_at_the_rail_in_titled_and_divided_boxes() {
+        let body = "│ Review the generated reports │\n│ Wrote docs/reports/overvi    │\n│ ew.md                        │";
+        for rows in [
+            format!("╭─ Output ─────────────────────╮\n{body}\n╰──────────────────────────────╯"),
+            format!("│ Output                       │\n├──────────────────────────────┤\n{body}"),
+        ] {
+            let marks = list_fixture(&rows, 80, &["docs/reports/overview.md"]);
+            assert_eq!(marks.len(), 1, "{rows}");
+            assert_eq!(marks[0].parts.len(), 2);
+            assert_eq!(marks[0].parts[0].text, "docs/reports/overvi");
+            assert_eq!(marks[0].parts[1].text, "ew.md");
+        }
+    }
+
+    #[test]
+    fn named_files_keeps_apostrophes_inside_url_tokens() {
+        for row in [
+            "https://example.invalid/team's/report.md",
+            "https://en.wikipedia.org/wiki/Foo's_(report.md)",
+            "--url=https://example.invalid/(report.md)",
+            "url=https://example.invalid/(report.md)",
+            "\"--url=https://example.invalid/(report.md)\"",
+        ] {
+            assert!(
+                list_fixture(row, 120, &["s/report.md", "report.md"]).is_empty(),
+                "{row}"
+            );
+        }
+        let marks = list_fixture(
+            "'https://example.invalid/team's/report.md' and 'docs/live notes.md'",
+            120,
+            &["s/report.md", "report.md", "docs/live notes.md"],
+        );
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].parts[0].text, "docs/live notes.md");
+    }
+
+    #[test]
     fn named_files_wrap_review_rows() {
         let edge = |text| at_pane_edge(text, 60);
         let wide_box_content = format!("│{:>59}", "docs/");

@@ -57,20 +57,53 @@ static PIECES: LazyLock<Regex> = LazyLock::new(|| {
     .expect("terminal path piece pattern")
 });
 
+const QUOTE_MARKERS: &[char] = &['"', '\'', '`', '“', '”', '‘', '’', '「', '」', '『', '』'];
+
+static QUOTE_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(url_token!(), r#"|["'`“”‘’「」『』]"#))
+        .expect("terminal quote token pattern")
+});
+
 pub(super) const MAX_ROW_BYTES: usize = 4096;
 
 pub(super) fn bounded_row(row: &str) -> &str {
     &row[..row.floor_char_boundary(MAX_ROW_BYTES)]
 }
 
-// A closing rail normally has one space between it and the usable text.
-const RAIL_PADDING: usize = 1;
+// Painted boxes can leave up to four cells of padding after a wrapped word.
+const RAIL_PADDING: usize = 4;
 const REFLOWED_MARGIN: usize = 2;
 const MIN_REFLOWED_WIDTH: usize = 20;
 const SIDE_RAILS: &[char] = &['│', '┃', '║', '┆', '┊', '╎', '╏', '|'];
 const CORNERS: &[char] = &[
     '├', '└', '┌', '┬', '╰', '╭', '┣', '┗', '┏', '╠', '╚', '╔', '⎿',
 ];
+const HORIZONTAL_RULE: &[char] = &['─', '━', '═'];
+const LEFT_CAPS: &[char] = &['╭', '╰', '┌', '└', '├', '┏', '┗', '┣', '╔', '╚', '╠'];
+const RIGHT_CAPS: &[char] = &['╮', '╯', '┐', '┘', '┤', '┓', '┛', '┫', '╗', '╝', '╣'];
+
+fn is_box_rule(row: &str) -> bool {
+    let row = row.trim_start();
+    let is_rule_glyph = |ch| "╭╮╰╯┌┐└┘├┤┬┴┼┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬─━═".contains(ch);
+    if !row.starts_with(is_rule_glyph) {
+        return false;
+    }
+    let row = row.trim_end();
+    if row
+        .chars()
+        .all(|ch| ch.is_whitespace() || is_rule_glyph(ch))
+    {
+        return true;
+    }
+    // A title can interrupt the horizontal rule between the two caps.
+    let mut chars = row.chars();
+    chars.next().is_some_and(|ch| LEFT_CAPS.contains(&ch))
+        && chars.next().is_some_and(|ch| HORIZONTAL_RULE.contains(&ch))
+        && chars.next_back().is_some_and(|ch| RIGHT_CAPS.contains(&ch))
+        && chars
+            .next_back()
+            .is_some_and(|ch| HORIZONTAL_RULE.contains(&ch))
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct RowLayout {
@@ -83,6 +116,9 @@ pub(super) struct RowLayout {
 
 impl RowLayout {
     pub(super) fn new(row: &str) -> Self {
+        if is_box_rule(row) {
+            return Self::default();
+        }
         let trimmed = row.trim_end();
         let start = row.len() - skip_gutter(row).len();
         let rail = trimmed.chars().next_back().filter(|ch| {
@@ -93,13 +129,10 @@ impl RowLayout {
         let Some(body) = row.get(start..end).filter(|body| !body.is_empty()) else {
             return Self::default();
         };
-        if body
-            .chars()
-            .all(|ch| ch.is_whitespace() || "╭╮╰╯┌┐└┘┏┓┗┛╔╗╚╝─━═".contains(ch))
-            || rail == Some('|')
-                && body
-                    .chars()
-                    .all(|ch| ch.is_whitespace() || "|-:".contains(ch))
+        if rail == Some('|')
+            && body
+                .chars()
+                .all(|ch| ch.is_whitespace() || "|-:".contains(ch))
         {
             return Self::default();
         }
@@ -216,18 +249,62 @@ pub(super) fn wrapped_text<'a>(
     let left = &first[first_start..left.end];
     let second = &second[right.start..right.end];
     let right_text = bounded_row(second);
-    let mut text = String::with_capacity(left.len() + right_text.len());
-    text.push_str(left);
-    text.push_str(right_text);
+    let (tail_start, head_end) = boundary_group(left, right_text);
+    let tail = &left[tail_start..];
+    let mut text = String::with_capacity(tail.len() + head_end);
+    text.push_str(tail);
+    text.push_str(&right_text[..head_end]);
     Some(WrappedText {
         text,
-        split: left.len(),
-        first_start,
+        split: tail.len(),
+        first_start: first_start + tail_start,
         second_start: right.start,
         second: right_text,
-        cut_right: right_text.len() != second.len()
-            && !second[right_text.len()..].starts_with(char::is_whitespace),
+        cut_right: head_end == right_text.len()
+            && head_end != second.len()
+            && !second[head_end..].starts_with(char::is_whitespace),
     })
+}
+
+fn boundary_group(left: &str, right: &str) -> (usize, usize) {
+    if left.contains(QUOTE_MARKERS) {
+        let mut open = None;
+        for (index, marker) in quote_markers(left) {
+            match open {
+                Some((_, closer)) if closer == marker => open = None,
+                None => open = quote_pair(marker).map(|(_, closer)| (index, closer)),
+                _ => {}
+            }
+        }
+        if let Some((start, closer)) = open {
+            if let Some((end, _)) = quote_markers(right).find(|&(_, marker)| marker == closer) {
+                return (start, end + closer.len_utf8());
+            }
+        }
+    }
+    let last_word = left.split_whitespace().next_back().unwrap_or_default();
+    let first_word = right.split_whitespace().next().unwrap_or_default();
+    (left.len() - last_word.len(), first_word.len())
+}
+
+fn quote_markers(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    QUOTE_TOKENS.find_iter(text).filter_map(|token| {
+        let ch = token.as_str().chars().next()?;
+        (ch.len_utf8() == token.len() && !in_word_apostrophe(text, token, ch))
+            .then_some((token.start(), ch))
+    })
+}
+
+fn in_word_apostrophe(text: &str, token: regex::Match<'_>, ch: char) -> bool {
+    matches!(ch, '\'' | '’')
+        && text[..token.start()]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        && text[token.end()..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
 }
 
 fn continues_candidate(left: &str, joined: &Candidate<'_>, second: &str) -> bool {
@@ -311,6 +388,9 @@ fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_
 }
 
 pub(super) fn alternatives(row: &str) -> Vec<Alternatives<'_>> {
+    if is_box_rule(row) {
+        return Vec::new();
+    }
     let text = bounded_row(row);
     alternatives_in(text, text.len() != row.len())
 }
@@ -336,16 +416,7 @@ fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
         let word = token.as_str();
         let mut chars = word.chars();
         if let Some(character) = chars.next().filter(|_| chars.next().is_none()) {
-            if matches!(character, '\'' | '’')
-                && text[..token.start()]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_alphanumeric)
-                && text[token.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric)
-            {
+            if in_word_apostrophe(text, token, character) {
                 continue;
             }
             if let Some((closer, start, group_count)) = quote {
@@ -574,6 +645,38 @@ fn extensionless_relative(path: &str, separator: impl Fn(char) -> bool, quoted: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_files_dividers_have_no_content_or_wrap_width() {
+        for row in [
+            "╭─ docs/report.md ─────╮",
+            "┌── Example ───┐",
+            "╔═ Output ═════╗",
+            "├──────┤",
+            "┣━━┳━━━┫",
+            "╠══╬═══╣",
+            "┬─┴─┼",
+        ] {
+            let layout = RowLayout::new(row);
+            assert_eq!(layout.width, 0, "{row}");
+            assert!(!layout.can_continue(), "{row}");
+            assert!(alternatives(row).is_empty(), "{row}");
+        }
+    }
+
+    #[test]
+    fn named_files_wide_wrap_only_tokenizes_the_split_group() {
+        let row = "a/b ".repeat(1020);
+        let layout = RowLayout::new(&row);
+        let layouts = vec![layout; 1000];
+        assert!(RowLayout::wrap_edges(&layouts, Some(4080))[0]);
+        let joined = wrapped_text(&row, &row, layout, layout).unwrap();
+        assert_eq!(joined.text.len(), "a/ba/b".len());
+        let (candidate, first, second) = joined.candidates().next().unwrap();
+        assert_eq!(candidate.path, "a/ba/b");
+        assert_eq!(first, 4076..4079);
+        assert_eq!(second, 0..3);
+    }
 
     fn candidates(row: &str) -> impl Iterator<Item = Candidate<'_>> {
         alternatives(row)
