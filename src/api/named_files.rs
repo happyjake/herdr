@@ -4,6 +4,7 @@ pub(crate) mod policy;
 mod policy_cache;
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
@@ -171,7 +172,7 @@ pub(super) fn handle_read(
     } else {
         &read.text
     };
-    read.files = Some(listing.list(text, read.format, context));
+    read.files = Some(listing.list(text, read.format, read.cols, context));
     serde_json::to_string(&reply).unwrap_or(response)
 }
 
@@ -182,12 +183,18 @@ struct Listing {
 }
 
 impl Listing {
-    fn list(&self, text: &str, format: ReadFormat, context: &ReadContext) -> Vec<NamedFileMark> {
+    fn list(
+        &self,
+        text: &str,
+        format: ReadFormat,
+        cols: Option<u16>,
+        context: &ReadContext,
+    ) -> Vec<NamedFileMark> {
         let Some(policy) = self.policy.get() else {
             return Vec::new();
         };
         let mut read = None;
-        let found = find_marks(text, format, |path| {
+        let found = find_marks(text, format, cols, |path| {
             let read = read.get_or_insert_with(|| {
                 let started = Instant::now();
                 let (foreground, pane) = context.folders.read_folders();
@@ -212,33 +219,68 @@ impl Listing {
     }
 }
 
-type ConfirmedMark = (Arc<ListedFile>, NamedFilePart, Option<NamedFileLocation>);
+type ConfirmedMark = (
+    Arc<ListedFile>,
+    Vec<NamedFilePart>,
+    Option<NamedFileLocation>,
+);
 
 struct BudgetExhausted;
 
 fn find_marks(
     text: &str,
     format: ReadFormat,
+    cols: Option<u16>,
     mut answer: impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
 ) -> Vec<ConfirmedMark> {
-    let rows: Vec<_> = text.split('\n').collect();
+    let rows: Vec<_> = text
+        .split('\n')
+        .map(|row| {
+            if format == ReadFormat::Ansi && row.contains('\x1b') {
+                Cow::Owned(crate::pane::strip_ansi(row))
+            } else {
+                Cow::Borrowed(row)
+            }
+        })
+        .collect();
+    let wrap_rows = finder::wrap_rows(rows.iter().map(Cow::as_ref), cols);
     let mut found = Vec::new();
-    'rows: for (line, row) in rows.into_iter().enumerate().rev() {
-        let plain;
-        let row = if format == ReadFormat::Ansi && row.contains('\x1b') {
-            plain = crate::pane::strip_ansi(row);
-            &plain
+    let mut consumed_tail = None;
+    'rows: for (line, row) in rows.iter().map(Cow::as_ref).enumerate().rev() {
+        let right_limit = consumed_tail.take().unwrap_or(row.len());
+        // Look back from the newer row so a wrap can claim both fragments
+        // before either is offered as a single-row mark.
+        let wrap = if line > 0 {
+            match confirm_wrap(
+                &wrap_rows[line - 1],
+                &wrap_rows[line],
+                &rows,
+                line,
+                right_limit,
+                &mut answer,
+            ) {
+                Ok(wrap) => wrap,
+                Err(BudgetExhausted) => break 'rows,
+            }
         } else {
-            row
+            None
         };
+        let left_limit = wrap.as_ref().map_or(0, |wrap| wrap.second_end);
         let bounded = finder::bounded_row(row);
         let mut next_position = None;
-        for group in finder::alternatives(row).into_iter().rev() {
+        let mut exhausted = false;
+        'groups: for group in finder::alternatives(row).into_iter().rev() {
             for candidate in group.candidates() {
+                if candidate.bytes.start < left_limit || candidate.bytes.end > right_limit {
+                    continue;
+                }
                 let file = match answer(candidate.path) {
                     Ok(Some(file)) => file,
                     Ok(None) => continue,
-                    Err(BudgetExhausted) => break 'rows,
+                    Err(BudgetExhausted) => {
+                        exhausted = true;
+                        break 'groups;
+                    }
                 };
                 let (next_byte, next_utf16) = next_position
                     .unwrap_or_else(|| (bounded.len(), bounded.encode_utf16().count()));
@@ -252,16 +294,72 @@ fn find_marks(
                     end,
                     text: text.to_owned(),
                 };
-                found.push((file, part, candidate.at));
+                found.push((file, vec![part], candidate.at));
                 if found.len() == MAX_MARKS {
                     break 'rows;
                 }
                 break;
             }
         }
+        if let Some(wrap) = wrap {
+            consumed_tail = Some(wrap.first_start);
+            found.push(wrap.mark);
+        }
+        if exhausted || found.len() == MAX_MARKS {
+            break 'rows;
+        }
     }
     found.reverse();
     found
+}
+
+struct ConfirmedWrap {
+    mark: ConfirmedMark,
+    first_start: usize,
+    second_end: usize,
+}
+
+fn confirm_wrap(
+    first: &finder::WrapRow<'_>,
+    second: &finder::WrapRow<'_>,
+    rows: &[Cow<'_, str>],
+    line: usize,
+    right_limit: usize,
+    answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
+) -> Result<Option<ConfirmedWrap>, BudgetExhausted> {
+    let Some(joined) = finder::wrapped_text(first, second) else {
+        return Ok(None);
+    };
+    for (candidate, first, second) in joined.candidates() {
+        if second.end > right_limit {
+            continue;
+        }
+        if let Some(file) = answer(candidate.path)? {
+            let part = |line: usize, bytes: std::ops::Range<usize>| {
+                let row = &rows[line];
+                let start = row[..bytes.start].encode_utf16().count();
+                let text = &row[bytes];
+                NamedFilePart {
+                    line,
+                    start,
+                    end: start + text.encode_utf16().count(),
+                    text: text.to_owned(),
+                }
+            };
+            let first_start = first.start;
+            let second_end = second.end;
+            return Ok(Some(ConfirmedWrap {
+                mark: (
+                    file,
+                    vec![part(line - 1, first), part(line, second)],
+                    candidate.at,
+                ),
+                first_start,
+                second_end,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 struct ReadAnswers<'a> {
@@ -378,10 +476,10 @@ impl PaneFiles {
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let marks: Vec<_> = found
             .into_iter()
-            .filter_map(|(file, part, at)| {
+            .filter_map(|(file, parts, at)| {
                 Some(NamedFileMark {
                     id: table.remember(file)?,
-                    parts: vec![part],
+                    parts,
                     at,
                 })
             })
@@ -465,14 +563,240 @@ mod tests {
         let end = text.encode_utf16().count();
         (
             file,
-            NamedFilePart {
+            vec![NamedFilePart {
                 line,
                 start: 0,
                 end,
                 text,
-            },
+            }],
             None,
         )
+    }
+
+    fn list_fixture(text: &str, cols: u16, files: &[&str]) -> Vec<NamedFileMark> {
+        PaneFiles::default().publish(find_marks(text, ReadFormat::Text, Some(cols), |path| {
+            Ok(files.contains(&path).then(|| listed(path, path)))
+        }))
+    }
+
+    #[test]
+    fn named_files_lists_wrapped_agent_paths() {
+        struct Case {
+            shape: &'static str,
+            cols: u16,
+            rows: &'static str,
+            path: &'static str,
+            parts: [(usize, usize, &'static str); 2],
+        }
+
+        let cases = [
+            Case {
+                shape: "indented tool output after a slash",
+                cols: 80,
+                rows: "⎿  Saved docs/reports/\n   quarterly.md",
+                path: "docs/reports/quarterly.md",
+                parts: [(0, 9, "docs/reports/"), (1, 3, "quarterly.md")],
+            },
+            Case {
+                shape: "gutter on the continuation row only",
+                cols: 80,
+                rows: "Saved docs/long-repo\n│  rt.md",
+                path: "docs/long-report.md",
+                parts: [(0, 6, "docs/long-repo"), (1, 3, "rt.md")],
+            },
+            Case {
+                shape: "boxed response four columns short of the text edge",
+                cols: 80,
+                rows: "│ Review the generated reports │\n│ Wrote docs/reports/overvi     │\n│ ew.md                        │",
+                path: "docs/reports/overview.md",
+                parts: [(1, 8, "docs/reports/overvi"), (2, 2, "ew.md")],
+            },
+            Case {
+                shape: "boxed tool output preserves a filename hyphen",
+                cols: 80,
+                rows: "┃ docs/weekly-\n┃ report.txt",
+                path: "docs/weekly-report.txt",
+                parts: [(0, 2, "docs/weekly-"), (1, 2, "report.txt")],
+            },
+            Case {
+                shape: "shell soft wrap after the extension separator",
+                cols: 14,
+                rows: "See docs/file.\nmd",
+                path: "docs/file.md",
+                parts: [(0, 4, "docs/file."), (1, 0, "md")],
+            },
+            Case {
+                shape: "Markdown table cell",
+                cols: 80,
+                rows: "| note | docs/annua |\n| l.md | ready      |",
+                path: "docs/annual.md",
+                parts: [(0, 9, "docs/annua"), (1, 2, "l.md")],
+            },
+            Case {
+                shape: "backticks enclose a path with spaces",
+                cols: 80,
+                rows: "Wrote `docs/meeting no\n  tes.md`",
+                path: "docs/meeting notes.md",
+                parts: [(0, 7, "docs/meeting no"), (1, 2, "tes.md")],
+            },
+            Case {
+                shape: "parentheses and a continuation gutter",
+                cols: 80,
+                rows: "Read(docs/guide.m\n⎿ d)",
+                path: "docs/guide.md",
+                parts: [(0, 5, "docs/guide.m"), (1, 2, "d")],
+            },
+            Case {
+                shape: "soft wrap in a bare name",
+                cols: 12,
+                rows: "Saved quarte\nrly.md",
+                path: "quarterly.md",
+                parts: [(0, 6, "quarte"), (1, 0, "rly.md")],
+            },
+        ];
+
+        for Case {
+            shape,
+            cols,
+            rows,
+            path,
+            parts,
+        } in cases
+        {
+            let marks = list_fixture(rows, cols, &[path]);
+            assert_eq!(marks.len(), 1, "{shape}: {marks:?}");
+            let actual = marks[0]
+                .parts
+                .iter()
+                .map(|part| (part.line, part.start, part.end, part.text.as_str()))
+                .collect::<Vec<_>>();
+            let expected = parts.map(|(line, start, text)| (line, start, start + text.len(), text));
+            assert_eq!(actual, expected, "{shape}");
+        }
+    }
+
+    #[test]
+    fn named_files_prefers_the_longest_confirmed_wrap() {
+        let rows = "Wrote docs/report.md\n  .bak and notes.md\n\ndocs/report.md.bak";
+        let marks = list_fixture(
+            rows,
+            80,
+            &["docs/report.md", "docs/report.md.bak", "notes.md"],
+        );
+        assert_eq!(marks.len(), 3, "{marks:?}");
+        assert_eq!(
+            marks[0]
+                .parts
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>(),
+            ["docs/report.md", ".bak"]
+        );
+        assert_eq!(marks[0].id, marks[2].id);
+        assert_eq!(marks[1].parts[0].text, "notes.md");
+    }
+
+    #[test]
+    fn named_files_falls_back_to_both_rows_after_a_wrap_miss() {
+        let marks = list_fixture(
+            "Written docs/report.md\n  notes.txt",
+            80,
+            &["docs/report.md", "notes.txt"],
+        );
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert_eq!(marks[0].parts.len(), 1);
+        assert_eq!(marks[0].parts[0].text, "docs/report.md");
+        assert_eq!(marks[1].parts.len(), 1);
+        assert_eq!(marks[1].parts[0].text, "notes.txt");
+    }
+
+    #[test]
+    fn named_files_wrap_claims_both_fragments() {
+        let marks = list_fixture(
+            "Written docs/report.md\n  notes.txt",
+            80,
+            &["docs/report.md", "notes.txt", "docs/report.mdnotes.txt"],
+        );
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].parts[0].text, "docs/report.md");
+        assert_eq!(marks[0].parts[1].text, "notes.txt");
+    }
+
+    #[test]
+    fn named_files_wrapped_candidates_share_disk_answers() {
+        let cache = Mutex::new(DiskAnswers::default());
+        let folders = Arc::new(Folders {
+            foreground: None,
+            pane: None,
+        });
+        let rows = "Wrote docs/report.m\n  d\n\nWrote docs/report.m\n  d";
+        let mut disk_reads = 0;
+        for _ in 0..2 {
+            let mut answers = ReadAnswers::new(&cache, folders.clone());
+            let marks = find_marks(rows, ReadFormat::Text, Some(80), |path| {
+                answers.answer(path, Instant::now, |_| {
+                    disk_reads += 1;
+                    (path == "docs/report.md").then(|| ListedFile {
+                        canonical: path.into(),
+                        spelling: path.into(),
+                    })
+                })
+            });
+            assert_eq!(marks.len(), 2);
+            assert!(marks.iter().all(|(_, parts, _)| parts.len() == 2));
+        }
+        assert_eq!(disk_reads, 1);
+    }
+
+    #[test]
+    fn named_files_accepts_a_suffix_as_the_entire_continuation() {
+        for (suffix, col, end_line) in [
+            (":42", None, None),
+            (":42:7", Some(7), None),
+            (":42-60", None, Some(60)),
+        ] {
+            let rows = format!("See (docs/report.md\n  {suffix}).");
+            let marks = list_fixture(&rows, 80, &["docs/report.md"]);
+            assert_eq!(marks.len(), 1, "{suffix}: {marks:?}");
+            assert_eq!(marks[0].parts[0].text, "docs/report.md");
+            assert_eq!(marks[0].parts[1].text, suffix);
+            assert_eq!(
+                marks[0].at,
+                Some(NamedFileLocation {
+                    line: 42,
+                    col,
+                    end_line
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn named_files_only_joins_at_the_block_edge() {
+        let marks = list_fixture(
+            "│ Descriptor for the generated report │\n│ docs/short                          │\n│   tail.md                           │",
+            80,
+            &["docs/short", "tail.md", "docs/shorttail.md"],
+        );
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert_eq!(marks[0].parts[0].text, "docs/short");
+        assert_eq!(marks[1].parts[0].text, "tail.md");
+        assert!(marks.iter().all(|mark| mark.parts.len() == 1));
+    }
+
+    #[test]
+    fn named_files_does_not_join_across_unrelated_rows() {
+        for (rows, path) in [
+            ("See docs/\n\n  guide.md", "docs/guide.md"),
+            ("See docs/\n  long-\n  guide.md", "docs/long-guide.md"),
+            ("Read docs/\n  Next steps are below.", "docs/Next"),
+            ("Read docs/\n  Done.", "docs/Done"),
+            ("Read docs/\n  - Guide.md", "docs/Guide.md"),
+            ("Read docs/\n│ 1. Guide.md", "docs/1"),
+            ("Read docs/\n  • Guide.md", "docs/Guide.md"),
+        ] {
+            assert!(list_fixture(rows, 11, &[path]).is_empty(), "{rows}");
+        }
     }
 
     #[test]
@@ -484,10 +808,10 @@ mod tests {
         });
         let clock = Cell::new(Instant::now());
         let looked_up = Cell::new(0);
-        let text = "first.md\nsecond.md\nthird.md\nfourth.md";
+        let text = "first.md\n\nsecond.md\n\nthird.md\n\nfourth.md";
         let poll = || {
             let mut answers = ReadAnswers::new(&cache, folders.clone());
-            find_marks(text, ReadFormat::Text, |path| {
+            find_marks(text, ReadFormat::Text, Some(80), |path| {
                 answers.answer(
                     path,
                     || clock.get(),
@@ -502,7 +826,7 @@ mod tests {
                 )
             })
             .into_iter()
-            .map(|(_, part, _)| part.text)
+            .map(|(_, parts, _)| parts[0].text.clone())
             .collect::<Vec<_>>()
         };
         assert_eq!(poll(), ["third.md", "fourth.md"]);
@@ -523,8 +847,9 @@ mod tests {
         let now = Instant::now();
         let mut looked_up = Vec::new();
         let marks = find_marks(
-            "older.md\nreport.md\nmissing.md missing.md missing.md",
+            "older.md\n\nreport.md\n\nmissing.md missing.md missing.md",
             ReadFormat::Text,
+            Some(80),
             |path| {
                 answers.answer(
                     path,
@@ -541,8 +866,8 @@ mod tests {
         );
         assert_eq!(looked_up, ["missing.md", "report.md"]);
         assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].1.text, "report.md");
-        assert_eq!(marks[0].1.line, 1);
+        assert_eq!(marks[0].1[0].text, "report.md");
+        assert_eq!(marks[0].1[0].line, 2);
     }
 
     #[test]

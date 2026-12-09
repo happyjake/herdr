@@ -221,6 +221,45 @@ fn named_files_marks_the_full_ansi_window_by_pane() {
 }
 
 #[test]
+fn named_files_marks_a_soft_wrapped_path_in_utf16() {
+    let _lock = test_lock();
+    let fixture =
+        NamedFileServer::start_with(unique_test_dir(), "[server]\nheadless_cols = 25\n", &[]);
+    fs::create_dir(fixture.home.join("docs")).unwrap();
+    fs::write(fixture.home.join("docs/quarterly-report.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    fixture.print(
+        &pane,
+        "\x1b[2J\x1b[H😀界 \x1b[32mdocs/quarterly-report.md:42:7\x1b[0m\nrows ready\n",
+    );
+
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let reply = ws.request(&request(
+        "pane.read",
+        json!({"pane_id":pane, "source":"recent", "format":"ansi", "named_files":true}),
+    ));
+    let read = &reply["result"]["read"];
+    assert_eq!(read["cols"], 24, "{read}");
+    let rows: Vec<_> = read["text"].as_str().unwrap().split('\n').collect();
+    let line = rows
+        .iter()
+        .position(|row| row.contains("docs/quarterly-repo"))
+        .unwrap();
+    assert!(rows[line + 1].contains("rt.md:42:7"), "{rows:?}");
+    let marks = read["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        marks[0]["parts"],
+        json!([
+            {"line":line,"start":4,"end":23,"text":"docs/quarterly-repo"},
+            {"line":line + 1,"start":0,"end":10,"text":"rt.md:42:7"}
+        ])
+    );
+    assert_eq!(marks[0]["at"], json!({"line":42,"col":7}));
+}
+
+#[test]
 fn named_files_limits_marks_in_reading_order() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
