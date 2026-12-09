@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 mod tests;
@@ -25,18 +25,55 @@ pub(crate) enum Refusal {
 /// construct it afresh and check the stored spelling under the current rules.
 pub(crate) struct Policy {
     home: Option<PathBuf>,
-    roots: Vec<PathBuf>,
-    protected: Vec<PathBuf>,
-    extra_secrets: Vec<regex::Regex>,
+    roots: Vec<Root>,
+    home_forms: Vec<Vec<String>>,
+    protected: Vec<Vec<String>>,
+    agent_dirs: Vec<(Vec<String>, &'static [&'static str])>,
+    extra_secrets: Option<Vec<regex::Regex>>,
+}
+
+struct Root {
+    spelling: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl Root {
+    fn new(spelling: PathBuf) -> Self {
+        let spelling = normalize(&spelling);
+        let canonical = spelling.canonicalize().ok().filter(|root| root.is_dir());
+        Self {
+            spelling,
+            canonical,
+        }
+    }
+
+    fn forms(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.spelling.as_path()).chain(self.canonical.as_deref())
+    }
 }
 
 impl Policy {
     pub(crate) fn for_server(config: &crate::config::NamedFilesConfig) -> Self {
+        use crate::api::agent_settings::{claude_config_dir, codex_config_dir, pi_agent_dir};
+
         let temp_roots = std::iter::once(std::env::temp_dir());
         #[cfg(unix)]
         let temp_roots = temp_roots.chain(["/tmp", "/private/tmp", "/var/tmp"].map(PathBuf::from));
-        Self::new(
-            crate::worktree::home_dir(),
+        let home = crate::worktree::home_dir();
+        let agent_dirs = [
+            (
+                claude_config_dir(home.as_deref(), std::env::var_os("CLAUDE_CONFIG_DIR")),
+                CLAUDE_FILES,
+            ),
+            (
+                codex_config_dir(home.as_deref(), std::env::var_os("CODEX_HOME")),
+                CODEX_FILES,
+            ),
+            (pi_agent_dir(), PI_FILES),
+            (crate::integration::antigravity_cli_dir().ok(), AGY_FILES),
+        ];
+        let mut policy = Self::new(
+            home,
             temp_roots,
             &config.extra_roots,
             &config.extra_secrets,
@@ -46,7 +83,15 @@ impl Policy {
                 crate::config::state_dir(),
                 crate::session::data_dir(),
             ],
-        )
+        );
+        policy.agent_dirs = agent_dirs
+            .into_iter()
+            .filter_map(|(path, files)| Some((absolute(path?)?, files)))
+            .flat_map(|(path, files)| {
+                path_forms(path).map(move |path| (fold_components(&path), files))
+            })
+            .collect();
+        policy
     }
 
     fn new(
@@ -57,38 +102,41 @@ impl Policy {
         protected: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         let home = home.filter(|path| path.is_absolute());
-        let roots = home
+        let home_root = home.clone().map(Root::new);
+        let home_forms = home_root
             .iter()
-            .cloned()
-            .chain(temp_roots)
+            .flat_map(Root::forms)
+            .map(fold_components)
+            .collect();
+        let roots = home_root
+            .into_iter()
             .chain(
-                extra_roots
-                    .iter()
-                    .filter_map(|root| expand(root, home.as_deref())),
+                temp_roots
+                    .into_iter()
+                    .chain(
+                        extra_roots
+                            .iter()
+                            .filter_map(|root| expand(root, home.as_deref())),
+                    )
+                    .filter(|root| root.is_absolute())
+                    .map(Root::new),
             )
-            .filter(|root| root.is_absolute())
-            .filter_map(|root| root.canonicalize().ok())
-            .filter(|root| root.is_dir())
             .collect();
         let protected = protected
             .into_iter()
-            .filter_map(|path| {
-                if path.is_absolute() {
-                    Some(path)
-                } else {
-                    std::env::current_dir().ok().map(|cwd| cwd.join(path))
-                }
-            })
-            .flat_map(|path| [path.canonicalize().ok(), Some(path)])
-            .flatten()
+            .filter_map(absolute)
+            .flat_map(path_forms)
+            .map(|path| fold_components(&path))
             .collect();
         Self {
             home,
             roots,
+            home_forms,
             protected,
+            agent_dirs: Vec::new(),
             extra_secrets: extra_secrets
                 .iter()
-                .filter_map(|glob| compile_glob(glob))
+                .map(|glob| compile_glob(glob))
                 .collect(),
         }
     }
@@ -123,11 +171,25 @@ impl Policy {
     }
 
     pub(crate) fn check_absolute(&self, spelling: &Path) -> Result<ListedFile, Refusal> {
-        if !spelling.is_absolute() || self.is_secret(spelling) {
+        let normalized = normalize(spelling);
+        if !normalized.is_absolute()
+            || !self
+                .roots
+                .iter()
+                .flat_map(Root::forms)
+                .any(|root| normalized.starts_with(root))
+            || self.is_secret(spelling)
+            || normalized != spelling && self.is_secret(&normalized)
+        {
             return Err(Refusal::Refused);
         }
-        let canonical = spelling.canonicalize().map_err(refusal_for_io)?;
-        if !self.roots.iter().any(|root| canonical.starts_with(root)) || self.is_secret(&canonical)
+        let canonical = normalized.canonicalize().map_err(refusal_for_io)?;
+        if !self
+            .roots
+            .iter()
+            .filter_map(|root| root.canonical.as_ref())
+            .any(|root| canonical.starts_with(root))
+            || self.is_secret(&canonical)
         {
             return Err(Refusal::Refused);
         }
@@ -142,28 +204,84 @@ impl Policy {
         }
         Ok(ListedFile {
             canonical,
-            spelling: spelling.to_path_buf(),
+            spelling: normalized,
         })
     }
 
     fn is_secret(&self, path: &Path) -> bool {
-        if self
-            .protected
-            .iter()
-            .any(|protected| path.starts_with(protected))
-        {
+        let Some(globs) = &self.extra_secrets else {
             return true;
-        }
-        let components: Vec<_> = path
+        };
+        let components = fold_components(path);
+        let shapes: Vec<_> = components
             .iter()
-            .map(|part| part.to_string_lossy().to_lowercase())
+            .map(|part| without_backups(part))
             .collect();
-        components.iter().any(|part| secret_component(part))
+        let Some((&name, parents)) = shapes.split_last() else {
+            return false;
+        };
+        self.protected.iter().any(|protected| {
+            components.starts_with(protected)
+                || shapes
+                    .iter()
+                    .take(protected.len())
+                    .copied()
+                    .eq(protected.iter().map(String::as_str))
+        }) || self.agent_dirs.iter().any(|(dir, names)| {
+            (components.get(..parents.len()) == Some(dir) || parents == dir)
+                && names.contains(&name)
+        }) || AGENT_PROJECT_FILES
+            .iter()
+            .any(|(dir, files)| parents.ends_with(dir) && files.contains(&name))
+            || parents.contains(&".git") && matches!(name, "config" | "config.worktree")
+            || shapes
+                .iter()
+                .enumerate()
+                .any(|(index, part)| secret_component(part, index == parents.len()))
             || SECRET_TREES
                 .iter()
-                .any(|tree| components.windows(tree.len()).any(|parts| parts == *tree))
-            || extra_secret(path, &components, &self.extra_secrets)
+                .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
+            || browser_store(parents)
+            || self.home_forms.iter().any(|home| {
+                shapes.get(home.len()..).is_some_and(private_library_store)
+                    && components.starts_with(home)
+            })
+            || extra_secret(path, &components, globs)
     }
+}
+
+fn absolute(path: PathBuf) -> Option<PathBuf> {
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut output = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                output.pop();
+            }
+            _ => output.push(part.as_os_str()),
+        }
+    }
+    output
+}
+
+fn path_forms(path: PathBuf) -> impl Iterator<Item = PathBuf> {
+    let path = normalize(&path);
+    let canonical = path.canonicalize().ok();
+    std::iter::once(path).chain(canonical)
+}
+
+fn fold_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
 }
 
 fn expand(path: &str, home: Option<&Path>) -> Option<PathBuf> {
@@ -239,19 +357,19 @@ const SECRET_COMPONENTS: &[&str] = &[
     "application_default_credentials.json",
     "key3.db",
     "key4.db",
-    "id_rsa",
-    "id_dsa",
-    "id_ecdsa",
-    "id_ecdsa_sk",
-    "id_ed25519",
-    "id_ed25519_sk",
-    "identity",
     "authorized_keys",
+    ".claude.json",
+    ".mcp.json",
+    ".zsh_sessions",
+    ".bash_sessions",
+    ".fish_sessions",
+    ".htpasswd",
+    ".dockercfg",
+    "kubeconfig",
+    ".envrc",
 ];
 
 const SECRET_TREES: &[&[&str]] = &[
-    &[".git", "config"],
-    &[".git", "config.worktree"],
     &[".config", "gcloud"],
     &[".config", "gh"],
     &[".config", "glab"],
@@ -278,29 +396,13 @@ const SECRET_TREES: &[&[&str]] = &[
     &["library", "cookies"],
     &["library", "messages"],
     &["library", "mail"],
-    &["library", "safari"],
     &["library", "httpstorages"],
-    &["library", "application support", "google", "chrome"],
-    &["library", "application support", "chromium"],
-    &["library", "application support", "firefox"],
-    &["library", "application support", "microsoft edge"],
-    &["library", "application support", "bravesoftware"],
-    &["library", "application support", "vivaldi"],
     &["library", "application support", "1password"],
     &["library", "application support", "bitwarden"],
-    &["library", "containers", "com.apple.mail"],
-    &["library", "containers", "com.apple.safari"],
-    &["library", "containers", "com.docker.docker"],
     &["appdata", "local", "google", "chrome"],
     &["appdata", "local", "microsoft", "edge"],
     &["appdata", "roaming", "mozilla", "firefox"],
     &["appdata", "roaming", "thunderbird"],
-    &[".claude", ".credentials.json"],
-    &[".claude", "credentials.json"],
-    &[".codex", "auth.json"],
-    &[".pi", "agent", "auth.json"],
-    &[".gemini", "oauth_creds.json"],
-    &[".gemini", "google_accounts.json"],
     &[".cargo", "credentials"],
     &[".cargo", "credentials.toml"],
     &[".bundle", "config"],
@@ -336,28 +438,185 @@ const SECRET_EXTENSIONS: &[&str] = &[
     "ovpn",
 ];
 
-fn secret_component(part: &str) -> bool {
-    if SECRET_COMPONENTS.contains(&part) || part == ".env" {
-        return true;
+const CLAUDE_FILES: &[&str] = &[
+    ".claude.json",
+    ".credentials.json",
+    "credentials.json",
+    "settings.json",
+    "settings.local.json",
+    "managed-settings.json",
+    "managed-mcp.json",
+    ".mcp.json",
+    "mcp.json",
+];
+const CODEX_FILES: &[&str] = &[
+    "auth.json",
+    "config.toml",
+    "config.local.toml",
+    "mcp.json",
+    "mcp_servers.json",
+    "models.json",
+    "providers.json",
+];
+const PI_FILES: &[&str] = &[
+    "auth.json",
+    "settings.json",
+    "settings.local.json",
+    "models.json",
+    "providers.json",
+    "mcp.json",
+    "mcp-config.json",
+];
+const AGY_FILES: &[&str] = &[
+    "oauth_creds.json",
+    "google_accounts.json",
+    "auth.json",
+    "settings.json",
+    "settings.local.json",
+    "mcp_config.json",
+    "mcp.json",
+    "models.json",
+    "providers.json",
+];
+
+const AGENT_PROJECT_FILES: &[(&[&str], &[&str])] = &[
+    (&[".claude"], CLAUDE_FILES),
+    (&[".codex"], CODEX_FILES),
+    (&[".pi"], PI_FILES),
+    (&[".pi", "agent"], PI_FILES),
+    (&[".gemini"], AGY_FILES),
+    (&[".gemini", "config"], AGY_FILES),
+    (&[".gemini", "antigravity"], AGY_FILES),
+    (&[".gemini", "antigravity-cli"], AGY_FILES),
+    (&[".agent"], AGY_FILES),
+    (&[".agents"], AGY_FILES),
+];
+
+fn browser_store(parents: &[&str]) -> bool {
+    parents
+        .windows(2)
+        .any(|pair| pair[0] == "library" && browser_variant(pair[1], "safari"))
+        || parents.windows(3).any(|parts| match parts {
+            ["library", "application support", product] => {
+                [
+                    "chromium",
+                    "firefox",
+                    "microsoft edge",
+                    "vivaldi",
+                    "thunderbird",
+                    "arc",
+                    "opera",
+                ]
+                .iter()
+                .any(|base| browser_variant(product, base))
+                    || product.starts_with("com.operasoftware.opera")
+                    || matches!(
+                        *product,
+                        "bravesoftware" | "opera software" | "operagx" | "the browser company"
+                    )
+            }
+            _ => false,
+        })
+        || parents.windows(4).any(|parts| match parts {
+            ["library", "application support", "google", product] => {
+                browser_variant(product, "chrome")
+            }
+            ["library", "application support", "mozilla", product] => {
+                browser_variant(product, "firefox")
+            }
+            _ => false,
+        })
+}
+
+fn browser_variant(name: &str, product: &str) -> bool {
+    name.strip_prefix(product)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', '-', '.']))
+}
+
+fn private_library_store(path: &[&str]) -> bool {
+    match path {
+        ["library", "containers" | "group containers" | "accounts" | "calendars" | "identityservices"
+        | "sharing", ..] => true,
+        ["library", "application support", "microsoft", "teams", ..] => true,
+        ["library", "application support", app, ..] => matches!(
+            *app,
+            "addressbook"
+                | "com.apple.tcc"
+                | "slack"
+                | "discord"
+                | "zoom.us"
+                | "signal"
+                | "telegram desktop"
+                | "com.openai.chat"
+                | "chatgpt"
+                | "claude"
+                | "com.openai.codex"
+        ),
+        _ => false,
     }
-    if let Some(suffix) = part.strip_prefix(".env.") {
-        let last = suffix.rsplit('.').next().unwrap_or_default();
-        return !matches!(last, "example" | "sample" | "template" | "dist");
-    }
-    if let Some((_, extension)) = part.rsplit_once('.') {
-        if SECRET_EXTENSIONS.contains(&extension) {
-            return true;
+}
+
+fn without_backups(mut part: &str) -> &str {
+    loop {
+        if let Some(base) = part.strip_suffix('~') {
+            part = base;
+        } else if let Some((base, suffix)) = part.rsplit_once('.') {
+            if !base.is_empty()
+                && (matches!(
+                    suffix,
+                    "bak" | "old" | "orig" | "backup" | "save" | "tmp" | "swp"
+                ) || !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+            {
+                part = base;
+            } else {
+                return part;
+            }
+        } else {
+            return part;
         }
+    }
+}
+
+fn secret_component(part: &str, is_file_name: bool) -> bool {
+    let (stem, extension) = part.rsplit_once('.').unwrap_or((part, ""));
+    if SECRET_COMPONENTS.contains(&part)
+        || part == ".env"
+        || part.starts_with(".env.")
+            && !matches!(extension, "example" | "sample" | "template" | "dist")
+        || (!part.ends_with(".pub")
+            && ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
+                .iter()
+                .any(|key| part.starts_with(key)))
+        || SECRET_EXTENSIONS.contains(&extension)
+        || matches!(extension, "env" | "tfvars" | "kubeconfig")
+        || extension == "json" && stem.ends_with(".tfvars")
+    {
+        return true;
     }
     let name = part
         .trim_start_matches('.')
         .split('.')
         .next()
         .unwrap_or_default();
-    matches!(
-        name,
-        "credential" | "credentials" | "secret" | "secrets" | "token" | "tokens"
-    )
+    matches!(name, "credential" | "credentials" | "secret" | "secrets")
+        || is_file_name
+            && matches!(name, "token" | "tokens")
+            && matches!(
+                extension,
+                "" | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+                    | "ini"
+                    | "txt"
+                    | "env"
+                    | "cfg"
+                    | "conf"
+                    | "xml"
+                    | "csv"
+                    | "db"
+                    | "sqlite"
+            )
 }
 
 fn extra_secret(path: &Path, components: &[String], globs: &[regex::Regex]) -> bool {
@@ -374,7 +633,7 @@ fn extra_secret(path: &Path, components: &[String], globs: &[regex::Regex]) -> b
 
 // Glob stars and question marks stop at a separator; a double star spans
 // directories. Character classes follow shell glob syntax.
-fn compile_glob(glob: &str) -> Option<regex::Regex> {
+pub(crate) fn compile_glob(glob: &str) -> Option<regex::Regex> {
     let mut pattern = String::from(r"\A");
     let mut chars = glob.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -393,7 +652,11 @@ fn compile_glob(glob: &str) -> Option<regex::Regex> {
                 if chars.next_if_eq(&'!').is_some() {
                     class.push('^');
                 }
-                for member in chars.by_ref().take_while(|member| *member != ']') {
+                loop {
+                    let member = chars.next()?;
+                    if member == ']' {
+                        break;
+                    }
                     if matches!(member, '\\' | '[' | '&' | '~') {
                         class.push('\\');
                     }
@@ -401,7 +664,7 @@ fn compile_glob(glob: &str) -> Option<regex::Regex> {
                 }
                 pattern.push_str(&format!("[{class}]"));
             }
-            '\\' => pattern.push_str(&regex::escape(&chars.next().unwrap_or('\\').to_string())),
+            '\\' => pattern.push_str(&regex::escape(&chars.next()?.to_string())),
             literal => pattern.push_str(&regex::escape(&literal.to_string())),
         }
     }

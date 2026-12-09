@@ -153,7 +153,7 @@ impl Config {
         };
 
         match deserialize_with_ignored::<Config, _>(toml::Deserializer::new(&content)) {
-            Ok((config, ignored_keys)) => {
+            Ok((mut config, ignored_keys)) => {
                 let (unknown_sections, mut diagnostics) =
                     unknown_top_level_sections_from_str(&content);
                 diagnostics.extend(unknown_config_key_diagnostics(
@@ -166,10 +166,16 @@ impl Config {
                     None,
                 ));
                 diagnostics.extend(config.collect_diagnostics());
+                let mut invalid_sections = Vec::new();
+                if let Some(diagnostic) = validate_named_files(&mut config, &mut invalid_sections) {
+                    let diagnostic = format!("{diagnostic}; named files disabled");
+                    warn!("{diagnostic}");
+                    diagnostics.push(diagnostic);
+                }
                 LoadedConfig {
                     config,
                     diagnostics,
-                    invalid_sections: Vec::new(),
+                    invalid_sections,
                 }
             }
             Err(err) => {
@@ -403,6 +409,11 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut invalid_sections,
         |section| config.named_files = section,
     );
+    if let Some(diagnostic) = validate_named_files(&mut config, &mut invalid_sections) {
+        diagnostics.push(format!(
+            "{diagnostic}; keeping current named_files settings"
+        ));
+    }
 
     diagnostics.extend(config.theme.diagnostics());
 
@@ -411,6 +422,20 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         diagnostics,
         invalid_sections,
     })
+}
+
+fn validate_named_files(config: &mut Config, invalid_sections: &mut Vec<String>) -> Option<String> {
+    let index = config
+        .named_files
+        .extra_secrets
+        .iter()
+        .position(|glob| crate::api::named_files::policy::compile_glob(glob).is_none())?;
+    config.named_files.enabled = false;
+    invalid_sections.push("named_files".into());
+    Some(format!(
+        "invalid named files config: extra_secrets entry {} is not a valid glob",
+        index + 1
+    ))
 }
 
 fn unknown_top_level_sections_from_str(content: &str) -> (Vec<String>, Vec<String>) {
@@ -778,6 +803,28 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_config_rejects_the_named_files_section_for_any_unclosed_glob() {
+        let loaded = load_live_config_from_str(
+            "[named_files]\nextra_secrets = ['*.txt', '*.log[ab']\n[websocket_api]\nname = 'example'\n",
+        )
+        .unwrap();
+        assert!(!loaded.config.named_files.enabled);
+        assert_eq!(loaded.invalid_sections, ["named_files"]);
+        assert!(loaded
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("extra_secrets entry 2")));
+        assert_eq!(loaded.config.websocket_api.name.as_deref(), Some("example"));
+
+        let loaded =
+            load_live_config_from_str("[named_files]\nextra_secrets = ['file[!0-9].txt']\n")
+                .unwrap();
+        assert!(loaded.config.named_files.enabled);
+        assert!(loaded.invalid_sections.is_empty());
+        assert!(loaded.diagnostics.is_empty());
+    }
 
     #[test]
     fn live_reload_parses_websocket_api_section_without_diagnostics() {

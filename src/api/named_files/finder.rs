@@ -13,44 +13,158 @@ pub(super) struct Candidate<'a> {
     pub at: Option<NamedFileLocation>,
 }
 
-// Consume URLs as whole tokens before considering paths. Including punctuation
-// inside the URL keeps its host, path and query from becoming separate candidates.
+// URL tokens keep their brackets so a path within a URL never becomes an
+// independent candidate. These alternatives only consume a primitive token;
+// pairing quotes takes one pass over the tokens.
+macro_rules! url_token {
+    () => {
+        r#"(?i:[a-z][a-z0-9+.-]*://|(?:https?|ftp|file|mailto|data|ssh|smb|tel|urn):|www\.|//)[^\s<>"'`“”‘’「」『』，。；、！？：]*"#
+    };
+}
+
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i:[a-z][a-z0-9+.-]*://|(?:https?|ftp|file|mailto|data|ssh|smb|tel|urn):|www\.|//)[^\s<>"'`“”‘’「」『』，。；、！？：]*"#,
-        r#"|"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`|“[^”\r\n]+”|‘[^’\r\n]+’|「[^」\r\n]+」|『[^』\r\n]+』"#,
-        r#"|[^\s\p{Cc}\[\](){}<>"'`*|“”‘’「」『』【】（）《》，。；、！？：]+"#,
-    )).expect("terminal path token pattern")
+        url_token!(),
+        r#"|["'`“”‘’「」『』]"#,
+        r#"|[^\s\p{Cc}{}<>"'`*|“”‘’「」『』【】（）《》，。；、！？：]+"#,
+    ))
+    .expect("terminal path token pattern")
 });
 
-pub(super) fn candidates(row: &str) -> impl Iterator<Item = Candidate<'_>> {
-    let could_name_a_file = row.contains('/')
-        || cfg!(windows) && row.contains('\\')
-        || row
+static PIECES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        url_token!(),
+        r#"|[^\s\p{Cc}\[\](){}<>"'`*|“”‘’「」『』【】（）《》，。；、！？：]+"#,
+    ))
+    .expect("terminal path piece pattern")
+});
+
+pub(super) const MAX_ROW_BYTES: usize = 4096;
+
+pub(super) fn bounded_row(row: &str) -> &str {
+    &row[..row.floor_char_boundary(MAX_ROW_BYTES)]
+}
+
+pub(super) struct Alternatives<'a> {
+    text: &'a str,
+    start: usize,
+    quoted: bool,
+}
+
+impl<'a> Alternatives<'a> {
+    pub(super) fn candidates(self) -> impl Iterator<Item = Candidate<'a>> {
+        let Self {
+            text,
+            start,
+            quoted,
+        } = self;
+        let whole = candidate(text, start, quoted);
+        let whole_bytes = whole.as_ref().map(|candidate| candidate.bytes.clone());
+        let words = TOKENS
+            .find_iter(if quoted { text } else { "" })
+            .flat_map(move |token| {
+                let word = token.as_str();
+                let offset = start + token.start();
+                candidate(word, offset, false)
+                    .into_iter()
+                    .chain(bracket_pieces(word, offset))
+            });
+        let pieces = bracket_pieces(if quoted { "" } else { text }, start);
+        whole.into_iter().chain(
+            words
+                .chain(pieces)
+                .filter(move |candidate| Some(&candidate.bytes) != whole_bytes.as_ref()),
+        )
+    }
+}
+
+fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_>> {
+    let wrapped_tail = text.find(['[', '(']).and_then(|index| {
+        candidate(&text[index..], start + index, false)
+            .filter(|candidate| candidate.bytes.start > start + index)
+    });
+    let pieces = if text.contains(['[', ']', '(', ')']) {
+        text
+    } else {
+        ""
+    };
+    wrapped_tail.into_iter().chain(
+        PIECES
+            .find_iter(pieces)
+            .filter_map(move |token| candidate(token.as_str(), start + token.start(), false)),
+    )
+}
+
+pub(super) fn alternatives(row: &str) -> Vec<Alternatives<'_>> {
+    let text = bounded_row(row);
+    let could_name_a_file = text.contains('/')
+        || cfg!(windows) && text.contains('\\')
+        || text
             .as_bytes()
             .windows(2)
             .any(|pair| pair[0] == b'.' && !pair[1].is_ascii_whitespace());
-    could_name_a_file
-        .then(|| TOKENS.find_iter(row))
-        .into_iter()
-        .flatten()
-        .flat_map(|token| {
-            let (text, start, quoted) = token_text(token.as_str(), token.start());
-            let whole = candidate(text, start, quoted);
-            // Paired punctuation can enclose prose as well as a path. Scan the
-            // contents when the whole quoted span could not name a file.
-            let inside = if whole.is_none() && quoted { text } else { "" };
-            whole
-                .into_iter()
-                .chain(TOKENS.find_iter(inside).filter_map(move |token| {
-                    let (text, start, quoted) = token_text(token.as_str(), start + token.start());
-                    candidate(text, start, quoted)
-                }))
-        })
+    if !could_name_a_file {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    let mut quote = None;
+    for token in TOKENS.find_iter(text) {
+        // Ignore a token split by the cap. The omitted bytes might be
+        // part of the name or a quote's closing delimiter.
+        if text.len() != row.len() && token.end() == text.len() {
+            break;
+        }
+        let word = token.as_str();
+        let mut chars = word.chars();
+        if let Some(character) = chars.next().filter(|_| chars.next().is_none()) {
+            if matches!(character, '\'' | '’')
+                && text[..token.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                && text[token.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            if let Some((closer, start, group_count)) = quote {
+                if closer == character {
+                    groups.truncate(group_count);
+                    groups.push(Alternatives {
+                        text: &text[start..token.start()],
+                        start,
+                        quoted: true,
+                    });
+                    quote = None;
+                    continue;
+                }
+            }
+            if let Some((_, closer)) = quote_pair(character) {
+                if quote.is_none() {
+                    quote = Some((closer, token.end(), groups.len()));
+                }
+                continue;
+            }
+            if matches!(character, '”' | '’' | '」' | '』') {
+                continue;
+            }
+        }
+        groups.push(Alternatives {
+            text: word,
+            start: token.start(),
+            quoted: false,
+        });
+    }
+    groups
 }
 
 fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
     let text = text.trim_end_matches(['.', ',', ':', ';']);
+    let wrappers = wrapping_brackets(text)?;
+    let text = text[wrappers..text.len() - wrappers].trim_end_matches(['.', ',', ':', ';']);
+    let start = start + wrappers;
     let (path, at) = split_suffix(text)?;
     is_path(path, quoted).then_some(Candidate {
         bytes: start..start + text.len(),
@@ -59,16 +173,38 @@ fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
     })
 }
 
-fn token_text(token: &str, start: usize) -> (&str, usize, bool) {
-    if let Some((left, right)) = token.chars().next().and_then(quote_pair) {
-        if let Some(inner) = token
-            .strip_prefix(left)
-            .and_then(|text| text.strip_suffix(right))
-        {
-            return (inner, start + left.len_utf8(), true);
+// Keep brackets that belong to a segment and strip pairs enclosing the
+// whole token. Only the leading contiguous pairs can be outer wrappers.
+fn wrapping_brackets(text: &str) -> Option<usize> {
+    if !text.contains(['[', ']', '(', ')']) {
+        return Some(0);
+    }
+    let mut stack = Vec::new();
+    let mut leading = vec![
+        false;
+        text.bytes()
+            .take_while(|byte| matches!(byte, b'[' | b'('))
+            .count()
+    ];
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'[' => stack.push((index, b']')),
+            b'(' => stack.push((index, b')')),
+            b']' | b')' => {
+                let (open, close) = stack.pop()?;
+                if byte != close {
+                    return None;
+                }
+                if let Some(wraps) = leading.get_mut(open) {
+                    *wraps = open + index == text.len() - 1;
+                }
+            }
+            _ => {}
         }
     }
-    (token, start, false)
+    stack
+        .is_empty()
+        .then(|| leading.into_iter().take_while(|wraps| *wraps).count())
 }
 
 fn quote_pair(left: char) -> Option<(char, char)> {
@@ -166,12 +302,8 @@ fn is_path(path: &str, quoted: bool) -> bool {
         return true;
     }
 
-    // An implicit path needs a file-like last component. This keeps prose
-    // such as and/or and feature/topic from sending disk probes.
     let Some((stem, extension)) = name.rsplit_once('.') else {
-        return path.contains(separator)
-            && (name.bytes().any(|byte| byte.is_ascii_uppercase())
-                || matches!(name, "makefile" | "dockerfile"));
+        return extensionless_relative(path, separator);
     };
     if stem.is_empty() {
         return path.contains(separator);
@@ -189,9 +321,82 @@ fn is_path(path: &str, quoted: bool) -> bool {
     )
 }
 
+fn extensionless_relative(path: &str, separator: impl Fn(char) -> bool) -> bool {
+    let mut components = path.split(separator);
+    let Some(first) = components.next() else {
+        return false;
+    };
+    let ordinary = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|ch| {
+                ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '[' | ']' | '(' | ')')
+            })
+    };
+    // Keep familiar git refs, MIME types and common slash-separated prose out.
+    if matches!(first, "feature" | "refs")
+        || matches!(
+            path,
+            "and/or"
+                | "text/html"
+                | "text/css"
+                | "text/plain"
+                | "text/javascript"
+                | "application/json"
+                | "application/xml"
+                | "image/png"
+                | "image/jpeg"
+        )
+        || !ordinary(first)
+        || !path.chars().any(char::is_alphabetic)
+    {
+        return false;
+    }
+    components.next().is_some_and(ordinary) && components.all(ordinary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidates(row: &str) -> impl Iterator<Item = Candidate<'_>> {
+        alternatives(row)
+            .into_iter()
+            .filter_map(|group| group.candidates().next())
+    }
+
+    #[test]
+    fn named_files_finder_caps_rows_and_scales_linearly_with_unclosed_quotes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let hostile = |quotes| format!("{}/", "“x ".repeat(quotes));
+        let small = hostile(144);
+        let large = hostile(720);
+        let measure = |row: &str, repetitions| {
+            let started = Instant::now();
+            for _ in 0..repetitions {
+                assert_eq!(candidates(black_box(row)).count(), 0);
+            }
+            started.elapsed()
+        };
+        measure(&small, 1);
+        measure(&large, 1);
+        let fastest = |row: &str| (0..3).map(|_| measure(row, 32)).min().unwrap();
+        let small_time = fastest(&small);
+        let large_time = fastest(&large);
+        assert!(
+            large_time < small_time * 16,
+            "{small_time:?} vs {large_time:?} for 5× as many quotes"
+        );
+
+        let row = format!("{}界 report.md", " ".repeat(4094));
+        assert_eq!(candidates(&row).count(), 0);
+        let row = format!("start.md {}", "界".repeat(1400));
+        assert_eq!(
+            candidates(&row).map(|entry| entry.path).collect::<Vec<_>>(),
+            ["start.md"]
+        );
+    }
 
     #[test]
     fn named_files_finder_recognizes_agent_output_rows() {
@@ -218,7 +423,12 @@ mod tests {
                 &["../notes.md", "src/Makefile"],
             ),
             ("Wrote bundle.7z.", &["bundle.7z"]),
+            ("Read tools/123 and 123/tool", &["tools/123", "123/tool"]),
             ("Don't read src/app.ts until it's ready.", &["src/app.ts"]),
+            (
+                "Don't skip \"notes with spaces.md\".",
+                &["notes with spaces.md"],
+            ),
             (
                 "feature/x and/or 1/2 3:4 2026-12-10 2026/12/10 text/html",
                 &[],

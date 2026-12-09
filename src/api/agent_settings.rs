@@ -87,8 +87,8 @@ fn read_settings_with(
     pi_listing: impl FnOnce(&Path) -> Option<Vec<PiModel>>,
 ) -> ResponseResult {
     let pi_dir = pi_config_dir(home, env("PI_CODING_AGENT_DIR"));
-    let claude_dir = config_dir(home, env("CLAUDE_CONFIG_DIR"), ".claude");
-    let codex_dir = config_dir(home, env("CODEX_HOME"), ".codex");
+    let claude_dir = claude_config_dir(home, env("CLAUDE_CONFIG_DIR"));
+    let codex_dir = codex_config_dir(home, env("CODEX_HOME"));
     let pi = pi_dir.and_then(|dir| {
         let file =
             read_json::<PiFile>(dir.as_ref().map(|dir| dir.join("settings.json")).as_deref())?;
@@ -211,6 +211,20 @@ fn config_dir(
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.map(|home| home.join(fallback)))
+}
+
+pub(super) fn claude_config_dir(
+    home: Option<&Path>,
+    override_dir: Option<OsString>,
+) -> Option<PathBuf> {
+    config_dir(home, override_dir, ".claude")
+}
+
+pub(super) fn codex_config_dir(
+    home: Option<&Path>,
+    override_dir: Option<OsString>,
+) -> Option<PathBuf> {
+    config_dir(home, override_dir, ".codex")
 }
 
 fn settings(result: Result<AgentDefault, AgentSettingsReason>) -> AgentSettings {

@@ -2,7 +2,7 @@ mod finder;
 pub(crate) mod policy;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
     time::{Duration, Instant},
@@ -11,8 +11,8 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::schema::{
-    Method, NamedFileMark, NamedFilePart, NamedFilesCapability, PaneReadParams, ReadFormat,
-    Request, ResponseResult, SuccessResponse,
+    Method, NamedFileLocation, NamedFileMark, NamedFilePart, NamedFilesCapability, PaneReadParams,
+    ReadFormat, Request, ResponseResult, SuccessResponse,
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
@@ -24,6 +24,7 @@ const MAX_CANDIDATES: usize = 1024;
 const MAX_PANE_FILES: usize = 4096;
 const MAX_CACHED_ANSWERS: usize = 4096;
 const ANSWER_TTL: Duration = Duration::from_secs(2);
+const DISK_WORK_BUDGET: Duration = Duration::from_millis(250);
 
 pub(crate) fn capability() -> NamedFilesCapability {
     NamedFilesCapability {
@@ -153,97 +154,143 @@ struct Listing {
 
 impl Listing {
     fn list(&self, text: &str, format: ReadFormat, context: &ReadContext) -> Vec<NamedFileMark> {
-        let folders = OnceLock::new();
-        // A warm read has no need to canonicalize roots or compile globs.
+        // Warm answers don't need to canonicalize roots or compile globs.
         let policy = OnceLock::new();
-        let mut found = Vec::new();
-        let mut candidates_left = MAX_CANDIDATES;
-        for (line, row) in text.split('\n').enumerate() {
-            let plain;
-            let row = if format == ReadFormat::Ansi && row.contains('\x1b') {
-                plain = crate::pane::strip_ansi(row);
-                &plain
-            } else {
-                row
-            };
-            let mut previous_end = 0;
-            let mut previous_utf16 = 0;
-            for candidate in finder::candidates(row).take(candidates_left) {
-                candidates_left -= 1;
-                let folders = folders.get_or_init(|| {
-                    let (foreground, pane) = context.folders.read_folders();
-                    Arc::new(Folders {
-                        foreground,
-                        pane: pane.or_else(|| context.initial_cwd.clone()),
-                    })
+        let mut read = None;
+        let found = find_marks(text, format, |path| {
+            let read = read.get_or_insert_with(|| {
+                let started = Instant::now();
+                let (foreground, pane) = context.folders.read_folders();
+                let folders = Arc::new(Folders {
+                    foreground,
+                    pane: pane.or_else(|| context.initial_cwd.clone()),
                 });
-                let key = CacheKey {
-                    path: candidate.path.into(),
-                    folders: folders.clone(),
+                let mut read = ReadAnswers::new(&self.answers, folders);
+                read.disk_spent = started.elapsed();
+                read
+            });
+            read.answer(path, Instant::now, |folders| {
+                policy
+                    .get_or_init(|| Policy::for_server(&self.config))
+                    .resolve(path, folders)
+            })
+        });
+
+        // Closing a pane can drop the table while the connection is doing I/O.
+        context
+            .table
+            .upgrade()
+            .map_or_else(Vec::new, |table| table.publish(found))
+    }
+}
+
+type ConfirmedMark = (Arc<ListedFile>, NamedFilePart, Option<NamedFileLocation>);
+
+struct BudgetExhausted;
+
+fn find_marks(
+    text: &str,
+    format: ReadFormat,
+    mut answer: impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
+) -> Vec<ConfirmedMark> {
+    let rows: Vec<_> = text.split('\n').collect();
+    let mut found = Vec::new();
+    'rows: for (line, row) in rows.into_iter().enumerate().rev() {
+        let plain;
+        let row = if format == ReadFormat::Ansi && row.contains('\x1b') {
+            plain = crate::pane::strip_ansi(row);
+            &plain
+        } else {
+            row
+        };
+        let bounded = finder::bounded_row(row);
+        let mut next_position = None;
+        for group in finder::alternatives(row).into_iter().rev() {
+            for candidate in group.candidates() {
+                let file = match answer(candidate.path) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => continue,
+                    Err(BudgetExhausted) => break 'rows,
                 };
-                let Some(file) = self.answer(key, &policy) else {
-                    continue;
-                };
-                let covered = &row[candidate.bytes.clone()];
-                let start = previous_utf16
-                    + row[previous_end..candidate.bytes.start]
-                        .encode_utf16()
-                        .count();
-                let end = start + covered.encode_utf16().count();
-                previous_utf16 = end;
-                previous_end = candidate.bytes.end;
+                let (next_byte, next_utf16) = next_position
+                    .unwrap_or_else(|| (bounded.len(), bounded.encode_utf16().count()));
+                let text = &row[candidate.bytes.clone()];
+                let end = next_utf16 - row[candidate.bytes.end..next_byte].encode_utf16().count();
+                let start = end - text.encode_utf16().count();
+                next_position = Some((candidate.bytes.start, start));
                 let part = NamedFilePart {
                     line,
                     start,
                     end,
-                    text: covered.to_owned(),
+                    text: text.to_owned(),
                 };
                 found.push((file, part, candidate.at));
                 if found.len() == MAX_MARKS {
-                    break;
+                    break 'rows;
                 }
-            }
-            if found.len() == MAX_MARKS || candidates_left == 0 {
                 break;
             }
         }
+    }
+    found.reverse();
+    found
+}
 
-        // Acquire the pane's table only after confirming the candidates.
-        // Closing the pane can drop it while the connection is doing I/O.
-        let Some(table) = context.table.upgrade() else {
-            return Vec::new();
-        };
-        let mut table = table.0.lock().unwrap_or_else(PoisonError::into_inner);
-        found
-            .into_iter()
-            .filter_map(|(file, part, at)| {
-                Some(NamedFileMark {
-                    id: table.remember(file)?,
-                    parts: vec![part],
-                    at,
-                })
-            })
-            .collect()
+struct ReadAnswers<'a> {
+    cache: &'a Mutex<DiskAnswers>,
+    folders: Arc<Folders>,
+    seen: HashMap<Box<str>, Option<Arc<ListedFile>>>,
+    lookups_left: usize,
+    disk_spent: Duration,
+}
+
+impl<'a> ReadAnswers<'a> {
+    fn new(cache: &'a Mutex<DiskAnswers>, folders: Arc<Folders>) -> Self {
+        Self {
+            cache,
+            folders,
+            seen: HashMap::new(),
+            lookups_left: MAX_CANDIDATES,
+            disk_spent: Duration::ZERO,
+        }
     }
 
-    fn answer(&self, key: CacheKey, policy: &OnceLock<Policy>) -> Option<Arc<ListedFile>> {
-        if let Some(answer) = self
-            .answers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-        {
-            return answer;
+    fn answer(
+        &mut self,
+        path: &str,
+        now: impl Fn() -> Instant,
+        resolve: impl FnOnce(&Folders) -> Option<ListedFile>,
+    ) -> Result<Option<Arc<ListedFile>>, BudgetExhausted> {
+        if let Some(answer) = self.seen.get(path) {
+            return Ok(answer.clone());
         }
-        let answer = policy
-            .get_or_init(|| Policy::for_server(&self.config))
-            .resolve(&key.path, &key.folders)
-            .map(Arc::new);
-        self.answers
+        let key = CacheKey {
+            path: path.into(),
+            folders: self.folders.clone(),
+        };
+        let cached = self
+            .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remember(key, answer.clone());
-        answer
+            .get(&key);
+        let answer = if let Some(answer) = cached {
+            answer
+        } else {
+            if self.lookups_left == 0 || self.disk_spent >= DISK_WORK_BUDGET {
+                return Err(BudgetExhausted);
+            }
+            self.lookups_left -= 1;
+            let start = now();
+            let answer = resolve(&self.folders).map(Arc::new);
+            self.disk_spent += now().saturating_duration_since(start);
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remember(key, answer.clone());
+            answer
+        };
+        self.seen.insert(path.into(), answer.clone());
+        Ok(answer)
     }
 }
 
@@ -299,6 +346,22 @@ impl DiskAnswers {
 pub(crate) struct PaneFiles(Mutex<IdTable>);
 
 impl PaneFiles {
+    fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
+        let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks: Vec<_> = found
+            .into_iter()
+            .filter_map(|(file, part, at)| {
+                Some(NamedFileMark {
+                    id: table.remember(file)?,
+                    parts: vec![part],
+                    at,
+                })
+            })
+            .collect();
+        table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
+        marks
+    }
+
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {
         self.0
             .lock()
@@ -319,6 +382,9 @@ struct IdTable {
 impl IdTable {
     fn remember(&mut self, file: Arc<ListedFile>) -> Option<String> {
         if let Some(id) = self.by_path.get(&file.canonical) {
+            if let Some(stored) = self.by_id.get_mut(id) {
+                *stored = file;
+            }
             return Some(id.clone());
         }
         let id = loop {
@@ -329,23 +395,167 @@ impl IdTable {
                 break id;
             }
         };
-        if self.by_id.len() == MAX_PANE_FILES {
-            if let Some(evicted) = self.oldest_first.pop_front() {
-                if let Some(file) = self.by_id.remove(&evicted) {
-                    self.by_path.remove(&file.canonical);
-                }
-            }
-        }
         self.by_path.insert(file.canonical.clone(), id.clone());
         self.oldest_first.push_back(id.clone());
         self.by_id.insert(id.clone(), file);
         Some(id)
+    }
+
+    fn evict_oldest_except<'a>(&mut self, published: impl Iterator<Item = &'a str>) {
+        let mut excess = self.by_id.len().saturating_sub(MAX_PANE_FILES);
+        if excess == 0 {
+            return;
+        }
+        let published: HashSet<_> = published.collect();
+        self.oldest_first.retain(|id| {
+            if excess == 0 || published.contains(id.as_str()) {
+                return true;
+            }
+            if let Some(file) = self.by_id.remove(id) {
+                self.by_path.remove(&file.canonical);
+                excess -= 1;
+            }
+            false
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    fn listed(canonical: &str, spelling: &str) -> Arc<ListedFile> {
+        Arc::new(ListedFile {
+            canonical: canonical.into(),
+            spelling: spelling.into(),
+        })
+    }
+
+    fn mark(line: usize, file: Arc<ListedFile>) -> ConfirmedMark {
+        let text = file.spelling.display().to_string();
+        let end = text.encode_utf16().count();
+        (
+            file,
+            NamedFilePart {
+                line,
+                start: 0,
+                end,
+                text,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn named_files_disk_budget_stops_between_new_confirmations() {
+        let cache = Mutex::new(DiskAnswers::default());
+        let folders = Arc::new(Folders {
+            foreground: None,
+            pane: None,
+        });
+        let clock = Cell::new(Instant::now());
+        let looked_up = Cell::new(0);
+        let text = "first.md\nsecond.md\nthird.md\nfourth.md";
+        let poll = || {
+            let mut answers = ReadAnswers::new(&cache, folders.clone());
+            find_marks(text, ReadFormat::Text, |path| {
+                answers.answer(
+                    path,
+                    || clock.get(),
+                    |_| {
+                        clock.set(clock.get() + Duration::from_millis(125));
+                        looked_up.set(looked_up.get() + 1);
+                        Some(ListedFile {
+                            canonical: path.into(),
+                            spelling: path.into(),
+                        })
+                    },
+                )
+            })
+            .into_iter()
+            .map(|(_, part, _)| part.text)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(poll(), ["third.md", "fourth.md"]);
+        assert_eq!(looked_up.get(), 2);
+        assert_eq!(poll(), ["first.md", "second.md", "third.md", "fourth.md"]);
+        assert_eq!(looked_up.get(), 4);
+    }
+
+    #[test]
+    fn named_files_distinct_lookup_limit_keeps_newest_rows_and_reuses_misses() {
+        let cache = Mutex::new(DiskAnswers::default());
+        let folders = Arc::new(Folders {
+            foreground: None,
+            pane: None,
+        });
+        let mut answers = ReadAnswers::new(&cache, folders);
+        answers.lookups_left = 2;
+        let now = Instant::now();
+        let mut looked_up = Vec::new();
+        let marks = find_marks(
+            "older.md\nreport.md\nmissing.md missing.md missing.md",
+            ReadFormat::Text,
+            |path| {
+                answers.answer(
+                    path,
+                    || now,
+                    |_| {
+                        looked_up.push(path.to_owned());
+                        (path != "missing.md").then(|| ListedFile {
+                            canonical: path.into(),
+                            spelling: path.into(),
+                        })
+                    },
+                )
+            },
+        );
+        assert_eq!(looked_up, ["missing.md", "report.md"]);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].1.text, "report.md");
+        assert_eq!(marks[0].1.line, 1);
+    }
+
+    #[test]
+    fn named_files_keeps_every_id_published_in_a_full_table_batch() {
+        let table = PaneFiles::default();
+        let initial = table.publish(
+            (0..MAX_PANE_FILES)
+                .map(|index| {
+                    let path = format!("report-{index}.md");
+                    mark(index, listed(&path, &path))
+                })
+                .collect(),
+        );
+        assert_eq!(initial.len(), MAX_PANE_FILES);
+        let reply = table.publish(vec![
+            mark(0, listed("report-0.md", "alias.md")),
+            mark(1, listed("new.md", "new.md")),
+            mark(2, listed("report-0.md", "new-alias.md")),
+        ]);
+        assert_eq!(reply.len(), 3);
+        assert_eq!(reply[0].id, initial[0].id);
+        assert_eq!(reply[2].id, initial[0].id);
+        assert!(reply.iter().all(|mark| table.lookup(&mark.id).is_some()));
+        assert!(table.lookup(&initial[1].id).is_none());
+        assert_eq!(table.0.lock().unwrap().by_id.len(), MAX_PANE_FILES);
+    }
+
+    #[test]
+    fn named_files_reused_id_returns_latest_spelling() {
+        let table = PaneFiles::default();
+        let first = table.publish(vec![mark(0, listed("report.md", "old-alias.md"))]);
+        let second = table.publish(vec![
+            mark(0, listed("report.md", "old-alias.md")),
+            mark(1, listed("report.md", "new-alias.md")),
+        ]);
+        assert_eq!(second[0].id, first[0].id);
+        assert_eq!(second[1].id, first[0].id);
+        let record = table.lookup(&first[0].id).unwrap();
+        assert_eq!(record.canonical, PathBuf::from("report.md"));
+        assert_eq!(record.spelling, PathBuf::from("new-alias.md"));
+    }
 
     #[test]
     fn named_files_ids_are_pane_local_and_retire_in_listing_order() {
@@ -368,7 +578,8 @@ mod tests {
                 entries.remember(file(index)).unwrap();
             }
             assert_eq!(entries.remember(file(0)).unwrap(), id);
-            entries.remember(file(MAX_PANE_FILES)).unwrap();
+            let newest = entries.remember(file(MAX_PANE_FILES)).unwrap();
+            entries.evict_oldest_except(std::iter::once(newest.as_str()));
         }
         assert!(table.lookup(&id).is_none());
         assert_ne!(table.0.lock().unwrap().remember(file(0)).unwrap(), id);

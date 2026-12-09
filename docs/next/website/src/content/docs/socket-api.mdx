@@ -1572,7 +1572,8 @@ servers ignore both fields and always answer the full window.
 **Named files.** When a pong includes `capabilities.named_files`, a
 protocol client can pass `named_files: true` to `pane.read`. The reply
 includes `result.read.files`, an array of up to 512 marks in reading order.
-It covers the full read window, including continued replies. An empty
+It covers the full read window, including continued replies. The server
+starts at the newest rows so a work limit keeps the newer marks. An empty
 array means no files were confirmed. The flag defaults to false.
 
 Each mark has an opaque `id` scoped to its pane and server process. Two

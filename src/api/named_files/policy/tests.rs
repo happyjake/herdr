@@ -6,7 +6,10 @@ impl TestDir {
     fn new() -> Self {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
-        let path = std::env::temp_dir().join(format!("nf-{:016x}", u64::from_ne_bytes(random)));
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nf-{:016x}", u64::from_ne_bytes(random)));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -96,6 +99,62 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         "project/tokens.json",
         "project/private.PFX",
         "project/store.jks",
+        "Library/Application Support/Google/Chrome Beta/Default/Preferences",
+        "Library/Application Support/Google/Chrome Canary/Default/History",
+        "Library/Application Support/Chromium Dev/Default/Preferences",
+        "Library/Application Support/Firefox Nightly/Profiles/test/prefs.js",
+        "Library/Application Support/Microsoft Edge Dev/Default/Preferences",
+        "Library/Application Support/BraveSoftware/Brave-Browser-Nightly/Default/Preferences",
+        "Library/Application Support/Vivaldi Snapshot/Default/Preferences",
+        "Library/Safari Technology Preview/History.db",
+        "Library/Application Support/Thunderbird Beta/Profiles/test/prefs.js",
+        "Library/Application Support/Arc Beta/User Data/Default/Preferences",
+        "Library/Application Support/com.operasoftware.OperaGX/Preferences",
+        ".zsh_sessions/session.history",
+        ".bash_sessions/session.history",
+        ".npmrc.bak.old",
+        "project/.env.local.orig",
+        "project/credentials.json.backup.32",
+        "project/credentials.json.save",
+        "project/certs/private.pem.tmp.swp~",
+        "project/.git/modules/vendor/config",
+        "project/.git/worktrees/other/config.worktree.old",
+        "project/.git.bak/modules/vendor/config",
+        "project/secrets/internal.ts",
+        "project/.envrc",
+        "project/deploy/prod.env.bak",
+        "project/deploy/site.tfvars",
+        "project/deploy/site.tfvars.json.tmp",
+        "project/.htpasswd",
+        "project/.dockercfg",
+        "project/deploy/kubeconfig",
+        "project/deploy/test.kubeconfig",
+        "project/id_rsa_deploy",
+        "project/id_dsa.archive",
+        "project/id_ecdsa_build",
+        "project/id_ed25519-build",
+        "Library/Containers/com.example.app/Data/Preferences.plist",
+        "Library/Group Containers/group.example.app/Settings.plist",
+        "Library/Accounts/Accounts.sqlite",
+        "Library/Calendars/events.ics",
+        "Library/IdentityServices/settings.plist",
+        "Library/Sharing/shared.plist",
+        "Library/Application Support/AddressBook/contacts.db",
+        "Library/Application Support/com.apple.TCC/TCC.db",
+        "Library/Application Support/Slack/Local Storage/cache.db",
+        "Library/Application Support/discord/Session Storage/cache.db",
+        "Library/Application Support/zoom.us/data.db",
+        "Library/Application Support/Microsoft/Teams/data.db",
+        "Library/Application Support/Signal/config.json",
+        "Library/Application Support/Telegram Desktop/data.db",
+        "Library/Application Support/com.openai.chat/conversations.db",
+        "Library/Application Support/Claude/conversations.db",
+        "Library/Application Support/com.openai.codex/store.db",
+        "project/.claude/settings.local.json",
+        "project/.mcp.json",
+        "project/.codex/config.toml",
+        "project/.pi/settings.json",
+        "project/.gemini/settings.json",
     ];
     for (index, name) in refused.into_iter().enumerate() {
         let path = plant(&home, name);
@@ -138,6 +197,21 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         "project/Library/Application Support/Example/default.txt",
         "project/docs/ssh-guide.md",
         "project/public/id_ed25519.pub",
+        "project/public/id_rsa_deploy.pub.bak",
+        "project/src/token.ts",
+        "project/src/tokens.css",
+        "project/tokens/theme.css",
+        "project/identity/main.rs",
+        "project/conf/config",
+        "project/deploy/prod.env.example",
+        "project/deploy/prod.env.sample",
+        "project/deploy/prod.env.template",
+        "project/deploy/prod.env.dist",
+        "project/Library/Containers/example/docs.md",
+        "Library/Logs/example/readme.md",
+        "Library/LaunchAgents/example.plist",
+        "project/.claude/skills/local/SKILL.md",
+        "project/.pi/docs/reference.md",
     ];
     for name in allowed {
         let path = plant(&home, name);
@@ -159,6 +233,89 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
             home.join("project/README.md").canonicalize().unwrap()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_files_requires_lexical_and_canonical_area_membership() {
+    let temp = TestDir::new();
+    let base = temp.path();
+    let home = base.join("home");
+    let report = plant(&home, "project/report.md");
+    let outside = plant(base, "outside/report.md");
+    let shortcut = base.join("shortcut");
+    std::os::unix::fs::symlink(&home, &shortcut).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("escape.md")).unwrap();
+    let policy = Policy::new(Some(home.clone()), [], &[], &[], []);
+    for path in [
+        shortcut.join("project/report.md"),
+        home.join("../missing.md"),
+        base.join("outside/missing.md"),
+        home.join("escape.md"),
+    ] {
+        assert!(
+            matches!(policy.check_absolute(&path), Err(Refusal::Refused)),
+            "{path:?}"
+        );
+    }
+    assert!(matches!(
+        policy.check_absolute(&home.join("missing.md")),
+        Err(Refusal::Gone)
+    ));
+    assert_eq!(
+        policy
+            .check_absolute(&home.join("project/../project/./report.md"))
+            .unwrap()
+            .canonical,
+        report.canonicalize().unwrap()
+    );
+    assert_eq!(
+        policy
+            .check_absolute(&base.join("outside/missing/../../home/project/report.md"))
+            .unwrap()
+            .canonical,
+        report.canonicalize().unwrap()
+    );
+
+    let policy = Policy::new(Some(shortcut.clone()), [], &[], &[], []);
+    for path in [shortcut.join("project/report.md"), report] {
+        assert!(policy.check_absolute(&path).is_ok(), "{path:?}");
+    }
+}
+
+#[test]
+fn named_files_protected_paths_ignore_case_but_match_components() {
+    let temp = TestDir::new();
+    let home = temp.path();
+    let actual = plant(home, "SERVER-DATA/settings.toml");
+    let neighbor = plant(home, "server-data-sample/settings.toml");
+    let private_config = plant(home, "CONFIG/CUSTOM.TOML");
+    let policy = Policy::new(
+        Some(home.to_path_buf()),
+        [],
+        &[],
+        &[],
+        [
+            home.join("server-data"),
+            home.join("config/custom.toml"),
+            home.join("No-Existing-Directory"),
+        ],
+    );
+    assert!(policy.is_secret(&actual));
+    assert!(policy.is_secret(&private_config));
+    assert!(matches!(
+        policy.check_absolute(&home.join("no-existing-directory/missing.toml")),
+        Err(Refusal::Refused)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&actual),
+        Err(Refusal::Refused)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&private_config),
+        Err(Refusal::Refused)
+    ));
+    assert!(policy.check_absolute(&neighbor).is_ok());
 }
 
 #[test]

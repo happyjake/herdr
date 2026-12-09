@@ -9,16 +9,38 @@ struct NamedFileServer {
 
 impl NamedFileServer {
     fn start() -> Self {
-        let base = unique_test_dir();
+        Self::start_with(unique_test_dir(), "", &[])
+    }
+
+    fn start_with(base: PathBuf, config_tail: &str, extra_env: &[(&str, &str)]) -> Self {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
-        let server = start_ws_test_server_at(
+        let config_home = base.join("config");
+        let runtime_dir = base.join("runtime");
+        let socket_path = runtime_dir.join("herdr.sock");
+        let port = pick_free_port();
+        let ws_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut env = vec![("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
+        env.extend_from_slice(extra_env);
+        let child = spawn_herdr_with_launch(
             Path::new(env!("CARGO_BIN_EXE_herdr")),
-            base,
-            &[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")],
+            &config_home,
+            &runtime_dir,
+            Some(&socket_path),
+            None,
+            &format!("{}\n{config_tail}", websocket_section(port)),
+            &env,
         );
+        wait_for_socket(&socket_path, Duration::from_secs(5));
+        wait_for_ws_listener(ws_addr, Duration::from_secs(5));
         Self {
-            server: Some(server),
+            server: Some(WsTestServer {
+                base,
+                config_home,
+                socket_path,
+                ws_addr,
+                child,
+            }),
             home,
         }
     }
@@ -64,6 +86,11 @@ impl NamedFileServer {
     }
 
     fn reload(&self, named_files: &str) {
+        let result = self.reload_section(named_files);
+        assert_eq!(result["diagnostics"], json!([]), "{result}");
+    }
+
+    fn reload_section(&self, named_files: &str) -> Value {
         let server = self.server.as_ref().unwrap();
         rewrite_herdr_config(
             &server.config_home,
@@ -74,7 +101,7 @@ impl NamedFileServer {
         );
         let result = self.request("server.reload_config", json!({}));
         assert_eq!(result["result"]["type"], "config_reload", "{result}");
-        assert_eq!(result["result"]["diagnostics"], json!([]), "{result}");
+        result["result"].clone()
     }
 }
 
@@ -205,9 +232,210 @@ fn named_files_limits_marks_in_reading_order() {
     let marks = result["result"]["read"]["files"].as_array().unwrap();
     assert_eq!(marks.len(), 512);
     for (index, mark) in marks.iter().enumerate() {
-        assert_eq!(mark["at"]["line"], index + 1);
+        assert_eq!(mark["at"]["line"], index + 9);
         assert_eq!(mark["id"], marks[0]["id"]);
     }
+}
+
+#[test]
+fn named_files_repeated_misses_leave_room_for_an_older_file() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("report.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    let rows = format!(
+        "See report.md.\n{}rows ready\n",
+        "missing.md missing.md missing.md\n".repeat(520)
+    );
+    fixture.print(&pane, &rows);
+    let result = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane, "source":"recent", "lines":600, "named_files":true
+        }),
+    );
+    let marks = result["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0]["parts"][0]["text"], "report.md");
+}
+
+#[test]
+fn named_files_confirms_extensionless_and_balanced_paths_and_quoted_alternatives() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    for path in [
+        "bin/tool",
+        "scripts/deploy",
+        "report.md",
+        "draft.md",
+        "read draft.md",
+        "app/[id]/page.tsx",
+        "app/(auth)/login.ts",
+        "fallback.md",
+    ] {
+        let path = fixture.home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    let pane = fixture.pane();
+    fixture.print(
+        &pane,
+        concat!(
+            "bin/tool and scripts/deploy\n",
+            "\"please read report.md\" and \"read draft.md\"\n",
+            "app/[id]/page.tsx and app/(auth)/login.ts\n",
+            "\"please see app/[id]/page.tsx\" and Read(app/(auth)/login.ts)\n",
+            "Read(fallback.md) and [fallback.md]\n",
+            "rows ready\n",
+        ),
+    );
+    let result = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane, "source":"recent", "lines":20, "named_files":true
+        }),
+    );
+    let marks = result["result"]["read"]["files"].as_array().unwrap();
+    let parts = marks
+        .iter()
+        .map(|mark| mark["parts"][0]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        parts,
+        [
+            "bin/tool",
+            "scripts/deploy",
+            "report.md",
+            "read draft.md",
+            "app/[id]/page.tsx",
+            "app/(auth)/login.ts",
+            "app/[id]/page.tsx",
+            "app/(auth)/login.ts",
+            "fallback.md",
+            "fallback.md",
+        ]
+    );
+}
+
+#[test]
+fn named_files_refuses_settings_inside_nondefault_agent_directories() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("home");
+    let claude = home.join("claude-custom");
+    let codex = home.join("codex-custom.2026");
+    let agy = home.join("agy-custom");
+    let fixture = NamedFileServer::start_with(
+        base,
+        "",
+        &[
+            ("CLAUDE_CONFIG_DIR", claude.to_str().unwrap()),
+            ("CODEX_HOME", codex.to_str().unwrap()),
+            ("PI_CODING_AGENT_DIR", "~/pi-custom"),
+            ("ANTIGRAVITY_CLI_CONFIG_DIR", agy.to_str().unwrap()),
+        ],
+    );
+    let blocked = [
+        "claude-custom/settings.local.json",
+        "claude-custom/.claude.json",
+        "codex-custom.2026/config.toml",
+        "codex-custom.2026/auth.json",
+        "pi-custom/models.json",
+        "pi-custom/auth.json",
+        "agy-custom/mcp_config.json",
+        "agy-custom/settings.json",
+    ];
+    let allowed = [
+        "claude-custom/plans/plan.md",
+        "codex-custom.2026/sessions/transcript.jsonl",
+        "pi-custom/skills/example/SKILL.md",
+        "agy-custom/docs/overview.md",
+        "project/settings.json",
+    ];
+    for path in blocked.into_iter().chain(allowed) {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
+    }
+    let rows = format!(
+        "{}\nrows ready\n",
+        blocked
+            .into_iter()
+            .chain(allowed)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let pane = fixture.pane();
+    fixture.print(&pane, &rows);
+    let result = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane, "source":"recent", "lines":30, "named_files":true
+        }),
+    );
+    let parts = result["result"]["read"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mark| mark["parts"][0]["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(parts, allowed);
+}
+
+#[test]
+fn named_files_bad_glob_disables_startup_and_preserves_valid_rules_on_reload() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "[named_files]\nextra_secrets = [\"[abc\"]\n",
+        &[],
+    );
+    let server = fixture.server.as_ref().unwrap();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("blocked.md"), b"fixture").unwrap();
+    fs::write(fixture.home.join("allowed.md"), b"fixture").unwrap();
+    fixture.print(&pane, "blocked.md allowed.md\nrows ready\n");
+    let read = || {
+        fixture.request(
+            "pane.read",
+            json!({
+                "pane_id":pane, "source":"recent", "lines":20, "named_files":true
+            }),
+        )
+    };
+    assert!(fixture.request("ping", json!({}))["result"]["capabilities"]
+        .get("named_files")
+        .is_none());
+    assert!(read()["result"]["read"].get("files").is_none());
+    assert!(wait_for_log_contains(
+        &server_log_path(&server.config_home),
+        "invalid named files config",
+        Duration::from_secs(4)
+    ));
+    fixture.reload("extra_secrets = [\"blocked.md\"]\n");
+    let assert_rules = || {
+        assert!(
+            fixture.request("ping", json!({}))["result"]["capabilities"]["named_files"].is_object()
+        );
+        let response = read();
+        let marks = response["result"]["read"]["files"].as_array().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0]["parts"][0]["text"], "allowed.md");
+    };
+    assert_rules();
+    let result = fixture.reload_section("enabled = false\nextra_secrets = [\"[abc\"]\n");
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message
+                .as_str()
+                .unwrap()
+                .contains("invalid named files config")),
+        "{result}"
+    );
+    assert_rules();
 }
 
 #[test]

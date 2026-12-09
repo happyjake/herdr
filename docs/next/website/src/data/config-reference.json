@@ -1678,7 +1678,7 @@
           "key": "named_files.extra_secrets",
           "type": "list of strings",
           "default": "[]",
-          "description": "Additional secret globs matched against the full path and each path component, including the resolved symlink target. Built-in secret shapes always apply. Reloads without restarting the server."
+          "description": "Additional secret globs matched against the full path and each path component, including the resolved symlink target. Globs match names as stored on disk. Built-in secret shapes always apply. An invalid glob keeps the last valid settings, or disables named files at startup. Reloads without restarting the server."
         }
       ]
     },
