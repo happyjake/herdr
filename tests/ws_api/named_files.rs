@@ -5,6 +5,14 @@ use super::*;
 #[path = "named_files/open.rs"]
 mod open;
 
+// Keep every named-file fixture on the same server build while the shared
+// Cargo target directory is in use.
+fn named_file_server_executable() -> PathBuf {
+    std::env::var_os("HERDR_TEST_NAMED_FILES_EXECUTABLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herdr")))
+}
+
 struct NamedFileServer {
     server: Option<WsTestServer>,
     home: PathBuf,
@@ -25,13 +33,8 @@ impl NamedFileServer {
         let ws_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let mut env = vec![("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
         env.extend_from_slice(extra_env);
-        // A fixed executable lets this suite keep testing the same build
-        // while another worktree uses the shared Cargo target directory.
-        let executable = std::env::var_os("HERDR_TEST_NAMED_FILES_EXECUTABLE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herdr")));
         let child = spawn_herdr_with_launch(
-            &executable,
+            &named_file_server_executable(),
             &config_home,
             &runtime_dir,
             Some(&socket_path),
@@ -830,7 +833,7 @@ fn named_files_starts_off_after_an_unreadable_config_and_recovers_on_reload() {
     let socket_path = runtime_dir.join("herdr.sock");
     fs::create_dir_all(&home).unwrap();
     let child = spawn_herdr_with_launch(
-        Path::new(env!("CARGO_BIN_EXE_herdr")),
+        &named_file_server_executable(),
         &config_home,
         &runtime_dir,
         Some(&socket_path),

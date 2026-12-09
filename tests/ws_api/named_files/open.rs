@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader};
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "wrapped.rs"]
+mod wrapped;
 
 struct Client<'a> {
     fixture: &'a NamedFileServer,

@@ -63,7 +63,7 @@ fn open_image(client: &mut Client<'_>, pane: &str, id: &str, width: u32) -> Valu
     )
 }
 
-fn check_image(reply: &Value, px: [u32; 2], source_px: [u32; 2]) -> Vec<u8> {
+pub(super) fn check_image(reply: &Value, px: [u32; 2], source_px: [u32; 2]) -> Vec<u8> {
     let opened = result(reply);
     assert_eq!(opened["file"]["kind"], "image", "{opened}");
     assert!(opened.get("text").is_none());
@@ -94,7 +94,7 @@ fn check_image(reply: &Value, px: [u32; 2], source_px: [u32; 2]) -> Vec<u8> {
     }
 }
 
-fn assert_red(pixels: &[u8], alpha: u8) {
+pub(super) fn assert_red(pixels: &[u8], alpha: u8) {
     for index in [0, 19, 63] {
         let [r, g, b, a] = pixels[index * 4..(index + 1) * 4].try_into().unwrap();
         assert!(

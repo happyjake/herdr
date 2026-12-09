@@ -596,14 +596,32 @@ fn named_files_checks_area_file_type_and_configured_shapes() {
     }
 }
 
-#[test]
-fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending_build() {
-    use crate::{api::named_files::SharedNamedFiles, config::NamedFilesConfig};
+#[tokio::test]
+async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending_build() {
+    use crate::{
+        api::{
+            named_files::{PaneFiles, ReadContext, SharedNamedFiles},
+            schema::ReadFormat,
+        },
+        config::NamedFilesConfig,
+        pane::PaneRuntime,
+    };
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     let temp = TestDir::new();
     let home = temp.path().to_owned();
+    plant(&home, "report.md");
+    plant(&home, "docs/guide.md");
+    let rows = format!("report.md\n\n{:>60}\n  de.md", "docs/gui");
+    let (pane, _input) = PaneRuntime::test_with_channel(60, 24);
+    let table = Arc::new(PaneFiles::default());
+    let context = || ReadContext {
+        full_text: rows.clone(),
+        folders: pane.process_probe(),
+        initial_cwd: Some(temp.path().into()),
+        table: Arc::downgrade(&table),
+    };
     let config = NamedFilesConfig::default();
     let shared = SharedNamedFiles::new(config.clone());
     let (building, builds) = mpsc::channel();
@@ -619,18 +637,41 @@ fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending_build
     builds.recv_timeout(Duration::from_secs(5)).unwrap();
     let (answer, observed) = mpsc::channel();
     let reader = shared.clone();
+    let pending = context();
     std::thread::spawn(move || {
+        let listing = reader.current();
         answer
-            .send(reader.current().policy.get().is_none())
+            .send((
+                listing.policy.get().is_none(),
+                listing.list(&pending.full_text, ReadFormat::Text, Some(60), &pending),
+            ))
             .unwrap();
     });
-    assert!(observed.recv_timeout(Duration::from_secs(2)).unwrap());
+    let (pending_snapshot, pending_marks) = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(pending_snapshot);
+    assert!(pending_marks.is_empty());
     release.send(()).unwrap();
     shared.wait_for_reloaded_policy();
     let current = shared.current();
     let first = current.policy.get().unwrap();
     assert!(Arc::ptr_eq(&first, &current.policy.get().unwrap()));
     assert!(builds.try_recv().is_err());
+    let marks = current.list(&rows, ReadFormat::Text, Some(60), &context());
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    assert_eq!(marks[0].parts.len(), 1);
+    assert_eq!(marks[0].parts[0].text, "report.md");
+    assert_eq!(marks[1].parts.len(), 2);
+    assert_eq!(marks[1].parts[0].text, "docs/gui");
+    assert_eq!(marks[1].parts[1].text, "de.md");
+    {
+        let answers = first.answers.lock().unwrap();
+        for path in ["report.md", "docs/guide.md"] {
+            assert!(answers
+                .by_key
+                .iter()
+                .any(|(key, answer)| { key.path.as_ref() == path && answer.is_some() }));
+        }
+    }
 
     shared.apply_reloaded_config(&config);
     builds.recv_timeout(Duration::from_secs(5)).unwrap();
