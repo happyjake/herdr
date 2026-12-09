@@ -531,6 +531,7 @@ mod tests {
                 source: ReadSource::Recent,
                 format: ReadFormat::Text,
                 text: String::new(),
+                files: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

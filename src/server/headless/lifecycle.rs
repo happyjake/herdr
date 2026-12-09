@@ -387,7 +387,10 @@ impl HeadlessServer {
             server_name.clone(),
             server_reach.clone(),
             advertised_endpoint.clone(),
-            self.app.auto_close.status.clone(),
+            api::ApiLiveState {
+                auto_close: self.app.auto_close.status.clone(),
+                named_files: self.app.named_files.clone(),
+            },
         )?;
         let websocket_server = api::start_websocket_server(
             &self.websocket_api_config,
@@ -396,7 +399,10 @@ impl HeadlessServer {
             server_name,
             server_reach,
             advertised_endpoint,
-            self.app.auto_close.status.clone(),
+            api::ApiLiveState {
+                auto_close: self.app.auto_close.status.clone(),
+                named_files: self.app.named_files.clone(),
+            },
         )?;
 
         let client_path = client_socket_path();

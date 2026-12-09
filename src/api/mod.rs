@@ -6,6 +6,7 @@ pub mod client;
 pub(crate) mod credentials;
 mod event_hub;
 mod listing_cache;
+pub(crate) mod named_files;
 mod pi_models;
 mod place_lookup;
 mod prompt_trail;
@@ -69,6 +70,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
         stream_multiplex: true,
         credential_registry: true,
         file_attachments: Some(attachment::file_attachments_capability()),
+        named_files: Some(named_files::capability()),
         agent_report_cancelled: true,
         agent_prompt_expectations: true,
         pane_name_keep_verdicts: true,
@@ -79,6 +81,13 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
         read_alternate_screen: true,
         pane_pictures: true,
     }
+}
+
+/// Live runtime state shared by both API transports.
+#[derive(Clone, Default)]
+pub struct ApiLiveState {
+    pub(crate) auto_close: crate::app::auto_close::SharedStatus,
+    pub(crate) named_files: named_files::SharedNamedFiles,
 }
 
 pub(crate) fn request_changes_ui(request: &Request) -> bool {
@@ -170,6 +179,10 @@ mod tests {
         assert!(capabilities.preface);
         assert!(capabilities.read_continuity);
         assert!(capabilities.read_alternate_screen);
+        assert_eq!(
+            capabilities.named_files,
+            Some(super::named_files::capability())
+        );
     }
 
     const PANE_SHELL: u32 = 500;

@@ -325,6 +325,25 @@ pub struct Config {
     pub experimental: ExperimentalConfig,
     pub remote: RemoteConfig,
     pub websocket_api: WebSocketApiConfig,
+    pub named_files: NamedFilesConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NamedFilesConfig {
+    pub enabled: bool,
+    pub extra_roots: Vec<String>,
+    pub extra_secrets: Vec<String>,
+}
+
+impl Default for NamedFilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            extra_roots: Vec::new(),
+            extra_secrets: Vec::new(),
+        }
+    }
 }
 
 #[derive(

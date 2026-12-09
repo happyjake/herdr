@@ -164,6 +164,24 @@ Set `bind` by hand, then let [`herdr pair`](/docs/cli-reference/#pairing) manage
 
 The listener itself speaks plain `ws://`; the network layer (for example your tailnet's WireGuard encryption) provides transport security, and a proxy in front of it can add TLS. Changing `bind` requires a server restart — `server.reload_config` does not rebind the listener. A changed `token`, `name`, or `reach` is applied by `server.reload_config` without a restart; connections authorized before the change stay connected. A changed `advertised_endpoint` needs no restart either — `server.reload_config` republishes it in the pong, and `herdr pair` reads it from the config file on every run. See [Socket API](/docs/socket-api/) for the wire protocol.
 
+## Named files
+
+The socket API can mark paths from pane output once the server has
+confirmed the files. The server starts with its home and temporary
+directories as the allowed area. Add absolute or `~/` directories with
+`extra_roots`. Built-in rules refuse secret paths such as keychains,
+credentials, and private keys. `extra_secrets` adds globs checked against
+the full path and each path component.
+
+```toml
+[named_files]
+enabled = true
+extra_roots = []
+extra_secrets = []
+```
+
+Use `server.reload_config` to apply changes. See [Reading panes](/docs/socket-api/#reading-panes) for the request and reply fields.
+
 ## Keybindings
 
 For a guided introduction to the prefix and a vetted prefix-free setup, see [Keyboard](/docs/keyboard/).

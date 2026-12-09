@@ -676,6 +676,8 @@ fn ask_for_span(
                 } else {
                     ReadFormat::Text
                 },
+                named_files: false,
+                named_files_capture: None,
                 strip_ansi: !styled,
                 intent: crate::api::schema::ReadIntent::Passive,
                 span: Some(crate::api::schema::ReadSpan {
@@ -2259,6 +2261,7 @@ mod tests {
                 source: ReadSource::RecentUnwrapped,
                 format,
                 text: rows.collect::<Vec<_>>().join("\n"),
+                files: None,
                 revision: 0,
                 truncated: top > 0,
                 effective_offset: Some(0),
@@ -2286,6 +2289,7 @@ mod tests {
                 source: ReadSource::RecentUnwrapped,
                 format: ReadFormat::Text,
                 text: self.rows[top..bottom].join("\n") + "\n",
+                files: None,
                 revision: 0,
                 truncated: top > 0,
                 effective_offset: Some(landed as u64),

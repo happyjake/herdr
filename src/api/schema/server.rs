@@ -281,6 +281,9 @@ pub struct ServerCapabilities {
     /// in pongs of servers that predate it, which take photos only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_attachments: Option<FileAttachmentsCapability>,
+    /// Supports named file marks on opt-in pane reads when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_files: Option<NamedFilesCapability>,
     /// Whether `pane.report_agent` honors `cancelled`: an idle report for a
     /// run the user cancelled, which settles without a completion. Additive:
     /// absent (false) in pongs of servers that predate it, which ignore the
@@ -323,4 +326,10 @@ pub struct ServerCapabilities {
     /// ANSI pane reads include Kitty picture placements and support fetching their payloads.
     #[serde(default)]
     pub pane_pictures: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedFilesCapability {
+    pub chunk_bytes: u64,
+    pub max_bytes: u64,
 }

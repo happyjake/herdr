@@ -1659,6 +1659,30 @@
       ]
     },
     {
+      "id": "named-files",
+      "title": "Named files",
+      "keys": [
+        {
+          "key": "named_files.enabled",
+          "type": "boolean",
+          "default": "true",
+          "description": "Enable file marks on opt-in pane reads and advertise named files in pong. Reloads without restarting the server."
+        },
+        {
+          "key": "named_files.extra_roots",
+          "type": "list of strings",
+          "default": "[]",
+          "description": "Absolute or ~/ directories added to the server home and temporary directories. File and directory symlinks are resolved before comparing paths. Reloads without restarting the server."
+        },
+        {
+          "key": "named_files.extra_secrets",
+          "type": "list of strings",
+          "default": "[]",
+          "description": "Additional secret globs matched against the full path and each path component, including the resolved symlink target. Built-in secret shapes always apply. Reloads without restarting the server."
+        }
+      ]
+    },
+    {
       "id": "advanced",
       "title": "Advanced",
       "keys": [

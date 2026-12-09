@@ -24,10 +24,10 @@ pub use self::{
     model::{
         validated_sidebar_bounds, AgentPanelSortConfig, AutoCloseConfig, AutoCloseKindConfig,
         AutoCloseMode, Config, ConfigReloadReport, ConfigReloadStatus, HostCursorModeConfig,
-        NewTerminalCwdConfig, PaneBordersConfig, ShellModeConfig, SidebarCollapsedModeConfig,
-        StatusIndicatorStyle, TabBarPositionConfig, ToastClipboardPosition, ToastConfig,
-        ToastDelivery, ToastHerdrPosition, UpdateChannelConfig, WebSocketApiConfig,
-        MAX_TOAST_DELAY_SECONDS,
+        NamedFilesConfig, NewTerminalCwdConfig, PaneBordersConfig, ShellModeConfig,
+        SidebarCollapsedModeConfig, StatusIndicatorStyle, TabBarPositionConfig,
+        ToastClipboardPosition, ToastConfig, ToastDelivery, ToastHerdrPosition,
+        UpdateChannelConfig, WebSocketApiConfig, MAX_TOAST_DELAY_SECONDS,
     },
     sidebar::{
         AgentSidebarToken, AgentsSidebarConfig, SidebarConfig, SidebarTokenStyle,

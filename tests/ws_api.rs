@@ -4022,3 +4022,6 @@ fn preface_places_the_seam_between_a_real_screen_and_a_reported_record() {
 
 #[path = "ws_api/pictures.rs"]
 mod pictures;
+
+#[path = "ws_api/named_files.rs"]
+mod named_files;

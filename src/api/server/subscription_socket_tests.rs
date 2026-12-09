@@ -267,6 +267,7 @@ fn reply_to_probe_with_flag(
                 source: ReadSource::RecentUnwrapped,
                 format: ReadFormat::Text,
                 text: String::new(),
+                files: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

@@ -896,6 +896,7 @@ pub struct AppState {
     /// Terminal runtimes that should be shut down by the app/runtime layer
     /// after state has detached their terminal metadata.
     pub(crate) terminal_runtime_shutdowns: Vec<crate::terminal::TerminalId>,
+    pub(crate) retired_pane_records: Vec<PaneId>,
     /// Domain events awaiting best-effort persistence by the runtime layer.
     pub(crate) logbook_events: Option<Vec<crate::persist::logbook::Event>>,
 }
@@ -1133,6 +1134,7 @@ impl AppState {
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
+            retired_pane_records: Vec::new(),
             logbook_events: None,
         }
     }

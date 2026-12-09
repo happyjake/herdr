@@ -200,6 +200,9 @@ pub struct App {
     /// Live advertised endpoint shared with both API listeners. Config
     /// reload replaces or clears it for every subsequent pong.
     pub(crate) advertised_endpoint: Option<crate::api::SharedAdvertisedEndpoint>,
+    pub(crate) named_files: crate::api::named_files::SharedNamedFiles,
+    named_file_panes:
+        HashMap<crate::layout::PaneId, std::sync::Arc<crate::api::named_files::PaneFiles>>,
     pub(crate) pending_pane_cwd_updates: HashMap<crate::layout::PaneId, PendingCwdUpdate>,
     pub(crate) dirty_workspace_labels: HashMap<String, Instant>,
     pub(crate) last_emitted_pane_cwds: HashMap<crate::layout::PaneId, std::path::PathBuf>,
@@ -617,6 +620,7 @@ impl App {
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
+            retired_pane_records: Vec::new(),
             logbook_events: None,
         };
 
@@ -731,6 +735,8 @@ impl App {
             server_name: None,
             server_reach: None,
             advertised_endpoint: None,
+            named_files: crate::api::named_files::SharedNamedFiles::new(config.named_files.clone()),
+            named_file_panes: HashMap::new(),
             pending_pane_cwd_updates: HashMap::new(),
             dirty_workspace_labels: HashMap::new(),
             last_emitted_pane_cwds: HashMap::new(),
@@ -1117,6 +1123,9 @@ impl App {
                 crate::worktree::expand_tilde_absolute_path(&config.worktrees.directory);
         }
 
+        if !invalid_section("named_files") {
+            self.named_files.apply_reloaded_config(&config.named_files);
+        }
         if !invalid_section("websocket_api") {
             // Only the token and server declarations are live-reloadable; the bind
             // address stays fixed until the server restarts. A reload that

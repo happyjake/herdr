@@ -48,7 +48,7 @@ pub(crate) const MAX_ATTACHMENT_BYTES: usize =
 /// Ceiling on a chunked upload's declared size. A policy number, not a
 /// format limit: the scratch dir holds these for the whole TTL, and on a box
 /// whose temp dir is a memory filesystem that is RAM.
-const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Free space `attachment.begin` demands beyond the declared size, so an
 /// upload that would leave the volume with nothing to spare is refused

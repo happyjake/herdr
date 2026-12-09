@@ -429,6 +429,7 @@ mod tests {
                 send_affirm: false,
                 stream_multiplex: false,
                 credential_registry: false,
+                named_files: None,
                 file_attachments: None,
                 agent_report_cancelled: false,
                 agent_prompt_expectations: false,

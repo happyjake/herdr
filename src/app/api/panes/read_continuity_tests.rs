@@ -60,6 +60,8 @@ fn params(pane_id: &str, source: ReadSource, lines: u32, offset: Option<u64>) ->
         source,
         lines: Some(lines),
         format: ReadFormat::Ansi,
+        named_files: false,
+        named_files_capture: None,
         strip_ansi: true,
         intent: Default::default(),
         span: None,

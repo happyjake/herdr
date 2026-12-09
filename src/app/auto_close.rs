@@ -792,6 +792,7 @@ fn candidate_ready_to_close(
 
 impl App {
     pub(crate) fn shutdown_auto_closed_runtimes(&mut self) {
+        self.release_retired_named_files();
         if self.auto_close.shutdowns.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel::<crate::terminal::TerminalRuntime>();
             if let Err(error) =

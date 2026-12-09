@@ -3444,6 +3444,10 @@
                 "null"
               ]
             },
+            "named_files": {
+              "description": "Ask for confirmed file marks over the full read window.",
+              "type": "boolean"
+            },
             "offset_from_bottom": {
               "description": "Shift the recent-source window up from the bottom anchor: physical\nrows for `recent`, logical lines for `recent_unwrapped`. Inside a\nlogical line taller than the window, one step degrades to one\nwindow of physical rows so every prefix row stays reachable; page\nby the echoed `effective_offset` rather than assuming fixed units.\nPanes whose only history lives in the Windows console fallback echo\n`has_more: false` at offset zero and reject nonzero offsets.",
               "format": "uint64",
@@ -7548,6 +7552,96 @@
             }
           ]
         },
+        "NamedFileLocation": {
+          "properties": {
+            "col": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "end_line": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "One-based line.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "line"
+          ],
+          "type": "object"
+        },
+        "NamedFileMark": {
+          "properties": {
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/NamedFileLocation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
+          ],
+          "type": "object"
+        },
+        "NamedFilePart": {
+          "properties": {
+            "end": {
+              "description": "Exclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "line": {
+              "description": "Zero-based line in the plain full read window.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "description": "Inclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "line",
+            "start",
+            "end",
+            "text"
+          ],
+          "type": "object"
+        },
         "PaneAgentStatusChangedEvent": {
           "properties": {
             "agent": {
@@ -7821,6 +7915,16 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "files": {
+              "description": "Complete file mark list for the full read window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedFileMark"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             },
@@ -9741,6 +9845,115 @@
             }
           ]
         },
+        "NamedFileLocation": {
+          "properties": {
+            "col": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "end_line": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "line": {
+              "description": "One-based line.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "line"
+          ],
+          "type": "object"
+        },
+        "NamedFileMark": {
+          "properties": {
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/NamedFileLocation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
+          ],
+          "type": "object"
+        },
+        "NamedFilePart": {
+          "properties": {
+            "end": {
+              "description": "Exclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "line": {
+              "description": "Zero-based line in the plain full read window.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "description": "Inclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "line",
+            "start",
+            "end",
+            "text"
+          ],
+          "type": "object"
+        },
+        "NamedFilesCapability": {
+          "properties": {
+            "chunk_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "chunk_bytes",
+            "max_bytes"
+          ],
+          "type": "object"
+        },
         "NotificationShowReason": {
           "enum": [
             "shown",
@@ -10586,6 +10799,16 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "files": {
+              "description": "Complete file mark list for the full read window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedFileMark"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             },
@@ -13658,6 +13881,17 @@
             },
             "live_handoff": {
               "type": "boolean"
+            },
+            "named_files": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/NamedFilesCapability"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Supports named file marks on opt-in pane reads when enabled."
             },
             "pane_name_keep_verdicts": {
               "default": false,

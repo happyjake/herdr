@@ -125,7 +125,7 @@ pub(crate) fn start_server_with_stop_control(
     server_name: crate::api::SharedServerName,
     server_reach: crate::api::SharedServerReach,
     advertised_endpoint: crate::api::SharedAdvertisedEndpoint,
-    auto_close: crate::app::auto_close::SharedStatus,
+    live: crate::api::ApiLiveState,
 ) -> std::io::Result<ServerHandle> {
     start_server_inner(
         api_tx,
@@ -136,7 +136,7 @@ pub(crate) fn start_server_with_stop_control(
         server_name,
         server_reach,
         advertised_endpoint,
-        auto_close,
+        live,
     )
 }
 
@@ -149,7 +149,7 @@ fn start_server_inner(
     server_name: crate::api::SharedServerName,
     server_reach: crate::api::SharedServerReach,
     advertised_endpoint: crate::api::SharedAdvertisedEndpoint,
-    auto_close: crate::app::auto_close::SharedStatus,
+    live: crate::api::ApiLiveState,
 ) -> std::io::Result<ServerHandle> {
     let path = socket_path();
     prepare_socket_path(&path)?;
@@ -200,7 +200,7 @@ fn start_server_inner(
                 let server_name = server_name.clone();
                 let server_reach = server_reach.clone();
                 let advertised_endpoint = advertised_endpoint.clone();
-                let auto_close = auto_close.clone();
+                let live = live.clone();
                 // Local socket ownership grants managing authority unless the
                 // request explicitly selects a registry credential.
                 let credentials =
@@ -221,7 +221,7 @@ fn start_server_inner(
                         &server_name,
                         &server_reach,
                         &advertised_endpoint,
-                        &auto_close,
+                        &live,
                         &credentials,
                     ) {
                         warn!(err = %err, "api connection failed");
@@ -408,7 +408,7 @@ fn handle_connection(
         &crate::api::SharedAdvertisedEndpoint::from_config(
             &crate::config::WebSocketApiConfig::default(),
         ),
-        &crate::app::auto_close::SharedStatus::default(),
+        &crate::api::ApiLiveState::default(),
         &crate::api::credentials::CredentialContext::local_socket(
             crate::api::credentials::SharedCredentialRegistry::open(
                 crate::api::credentials::test_registry_path("socket"),
@@ -429,7 +429,7 @@ fn handle_connection_with_stop(
     server_name: &crate::api::SharedServerName,
     server_reach: &crate::api::SharedServerReach,
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
-    auto_close: &crate::app::auto_close::SharedStatus,
+    live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<()> {
     if let Err(err) = stream.set_send_timeout(Some(STREAM_WRITE_TIMEOUT)) {
@@ -467,7 +467,7 @@ fn handle_connection_with_stop(
             server_name,
             server_reach,
             advertised_endpoint,
-            auto_close,
+            live,
             credentials,
         ),
     }
@@ -600,7 +600,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
     server_name: &crate::api::SharedServerName,
     server_reach: &crate::api::SharedServerReach,
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
-    auto_close: &crate::app::auto_close::SharedStatus,
+    live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<()> {
     let request_id = request.id.clone();
@@ -716,7 +716,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
             server_name,
             server_reach,
             advertised_endpoint,
-            auto_close,
+            live,
             credentials,
         ),
     }
@@ -762,7 +762,7 @@ fn serve_simple_request<T: ApiTransport>(
     server_name: &crate::api::SharedServerName,
     server_reach: &crate::api::SharedServerReach,
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
-    auto_close: &crate::app::auto_close::SharedStatus,
+    live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<()> {
     let request_id = request.id.clone();
@@ -782,7 +782,7 @@ fn serve_simple_request<T: ApiTransport>(
         server_name,
         server_reach,
         advertised_endpoint,
-        auto_close,
+        live,
         credentials,
     );
     let result = write_and_log_response(transport, &response, &request_id, method, changes_ui);
@@ -806,7 +806,7 @@ pub(super) fn serve_interleaved_request<T: ApiTransport>(
     server_name: &crate::api::SharedServerName,
     server_reach: &crate::api::SharedServerReach,
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
-    auto_close: &crate::app::auto_close::SharedStatus,
+    live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<()> {
     let Some(request) = parse_api_request(transport, text)? else {
@@ -850,7 +850,7 @@ pub(super) fn serve_interleaved_request<T: ApiTransport>(
         server_name,
         server_reach,
         advertised_endpoint,
-        auto_close,
+        live,
         credentials,
     )
 }
@@ -907,12 +907,18 @@ fn handle_request(
     server_name: &crate::api::SharedServerName,
     server_reach: &crate::api::SharedServerReach,
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
-    auto_close: &crate::app::auto_close::SharedStatus,
+    live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> String {
     // Declarations and runtime facts are read per request, so config
     // reloads and the running process are reflected on every transport.
     if matches!(&request.method, Method::Ping(_)) {
+        let mut capabilities = capabilities;
+        if let Some(capabilities) = capabilities.as_mut() {
+            if !live.named_files.enabled() {
+                capabilities.named_files = None;
+            }
+        }
         return serde_json::to_string(&SuccessResponse {
             id: request.id,
             result: ResponseResult::Pong {
@@ -924,7 +930,7 @@ fn handle_request(
                 advertised_endpoint: advertised_endpoint.current(),
                 session: crate::session::active_name_for_api_socket(),
                 exe: crate::api::server_executable::path_for_pong(),
-                auto_close: auto_close.current(),
+                auto_close: live.auto_close.current(),
             },
         })
         .unwrap_or_else(|_| {
@@ -973,6 +979,9 @@ fn handle_request(
     }
 
     match request.method {
+        Method::PaneRead(params) if params.named_files && live.named_files.enabled() => {
+            super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
+        }
         // Pure file I/O on the connection thread: no app state involved, so
         // the method behaves identically over every transport and mode.
         Method::AttachmentCreate(params) => {
@@ -1595,7 +1604,7 @@ mod tests {
                     &crate::config::WebSocketApiConfig::default(),
                 ),
                 &undeclared_advertised_endpoint(),
-                &crate::app::auto_close::SharedStatus::default(),
+                &crate::api::ApiLiveState::default(),
                 &test_credentials(),
             )
             .unwrap();
@@ -1786,7 +1795,7 @@ mod tests {
             crate::api::SharedServerName::new("test".into()),
             undeclared_server_reach(),
             undeclared_advertised_endpoint(),
-            crate::app::auto_close::SharedStatus::default(),
+            crate::api::ApiLiveState::default(),
         );
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
 
@@ -1985,6 +1994,7 @@ mod tests {
                 send_affirm: true,
                 stream_multiplex: true,
                 credential_registry: true,
+                named_files: None,
                 file_attachments: Some(crate::api::attachment::file_attachments_capability()),
                 agent_report_cancelled: false,
                 agent_prompt_expectations: false,
@@ -2002,7 +2012,7 @@ mod tests {
             &crate::api::SharedServerName::new("test-server".to_string()),
             &undeclared_server_reach(),
             &undeclared_advertised_endpoint(),
-            &crate::app::auto_close::SharedStatus::default(),
+            &crate::api::ApiLiveState::default(),
             &test_credentials(),
         );
 
@@ -2034,7 +2044,7 @@ mod tests {
                 &server_name,
                 &server_reach,
                 &advertised_endpoint,
-                &crate::app::auto_close::SharedStatus::default(),
+                &crate::api::ApiLiveState::default(),
                 &test_credentials(),
             )
         };
@@ -2072,7 +2082,7 @@ mod tests {
             &server_name,
             &server_reach,
             &advertised_endpoint,
-            &crate::app::auto_close::SharedStatus::default(),
+            &crate::api::ApiLiveState::default(),
             &credentials,
         );
 
@@ -2100,7 +2110,7 @@ mod tests {
             &server_name,
             &server_reach,
             &advertised_endpoint,
-            &crate::app::auto_close::SharedStatus::default(),
+            &crate::api::ApiLiveState::default(),
             &credentials,
         );
         let rejected: serde_json::Value = serde_json::from_str(&rejected).unwrap();
@@ -2128,7 +2138,7 @@ mod tests {
                 &server_name,
                 &server_reach,
                 &advertised_endpoint,
-                &crate::app::auto_close::SharedStatus::default(),
+                &crate::api::ApiLiveState::default(),
                 &test_credentials(),
             )
         };
@@ -2204,7 +2214,7 @@ mod tests {
                 &server_name,
                 &server_reach,
                 &advertised_endpoint,
-                &crate::app::auto_close::SharedStatus::default(),
+                &crate::api::ApiLiveState::default(),
                 &test_credentials(),
             )
         };
@@ -2269,7 +2279,7 @@ mod tests {
                 &crate::api::SharedServerName::new("test".to_string()),
                 &undeclared_server_reach(),
                 &undeclared_advertised_endpoint(),
-                &crate::app::auto_close::SharedStatus::default(),
+                &crate::api::ApiLiveState::default(),
                 &test_credentials(),
             )
         });
@@ -2467,6 +2477,7 @@ mod tests {
                                     source: crate::api::schema::ReadSource::RecentUnwrapped,
                                     format: crate::api::schema::ReadFormat::Text,
                                     text: String::new(),
+                                    files: None,
                                     revision: 0,
                                     truncated: false,
                                     effective_offset: None,
@@ -2842,6 +2853,7 @@ mod tests {
                             source: params.source,
                             format: params.format,
                             text: screen.clone(),
+                            files: None,
                             revision: 0,
                             truncated: false,
                             effective_offset: Some(0),

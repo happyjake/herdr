@@ -692,6 +692,8 @@ fn pane_read(
                 source,
                 lines,
                 format: crate::api::schema::ReadFormat::Text,
+                named_files: false,
+                named_files_capture: None,
                 strip_ansi,
                 intent: crate::api::schema::ReadIntent::Passive,
                 span: None,

@@ -1569,6 +1569,32 @@ ansi` reads of `recent` and `recent_unwrapped`; other reads ignore them.
 Servers advertise them with `capabilities.read_continuity: true`; older
 servers ignore both fields and always answer the full window.
 
+**Named files.** When a pong includes `capabilities.named_files`, a
+protocol client can pass `named_files: true` to `pane.read`. The reply
+includes `result.read.files`, an array of up to 512 marks in reading order.
+It covers the full read window, including continued replies. An empty
+array means no files were confirmed. The flag defaults to false.
+
+Each mark has an opaque `id` scoped to its pane and server process. Two
+mentions of the same resolved file in that pane share an id while it is
+remembered. The server remembers up to 4,096 files per pane and drops
+the oldest when the table fills. Each entry in `parts` gives a zero-based `line` in the full
+window, `start` and exclusive `end` UTF-16 offsets in that line with ANSI
+escapes removed, and the exact `text` at that range. The part covers the
+path and any line suffix. When a suffix is present, `at` gives a one-based
+`line` and an optional `col` or `end_line`.
+
+The server confirms regular files in its home and temporary directories,
+plus any configured roots. It checks the printed path's resolved spelling
+and the symlink target against the secret list. A relative path is tried
+in the foreground process's folder first, then the pane's folder.
+
+The capability reports `chunk_bytes: 783360` and `max_bytes: 67108864`,
+the decoded chunk and total file limits in bytes. Setting
+`[named_files].enabled` to false and reloading removes both the capability
+and the listing field. Reads without the flag and all `agent.read`
+replies omit `files`.
+
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On
 `format: "ansi"` reads of `visible`, `recent`, and `recent_unwrapped`,

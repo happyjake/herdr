@@ -1601,6 +1601,8 @@ enum PaneRuntimeIo {
 pub(crate) struct PaneProcessProbe {
     pid: u32,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
+    #[cfg(unix)]
+    folder_actor: Option<PtyIoActorHandle>,
 }
 
 impl std::fmt::Debug for PaneProcessProbe {
@@ -1612,6 +1614,23 @@ impl std::fmt::Debug for PaneProcessProbe {
 }
 
 impl PaneProcessProbe {
+    /// Probe the pane and foreground folders from a worker or connection thread.
+    pub(crate) fn read_folders(&self) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+        #[cfg(unix)]
+        let foreground = self
+            .folder_actor
+            .as_ref()
+            .and_then(PtyIoActorHandle::foreground_process_group_id)
+            .or_else(|| crate::platform::foreground_process_group_id(self.pid));
+        #[cfg(not(unix))]
+        let foreground = None;
+        let foreground_cwd = (self.pid != 0)
+            .then(|| process_foreground_cwd(self.pid, foreground))
+            .flatten();
+        let pane_cwd = resolve_pane_cwd(&self.reported_cwd, self.pid, || foreground);
+        (foreground_cwd, pane_cwd)
+    }
+
     pub(crate) fn inspect(&self, check_shell: bool) -> (Option<std::path::PathBuf>, bool) {
         if self.pid == 0 {
             return (None, false);
@@ -4433,7 +4452,23 @@ impl PaneRuntime {
         PaneProcessProbe {
             pid: self.child_pid.load(Ordering::Acquire),
             reported_cwd: self.reported_cwd.clone(),
+            #[cfg(unix)]
+            folder_actor: None,
         }
+    }
+
+    pub(crate) fn folder_probe(&self) -> PaneProcessProbe {
+        let probe = self.process_probe();
+        #[cfg(unix)]
+        let probe = PaneProcessProbe {
+            folder_actor: match &self.io {
+                PaneRuntimeIo::Actor(actor) => Some(actor.clone()),
+                #[cfg(test)]
+                PaneRuntimeIo::TestChannel { .. } => None,
+            },
+            ..probe
+        };
+        probe
     }
 
     pub(crate) fn child_pid_handle(&self) -> Arc<AtomicU32> {

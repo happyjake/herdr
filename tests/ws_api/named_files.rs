@@ -1,0 +1,421 @@
+use serde_json::{json, Value};
+
+use super::*;
+
+struct NamedFileServer {
+    server: Option<WsTestServer>,
+    home: PathBuf,
+}
+
+impl NamedFileServer {
+    fn start() -> Self {
+        let base = unique_test_dir();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let server = start_ws_test_server_at(
+            Path::new(env!("CARGO_BIN_EXE_herdr")),
+            base,
+            &[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")],
+        );
+        Self {
+            server: Some(server),
+            home,
+        }
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        unix_request(
+            &self.server.as_ref().unwrap().socket_path,
+            &request(method, params),
+        )
+    }
+
+    fn pane(&self) -> String {
+        self.pane_at(&self.home)
+    }
+
+    fn pane_at(&self, cwd: &Path) -> String {
+        self.request("workspace.create", json!({"cwd": cwd, "focus": true}))["result"]["root_pane"]
+            ["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn print(&self, pane: &str, bytes: &str) {
+        fs::write(self.home.join("rows.pty"), bytes).unwrap();
+        let sent = self.request(
+            "pane.send_text",
+            json!({
+                "pane_id": pane, "text": "stty -echo; cat \"$HOME/rows.pty\"; read ignored"
+            }),
+        );
+        assert_eq!(sent["result"]["type"], "ok", "{sent}");
+        let entered = self.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+        assert_eq!(entered["result"]["type"], "ok", "{entered}");
+        let waited = self.request(
+            "pane.wait_for_output",
+            json!({
+                "pane_id": pane, "source":"recent", "lines": 24,
+                "match":{"type":"substring","value":"rows ready"},"timeout_ms":4000
+            }),
+        );
+        assert_eq!(waited["result"]["type"], "output_matched", "{waited}");
+    }
+
+    fn reload(&self, named_files: &str) {
+        let server = self.server.as_ref().unwrap();
+        rewrite_herdr_config(
+            &server.config_home,
+            &format!(
+                "{}\n[named_files]\n{named_files}",
+                websocket_section(server.ws_addr.port())
+            ),
+        );
+        let result = self.request("server.reload_config", json!({}));
+        assert_eq!(result["result"]["type"], "config_reload", "{result}");
+        assert_eq!(result["result"]["diagnostics"], json!([]), "{result}");
+    }
+}
+
+impl Drop for NamedFileServer {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            cleanup_spawned_herdr(server.child, server.base);
+        }
+    }
+}
+
+fn request(method: &str, params: Value) -> String {
+    json!({"id":"named-file-test","method":method,"params":params}).to_string()
+}
+
+fn raw_reply(ws: &mut WsClient, method: &str, params: Value) -> String {
+    ws.send(&request(method, params));
+    ws.read_raw(Duration::from_secs(5))
+}
+
+#[test]
+fn named_files_marks_the_full_ansi_window_by_pane() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("report.md"), b"fixture").unwrap();
+    fs::write(fixture.home.join("notes with spaces.md"), b"fixture").unwrap();
+    fs::create_dir(fixture.home.join("directory.md")).unwrap();
+    fs::write(fixture.home.join("credentials.json"), b"fixture").unwrap();
+    std::os::unix::fs::symlink("credentials.json", fixture.home.join("alias.md")).unwrap();
+    let first = fixture.pane();
+    let second = fixture.pane();
+    let rows = format!(
+        "\x1b[31m😀 看 \x1b[32m./report.md:42:7\x1b[0m。\n\
+        Again ~/report.md:5-12, and \"notes with spaces.md\".\n\
+        Missing missing.md or directory.md or alias.md.\n{}rows ready\n",
+        "Filler to keep the read window eligible for a continuity token.\n".repeat(5)
+    );
+    fixture.print(&first, &rows);
+    fixture.print(&second, &rows);
+
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let mut params = json!({"pane_id": first, "format":"ansi", "source":"recent", "lines":20, "continuity":true});
+    let raw_baseline = raw_reply(&mut ws, "pane.read", params.clone());
+    let baseline = serde_json::from_str::<Value>(&raw_baseline).unwrap()["result"]["read"].clone();
+    assert!(baseline.get("files").is_none());
+    params["named_files"] = false.into();
+    assert_eq!(
+        raw_reply(&mut ws, "pane.read", params.clone()),
+        raw_baseline
+    );
+    params["named_files"] = true.into();
+    let mut full = ws.request(&request("pane.read", params.clone()))["result"]["read"].clone();
+    let files = full
+        .as_object_mut()
+        .unwrap()
+        .remove("files")
+        .expect("opt-in file list");
+    assert_eq!(full, baseline);
+    let marks = files.as_array().unwrap();
+    assert_eq!(marks.len(), 3, "{marks:?}");
+    let text = baseline["text"].as_str().unwrap();
+    let first_line = text
+        .split('\n')
+        .position(|line| line.contains("./report.md"))
+        .unwrap();
+    assert_eq!(
+        marks[0]["parts"],
+        json!([{"line":first_line,"start":5,"end":21,"text":"./report.md:42:7"}])
+    );
+    assert_eq!(marks[0]["at"], json!({"line":42,"col":7}));
+    assert_eq!(marks[1]["parts"][0]["text"], "~/report.md:5-12");
+    assert_eq!(marks[1]["at"], json!({"line":5,"end_line":12}));
+    assert_eq!(marks[2]["parts"][0]["text"], "notes with spaces.md");
+    assert!(marks[2].get("at").is_none());
+    assert_eq!(marks[0]["id"], marks[1]["id"]);
+    let id = marks[0]["id"].as_str().unwrap();
+    assert!(!id.is_empty() && id.len() <= 64);
+    assert!(id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)));
+    assert_ne!(marks[0]["id"], marks[2]["id"]);
+
+    params["continue_from"] = baseline["continuity"]["token"].clone();
+    let continued = ws.request(&request("pane.read", params.clone()))["result"]["read"].clone();
+    assert!(continued["continued"].is_object(), "{continued}");
+    assert_eq!(continued["text"], "");
+    assert_eq!(continued["files"], files);
+
+    params["pane_id"] = second.into();
+    params.as_object_mut().unwrap().remove("continue_from");
+    let other = fixture.request("pane.read", params);
+    assert_ne!(other["result"]["read"]["files"][0]["id"], marks[0]["id"]);
+    assert_eq!(
+        other["result"]["read"]["files"][0]["parts"][0]["text"],
+        "./report.md:42:7"
+    );
+
+    let reported = ws.request(&request(
+        "pane.report_agent",
+        json!({"pane_id":first,"source":"fixture","agent":"claude","state":"idle"}),
+    ));
+    assert_eq!(reported["result"]["type"], "ok", "{reported}");
+    let mut agent = json!({"target":first,"format":"text","source":"recent"});
+    let raw_agent = raw_reply(&mut ws, "agent.read", agent.clone());
+    let plain_agent: Value = serde_json::from_str(&raw_agent).unwrap();
+    assert_eq!(plain_agent["result"]["type"], "pane_read", "{plain_agent}");
+    agent["named_files"] = true.into();
+    assert_eq!(raw_reply(&mut ws, "agent.read", agent), raw_agent);
+}
+
+#[test]
+fn named_files_limits_marks_in_reading_order() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("report.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    let mut rows = (1..=520)
+        .map(|line| format!("See report.md:{line}.\n"))
+        .collect::<String>();
+    rows.push_str("rows ready\n");
+    fixture.print(&pane, &rows);
+    let result = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane, "source":"recent", "lines":600, "named_files":true
+        }),
+    );
+    let marks = result["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 512);
+    for (index, mark) in marks.iter().enumerate() {
+        assert_eq!(mark["at"]["line"], index + 1);
+        assert_eq!(mark["id"], marks[0]["id"]);
+    }
+}
+
+#[test]
+fn named_files_refreshes_positive_and_negative_disk_answers() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let old = fixture.home.join("old.md");
+    fs::write(&old, b"fixture").unwrap();
+    let pane = fixture.pane();
+    fixture.print(&pane, "Saw old.md and new.md.\nrows ready\n");
+    let listed = || {
+        let response = fixture.request(
+            "pane.read",
+            json!({
+                "pane_id":pane,"source":"recent","named_files":true,"lines":12
+            }),
+        );
+        response["result"]["read"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mark| mark["parts"][0]["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(), ["old.md"]);
+    fs::remove_file(old).unwrap();
+    fs::write(fixture.home.join("new.md"), b"fixture").unwrap();
+    assert_eq!(listed(), ["old.md"]);
+    thread::sleep(Duration::from_millis(2050));
+    assert_eq!(listed(), ["new.md"]);
+}
+
+#[test]
+fn named_files_capability_and_listing_follow_live_config() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("report.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    fixture.print(&pane, "Wrote report.md.\nrows ready\n");
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let ping = request("ping", json!({}));
+    let read = request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
+    );
+    let limits = json!({"chunk_bytes":783360,"max_bytes":67108864});
+    assert_eq!(
+        ws.request(&ping)["result"]["capabilities"]["named_files"],
+        limits
+    );
+    assert_eq!(
+        ws.request(&read)["result"]["read"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.reload("extra_secrets = [\"*.md\"]\n");
+    assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
+
+    fixture.reload("enabled = false\n");
+    assert!(ws.request(&ping)["result"]["capabilities"]
+        .get("named_files")
+        .is_none());
+    assert!(ws.request(&read)["result"]["read"].get("files").is_none());
+
+    fixture.reload("enabled = true\n");
+    assert_eq!(
+        ws.request(&ping)["result"]["capabilities"]["named_files"],
+        limits
+    );
+    assert_eq!(
+        fixture.request("ping", json!({}))["result"]["capabilities"]["named_files"],
+        limits
+    );
+    assert_eq!(
+        ws.request(&read)["result"]["read"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+struct ExternalDir(PathBuf);
+
+impl Drop for ExternalDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn named_files_extra_roots_apply_to_an_existing_pane() {
+    let _lock = test_lock();
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    if ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|root| {
+        Path::new(root)
+            .canonicalize()
+            .is_ok_and(|root| checkout.starts_with(root))
+    }) {
+        // This checkout already sits inside the server's fixed temporary area.
+        // The injected-roots policy test also covers this on such checkouts.
+        return;
+    }
+    let unique = unique_test_dir();
+    let outside = checkout.join(format!(
+        ".{}",
+        unique.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::create_dir(&outside).unwrap();
+    let outside = ExternalDir(outside);
+    fs::write(outside.0.join("external.md"), b"fixture").unwrap();
+
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane_at(&outside.0);
+    fixture.print(&pane, "Wrote external.md.\nrows ready\n");
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let read = request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
+    );
+    assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
+    let root = serde_json::to_string(outside.0.to_str().unwrap()).unwrap();
+    fixture.reload(&format!("extra_roots = [{root}]\n"));
+    let marked = ws.request(&read);
+    assert_eq!(
+        marked["result"]["read"]["files"][0]["parts"][0]["text"],
+        "external.md"
+    );
+    fixture.reload("extra_roots = []\n");
+    assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
+}
+
+#[test]
+#[ignore = "manual timing sample"]
+fn named_files_warm_thousand_line_read_cost() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let mut rows = String::new();
+    for row in 0..999 {
+        if row < 300 {
+            let name = format!("report-{row}.md");
+            fs::write(fixture.home.join(&name), b"fixture").unwrap();
+            rows.push_str(&format!("Wrote {name}.\n"));
+        } else {
+            rows.push_str("Checked the output and recorded the result.\n");
+        }
+    }
+    rows.push_str("rows ready");
+    fixture.print(&pane, &rows);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let plain = request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","format":"ansi","lines":1000}),
+    );
+    let listed = request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","format":"ansi","lines":1000,"named_files":true}),
+    );
+    let verify = |result: &Value| {
+        let read = &result["result"]["read"];
+        assert_eq!(read["text"].as_str().unwrap().split('\n').count(), 1000);
+        assert_eq!(read["files"].as_array().unwrap().len(), 300, "{result}");
+    };
+    let sample = |ws: &mut WsClient, request: &str| {
+        let start = Instant::now();
+        let result = ws.request(request);
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(result["result"]["type"], "pane_read", "{result}");
+        elapsed
+    };
+    let mut baseline = Vec::new();
+    let mut opt_in = Vec::new();
+    let mut delta = Vec::new();
+    for batch in 0..4 {
+        // Start each batch from fresh disk confirmations, then stay within
+        // the two-second answer lifetime throughout its timing samples.
+        if batch > 0 {
+            thread::sleep(Duration::from_millis(2050));
+        }
+        verify(&ws.request(&listed));
+        let started = Instant::now();
+        for pair in 0..8 {
+            let (a, b) = if pair % 2 == 0 {
+                (sample(&mut ws, &plain), sample(&mut ws, &listed))
+            } else {
+                let b = sample(&mut ws, &listed);
+                (sample(&mut ws, &plain), b)
+            };
+            baseline.push(a);
+            opt_in.push(b);
+            delta.push(b - a);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cache expired during sample"
+        );
+    }
+    fn median_ms(samples: &mut [f64]) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        (samples[samples.len() / 2 - 1] + samples[samples.len() / 2]) / 2.0
+    }
+    println!(
+        "1000 rows, 300 marks, {} warm pairs: plain {:.3} ms, named files {:.3} ms, paired delta {:.3} ms (median)",
+        delta.len(), median_ms(&mut baseline), median_ms(&mut opt_in), median_ms(&mut delta)
+    );
+}

@@ -255,7 +255,7 @@ impl App {
             let workspace = self.workspace_info(ws_idx);
             self.state.selected = ws_idx;
             self.state.close_selected_workspace_with(Some(by), None);
-            self.state.remove_plugin_pane_records(pane_ids);
+            self.state.retire_pane_records(pane_ids);
             self.shutdown_detached_terminal_runtimes();
             self.emit_event(EventEnvelope {
                 event: EventKind::TabClosed,
@@ -292,7 +292,7 @@ impl App {
         }
         self.state.enqueue_logbook_events(logbook_events);
         self.state.retire_starters(closing_starters);
-        self.state.remove_plugin_pane_records(pane_ids);
+        self.state.retire_pane_records(pane_ids);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
         self.schedule_session_save();

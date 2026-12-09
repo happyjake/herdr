@@ -1637,6 +1637,7 @@ fn subscription_event_envelope_round_trips() {
                 source: ReadSource::Recent,
                 format: ReadFormat::Text,
                 text: "auth: received\n".into(),
+                files: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,
@@ -1760,6 +1761,7 @@ fn success_response_round_trips() {
                 send_affirm: true,
                 stream_multiplex: true,
                 credential_registry: true,
+                named_files: None,
                 file_attachments: Some(FileAttachmentsCapability {
                     max_bytes: 67_108_864,
                     chunk_bytes: 783_360,

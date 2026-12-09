@@ -47,8 +47,14 @@ pub fn run_server() -> io::Result<()> {
     let advertised_endpoint =
         api::SharedAdvertisedEndpoint::from_config(&loaded_config.config.websocket_api);
 
-    let auto_close =
-        crate::app::auto_close::SharedStatus::from_config(&loaded_config.config.auto_close);
+    let live = api::ApiLiveState {
+        auto_close: crate::app::auto_close::SharedStatus::from_config(
+            &loaded_config.config.auto_close,
+        ),
+        named_files: api::named_files::SharedNamedFiles::new(
+            loaded_config.config.named_files.clone(),
+        ),
+    };
 
     // Start the JSON API socket server.
     let _api_server = match api::start_server_with_stop_control(
@@ -58,7 +64,7 @@ pub fn run_server() -> io::Result<()> {
         server_name.clone(),
         server_reach.clone(),
         advertised_endpoint.clone(),
-        auto_close.clone(),
+        live.clone(),
     ) {
         Ok(server) => server,
         Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
@@ -78,7 +84,7 @@ pub fn run_server() -> io::Result<()> {
         server_name.clone(),
         server_reach.clone(),
         advertised_endpoint.clone(),
-        auto_close.clone(),
+        live.clone(),
     ) {
         Ok(server) => server,
         Err(err) => {
@@ -107,7 +113,8 @@ pub fn run_server() -> io::Result<()> {
             api_rx,
             event_hub,
         )?;
-        app.attach_auto_close_status(auto_close.clone());
+        app.attach_auto_close_status(live.auto_close.clone());
+        app.named_files = live.named_files;
         app.set_server_name(Some(server_name));
         app.set_server_reach(Some(server_reach));
         app.set_advertised_endpoint(Some(advertised_endpoint));
@@ -232,7 +239,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         let server_reach = api::SharedServerReach::from_config(&loaded_config.config.websocket_api);
         let advertised_endpoint =
             api::SharedAdvertisedEndpoint::from_config(&loaded_config.config.websocket_api);
-        let auto_close = app.auto_close.status.clone();
+        let live = api::ApiLiveState {
+            auto_close: app.auto_close.status.clone(),
+            named_files: app.named_files.clone(),
+        };
         app.set_server_name(Some(server_name.clone()));
         app.set_server_reach(Some(server_reach.clone()));
         app.set_advertised_endpoint(Some(advertised_endpoint.clone()));
@@ -243,7 +253,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             server_name.clone(),
             server_reach.clone(),
             advertised_endpoint.clone(),
-            auto_close.clone(),
+            live.clone(),
         )?;
         api::warm_agy_models();
         api::warm_pi_models(pane_shell_launch(&loaded_config.config));
@@ -257,7 +267,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             server_name,
             server_reach,
             advertised_endpoint,
-            auto_close.clone(),
+            live.clone(),
         )?;
         let mut server = HeadlessServer::new(
             app,

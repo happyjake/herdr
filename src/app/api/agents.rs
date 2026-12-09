@@ -437,6 +437,7 @@ impl App {
                     cols: Some(pane.current_size().1),
                     format: params.format,
                     text,
+                    files: None,
                     revision: 0,
                     truncated,
                     effective_offset,

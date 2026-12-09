@@ -537,6 +537,12 @@ crate::cli::projection::cli_params! {
         /// format/source rule as `continuity`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub continue_from: Option<String> => Field::new(None::<String>),
+        /// Ask for confirmed file marks over the full read window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub named_files: bool => Field::new(false),
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) named_files_capture: Option<crate::api::named_files::ReadCapture> => Field::new(None::<crate::api::named_files::ReadCapture>),
     }
 }
 
@@ -1224,6 +1230,9 @@ pub struct PaneReadResult {
     /// Complete placement list for the full read window, including continued text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<Vec<PanePicture>>,
+    /// Complete file mark list for the full read window, including continued text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<NamedFileMark>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_px: Option<[u32; 2]>,
 }
@@ -1233,6 +1242,35 @@ pub struct PanePictureParams {
     pub pane_id: String,
     pub fingerprint: String,
     pub width_px: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedFileMark {
+    pub id: String,
+    pub parts: Vec<NamedFilePart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<NamedFileLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedFilePart {
+    /// Zero-based line in the plain full read window.
+    pub line: usize,
+    /// Inclusive UTF-16 offset on the line.
+    pub start: usize,
+    /// Exclusive UTF-16 offset on the line.
+    pub end: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedFileLocation {
+    /// One-based line.
+    pub line: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

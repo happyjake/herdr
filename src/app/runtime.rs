@@ -37,6 +37,7 @@ impl App {
         // Internal events and explicit layout mutations converge here after
         // applying state. Persist their queued history before detaching runtimes.
         self.flush_logbook();
+        self.release_retired_named_files();
         let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
         let removed_terminals = !terminal_ids.is_empty();
         for terminal_id in terminal_ids {
@@ -45,6 +46,12 @@ impl App {
         if removed_terminals {
             self.sync_flag_deadline();
             self.prune_emitted_pane_and_workspace_facts();
+        }
+    }
+
+    pub(crate) fn release_retired_named_files(&mut self) {
+        for pane in self.state.retired_pane_records.drain(..) {
+            self.named_file_panes.remove(&pane);
         }
     }
 

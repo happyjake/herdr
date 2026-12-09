@@ -9,6 +9,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
     "experimental",
     "keys",
+    "named_files",
     "onboarding",
     "remote",
     "server",
@@ -392,6 +393,15 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         &mut diagnostics,
         &mut invalid_sections,
         |section| config.websocket_api = section,
+    );
+
+    load_live_section(
+        table,
+        "named_files",
+        "named files config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.named_files = section,
     );
 
     diagnostics.extend(config.theme.diagnostics());

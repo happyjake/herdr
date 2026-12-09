@@ -1814,6 +1814,16 @@ impl App {
             Ok(window) => window,
             Err(message) => return encode_error(id, "invalid_request", message),
         };
+        let cols = pane.current_size().1;
+        if let Some(capture) = &params.named_files_capture {
+            let folders = pane.folder_probe();
+            let initial_cwd = self.state.workspaces[ws_idx]
+                .terminal_id(pane_id)
+                .and_then(|terminal| self.state.terminals.get(terminal))
+                .map(|terminal| terminal.cwd.clone());
+            let table = self.named_file_panes.entry(pane_id).or_default();
+            capture.record(text.clone(), folders, initial_cwd, table);
+        }
         let pictures = pictures.and_then(crate::pane::PictureReadSamples::finish);
         let continuity = if super::read_continuity::honored_for(params.format, params.source) {
             super::read_continuity::apply(text, params.continuity, params.continue_from.as_deref())
@@ -1832,10 +1842,11 @@ impl App {
                     pane_id: public_pane_id,
                     workspace_id,
                     tab_id: self.public_tab_id(ws_idx, resolved.tab_idx).unwrap(),
-                    cols: Some(pane.current_size().1),
+                    cols: Some(cols),
                     source: params.source,
                     format: params.format,
                     text: continuity.text,
+                    files: None,
                     revision: 0,
                     truncated,
                     effective_offset,
@@ -1848,6 +1859,17 @@ impl App {
                 },
             },
         )
+    }
+
+    // The file-open handler will resolve a mark against the live pane here.
+    #[allow(dead_code)]
+    pub(crate) fn lookup_named_file(
+        &self,
+        pane: &str,
+        file: &str,
+    ) -> Option<crate::api::named_files::ListedFile> {
+        let pane = self.resolve_pane_command_target("", pane).ok()?;
+        self.named_file_panes.get(&pane.pane_id)?.lookup(file)
     }
 
     /// Herdr's own integrations report the agent running in the pane, and
@@ -2517,7 +2539,7 @@ impl App {
             };
             ws.close_pane(pane_id)
         };
-        self.state.remove_plugin_pane_records([pane_id]);
+        self.state.retire_pane_records([pane_id]);
         if should_close_workspace {
             self.state.selected = ws_idx;
             self.state.close_selected_workspace_with_age(
@@ -3295,6 +3317,8 @@ mod tests {
             source,
             lines: Some(lines),
             format: ReadFormat::Text,
+            named_files: false,
+            named_files_capture: None,
             strip_ansi: true,
             intent: Default::default(),
             span: None,
@@ -5632,6 +5656,8 @@ mod tests {
                 source: crate::api::schema::ReadSource::Recent,
                 lines: Some(2),
                 format: crate::api::schema::ReadFormat::Text,
+                named_files: false,
+                named_files_capture: None,
                 strip_ansi: true,
                 intent: crate::api::schema::ReadIntent::Interactive,
                 span: None,
