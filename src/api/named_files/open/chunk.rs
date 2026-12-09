@@ -53,12 +53,12 @@ impl OpenState {
         params: &PaneFileChunkParams,
         opened: OpenedFile,
     ) -> Result<String, Failure> {
+        if self.version(opened.facts)? != params.version {
+            return Err(Failure::Changed);
+        }
         let size = opened.facts.size;
         if size > self.max_bytes {
             return Err(Failure::TooLarge);
-        }
-        if self.version(opened.facts)? != params.version {
-            return Err(Failure::Changed);
         }
         let offset = params.offset;
         if offset > size || offset != size && !offset.is_multiple_of(CHUNK_BYTES as u64) {

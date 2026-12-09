@@ -518,6 +518,34 @@ fn named_file_chunks_share_the_injected_export_ceiling_with_open() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_file_chunks_report_a_version_change_when_the_file_grows_past_the_ceiling() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILE_MAX_BYTES", "1048576")],
+    );
+    let pane = fixture.pane();
+    let size = 1024 * 1024;
+    let file = fs::File::create(fixture.home.join("growing.bin")).unwrap();
+    file.set_len(size as u64).unwrap();
+    let marks = listed(&fixture, &pane, &["growing.bin"]);
+    let id = &marks["growing.bin"];
+    let mut client = Client::new(&fixture);
+    let response = client.open(&pane, id, Value::Null);
+    let opened = result(&response);
+    assert_eq!(opened["file"]["exportable"], true);
+    let version = opened["file"]["version"].as_str().unwrap();
+    let first = client.both("pane.file.chunk", params(&pane, id, version, 0));
+    assert_eq!(chunk_bytes(&first, 0, size), vec![0; CHUNK_BYTES]);
+
+    file.set_len((size + 1) as u64).unwrap();
+    let reply = client.both("pane.file.chunk", params(&pane, id, version, CHUNK_BYTES));
+    assert_eq!(reply["error"]["code"], "file_changed");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 #[ignore = "manual transfer timing at the injected ceiling"]
 fn named_file_chunks_measure_the_test_ceiling() {
     let _lock = test_lock();

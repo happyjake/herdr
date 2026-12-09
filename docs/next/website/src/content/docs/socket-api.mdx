@@ -1674,8 +1674,12 @@ dimensions in `source_px`. Copies use the same width buckets, resampling,
 and PNG or JPEG encoding as `pane.picture`. The server never enlarges
 an image and uses the first frame of an animation. An image over
 64 megapixels, over the 64 MiB input limit, or one the server cannot
-decode returns `kind: "other"` with the source media type. WebP files
-return `kind: "other"` with `image/webp` and can still be exported.
+decode returns `kind: "other"` with the source media type. The server
+also caps the decoder's working memory. Some pictures within the pixel
+limit, including progressive JPEGs above roughly 37 megapixels, can
+exceed that budget and return `kind: "other"` with Export available
+within the export size limit. WebP files return `kind: "other"` with
+`image/webp` and can still be exported.
 
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
@@ -1717,8 +1721,8 @@ Chunks are independent. A client can request them in any order and
 continue with the same version after reconnecting. Pipeline up to four
 requests over WebSocket, or use up to four local socket connections.
 Each chunk rechecks the current file policy and version. The open
-refusals also apply to export. A stale version returns `file_changed`
-and a file over the ceiling returns `file_too_large`.
+refusals also apply to export. A stale version returns `file_changed`.
+A matching version for a file over the ceiling returns `file_too_large`.
 
 An export is a best-effort copy of a file at rest. A file rewritten in
 place with the same size within the filesystem clock's resolution can
