@@ -188,7 +188,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Pixels> {
     })
 }
 
-fn first_scan_components(bytes: &[u8]) -> Option<u8> {
+pub(crate) fn first_scan_components(bytes: &[u8]) -> Option<u8> {
     let mut remaining = bytes.strip_prefix(b"\xff\xd8")?;
     loop {
         let markers = remaining.strip_prefix(b"\xff")?;

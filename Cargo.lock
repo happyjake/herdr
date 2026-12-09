@@ -546,6 +546,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric_webp"
+version = "0.1.57"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5331ed323088755f0d21d4007807ab29e626e7c3a06c89115aa0a99f7780dff5"
+
+[[package]]
 name = "fancy-regex"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -777,6 +783,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -813,9 +828,11 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "ctrlc",
+ "fabric_webp",
  "futures-util",
  "getrandom 0.3.4",
  "ghostty-vt",
+ "gif",
  "interprocess",
  "jpeg-encoder",
  "jsonc-parser",
@@ -2759,6 +2776,12 @@ dependencies = [
  "indexmap",
  "semver",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wezterm-bidi"

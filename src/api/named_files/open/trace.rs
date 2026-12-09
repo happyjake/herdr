@@ -79,6 +79,18 @@ impl Trace {
         credential: &CredentialContext,
         facts: OpenFacts,
     ) {
+        self.record("open", pane_id, file_id, outcome, credential, facts);
+    }
+
+    pub(super) fn record(
+        &self,
+        event: &'static str,
+        pane_id: &str,
+        file_id: &str,
+        outcome: &'static str,
+        credential: &CredentialContext,
+        facts: OpenFacts,
+    ) {
         let actor = match credential.credential_id() {
             Some(credential_id) => Actor::Remote {
                 credential_id,
@@ -90,7 +102,7 @@ impl Trace {
             ts: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
                 .unwrap_or_default(),
-            event: "open",
+            event,
             outcome,
             actor,
             pane_id,

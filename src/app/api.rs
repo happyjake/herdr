@@ -1534,7 +1534,7 @@ impl App {
                 }
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
-            Method::PaneFileOpen(_) => {
+            Method::PaneFileOpen(_) | Method::PaneFileChunk(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

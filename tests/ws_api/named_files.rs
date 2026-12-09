@@ -25,8 +25,13 @@ impl NamedFileServer {
         let ws_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let mut env = vec![("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
         env.extend_from_slice(extra_env);
+        // A fixed executable lets this suite keep testing the same build
+        // while another worktree uses the shared Cargo target directory.
+        let executable = std::env::var_os("HERDR_TEST_NAMED_FILES_EXECUTABLE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herdr")));
         let child = spawn_herdr_with_launch(
-            Path::new(env!("CARGO_BIN_EXE_herdr")),
+            &executable,
             &config_home,
             &runtime_dir,
             Some(&socket_path),

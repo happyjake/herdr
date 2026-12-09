@@ -917,6 +917,8 @@ fn handle_request(
         if let Some(capabilities) = capabilities.as_mut() {
             if !live.named_files.enabled() {
                 capabilities.named_files = None;
+            } else if let Some(named_files) = &mut capabilities.named_files {
+                named_files.max_bytes = live.named_files.max_export_bytes();
             }
         }
         return serde_json::to_string(&SuccessResponse {
@@ -983,6 +985,13 @@ fn handle_request(
             super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
         }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
+        Method::PaneFileChunk(params) => super::named_files::handle_chunk(
             request.id,
             params,
             api_tx,

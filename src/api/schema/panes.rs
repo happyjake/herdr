@@ -1254,6 +1254,14 @@ pub struct PaneFileOpenParams {
     pub width_px: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileChunkParams {
+    pub pane_id: String,
+    pub file_id: String,
+    pub version: String,
+    pub offset: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum PaneFilePlace {
@@ -1284,7 +1292,17 @@ pub struct PaneFileInfo {
 #[serde(rename_all = "snake_case")]
 pub enum PaneFileKind {
     Text,
+    Image,
+    Svg,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileImage {
+    pub media_type: PanePictureMediaType,
+    pub px: [u32; 2],
+    pub source_px: [u32; 2],
+    pub data_b64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -127,6 +127,7 @@ operations::define_operations! {
     PaneRead(PaneReadParams) => "pane.read", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;
     PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
+    PaneFileChunk(PaneFileChunkParams) => "pane.file.chunk", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;

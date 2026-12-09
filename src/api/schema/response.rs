@@ -8,11 +8,11 @@ use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
 };
 use super::panes::{
-    LayoutDescription, PaneEdgesResult, PaneFileInfo, PaneFileText, PaneFocusDirectionResult,
-    PaneInfo, PaneLayoutSnapshot, PaneMouseRouting, PaneMoveResult, PaneNeighborResult,
-    PanePictureMediaType, PaneProcessInfo, PaneReadResult, PaneResizeResult, PaneSwapResult,
-    PaneTextPoint, PaneTextRange, PaneZoomResult, Preface, PrefaceReason, PromptTrail,
-    PromptTrailReason, TurnIndex,
+    LayoutDescription, PaneEdgesResult, PaneFileImage, PaneFileInfo, PaneFileText,
+    PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot, PaneMouseRouting, PaneMoveResult,
+    PaneNeighborResult, PanePictureMediaType, PaneProcessInfo, PaneReadResult, PaneResizeResult,
+    PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult, Preface, PrefaceReason,
+    PromptTrail, PromptTrailReason, TurnIndex,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -277,6 +277,13 @@ pub enum ResponseResult {
         file: PaneFileInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<PaneFileText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<PaneFileImage>,
+    },
+    PaneFileChunk {
+        offset: u64,
+        bytes_b64: String,
+        eof: bool,
     },
     PaneSelection {
         pane_id: String,

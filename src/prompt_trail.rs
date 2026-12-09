@@ -35,6 +35,7 @@ use crate::api::schema::{
 };
 
 mod pictures;
+pub(crate) use pictures::first_scan_components;
 
 use pictures::OpeningPictures;
 

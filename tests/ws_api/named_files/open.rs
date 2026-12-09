@@ -1,6 +1,11 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+#[path = "chunks.rs"]
+mod chunks;
+#[path = "images.rs"]
+mod images;
+
 struct Client<'a> {
     fixture: &'a NamedFileServer,
     ws: WsClient,
@@ -25,7 +30,11 @@ impl<'a> Client<'a> {
         if !place.is_null() {
             params["place"] = place;
         }
-        let message = request("pane.file.open", params);
+        self.both("pane.file.open", params)
+    }
+
+    fn both(&mut self, method: &str, params: Value) -> Value {
+        let message = request(method, params);
         self.ws.send(&message);
         let websocket = self.ws.read_raw(Duration::from_secs(5));
         let mut socket =
@@ -36,7 +45,12 @@ impl<'a> Client<'a> {
         socket.write_all(format!("{message}\n").as_bytes()).unwrap();
         let mut reply = String::new();
         BufReader::new(socket).read_line(&mut reply).unwrap();
-        assert_eq!(websocket, reply.strip_suffix('\n').unwrap());
+        assert!(
+            websocket == reply.strip_suffix('\n').unwrap(),
+            "{method} replies differ ({} WebSocket bytes and {} socket bytes)",
+            websocket.len(),
+            reply.len().saturating_sub(1)
+        );
         assert!(websocket.len() < 1024 * 1024);
         eprintln!("named file reply bytes: {}", websocket.len());
         serde_json::from_str(&websocket).unwrap()
@@ -126,7 +140,7 @@ fn named_file_open_sniffs_bytes_and_traces_both_transports() {
         ("article.markdown", b"# Heading", "text", "text/markdown"),
         ("index.htm", b"<!doctype html>", "text", "text/html"),
         ("words.png", b"ordinary text", "text", "text/plain"),
-        ("diagram.svg", b"<svg/>", "text", "text/plain"),
+        ("diagram.svg", b"<svg/>", "svg", "image/svg+xml"),
         ("empty.txt", b"", "text", "text/plain"),
         (
             "binary.txt",
@@ -175,7 +189,7 @@ fn named_file_open_sniffs_bytes_and_traces_both_transports() {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
         );
-        if *kind == "text" {
+        if matches!(*kind, "text" | "svg") {
             assert_eq!(
                 opened["text"],
                 json!({

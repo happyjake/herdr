@@ -18,7 +18,7 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
-pub(super) use open::handle_open;
+pub(super) use open::{handle_chunk, handle_open};
 use policy::Folders;
 pub(crate) use policy::ListedFile;
 use policy_cache::{PolicyWorker, SnapshotCell};
@@ -32,8 +32,8 @@ const DISK_WORK_BUDGET: Duration = Duration::from_millis(250);
 
 pub(crate) fn capability() -> NamedFilesCapability {
     NamedFilesCapability {
-        chunk_bytes: super::attachment::MAX_ATTACHMENT_BYTES as u64,
-        max_bytes: super::attachment::MAX_UPLOAD_BYTES,
+        chunk_bytes: open::CHUNK_BYTES as u64,
+        max_bytes: open::MAX_BYTES,
     }
 }
 
@@ -88,6 +88,10 @@ impl SharedNamedFiles {
 
     pub(super) fn enabled(&self) -> bool {
         self.current().config.enabled
+    }
+
+    pub(super) fn max_export_bytes(&self) -> u64 {
+        self.access.max_bytes
     }
 }
 

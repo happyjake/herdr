@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.file.open`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.file.open`, `pane.file.chunk`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1640,8 +1640,8 @@ placement. On `picture_busy`, retry with backoff while it is still current.
 Call `pane.file.open` with the `pane_id` and the `file_id` from a file
 mark. `place` defaults to `"start"`. Pass `"end"` for the last window
 or `{"line": 42}` for a window containing that one-based line. A line
-beyond the end gives the last window. The optional `width_px` is reserved
-for image previews.
+beyond the end gives the last window. Image previews use `width_px`,
+which defaults to 1,024 pixels.
 
 A successful reply has `type: "pane_file"` and a `file` object with
 `name`, `path`, `size`, `modified_ms`, `version`, `kind`,
@@ -1658,10 +1658,21 @@ UTF-8 character boundary when necessary. For files up to 64 MiB
 For a larger file, a line request searches the first 64 MiB and
 returns the last window if it cannot find the requested line there.
 
-The server checks the bytes for type. Raster image signatures and PDF
-carry their media type with `kind: "other"`. Other binary files use
-`application/octet-stream`. Text with Markdown or HTML extensions
-carries its corresponding media type. SVG text is returned as text.
+The server checks the bytes for type. PNG, JPEG, GIF, and WebP previews
+use `kind: "image"`. The `image` object carries the encoded copy as
+`data_b64`, its `media_type`, its dimensions in `px`, and the original
+dimensions in `source_px`. Copies use the same width buckets, resampling,
+and PNG or JPEG encoding as `pane.picture`. The server never enlarges
+an image and uses the first frame of an animation. An image over
+64 megapixels, over the 64 MiB input limit, or one the server cannot
+decode returns `kind: "other"` with the source media type.
+
+An SVG that fits the message is `kind: "svg"` with media type
+`image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
+use ordinary text windows. PDF carries `application/pdf` with
+`kind: "other"`. Other binary files use `application/octet-stream` and
+text files use the media type for their Markdown or HTML extension,
+or `text/plain`.
 
 | Error code | Meaning |
 | --- | --- |
@@ -1669,14 +1680,39 @@ carries its corresponding media type. SVG text is returned as text.
 | `file_unknown` | The pane no longer exists or the server no longer holds that id for the pane. |
 | `file_gone` | The listed spelling no longer resolves to a file. |
 | `file_refused` | The current path or file type is outside the hand-over policy, or the server could not verify the opened file. |
-| `file_busy` | Four file reads are already in progress. Retry later. |
+| `file_busy` | The file-read or picture-worker limit is reached. Retry later. |
 
-Every open writes one JSON line to `named-files.log` beside the server
-log. Each line records the time, pane, outcome and either the WebSocket
+Every open writes one JSON line to `named-files.log` beside the server log.
+A successful chunk at offset zero and every refused chunk also write a line.
+Each line records the time, pane, outcome and either the WebSocket
 credential id and label or `local: true`. Records include the resolved
 path, size, and kind as available. An unknown id records the id itself.
 The trace contains no file content. It rotates at 5 MiB and keeps one
 earlier file as `named-files.log.1`.
+
+## Exporting a named file
+
+Call `pane.file.chunk` with the `pane_id`, `file_id`, `version` from
+the open reply, and a byte `offset`. Start at zero and advance by
+`capabilities.named_files.chunk_bytes` (783,360 bytes). The file can
+be at most `capabilities.named_files.max_bytes` (64 MiB).
+
+The reply has `type: "pane_file_chunk"`, the echoed `offset`,
+`bytes_b64`, and `eof`. The last chunk can be shorter. A request at
+the exact file size returns zero bytes and `eof: true`. Other offsets
+must be chunk boundaries before the end. A bad offset returns
+`invalid_params`.
+
+Chunks are independent. A client can request them in any order and
+continue with the same version after reconnecting. Pipeline up to four
+requests over WebSocket, or use up to four local socket connections.
+Each chunk rechecks the current file policy and version. The open
+refusals also apply to export. A stale version returns `file_changed`
+and a file over the ceiling returns `file_too_large`.
+
+An export is a best-effort copy of a file at rest. A file rewritten in
+place with the same size within the filesystem clock's resolution can
+have the same version.
 
 ## Waiting for state
 

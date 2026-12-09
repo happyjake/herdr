@@ -1,7 +1,12 @@
 //! Connection-thread access to files already listed by the server.
 
+mod chunk;
+mod raster;
+mod svg;
 mod text;
 mod trace;
+
+pub(in crate::api) use chunk::handle_chunk;
 
 use std::fs::File;
 use std::path::Path;
@@ -14,8 +19,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    Method, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileText, Request, ResponseResult,
-    SuccessResponse,
+    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileText,
+    PanePictureMediaType, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -27,11 +32,13 @@ use super::policy::{JudgedFile, Policy, Refusal};
 use super::{ListedFile, SharedNamedFiles};
 use trace::{OpenFacts, Trace};
 
-const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
+pub(super) const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
+pub(super) const CHUNK_BYTES: usize = crate::api::attachment::MAX_ATTACHMENT_BYTES;
 const FILE_READS: usize = 4;
 const SNIFF_BYTES: usize = 8192;
 
 pub(super) struct OpenState {
+    pub(super) max_bytes: u64,
     readers: Semaphore,
     version_key: OnceLock<Option<[u8; 32]>>,
     trace: OnceLock<Trace>,
@@ -39,7 +46,16 @@ pub(super) struct OpenState {
 
 impl Default for OpenState {
     fn default() -> Self {
+        #[cfg(debug_assertions)]
+        let max_bytes = std::env::var("HERDR_TEST_NAMED_FILE_MAX_BYTES")
+            .ok()
+            .and_then(|limit| limit.parse::<u64>().ok())
+            .filter(|limit| (1..=MAX_BYTES).contains(limit))
+            .unwrap_or(MAX_BYTES);
+        #[cfg(not(debug_assertions))]
+        let max_bytes = MAX_BYTES;
         Self {
+            max_bytes,
             readers: Semaphore::new(FILE_READS),
             version_key: OnceLock::new(),
             trace: OnceLock::new(),
@@ -54,6 +70,9 @@ enum Failure {
     Gone,
     Refused,
     Busy,
+    Changed,
+    TooLarge,
+    BadOffset,
 }
 
 impl Failure {
@@ -64,6 +83,9 @@ impl Failure {
             Self::Gone => "file_gone",
             Self::Refused => "file_refused",
             Self::Busy => "file_busy",
+            Self::Changed => "file_changed",
+            Self::TooLarge => "file_too_large",
+            Self::BadOffset => "invalid_params",
         }
     }
 
@@ -74,6 +96,9 @@ impl Failure {
             Self::Gone => "the file is no longer there",
             Self::Refused => "the server does not hand over that file",
             Self::Busy => "the server is at its limit of file reads",
+            Self::Changed => "the file version has changed",
+            Self::TooLarge => "the file exceeds the export ceiling",
+            Self::BadOffset => "offset must be a chunk boundary or the end of the file",
         }
     }
 }
@@ -209,17 +234,39 @@ impl OpenState {
             version: self.version(opened.facts)?,
             kind: PaneFileKind::Other,
             media_type: "application/octet-stream".into(),
-            exportable: opened.facts.size <= MAX_BYTES,
+            exportable: opened.facts.size <= self.max_bytes,
         };
 
         let window = match kind {
-            // Raster signatures carry their media type even when there is no
-            // image renderer. The renderer can consume the checked descriptor.
-            Sniffed::Raster(media_type) | Sniffed::Other(media_type) => {
+            Sniffed::Raster(format) => {
+                file.media_type = format.media_type().into();
+                if let Some(budget) = picture_budget(id, &file) {
+                    if let Some(image) = raster::preview(
+                        opened.file,
+                        file.size,
+                        self.max_bytes,
+                        format,
+                        params.width_px.unwrap_or(1024),
+                        budget,
+                    )? {
+                        file.kind = PaneFileKind::Image;
+                        trace.kind = Some(file.kind);
+                        return encode(id, file, None, Some(image));
+                    }
+                }
+                None
+            }
+            Sniffed::Other(media_type) => {
                 file.media_type = media_type.into();
                 None
             }
             Sniffed::Text => {
+                if svg::has_root(&prefix) {
+                    if let Some(reply) = whole_svg(id, &file, &mut opened.file, &prefix)? {
+                        trace.kind = Some(PaneFileKind::Svg);
+                        return Ok(reply);
+                    }
+                }
                 file.kind = PaneFileKind::Text;
                 file.media_type = text_media_type(path).into();
                 let budget = content_budget(id, &file)?;
@@ -232,7 +279,7 @@ impl OpenState {
             file.media_type = "application/octet-stream".into();
         }
         trace.kind = Some(file.kind);
-        encode(id, file, window)
+        encode(id, file, window, None)
     }
 
     fn version(&self, facts: Facts) -> Result<String, Failure> {
@@ -275,25 +322,13 @@ fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
 
 enum Sniffed {
     Text,
-    Raster(&'static str),
+    Raster(raster::Format),
     Other(&'static str),
 }
 
 fn sniff(bytes: &[u8], size: u64) -> Sniffed {
-    const RASTER_SIGNATURES: &[(&[u8], &str)] = &[
-        (b"\x89PNG\r\n\x1a\n", "image/png"),
-        (b"\xff\xd8\xff", "image/jpeg"),
-        (b"GIF87a", "image/gif"),
-        (b"GIF89a", "image/gif"),
-    ];
-    if let Some((_, media_type)) = RASTER_SIGNATURES
-        .iter()
-        .find(|(sig, _)| bytes.starts_with(sig))
-    {
-        return Sniffed::Raster(media_type);
-    }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return Sniffed::Raster("image/webp");
+    if let Some(format) = raster::Format::sniff(bytes) {
+        return Sniffed::Raster(format);
     }
     if bytes.starts_with(b"%PDF-") {
         return Sniffed::Other("application/pdf");
@@ -327,7 +362,7 @@ fn content_budget(id: &str, file: &PaneFileInfo) -> Result<usize, Failure> {
         more_before: false,
         more_after: false,
     };
-    let overhead = encode(id, file.clone(), Some(maximum_envelope))?.len();
+    let overhead = encode(id, file.clone(), Some(maximum_envelope), None)?.len();
     // Also leave room for the line feed on the local socket.
     MAX_INITIAL_REQUEST_BYTES
         .checked_sub(overhead + 2)
@@ -335,10 +370,73 @@ fn content_budget(id: &str, file: &PaneFileInfo) -> Result<usize, Failure> {
         .ok_or(Failure::Refused)
 }
 
-fn encode(id: &str, file: PaneFileInfo, text: Option<PaneFileText>) -> Result<String, Failure> {
+fn whole_svg(
+    id: &str,
+    file: &PaneFileInfo,
+    descriptor: &mut File,
+    prefix: &[u8],
+) -> Result<Option<String>, Failure> {
+    if file.size >= MAX_INITIAL_REQUEST_BYTES as u64 {
+        return Ok(None);
+    }
+    let bytes = if file.size == prefix.len() as u64 {
+        prefix.to_vec()
+    } else {
+        text::read_at(descriptor, 0, file.size as usize).map_err(|_| Failure::Refused)?
+    };
+    if text::valid_utf8_prefix(&bytes, false).is_none() {
+        return Ok(None);
+    }
+    let Ok(content) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let mut file = file.clone();
+    file.kind = PaneFileKind::Svg;
+    file.media_type = "image/svg+xml".into();
+    Ok(encode(
+        id,
+        file.clone(),
+        Some(PaneFileText {
+            content,
+            start_byte: 0,
+            end_byte: file.size,
+            first_line: Some(1),
+            more_before: false,
+            more_after: false,
+        }),
+        None,
+    )
+    .ok())
+}
+
+fn picture_budget(id: &str, file: &PaneFileInfo) -> Option<usize> {
+    let mut file = file.clone();
+    file.kind = PaneFileKind::Image;
+    file.media_type = "image/jpeg".into();
+    let empty = PaneFileImage {
+        media_type: PanePictureMediaType::Jpeg,
+        px: [u32::MAX; 2],
+        source_px: [u32::MAX; 2],
+        data_b64: String::new(),
+    };
+    let overhead = encode(id, file, None, Some(empty)).ok()?.len();
+    let raw = MAX_INITIAL_REQUEST_BYTES.checked_sub(overhead + 2)? / 4 * 3;
+    Some(raw.min(crate::picture_resize::MAX_ENCODED_BYTES))
+}
+
+fn encode(
+    id: &str,
+    file: PaneFileInfo,
+    text: Option<PaneFileText>,
+    image: Option<PaneFileImage>,
+) -> Result<String, Failure> {
+    encode_result(id, ResponseResult::PaneFile { file, text, image })
+}
+
+fn encode_result(id: &str, result: ResponseResult) -> Result<String, Failure> {
     let reply = serde_json::to_string(&SuccessResponse {
         id: id.into(),
-        result: ResponseResult::PaneFile { file, text },
+        result,
     })
     .map_err(|_| Failure::Refused)?;
     (reply.len() < MAX_INITIAL_REQUEST_BYTES)
