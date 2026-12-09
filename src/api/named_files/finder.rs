@@ -25,12 +25,19 @@ macro_rules! url_prefix {
 
 macro_rules! url_token {
     () => {
-        concat!(url_prefix!(), r#"[^\s<>"'`“”‘’「」『』，。；、！？：]*"#)
+        concat!(
+            url_prefix!(),
+            r#"(?:[^\s<>"'`“”‘’「」『』，。；、！？：]|'[[:alnum:]])*"#
+        )
     };
 }
 
 static URL_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(r"\A", url_prefix!())).expect("terminal URL prefix pattern")
+});
+
+static EMBEDDED_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(r"[=:(\[{,;]", url_prefix!())).expect("terminal embedded URL pattern")
 });
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
@@ -56,86 +63,134 @@ pub(super) fn bounded_row(row: &str) -> &str {
     &row[..row.floor_char_boundary(MAX_ROW_BYTES)]
 }
 
-// Painted boxes and table cells can leave a few columns of slack
-// before the block's longest text row. Measure that slack in terminal cells.
-const WRAP_MARGIN: usize = 4;
+// A closing rail normally has one space between it and the usable text.
+const RAIL_PADDING: usize = 1;
+const REFLOWED_MARGIN: usize = 2;
+const MIN_REFLOWED_WIDTH: usize = 20;
 const SIDE_RAILS: &[char] = &['│', '┃', '║', '┆', '┊', '╎', '╏', '|'];
+const CORNERS: &[char] = &[
+    '├', '└', '┌', '┬', '╰', '╭', '┣', '┗', '┏', '╠', '╚', '╔', '⎿',
+];
 
-pub(super) struct WrapRow<'a> {
-    text: &'a str,
+#[derive(Clone, Copy, Default)]
+pub(super) struct RowLayout {
     start: usize,
-    end_col: usize,
-    reaches_edge: bool,
+    end: usize,
+    width: usize,
+    rail_edge: Option<bool>,
+    continuation: bool,
 }
 
-pub(super) fn wrap_rows<'a>(
-    rows: impl Iterator<Item = &'a str>,
-    cols: Option<u16>,
-) -> Vec<WrapRow<'a>> {
-    let mut rows: Vec<_> = rows
-        .map(|row| {
-            let bounded = bounded_row(row);
-            let body = bounded.trim_start();
-            let rail = body.chars().next().filter(|ch| SIDE_RAILS.contains(ch));
-            let start = bounded.len()
-                - body
-                    .trim_start_matches(|ch: char| {
-                        ch.is_whitespace() || SIDE_RAILS.contains(&ch) || ch == '⎿'
-                    })
-                    .len();
-            let text = bounded.trim_end();
-            let text = rail
-                .and_then(|rail| text.strip_suffix(rail))
-                .map_or(text, str::trim_end);
-            let divider = body
-                .chars()
-                .all(|ch| ch.is_whitespace() || "╭╮╰╯┌┐└┘┏┓┗┛╔╗╚╝─━═".contains(ch))
-                || rail == Some('|')
-                    && body
-                        .chars()
-                        .all(|ch| ch.is_whitespace() || matches!(ch, '|' | '-' | ':'));
-            let end_col = if bounded.len() == row.len() && text.len() > start && !divider {
-                text.width()
-            } else {
-                0
-            };
-            WrapRow {
-                text,
-                start,
-                end_col,
-                reaches_edge: false,
-            }
-        })
-        .collect();
-    // Blank rows and horizontal rules delimit a block. A continuation
-    // can introduce a gutter of its own.
-    for block in rows.chunk_by_mut(|a, b| a.end_col != 0 && b.end_col != 0) {
-        let edge = block.iter().map(|row| row.end_col).max().unwrap_or(0);
-        let edge = cols.map_or(edge, |cols| edge.min(usize::from(cols)));
-        for row in block {
-            row.reaches_edge = row.end_col + WRAP_MARGIN >= edge;
+impl RowLayout {
+    pub(super) fn new(row: &str) -> Self {
+        let trimmed = row.trim_end();
+        let start = row.len() - skip_gutter(row).len();
+        let rail = trimmed.chars().next_back().filter(|ch| {
+            SIDE_RAILS.contains(ch) && (*ch != '|' || row.trim_start().starts_with('|'))
+        });
+        let inside = rail.map_or(trimmed, |rail| &trimmed[..trimmed.len() - rail.len_utf8()]);
+        let end = inside.trim_end().len();
+        let Some(body) = row.get(start..end).filter(|body| !body.is_empty()) else {
+            return Self::default();
+        };
+        if body
+            .chars()
+            .all(|ch| ch.is_whitespace() || "╭╮╰╯┌┐└┘┏┓┗┛╔╗╚╝─━═".contains(ch))
+            || rail == Some('|')
+                && body
+                    .chars()
+                    .all(|ch| ch.is_whitespace() || "|-:".contains(ch))
+        {
+            return Self::default();
+        }
+        Self {
+            start,
+            end,
+            width: row[..end].width(),
+            rail_edge: rail.map(|_| inside[end..].width() <= RAIL_PADDING),
+            continuation: continuation_head(bounded_row(body)),
         }
     }
-    rows
+
+    pub(super) fn wrap_edges(layouts: &[Self], cols: Option<u16>) -> Vec<bool> {
+        use std::collections::HashMap;
+        let mut widths = HashMap::new();
+        for row in layouts
+            .iter()
+            .filter(|row| row.rail_edge.is_none() && row.width >= MIN_REFLOWED_WIDTH)
+        {
+            *widths.entry(row.width).or_insert(0_usize) += 1;
+        }
+        layouts
+            .iter()
+            .map(|row| {
+                row.width != 0
+                    && row.rail_edge.unwrap_or_else(|| {
+                        Some(row.width) == cols.map(usize::from)
+                            || row.width >= MIN_REFLOWED_WIDTH
+                                && (row.width.saturating_sub(REFLOWED_MARGIN)
+                                    ..=row.width + REFLOWED_MARGIN)
+                                    .filter_map(|width| widths.get(&width))
+                                    .sum::<usize>()
+                                    >= 4
+                    })
+            })
+            .collect()
+    }
+
+    pub(super) fn can_continue(self) -> bool {
+        self.continuation
+    }
 }
 
-pub(super) struct WrappedText {
+fn skip_gutter(row: &str) -> &str {
+    let mut rest = row.trim_start();
+    loop {
+        if let Some(tail) = rest.strip_prefix(SIDE_RAILS) {
+            rest = tail.trim_start();
+        } else if let Some(tail) = rest.strip_prefix(CORNERS) {
+            rest = tail.trim_start_matches(['─', '━', '═', '-']).trim_start();
+        } else {
+            return rest;
+        }
+    }
+}
+
+fn continuation_head(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or_default();
+    let label = word.trim_end_matches(['.', ')']);
+    let numbered_bullet = word.len() < text.len()
+        && label.len() < word.len()
+        && !label.is_empty()
+        && label.bytes().all(|byte| byte.is_ascii_digit());
+    !URL_START.is_match(word.trim_start_matches(['[', '(']))
+        && !numbered_bullet
+        && !matches!(word, "-" | "+" | "–" | "—" | "+++" | "---")
+        && !word.starts_with(['*', '•', '●', '◦', '▪', '‣', '·', '>', '#'])
+}
+
+pub(super) struct WrappedText<'a> {
     text: String,
     split: usize,
     first_start: usize,
     second_start: usize,
+    second: &'a str,
+    cut_right: bool,
 }
 
-impl WrappedText {
+impl WrappedText<'_> {
     pub(super) fn candidates(
         &self,
     ) -> impl Iterator<Item = (Candidate<'_>, Range<usize>, Range<usize>)> {
-        alternatives(&self.text)
+        alternatives_in(&self.text, self.cut_right)
             .into_iter()
             .flat_map(Alternatives::candidates)
             .filter_map(|candidate| {
                 let Range { start, end } = candidate.bytes;
-                (start < self.split && self.split < end).then(|| {
+                (start < self.split
+                    && self.split < end
+                    && continues_candidate(&self.text[start..self.split], &candidate, self.second))
+                .then(|| {
                     let first = start + self.first_start..self.split + self.first_start;
                     let second = self.second_start..self.second_start + end - self.split;
                     (candidate, first, second)
@@ -144,40 +199,63 @@ impl WrappedText {
     }
 }
 
-pub(super) fn wrapped_text(first: &WrapRow<'_>, second: &WrapRow<'_>) -> Option<WrappedText> {
-    if first.end_col == 0 || second.end_col == 0 || !first.reaches_edge {
-        return None;
+pub(super) fn wrapped_text<'a>(
+    first: &str,
+    second: &'a str,
+    left: RowLayout,
+    right: RowLayout,
+) -> Option<WrappedText<'a>> {
+    let mut first_start = left.start;
+    if left.end - first_start > MAX_ROW_BYTES {
+        first_start = first.ceil_char_boundary(left.end - MAX_ROW_BYTES);
+        if !first[..first_start].ends_with(char::is_whitespace) {
+            // Discard the first partial token after a byte cut.
+            first_start += first[first_start..left.end].find(char::is_whitespace)?;
+        }
     }
-    let left = &first.text[first.start..];
-    let right = &second.text[second.start..];
-    if !can_continue(right) {
-        return None;
-    }
-    let mut text = String::with_capacity(left.len() + right.len());
+    let left = &first[first_start..left.end];
+    let second = &second[right.start..right.end];
+    let right_text = bounded_row(second);
+    let mut text = String::with_capacity(left.len() + right_text.len());
     text.push_str(left);
-    text.push_str(right);
+    text.push_str(right_text);
     Some(WrappedText {
         text,
         split: left.len(),
-        first_start: first.start,
-        second_start: second.start,
+        first_start,
+        second_start: right.start,
+        second: right_text,
+        cut_right: right_text.len() != second.len()
+            && !second[right_text.len()..].starts_with(char::is_whitespace),
     })
 }
 
-fn can_continue(text: &str) -> bool {
-    let word = text.split_whitespace().next().unwrap_or_default();
-    let label = word.trim_end_matches(['.', ')']);
-    let numbered_bullet = label.len() < word.len()
-        && !label.is_empty()
-        && label.bytes().all(|byte| byte.is_ascii_digit());
-    let sentence_word = word.trim_end_matches(['.', ',', ':', ';', '!', '?']);
-    let starts_sentence = sentence_word.chars().next().is_some_and(char::is_uppercase)
-        && sentence_word.chars().all(char::is_alphabetic)
-        && (word.len() < text.len() || sentence_word.len() < word.len());
-    !starts_sentence
-        && !numbered_bullet
-        && !matches!(word, "-" | "+" | "–" | "—")
-        && !word.starts_with(['*', '•', '●', '◦', '▪', '‣', '·', '>', '#'])
+fn continues_candidate(left: &str, joined: &Candidate<'_>, second: &str) -> bool {
+    let word = second.split_whitespace().next().unwrap_or_default();
+    let rest = second[word.len()..].trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, ')' | ']' | '"' | '\'' | '`' | '.' | ',' | ';')
+    });
+    let bare = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']']);
+    if joined.at.is_some() && bare.bytes().all(|byte| byte.is_ascii_digit()) && !rest.is_empty() {
+        return false;
+    }
+    let prose_word = !bare.is_empty()
+        && bare.chars().all(char::is_alphabetic)
+        && (!rest.is_empty() || word.ends_with(['.', '!', '?']));
+    if !prose_word {
+        return true;
+    }
+    let name = left.rsplit(['/', '\\']).next().unwrap_or_default();
+    let has_extension = |name: &str| {
+        name.rsplit_once('.')
+            .is_some_and(|(_, tail)| !tail.is_empty())
+    };
+    let joined_name = joined.path.rsplit(['/', '\\']).next().unwrap_or_default();
+    left.ends_with(['-', '_', '.'])
+        || !has_extension(name) && has_extension(joined_name)
+        || bare.chars().all(char::is_uppercase)
+            && (left.ends_with('/') || name.ends_with(char::is_uppercase))
+            && !word.ends_with(['.', '!', '?'])
 }
 
 pub(super) struct Alternatives<'a> {
@@ -215,7 +293,9 @@ impl<'a> Alternatives<'a> {
 
 fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_>> {
     let text = if text.contains(['[', ']', '(', ')']) && !URL_START.is_match(text) {
-        text
+        EMBEDDED_URL
+            .find(text)
+            .map_or(text, |url| &text[..url.start()])
     } else {
         ""
     };
@@ -232,6 +312,10 @@ fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_
 
 pub(super) fn alternatives(row: &str) -> Vec<Alternatives<'_>> {
     let text = bounded_row(row);
+    alternatives_in(text, text.len() != row.len())
+}
+
+fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
     let could_name_a_file = text.contains('/')
         || cfg!(windows) && text.contains('\\')
         || text
@@ -246,7 +330,7 @@ pub(super) fn alternatives(row: &str) -> Vec<Alternatives<'_>> {
     for token in TOKENS.find_iter(text) {
         // Ignore a token split by the cap. The omitted bytes might be
         // part of the name or a quote's closing delimiter.
-        if text.len() != row.len() && token.end() == text.len() {
+        if cut_right && token.end() == text.len() {
             break;
         }
         let word = token.as_str();
@@ -555,6 +639,8 @@ mod tests {
             "[label](preview+docs://example.invalid/(report.md))",
             "(www.example.invalid/[report.md])",
             "\"https://example.invalid/(report.md)\"",
+            "URL=https://host.invalid/(report.md)",
+            "https://host.invalid/o'reilly/(report.md)",
         ] {
             assert!(candidates(row).next().is_none(), "{row}");
         }

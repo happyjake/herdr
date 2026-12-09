@@ -257,6 +257,81 @@ fn named_files_marks_a_soft_wrapped_path_in_utf16() {
         ])
     );
     assert_eq!(marks[0]["at"], json!({"line":42,"col":7}));
+
+    let unwrapped = ws.request(&request(
+        "pane.read",
+        json!({"pane_id":pane, "source":"recent_unwrapped", "format":"ansi", "named_files":true}),
+    ));
+    let logical = &unwrapped["result"]["read"];
+    let line = logical["text"]
+        .as_str()
+        .unwrap()
+        .split('\n')
+        .position(|row| row.contains("docs/quarterly-report.md"))
+        .unwrap();
+    let logical_marks = logical["files"].as_array().unwrap();
+    assert_eq!(logical_marks.len(), 1);
+    assert_eq!(
+        logical_marks[0],
+        json!({
+            "id": marks[0]["id"],
+            "parts": [{"line":line,"start":4,"end":33,"text":"docs/quarterly-report.md:42:7"}],
+            "at": {"line":42,"col":7}
+        })
+    );
+}
+
+#[test]
+fn named_files_uses_wrap_evidence_on_logical_rows() {
+    let _lock = test_lock();
+    let fixture =
+        NamedFileServer::start_with(unique_test_dir(), "[server]\nheadless_cols = 61\n", &[]);
+    fs::create_dir(fixture.home.join("docs")).unwrap();
+    for path in ["README.md", "docs/README.md", "docs/report.md"] {
+        fs::write(fixture.home.join(path), b"fixture").unwrap();
+    }
+    let pane = fixture.pane();
+    fixture.print(&pane, &format!(
+        "\x1b[2J\x1b[H{} ls docs/\nREADME.md\n\n{:<59}│\n{:<59}│\n\n{:>60}\n  └─ ort.md\nrows ready\n",
+        "x".repeat(62), "│ ls docs/", "│ README.md", "docs/rep",
+    ));
+
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let reply = ws.request(&request(
+        "pane.read",
+        json!({"pane_id":pane, "source":"recent_unwrapped", "format":"ansi", "named_files":true}),
+    ));
+    let read = &reply["result"]["read"];
+    assert_eq!(read["cols"], 60, "{read}");
+    let rows = read["text"]
+        .as_str()
+        .unwrap()
+        .split('\n')
+        .collect::<Vec<_>>();
+    assert!(rows.iter().any(|row| row.starts_with(&"x".repeat(62))));
+    let marks = read["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 3, "{marks:?}");
+    let texts = marks
+        .iter()
+        .map(|mark| {
+            mark["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        [
+            vec!["README.md"],
+            vec!["README.md"],
+            vec!["docs/rep", "ort.md"]
+        ]
+    );
+    assert_eq!(marks[0]["id"], marks[1]["id"]);
+    assert_eq!(marks[2]["parts"][1]["start"], 5);
 }
 
 #[test]
