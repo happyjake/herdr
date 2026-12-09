@@ -341,6 +341,9 @@ fn sniff(bytes: &[u8], size: u64) -> Sniffed {
     if let Some(format) = raster::Format::sniff(bytes) {
         return Sniffed::Raster(format);
     }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Sniffed::Other("image/webp");
+    }
     if bytes.starts_with(b"%PDF-") {
         return Sniffed::Other("application/pdf");
     }

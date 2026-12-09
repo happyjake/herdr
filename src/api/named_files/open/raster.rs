@@ -22,7 +22,6 @@ pub(super) enum Format {
     Png,
     Jpeg,
     Gif,
-    Webp,
 }
 
 impl Format {
@@ -33,8 +32,6 @@ impl Format {
             Some(Self::Jpeg)
         } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
             Some(Self::Gif)
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            Some(Self::Webp)
         } else {
             None
         }
@@ -45,7 +42,6 @@ impl Format {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Gif => "image/gif",
-            Self::Webp => "image/webp",
         }
     }
 }
@@ -71,7 +67,6 @@ pub(super) fn preview(
             Format::Png => png_pixels(&bytes),
             Format::Jpeg => jpeg_pixels(&bytes),
             Format::Gif => gif_pixels(&bytes),
-            Format::Webp => webp_pixels(&bytes),
         }?;
         let source_px = pixels.image_px;
         drop(bytes);
@@ -303,56 +298,6 @@ fn gif_pixels(bytes: &[u8]) -> Option<KittyPicturePixels<'static>> {
             Some(frame(size, 4, data))
         },
     )
-}
-
-fn webp_pixels(bytes: &[u8]) -> Option<KittyPicturePixels<'static>> {
-    let size = webp_size(bytes)?;
-    // The decoder budgets its scratch allocations, including lossless
-    // tables. Reserve room for the input buffer and encoder separately.
-    let held = ENCODE_SCRATCH + bytes.len() as u64;
-    decode_checked(size, pixels(size) * 4 + held, || {
-        let image =
-            fabric_webp::decode_with_limits(bytes, MAX_PIXELS, MAX_WORKING_BYTES - held).ok()?;
-        if [image.width, image.height] != size || image.rgba.len() as u64 != pixels(size) * 4 {
-            return None;
-        }
-        Some(frame(size, 4, image.rgba))
-    })
-}
-
-fn webp_size(bytes: &[u8]) -> Option<[u32; 2]> {
-    let end = (u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize).checked_add(8)?;
-    let chunk = bytes.get(12..end)?;
-    let tag = chunk.get(..4)?.try_into().ok()?;
-    let length = u32::from_le_bytes(chunk.get(4..8)?.try_into().ok()?) as usize;
-    let payload = chunk.get(8..8usize.checked_add(length)?)?;
-    if tag == b"VP8X" {
-        // The decoder separately checks first-frame bounds against this canvas.
-        Some([le24(payload.get(4..)?)? + 1, le24(payload.get(7..)?)? + 1])
-    } else {
-        webp_frame_size(tag, payload)
-    }
-}
-
-fn le24(bytes: &[u8]) -> Option<u32> {
-    let &[a, b, c] = bytes.get(..3)? else {
-        return None;
-    };
-    Some(u32::from_le_bytes([a, b, c, 0]))
-}
-
-fn webp_frame_size(tag: &[u8; 4], bytes: &[u8]) -> Option<[u32; 2]> {
-    match tag {
-        b"VP8 " if bytes.get(3..6)? == b"\x9d\x01\x2a" => Some([
-            u32::from(u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?) & 0x3fff),
-            u32::from(u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?) & 0x3fff),
-        ]),
-        b"VP8L" if *bytes.first()? == 0x2f => {
-            let word = u32::from_le_bytes(bytes.get(1..5)?.try_into().ok()?);
-            Some([(word & 0x3fff) + 1, ((word >> 14) & 0x3fff) + 1])
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -175,26 +175,6 @@ fn named_file_images_decode_first_frames_and_cope_with_hostile_inputs() {
         ("many.gif", &many, Some(255)),
         ("damaged-tail.gif", &damaged_tail, Some(255)),
         (
-            "lossy.webp",
-            include_bytes!("fixtures/lossy.webp"),
-            Some(255),
-        ),
-        (
-            "lossless.webp",
-            include_bytes!("fixtures/lossless.webp"),
-            Some(255),
-        ),
-        (
-            "alpha.webp",
-            include_bytes!("fixtures/alpha.webp"),
-            Some(128),
-        ),
-        (
-            "anim.webp",
-            include_bytes!("fixtures/animation.webp"),
-            Some(255),
-        ),
-        (
             "interlaced.png",
             include_bytes!("fixtures/interlaced.png"),
             Some(255),
@@ -364,5 +344,50 @@ fn named_file_png_animation_uses_the_first_frame_on_its_canvas() {
     assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
     for index in [18, 19, 45] {
         assert_eq!(&pixels[index * 4..index * 4 + 4], &[255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn named_file_webp_fixtures_open_as_exportable_file_facts() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let fixtures: &[(&str, &[u8])] = &[
+        ("lossy.webp", include_bytes!("fixtures/lossy.webp")),
+        ("lossless.webp", include_bytes!("fixtures/lossless.webp")),
+        ("alpha.webp", include_bytes!("fixtures/alpha.webp")),
+        ("animation.webp", include_bytes!("fixtures/animation.webp")),
+    ];
+    for (name, bytes) in fixtures {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names: Vec<_> = fixtures.iter().map(|(name, _)| *name).collect();
+    let marks = listed(&fixture, &pane, &names);
+    let mut client = Client::new(&fixture);
+    for (name, bytes) in fixtures {
+        let id = &marks[*name];
+        let reply = open_image(&mut client, &pane, id, 64);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], "other", "{name}");
+        assert_eq!(opened["file"]["media_type"], "image/webp", "{name}");
+        assert_eq!(opened["file"]["name"], *name);
+        assert_eq!(opened["file"]["size"], bytes.len());
+        assert_eq!(opened["file"]["exportable"], true);
+        assert!(opened.get("image").is_none());
+        assert!(opened.get("text").is_none());
+        let chunk = client.both(
+            "pane.file.chunk",
+            json!({"pane_id":pane,"file_id":id,"version":opened["file"]["version"],"offset":0}),
+        );
+        assert_eq!(chunk["result"]["type"], "pane_file_chunk");
+        assert_eq!(chunk["result"]["offset"], 0);
+        assert_eq!(chunk["result"]["eof"], true);
+        assert_eq!(
+            STANDARD
+                .decode(chunk["result"]["bytes_b64"].as_str().unwrap())
+                .unwrap(),
+            *bytes,
+            "{name}"
+        );
     }
 }

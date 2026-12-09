@@ -33,7 +33,6 @@ clap = { version = "4.5", default-features = false, features = ["std", "help", "
 clap_complete = "4.5"
 crossterm = "0.29"
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
-fabric_webp = { version = "0.1.57", default-features = false }
 ctrlc = { version = "3", features = ["termination"] }
 interprocess = "2.4.2"
 jpeg-encoder = "0.6.1"

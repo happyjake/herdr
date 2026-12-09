@@ -546,12 +546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fabric_webp"
-version = "0.1.57"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5331ed323088755f0d21d4007807ab29e626e7c3a06c89115aa0a99f7780dff5"
-
-[[package]]
 name = "fancy-regex"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,7 +822,6 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "ctrlc",
- "fabric_webp",
  "futures-util",
  "getrandom 0.3.4",
  "ghostty-vt",

@@ -1662,14 +1662,15 @@ first 64 MiB and returns the last window if it cannot find the line there.
 In this version a single line longer than two windows shows only its
 start and end. Export gives the whole file.
 
-The server checks the bytes for type. PNG, JPEG, GIF, and WebP previews
+The server checks the bytes for type. PNG, JPEG, and GIF previews
 use `kind: "image"`. The `image` object carries the encoded copy as
 `data_b64`, its `media_type`, its dimensions in `px`, and the original
 dimensions in `source_px`. Copies use the same width buckets, resampling,
 and PNG or JPEG encoding as `pane.picture`. The server never enlarges
 an image and uses the first frame of an animation. An image over
 64 megapixels, over the 64 MiB input limit, or one the server cannot
-decode returns `kind: "other"` with the source media type.
+decode returns `kind: "other"` with the source media type. WebP files
+return `kind: "other"` with `image/webp` and can still be exported.
 
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
