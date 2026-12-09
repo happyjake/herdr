@@ -17,11 +17,21 @@ pub(super) struct Candidate<'a> {
 // URL tokens keep their brackets so a path within a URL never becomes an
 // independent candidate. These alternatives only consume a primitive token;
 // pairing quotes takes one pass over the tokens.
-macro_rules! url_token {
+macro_rules! url_prefix {
     () => {
-        r#"(?i:[a-z][a-z0-9+.-]*://|(?:https?|ftp|file|mailto|data|ssh|smb|tel|urn):|www\.|//)[^\s<>"'`“”‘’「」『』，。；、！？：]*"#
+        r"(?i:[a-z][a-z0-9+.-]*://|(?:https?|ftp|file|mailto|data|ssh|smb|tel|urn):|www\.|//)"
     };
 }
+
+macro_rules! url_token {
+    () => {
+        concat!(url_prefix!(), r#"[^\s<>"'`“”‘’「」『』，。；、！？：]*"#)
+    };
+}
+
+static URL_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(r"\A", url_prefix!())).expect("terminal URL prefix pattern")
+});
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -204,18 +214,18 @@ impl<'a> Alternatives<'a> {
 }
 
 fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_>> {
-    let wrapped_tail = text.find(['[', '(']).and_then(|index| {
-        candidate(&text[index..], start + index, false)
-            .filter(|candidate| candidate.bytes.start > start + index)
-    });
-    let pieces = if text.contains(['[', ']', '(', ')']) {
+    let text = if text.contains(['[', ']', '(', ')']) && !URL_START.is_match(text) {
         text
     } else {
         ""
     };
+    let wrapped_tail = text.find(['[', '(']).and_then(|index| {
+        candidate(&text[index..], start + index, false)
+            .filter(|candidate| candidate.bytes.start > start + index)
+    });
     wrapped_tail.into_iter().chain(
         PIECES
-            .find_iter(pieces)
+            .find_iter(text)
             .filter_map(move |token| candidate(token.as_str(), start + token.start(), false)),
     )
 }
@@ -289,6 +299,9 @@ fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
     let text = text.trim_end_matches(['.', ',', ':', ';']);
     let wrappers = wrapping_brackets(text)?;
     let text = text[wrappers..text.len() - wrappers].trim_end_matches(['.', ',', ':', ';']);
+    if URL_START.is_match(text) {
+        return None;
+    }
     let start = start + wrappers;
     let (path, at) = split_suffix(text)?;
     is_path(path, quoted).then_some(Candidate {
@@ -428,7 +441,10 @@ fn is_path(path: &str, quoted: bool) -> bool {
     }
 
     let Some((stem, extension)) = name.rsplit_once('.') else {
-        return extensionless_relative(path, separator);
+        return path.contains(separator)
+            && (name.bytes().any(|byte| byte.is_ascii_uppercase())
+                || matches!(name, "makefile" | "dockerfile")
+                || extensionless_relative(path, separator, quoted));
     };
     if stem.is_empty() {
         return path.contains(separator);
@@ -446,37 +462,29 @@ fn is_path(path: &str, quoted: bool) -> bool {
     )
 }
 
-fn extensionless_relative(path: &str, separator: impl Fn(char) -> bool) -> bool {
-    let mut components = path.split(separator);
-    let Some(first) = components.next() else {
-        return false;
-    };
+fn extensionless_relative(path: &str, separator: impl Fn(char) -> bool, quoted: bool) -> bool {
     let ordinary = |part: &str| {
         !part.is_empty()
             && part.chars().all(|ch| {
-                ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '[' | ']' | '(' | ')')
+                ch.is_alphanumeric()
+                    || matches!(ch, '-' | '_' | '.' | '[' | ']' | '(' | ')')
+                    || quoted && ch == ' '
             })
     };
-    // Keep familiar git refs, MIME types and common slash-separated prose out.
-    if matches!(first, "feature" | "refs")
-        || matches!(
-            path,
-            "and/or"
-                | "text/html"
-                | "text/css"
-                | "text/plain"
-                | "text/javascript"
-                | "application/json"
-                | "application/xml"
-                | "image/png"
-                | "image/jpeg"
-        )
-        || !ordinary(first)
-        || !path.chars().any(char::is_alphabetic)
-    {
-        return false;
-    }
-    components.next().is_some_and(ordinary) && components.all(ordinary)
+    // Keep familiar MIME types and common slash-separated prose out.
+    !matches!(
+        path,
+        "and/or"
+            | "text/html"
+            | "text/css"
+            | "text/plain"
+            | "text/javascript"
+            | "application/json"
+            | "application/xml"
+            | "image/png"
+            | "image/jpeg"
+    ) && path.chars().any(char::is_alphabetic)
+        && path.split(separator).all(ordinary)
 }
 
 #[cfg(test)]
@@ -524,6 +532,41 @@ mod tests {
     }
 
     #[test]
+    fn named_files_finder_keeps_older_and_lowercase_extensionless_paths() {
+        for (row, path) in [
+            ("\"build tools/Makefile\"", "build tools/Makefile"),
+            ("\"build tools/dockerfile\"", "build tools/dockerfile"),
+            ("feature/README", "feature/README"),
+            ("refs/guide", "refs/guide"),
+            ("bin/tool", "bin/tool"),
+        ] {
+            assert_eq!(
+                candidates(row).map(|entry| entry.path).collect::<Vec<_>>(),
+                [path],
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_files_finder_never_takes_path_pieces_from_urls() {
+        for row in [
+            "https://example.invalid/(report.md)",
+            "[label](preview+docs://example.invalid/(report.md))",
+            "(www.example.invalid/[report.md])",
+            "\"https://example.invalid/(report.md)\"",
+        ] {
+            assert!(candidates(row).next().is_none(), "{row}");
+        }
+        assert_eq!(
+            candidates("app/[id]/page.tsx")
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            ["app/[id]/page.tsx"]
+        );
+    }
+
+    #[test]
     fn named_files_finder_recognizes_agent_output_rows() {
         let rows: &[(&str, &[&str])] = &[
             ("See src/app.ts for the implementation.", &["src/app.ts"]),
@@ -556,7 +599,7 @@ mod tests {
             ),
             (
                 "feature/x and/or 1/2 3:4 2026-12-10 2026/12/10 text/html",
-                &[],
+                &["feature/x"],
             ),
             (
                 "v1.2.3 0.9.5 @scope/name --foo=bar --file=src/app.ts e.g. i.e. etc.",

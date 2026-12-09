@@ -5,7 +5,7 @@ mod policy_cache;
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
     time::{Duration, Instant},
@@ -266,12 +266,20 @@ fn find_marks(
             None
         };
         let left_limit = wrap.as_ref().map_or(0, |wrap| wrap.second_end);
-        let bounded = finder::bounded_row(row);
-        let mut next_position = None;
+        let mut confirmed: BTreeMap<_, (_, finder::Candidate<'_>)> = BTreeMap::new();
         let mut exhausted = false;
         'groups: for group in finder::alternatives(row).into_iter().rev() {
             for candidate in group.candidates() {
-                if candidate.bytes.start < left_limit || candidate.bytes.end > right_limit {
+                // Candidates are offered in preference order. An accepted
+                // whole span claims its inner ranges, while disjoint pieces
+                // can each name a file.
+                if candidate.bytes.start < left_limit
+                    || candidate.bytes.end > right_limit
+                    || confirmed
+                        .range(..candidate.bytes.end)
+                        .next_back()
+                        .is_some_and(|(_, (_, prior))| prior.bytes.end > candidate.bytes.start)
+                {
                     continue;
                 }
                 let file = match answer(candidate.path) {
@@ -282,24 +290,31 @@ fn find_marks(
                         break 'groups;
                     }
                 };
-                let (next_byte, next_utf16) = next_position
-                    .unwrap_or_else(|| (bounded.len(), bounded.encode_utf16().count()));
-                let text = &row[candidate.bytes.clone()];
-                let end = next_utf16 - row[candidate.bytes.end..next_byte].encode_utf16().count();
-                let start = end - text.encode_utf16().count();
-                next_position = Some((candidate.bytes.start, start));
-                let part = NamedFilePart {
-                    line,
-                    start,
-                    end,
-                    text: text.to_owned(),
-                };
-                found.push((file, vec![part], candidate.at));
-                if found.len() == MAX_MARKS {
-                    break 'rows;
+                confirmed.insert(candidate.bytes.start, (file, candidate));
+                if found.len() + confirmed.len() == MAX_MARKS {
+                    break 'groups;
                 }
-                break;
             }
+        }
+        let bounded = finder::bounded_row(row);
+        let mut next_position = None;
+        for (file, candidate) in confirmed.into_values().rev() {
+            let (next_byte, next_utf16) =
+                next_position.unwrap_or_else(|| (bounded.len(), bounded.encode_utf16().count()));
+            let text = &row[candidate.bytes.clone()];
+            let end = next_utf16 - row[candidate.bytes.end..next_byte].encode_utf16().count();
+            let start = end - text.encode_utf16().count();
+            next_position = Some((candidate.bytes.start, start));
+            let part = NamedFilePart {
+                line,
+                start,
+                end,
+                text: text.to_owned(),
+            };
+            found.push((file, vec![part], candidate.at));
+        }
+        if found.len() == MAX_MARKS {
+            break 'rows;
         }
         if let Some(wrap) = wrap {
             consumed_tail = Some(wrap.first_start);
@@ -577,6 +592,46 @@ mod tests {
         PaneFiles::default().publish(find_marks(text, ReadFormat::Text, Some(cols), |path| {
             Ok(files.contains(&path).then(|| listed(path, path)))
         }))
+    }
+
+    #[test]
+    fn named_files_lists_disjoint_paths_in_quotes() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "\"read report.md and src/lib.rs now\"",
+                &["report.md", "src/lib.rs"],
+                &["report.md", "src/lib.rs"],
+            ),
+            (
+                "\"read report.md and src/lib.rs\"",
+                &["read report.md and src/lib.rs", "report.md", "src/lib.rs"],
+                &["read report.md and src/lib.rs"],
+            ),
+            (
+                "\"read head.md(tail.md) and notes.md now\"",
+                &["head.md", "tail.md", "notes.md"],
+                &["head.md", "tail.md", "notes.md"],
+            ),
+            (
+                "\"https://example.invalid/(report.md) and notes.md\"",
+                &["report.md", "notes.md"],
+                &["notes.md"],
+            ),
+            (
+                "app/[id]/page.tsx",
+                &["app/[id]/page.tsx", "[id]/page.tsx"],
+                &["app/[id]/page.tsx"],
+            ),
+        ];
+        for (row, files, expected) in cases {
+            let marks = list_fixture(row, 80, files);
+            assert!(marks.iter().all(|mark| mark.parts.len() == 1));
+            let texts = marks
+                .iter()
+                .map(|mark| mark.parts[0].text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(&texts, expected, "{row}");
+        }
     }
 
     #[test]

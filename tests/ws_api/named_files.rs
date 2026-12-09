@@ -313,7 +313,10 @@ fn named_files_confirms_extensionless_and_balanced_paths_and_quoted_alternatives
     for path in [
         "bin/tool",
         "scripts/deploy",
+        "build tools/Makefile",
+        "feature/README",
         "report.md",
+        "src/lib.rs",
         "draft.md",
         "read draft.md",
         "app/[id]/page.tsx",
@@ -329,7 +332,11 @@ fn named_files_confirms_extensionless_and_balanced_paths_and_quoted_alternatives
         &pane,
         concat!(
             "bin/tool and scripts/deploy\n",
+            "\"build tools/Makefile\" and feature/README\n",
+            "\"read report.md and src/lib.rs now\"\n",
             "\"please read report.md\" and \"read draft.md\"\n",
+            "https://example.invalid/(report.md)\n",
+            "[link](preview://example.invalid/(report.md))\n",
             "app/[id]/page.tsx and app/(auth)/login.ts\n",
             "\"please see app/[id]/page.tsx\" and Read(app/(auth)/login.ts)\n",
             "Read(fallback.md) and [fallback.md]\n",
@@ -352,6 +359,10 @@ fn named_files_confirms_extensionless_and_balanced_paths_and_quoted_alternatives
         [
             "bin/tool",
             "scripts/deploy",
+            "build tools/Makefile",
+            "feature/README",
+            "report.md",
+            "src/lib.rs",
             "report.md",
             "read draft.md",
             "app/[id]/page.tsx",
