@@ -62,7 +62,7 @@ impl Trace {
         Self::new(&crate::session::data_dir(), MAX_TRACE_BYTES)
     }
 
-    fn new(dir: &Path, max_bytes: u64) -> Self {
+    pub(super) fn new(dir: &Path, max_bytes: u64) -> Self {
         Self {
             path: dir.join("named-files.log"),
             max_bytes,

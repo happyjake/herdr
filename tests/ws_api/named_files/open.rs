@@ -501,3 +501,30 @@ fn named_file_open_survives_trace_failure_and_warns_once() {
         1
     );
 }
+
+#[test]
+fn named_file_open_and_chunk_accept_the_pane_read_legacy_id() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let legacy = pane.replace(":p", "-");
+    fs::write(fixture.home.join("notes.md"), "readable").unwrap();
+    let marks = listed(&fixture, &legacy, &["notes.md"]);
+    let id = &marks["notes.md"];
+    let mut client = Client::new(&fixture);
+    let reply = client.open(&legacy, id, Value::Null);
+    let opened = result(&reply);
+    assert_eq!(opened["text"]["content"], "readable");
+    let chunk = client.both(
+        "pane.file.chunk",
+        json!({
+            "pane_id": legacy, "file_id": id, "version": opened["file"]["version"], "offset": 0
+        }),
+    );
+    assert_eq!(
+        chunk["result"],
+        json!({
+            "type":"pane_file_chunk", "offset":0, "bytes_b64":"cmVhZGFibGU=", "eof":true
+        })
+    );
+}

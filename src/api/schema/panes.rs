@@ -1288,13 +1288,30 @@ pub struct PaneFileInfo {
     pub exportable: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneFileKind {
     Text,
     Image,
     Svg,
     Other,
+    /// A future kind received by a client.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+impl schemars::JsonSchema for PaneFileKind {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PaneFileKind".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "The file kind. Clients accept future kind strings.",
+            "examples": ["text", "image", "svg", "other"]
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

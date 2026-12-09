@@ -136,9 +136,13 @@ pub(in crate::api) fn handle_open(
     }
 }
 
-fn lookup(api_tx: &ApiRequestSender, pane_id: &str, file_id: &str) -> Option<ListedFile> {
+fn lookup(
+    api_tx: &ApiRequestSender,
+    pane_id: &str,
+    file_id: &str,
+) -> Result<Option<ListedFile>, Failure> {
     let found = Arc::new(OnceLock::new());
-    dispatch_to_app_with_timeout(
+    let response = dispatch_to_app_with_timeout(
         Request {
             id: String::new(),
             method: Method::InternalNamedFile {
@@ -150,7 +154,14 @@ fn lookup(api_tx: &ApiRequestSender, pane_id: &str, file_id: &str) -> Option<Lis
         api_tx,
         Some(Duration::from_secs(2)),
     );
-    found.get().cloned()
+    // An unset record is a miss only after the app acknowledges the lookup.
+    match serde_json::from_str::<SuccessResponse>(&response) {
+        Ok(SuccessResponse {
+            result: ResponseResult::Ok {},
+            ..
+        }) => Ok(found.get().cloned()),
+        _ => Err(Failure::Busy),
+    }
 }
 
 impl OpenState {
@@ -163,7 +174,7 @@ impl OpenState {
         id: &str,
         params: &PaneFileOpenParams,
         shared: &SharedNamedFiles,
-        lookup: impl FnOnce() -> Option<ListedFile>,
+        lookup: impl FnOnce() -> Result<Option<ListedFile>, Failure>,
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         self.with_file(shared, lookup, trace, |path, policy, opened, trace| {
@@ -174,14 +185,14 @@ impl OpenState {
     fn with_file<T>(
         &self,
         shared: &SharedNamedFiles,
-        lookup: impl FnOnce() -> Option<ListedFile>,
+        lookup: impl FnOnce() -> Result<Option<ListedFile>, Failure>,
         trace: &mut OpenFacts,
         read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         if !shared.enabled() {
             return Err(Failure::Off);
         }
-        let listed = lookup().ok_or(Failure::Unknown)?;
+        let listed = lookup()?.ok_or(Failure::Unknown)?;
         let current = shared.current();
         if !current.config.enabled {
             return Err(Failure::Off);
@@ -448,6 +459,72 @@ fn encode_result(id: &str, result: ResponseResult) -> Result<String, Failure> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn named_file_open_and_chunk_report_a_pending_lookup_as_busy() {
+        use crate::api::schema::{ErrorResponse, PaneFileChunkParams};
+
+        let (dir, _) = fixture();
+        let shared = SharedNamedFiles::default();
+        let trace = Trace::new(&dir, 64 * 1024);
+        assert!(shared.access.trace.set(trace).is_ok());
+        let registry = crate::api::SharedCredentialRegistry::open(dir.join("credentials.json"));
+        let credentials = CredentialContext::local_socket(registry);
+        // The app keeps its request channel open but hasn't serviced either
+        // lookup. Neither connection has a completed pane-table answer.
+        let (api_tx, _pending) = tokio::sync::mpsc::unbounded_channel();
+        let (open, chunk) = std::thread::scope(|scope| {
+            let open = scope.spawn(|| {
+                handle_open(
+                    "open".into(),
+                    PaneFileOpenParams {
+                        pane_id: "w1:p1".into(),
+                        file_id: "f_pending".into(),
+                        place: None,
+                        width_px: None,
+                    },
+                    &api_tx,
+                    &shared,
+                    &credentials,
+                )
+            });
+            let chunk = scope.spawn(|| {
+                handle_chunk(
+                    "chunk".into(),
+                    PaneFileChunkParams {
+                        pane_id: "w1:p1".into(),
+                        file_id: "f_pending".into(),
+                        version: "v_current".into(),
+                        offset: CHUNK_BYTES as u64,
+                    },
+                    &api_tx,
+                    &shared,
+                    &credentials,
+                )
+            });
+            (open.join().unwrap(), chunk.join().unwrap())
+        });
+        for raw in [open, chunk] {
+            let failure: ErrorResponse = serde_json::from_str(&raw).unwrap();
+            assert_eq!(failure.error.code, "file_busy");
+        }
+        let log = std::fs::read_to_string(dir.join("named-files.log")).unwrap();
+        let lines: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|line| line["event"] == "open"));
+        assert!(lines.iter().any(|line| line["event"] == "export"));
+        for line in lines {
+            assert_eq!(line["outcome"], "file_busy");
+            assert_eq!(line["pane_id"], "w1:p1");
+            assert_eq!(line["local"], true);
+            assert!(line.get("path").is_none());
+            assert!(line.get("file_id").is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn fixture() -> (std::path::PathBuf, std::path::PathBuf) {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
@@ -501,10 +578,10 @@ mod tests {
             state
                 .with_file::<()>(
                     &SharedNamedFiles::default(),
-                    || Some(ListedFile {
+                    || Ok(Some(ListedFile {
                         canonical: "placeholder".into(),
                         spelling: "placeholder".into()
-                    }),
+                    })),
                     &mut OpenFacts::default(),
                     |_, _, _, _| panic!("a fifth reader reached the file"),
                 )

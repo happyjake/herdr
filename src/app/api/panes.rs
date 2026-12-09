@@ -1866,7 +1866,7 @@ impl App {
         pane: &str,
         file: &str,
     ) -> Option<crate::api::named_files::ListedFile> {
-        let (_, pane) = self.parse_current_public_pane_id(pane)?;
+        let pane = self.unique_terminal_pane(pane)?;
         self.named_file_panes.get(&pane)?.lookup(file)
     }
 

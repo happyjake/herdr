@@ -34,13 +34,28 @@ impl App {
         &self,
         target: &str,
     ) -> Result<TerminalTarget, TerminalTargetError> {
+        self.single_terminal_match(target, self.terminal_target_matches(target))?
+            .ok_or_else(|| TerminalTargetError::NotFound {
+                target: target.to_string(),
+            })
+    }
+
+    /// Resolve the same target forms without probing directories for an
+    /// ambiguity diagnostic.
+    pub(super) fn unique_terminal_pane(&self, target: &str) -> Option<crate::layout::PaneId> {
+        let mut matches = self.terminal_target_matches(target).into_iter();
+        let pane = matches.next()?.pane_id;
+        matches.next().is_none().then_some(pane)
+    }
+
+    fn terminal_target_matches(&self, target: &str) -> Vec<TerminalTarget> {
         let terminal_matches: Vec<_> = self
             .terminal_targets()
             .into_iter()
             .filter(|candidate| candidate.terminal_id == target)
             .collect();
-        if let Some(resolved) = self.single_terminal_match(target, terminal_matches)? {
-            return Ok(resolved);
+        if !terminal_matches.is_empty() {
+            return terminal_matches;
         }
 
         // Pane commands route here, so accept every pane-id form their
@@ -49,18 +64,15 @@ impl App {
         // resolve_agent_target.
         if let Some((ws_idx, pane_id)) = self.parse_pane_id(target) {
             if let Some(resolved) = self.terminal_target_for_pane(ws_idx, pane_id) {
-                return Ok(resolved);
+                return vec![resolved];
             }
         }
 
         if target.starts_with("term_") {
-            return Err(TerminalTargetError::NotFound {
-                target: target.to_string(),
-            });
+            return Vec::new();
         }
 
-        let agent_matches: Vec<_> = self
-            .terminal_targets()
+        self.terminal_targets()
             .into_iter()
             .filter(|candidate| {
                 self.state
@@ -71,14 +83,7 @@ impl App {
                             || terminal.effective_agent_label() == Some(target)
                     })
             })
-            .collect();
-        if let Some(resolved) = self.single_terminal_match(target, agent_matches)? {
-            return Ok(resolved);
-        }
-
-        Err(TerminalTargetError::NotFound {
-            target: target.to_string(),
-        })
+            .collect()
     }
 
     pub(crate) fn resolve_agent_prompt_target(

@@ -1653,10 +1653,14 @@ file's identity, size, or change time. Files up to 64 MiB are exportable.
 Text replies carry a `text` object with `content`, `start_byte`,
 `end_byte` (exclusive), `more_before`, and `more_after`. The server
 keeps the complete JSON reply under 1 MiB, splitting within a line on a
-UTF-8 character boundary when necessary. For files up to 64 MiB
-`first_line` gives the one-based line at the start of the window.
-For a larger file, a line request searches the first 64 MiB and
-returns the last window if it cannot find the requested line there.
+UTF-8 character boundary when necessary and keeping CRLF pairs intact.
+LF ends a line in the file and in the returned text. A lone CR is content.
+
+For files up to 64 MiB, `first_line` gives the one-based line at the
+start of the window. Above that ceiling, a line request searches only the
+first 64 MiB and returns the last window if it cannot find the line there.
+In this version a single line longer than two windows shows only its
+start and end. Export gives the whole file.
 
 The server checks the bytes for type. PNG, JPEG, GIF, and WebP previews
 use `kind: "image"`. The `image` object carries the encoded copy as
@@ -1680,7 +1684,7 @@ or `text/plain`.
 | `file_unknown` | The pane no longer exists or the server no longer holds that id for the pane. |
 | `file_gone` | The listed spelling no longer resolves to a file. |
 | `file_refused` | The current path or file type is outside the hand-over policy, or the server could not verify the opened file. |
-| `file_busy` | The file-read or picture-worker limit is reached. Retry later. |
+| `file_busy` | The pane lookup timed out or the file-read or picture-worker limit is reached. Retry later. |
 
 Every open writes one JSON line to `named-files.log` beside the server log.
 A successful chunk at offset zero and every refused chunk also write a line.

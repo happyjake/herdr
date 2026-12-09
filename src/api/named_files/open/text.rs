@@ -120,6 +120,13 @@ fn forward(
             }
         })
         .count();
+    // The extra escaped byte for CR leaves room to inspect its successor
+    // in the raw buffer. If the delimiter did not fit, leave it whole.
+    let fit = if fit > 0 && bytes.get(fit - 1..=fit) == Some(b"\r\n") {
+        fit - 1
+    } else {
+        fit
+    };
     bytes.truncate(fit);
     if start.byte + (fit as u64) < size && bytes.last() != Some(&b'\n') {
         if let Some(last_line_end) = bytes.iter().rposition(|byte| *byte == b'\n') {
@@ -154,7 +161,11 @@ fn tail(file: &mut File, size: u64, budget: usize) -> io::Result<Option<PaneFile
         })
         .count();
     let mut start = bytes.len() - fit;
-    if start > 0 && bytes[start - 1] != b'\n' {
+    if start > 0 && bytes.get(start - 1..=start) == Some(b"\r\n") {
+        // The reverse budget fit the LF without its CR. Leave both in the
+        // omitted prefix rather than beginning the suffix with half a pair.
+        start += 1;
+    } else if start > 0 && bytes[start - 1] != b'\n' {
         // A terminal newline belongs to the last line. Keep part of an
         // oversize final line even when it is terminated by a newline.
         if let Some(newline) = bytes
@@ -253,5 +264,50 @@ fn escape_cost(byte: u8) -> usize {
         b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 0x08 | 0x0c => 2,
         0x00..=0x1f => 6,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn named_file_windows_keep_crlf_pairs_at_both_boundaries() {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "named-file-window-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let contents = b"abcdef\r\nabcdefghij\r\n";
+        file.write_all(contents).unwrap();
+        let size = contents.len() as u64;
+
+        let start = window(&mut file, size, 8, None).unwrap().unwrap();
+        assert_eq!(start.content, "abcdef");
+        assert_eq!(start.end_byte, 6);
+        assert!(start.more_after);
+
+        let end_place = Some(PaneFilePlace::Edge(PaneFileEdge::End));
+        let end = window(&mut file, size, 8, end_place).unwrap().unwrap();
+        assert_eq!(end.content, "ghij\r\n");
+        assert_eq!(end.first_line, Some(2));
+        assert_eq!(end.end_byte, size);
+        assert!(end.more_before && !end.more_after);
+
+        // For a suffix whose budget fits the final LF alone, leave both
+        // bytes behind rather than returning a split line ending.
+        let end = window(&mut file, size, 2, end_place).unwrap().unwrap();
+        assert_eq!(end.content, "");
+        assert_eq!(end.start_byte, size);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -734,30 +734,21 @@ fn extra_secret(path: &Path, globs: &[regex::Regex]) -> bool {
         return false;
     }
     let matches = |text: &str| globs.iter().any(|glob| glob.is_match(text));
-    let full_path = path.to_string_lossy();
-    #[cfg(windows)]
-    let full_path = full_path.replace('\\', "/");
-    if matches(&full_path) {
+    let matches_path = |candidate: &Path| {
+        let full_path = candidate.to_string_lossy();
+        #[cfg(windows)]
+        let full_path = full_path.replace('\\', "/");
+        matches(&full_path)
+    };
+    if matches_path(path) || path.iter().any(|part| matches(&part.to_string_lossy())) {
         return true;
     }
-    let mut stripped_path = PathBuf::new();
-    let mut changed = false;
-    for part in path.iter() {
-        let part = part.to_string_lossy();
-        let stripped = without_backups(&part);
-        if matches(&part) || matches(stripped) {
-            return true;
-        }
-        changed |= stripped.len() != part.len();
-        stripped_path.push(stripped);
-    }
-    if !changed {
-        return false;
-    }
-    let stripped = stripped_path.to_string_lossy();
-    #[cfg(windows)]
-    let stripped = stripped.replace('\\', "/");
-    matches(&stripped)
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        let stripped = without_backups(&name);
+        stripped.len() != name.len()
+            && (matches(stripped) || matches_path(&path.with_file_name(stripped)))
+    })
 }
 
 // Glob stars and question marks stop at a separator; a double star spans

@@ -384,6 +384,43 @@ fn generated_protocol_schema_artifact_is_current() {
 }
 
 #[test]
+fn pane_file_typed_client_accepts_an_unfamiliar_kind() {
+    let reply = serde_json::json!({
+        "id": "preview",
+        "result": {
+            "type": "pane_file",
+            "file": {
+                "name": "report.bin", "path": "~/report.bin", "size": 17, "modified_ms": 10,
+                "version": "v_test", "kind": "future_format", "media_type": "application/octet-stream",
+                "exportable": true
+            }
+        }
+    });
+    let parsed = crate::api::client::parse_response_value(reply.clone()).unwrap();
+    let ResponseResult::PaneFile { file, .. } = parsed.result else {
+        panic!("expected file metadata");
+    };
+    assert_eq!(file.kind, PaneFileKind::Unknown);
+    assert_eq!(file.name, "report.bin");
+    assert_eq!(file.size, 17);
+    assert!(file.exportable);
+    assert!(serde_json::to_value(file).is_err());
+
+    let mut bad = reply;
+    bad["result"]["file"]["kind"] = 42.into();
+    assert!(crate::api::client::parse_response_value(bad).is_err());
+
+    let schema = protocol_schema_document();
+    let kind = &schema["schemas"]["success_response"]["$defs"]["PaneFileKind"];
+    assert_eq!(kind["type"], "string");
+    assert!(kind.get("enum").is_none());
+    assert_eq!(
+        kind["examples"],
+        serde_json::json!(["text", "image", "svg", "other"])
+    );
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),

@@ -10210,7 +10210,8 @@
           "type": "object"
         },
         "PaneFileKind": {
-          "enum": [
+          "description": "The file kind. Clients accept future kind strings.",
+          "examples": [
             "text",
             "image",
             "svg",

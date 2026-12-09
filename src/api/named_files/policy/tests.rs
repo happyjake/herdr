@@ -417,6 +417,29 @@ fn named_files_secret_globs_match_the_backup_stripped_name_and_path() {
 }
 
 #[test]
+fn named_files_strips_backup_suffixes_only_from_the_filename_for_globs() {
+    let temp = TestDir::new();
+    let home = temp.path();
+    let backup = plant(home, "release.2026/report.md.bak");
+    let regular = plant(home, "release.2026/report.md");
+    let unrelated = plant(home, "docs.2026/report.md.bak");
+    let globs = [
+        "**/release.2026/report.md".into(),
+        "**/docs/report.md".into(),
+    ];
+    let policy = Policy::new(Some(home.to_path_buf()), [], &[], &globs, []);
+    assert!(matches!(
+        policy.check_absolute(&regular),
+        Err(Refusal::Refused)
+    ));
+    assert!(matches!(
+        policy.check_absolute(&backup),
+        Err(Refusal::Refused)
+    ));
+    assert!(policy.check_absolute(&unrelated).is_ok());
+}
+
+#[test]
 fn named_files_lexical_prefix_is_ascii_case_insensitive_and_component_scoped() {
     let temp = TestDir::new();
     let root = plant(temp.path(), "left/share/report.md")
