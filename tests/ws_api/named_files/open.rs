@@ -295,6 +295,53 @@ fn named_file_open_positions_five_mebibyte_text_and_bounds_escaped_replies() {
 }
 
 #[test]
+fn named_file_open_preserves_crlf_at_the_end_of_a_window() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("crlf.txt");
+    let size = 1024 * 1024;
+    fs::write(&path, "a".repeat(size)).unwrap();
+    let marks = listed(&fixture, &pane, &["crlf.txt"]);
+    let id = &marks["crlf.txt"];
+    let mut client = Client::new(&fixture);
+
+    // Measure the content budget for this reply with an undelimited ASCII
+    // file, then keep the same file size and request id for each case.
+    let probe = client.open(&pane, id, json!("start"));
+    let budget = result(&probe)["text"]["end_byte"].as_u64().unwrap() as usize;
+    assert!(budget < size);
+    for (delimiter_budget, omitted) in [(4, ""), (2, "\r\n")] {
+        let prefix = "a".repeat(budget - delimiter_budget);
+        let second = format!("{}\r\n", "b".repeat(size - prefix.len() - 4));
+        let source = format!("{prefix}\r\n{second}");
+        fs::write(&path, &source).unwrap();
+        let first = client.open(&pane, id, json!("start"));
+        let next = client.open(&pane, id, json!({"line": 2}));
+        let first = &result(&first)["text"];
+        let next = &result(&next)["text"];
+        let end = first["end_byte"].as_u64().unwrap() as usize;
+        let from = next["start_byte"].as_u64().unwrap() as usize;
+        assert_eq!(first["start_byte"], 0);
+        assert_eq!(first["first_line"], 1);
+        assert_eq!(next["first_line"], 2);
+        assert_eq!(next["end_byte"], size);
+        assert_eq!(&source[end..from], omitted);
+        assert_eq!(next["content"], second);
+        assert!(
+            format!(
+                "{}{omitted}{}",
+                first["content"].as_str().unwrap(),
+                next["content"].as_str().unwrap()
+            )
+            .as_bytes()
+                == source.as_bytes(),
+            "windows disagreed with the source at delimiter budget {delimiter_budget}"
+        );
+    }
+}
+
+#[test]
 fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

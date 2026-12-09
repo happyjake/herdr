@@ -8,7 +8,12 @@ use crate::config::NamedFilesConfig;
 
 use super::{policy::Policy, DiskAnswers, Listing};
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+// Keep several refresh ticks short enough to exercise in unit tests.
+pub(super) const REFRESH_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(30)
+};
 // A reload caller can wait for local paths to be ready. Ordinary reads never
 // wait on a mount, and the app thread never performs this work.
 const RELOAD_WAIT: Duration = Duration::from_millis(250);
@@ -26,12 +31,13 @@ pub(super) struct SnapshotCell {
 
 impl SnapshotCell {
     pub(super) fn get(&self) -> Option<Arc<PolicySnapshot>> {
+        // Age schedules the next rebuild. Readers keep the published policy
+        // while that build is pending.
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .filter(|(built, _)| built.elapsed() < REFRESH_INTERVAL)
-            .map(|(_, snapshot)| snapshot.clone())
+            .map(|(_, snapshot)| Arc::clone(snapshot))
     }
 
     fn publish(&self, policy: Policy) {

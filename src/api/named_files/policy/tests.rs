@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::named_files::policy_cache::REFRESH_INTERVAL;
 
 struct TestDir(PathBuf);
 
@@ -675,4 +676,83 @@ fn named_files_policy_cache_refreshes_a_root_created_after_startup() {
         assert!(Instant::now() < deadline, "new root was never refreshed");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn named_files_policy_cache_stays_available_across_slow_refreshes() {
+    use crate::{api::named_files::SharedNamedFiles, config::NamedFilesConfig};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let shared = SharedNamedFiles::new(NamedFilesConfig::default());
+    shared
+        .policy_worker
+        .start_with(&shared.listing, REFRESH_INTERVAL, |_| {
+            std::thread::sleep(REFRESH_INTERVAL * 2);
+            Policy::new(None, [], &[], &[], [])
+        });
+    shared.wait_for_reloaded_policy();
+    let listing = shared.current();
+    let mut current = listing.policy.get().expect("initial snapshot");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut replacements = 0;
+    while replacements < 3 {
+        let published = listing.policy.get().expect("refresh hid the last snapshot");
+        if !Arc::ptr_eq(&current, &published) {
+            replacements += 1;
+            current = published;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker did not refresh three times"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn named_files_policy_cache_serves_last_snapshot_during_a_stalled_refresh() {
+    use crate::{api::named_files::SharedNamedFiles, config::NamedFilesConfig};
+    use std::cell::Cell;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let temp = TestDir::new();
+    let home = temp.path().to_owned();
+    let file = plant(&home, "report.md");
+    let shared = SharedNamedFiles::new(NamedFilesConfig::default());
+    let (rebuilding, started) = mpsc::channel();
+    let (release, proceed) = mpsc::channel::<()>();
+    let built = Cell::new(false);
+    shared
+        .policy_worker
+        .start_with(&shared.listing, REFRESH_INTERVAL, move |_| {
+            if built.replace(true) {
+                let _ = rebuilding.send(());
+                // Leave this rebuild blocked for the lifetime of the test.
+                let _ = proceed.recv();
+            }
+            Policy::new(Some(home.clone()), [], &[], &[], [])
+        });
+    shared.wait_for_reloaded_policy();
+    let listing = shared.current();
+    let initial = listing.policy.get().expect("initial snapshot");
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let deadline = Instant::now() + REFRESH_INTERVAL * 3;
+    loop {
+        let published = listing
+            .policy
+            .get()
+            .expect("stalled refresh hid the policy");
+        assert!(Arc::ptr_eq(&initial, &published));
+        assert!(published.policy.check_absolute(&file).is_ok());
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Dropping the worker before releasing the gate lets its thread exit.
+    drop(shared);
+    drop(release);
 }
