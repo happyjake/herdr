@@ -1301,42 +1301,6 @@ impl WsTransport {
             },
         }
     }
-
-    fn write_message_nonblocking(&mut self, message: &str) -> io::Result<()> {
-        let deadline = Instant::now() + message_write_budget(message.len());
-        let mut result = self.websocket.send(Message::text(message));
-        loop {
-            match result {
-                Ok(()) => return Ok(()),
-                Err(err) => match classify_ws_error(err) {
-                    WsErrorClass::WouldBlock => {
-                        // The frame stays queued in tungstenite; keep
-                        // flushing until the slow client drains it or the
-                        // write budget runs out.
-                        if Instant::now() >= deadline {
-                            // A partial frame cannot be recovered. Shut down
-                            // the socket so close cannot retry the pending write.
-                            let _ = self.websocket.get_ref().stream.shutdown(Shutdown::Both);
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "timed out writing websocket api message",
-                            ));
-                        }
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-                        result = self.websocket.flush();
-                    }
-                    WsErrorClass::Closed => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "websocket connection closed",
-                        ));
-                    }
-                    WsErrorClass::Failed(err) => return Err(err),
-                },
-            }
-        }
-    }
 }
 
 impl ApiTransport for WsTransport {
@@ -1347,7 +1311,20 @@ impl ApiTransport for WsTransport {
     fn write_message(&mut self, message: &str) -> io::Result<()> {
         // Enforce the deadline even when a TCP receive window stays closed.
         self.websocket.get_mut().set_nonblocking(true)?;
-        let result = self.write_message_nonblocking(message);
+        let result = write_message_nonblocking(
+            &mut self.websocket,
+            message,
+            Instant::now,
+            std::thread::sleep,
+        );
+        if result
+            .as_ref()
+            .is_err_and(|err| err.kind() == io::ErrorKind::TimedOut)
+        {
+            // A partial frame cannot be recovered. Shut down the socket so
+            // close cannot retry the pending write.
+            let _ = self.websocket.get_ref().stream.shutdown(Shutdown::Both);
+        }
         let restore = self.websocket.get_mut().set_nonblocking(false);
         restore_io_result(result, restore)
     }
@@ -1399,6 +1376,42 @@ impl ApiTransport for WsTransport {
                     self.write_message(BINARY_FRAME_REFUSAL)?;
                 }
             }
+        }
+    }
+}
+
+fn write_message_nonblocking(
+    websocket: &mut WebSocket<impl Read + Write>,
+    message: &str,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> io::Result<()> {
+    let deadline = now() + message_write_budget(message.len());
+    let mut result = websocket.send(Message::text(message));
+    loop {
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => match classify_ws_error(err) {
+                WsErrorClass::WouldBlock => {
+                    // Tungstenite keeps the remaining frame bytes queued.
+                    let remaining = deadline.saturating_duration_since(now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out writing websocket api message",
+                        ));
+                    }
+                    sleep(remaining.min(Duration::from_millis(10)));
+                    result = websocket.flush();
+                }
+                WsErrorClass::Closed => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "websocket connection closed",
+                    ));
+                }
+                WsErrorClass::Failed(err) => return Err(err),
+            },
         }
     }
 }
@@ -1697,6 +1710,78 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         drop(stream);
         drop(client);
+    }
+
+    #[test]
+    fn message_write_budget_starts_when_each_write_begins() {
+        use std::cell::Cell;
+        use tungstenite::protocol::Role;
+
+        struct GatedWriter<'a> {
+            clock: &'a Cell<Instant>,
+            ready_at: Option<Instant>,
+        }
+
+        impl Read for GatedWriter<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("writing a reply should not read from the socket");
+            }
+        }
+
+        impl Write for GatedWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.ready_at.is_some_and(|ready| self.clock.get() >= ready) {
+                    Ok(bytes.len())
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let clock = Cell::new(Instant::now());
+        let gated_socket = |ready_at| {
+            WebSocket::from_raw_socket(
+                GatedWriter {
+                    clock: &clock,
+                    ready_at,
+                },
+                Role::Server,
+                None,
+            )
+        };
+        let write = |socket: &mut WebSocket<GatedWriter<'_>>, message: &str| {
+            write_message_nonblocking(
+                socket,
+                message,
+                || clock.get(),
+                |delay| {
+                    clock.set(clock.get() + delay);
+                },
+            )
+        };
+        let small = "s".repeat(64 * 1024);
+        let large = "l".repeat(1024 * 1024);
+        for (message, seconds) in [(small.as_str(), 5), (large.as_str(), 21)] {
+            let started = clock.get();
+            let err = write(&mut gated_socket(None), message).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(clock.get() - started, Duration::from_secs(seconds));
+        }
+
+        let queued = clock.get();
+        let ready = queued + Duration::from_secs(20);
+        let mut socket = gated_socket(Some(ready));
+        let replies = [large.as_str(), "pong"];
+        write(&mut socket, replies[0]).unwrap();
+        assert_eq!(clock.get(), ready);
+        socket.get_mut().ready_at = None;
+        let err = write(&mut socket, replies[1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(clock.get() - ready, Duration::from_secs(5));
     }
 
     /// The pump reads without blocking but must hand the socket back in its

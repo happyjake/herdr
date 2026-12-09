@@ -1145,7 +1145,11 @@ Clients can detect this without probing: the `ping` response advertises `capabil
 The server gives each WebSocket message up to five seconds to write. For a
 message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded
 up. A 1 MiB message has a 21-second budget. A write that runs out of time
-closes the connection.
+closes the connection. Requests queued on the same connection wait until
+the large reply drains or its budget ends. Other connections can continue
+serving requests. Use a dedicated WebSocket for file opens and chunks to
+keep control requests from waiting behind those replies and preserve the
+five-second write budget for small control replies.
 
 Authentication happens at the WebSocket handshake with the configured bearer token. Send an `Authorization: Bearer <token>` header, or a `token` query parameter from clients that cannot set headers:
 

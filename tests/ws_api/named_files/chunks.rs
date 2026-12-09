@@ -9,6 +9,7 @@ use super::*;
 const CHUNK_BYTES: usize = 783_360;
 const FIVE_MIB: usize = 5 * 1024 * 1024;
 const MOBILE_BYTES_PER_SECOND: u64 = 64 * 1024;
+const SOCKET_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct MobileReader {
     stream: TcpStream,
@@ -103,36 +104,42 @@ fn assert_actor(event: &Value, client: &Client<'_>, local: bool) {
     }
 }
 
-fn pipeline_full_chunks(fixture: &NamedFileServer, ws: &mut WsClient) -> Vec<u8> {
-    let pane = fixture.pane();
-    let bytes: Vec<_> = (0..4 * CHUNK_BYTES)
-        .map(|index| ((index / 251) ^ index) as u8)
-        .collect();
-    fs::write(fixture.home.join("export.bin"), &bytes).unwrap();
-    let marks = listed(fixture, &pane, &["export.bin"]);
-    let id = &marks["export.bin"];
-    let opened = ws.request(&request(
-        "pane.file.open",
-        json!({"pane_id": pane, "file_id": id}),
-    ));
-    let version = result(&opened)["file"]["version"].as_str().unwrap();
-    constrain_receive_buffer(ws.websocket.get_ref());
-    for offset in (0..bytes.len()).step_by(CHUNK_BYTES) {
-        ws.send(&request_chunk(params(&pane, id, version, offset)));
-    }
-    bytes
-}
-
 #[test]
-fn named_file_chunks_complete_on_a_websocket_reading_at_mobile_rate() {
+fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
-    let mut client = Client::new(&fixture);
-    let expected = pipeline_full_chunks(&fixture, &mut client.ws);
-    let stream = client.ws.websocket.into_inner();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+    let pane = fixture.pane();
+    let expected: Vec<_> = (0..4 * CHUNK_BYTES)
+        .map(|index| ((index / 251) ^ index) as u8)
+        .collect();
+    fs::write(fixture.home.join("export.bin"), &expected).unwrap();
+    let marks = listed(&fixture, &pane, &["export.bin"]);
+    let id = &marks["export.bin"];
+    let pipeline = |ws: &mut WsClient| {
+        let opened = ws.request(&request(
+            "pane.file.open",
+            json!({"pane_id": pane, "file_id": id}),
+        ));
+        let version = result(&opened)["file"]["version"].as_str().unwrap();
+        constrain_receive_buffer(ws.websocket.get_ref());
+        for offset in (0..expected.len()).step_by(CHUNK_BYTES) {
+            ws.send(&request_chunk(params(&pane, id, version, offset)));
+        }
+    };
+
+    let mut stalled = Client::new(&fixture);
+    pipeline(&mut stalled.ws);
+    let mut stalled_stream = stalled.ws.websocket.get_ref();
+    stalled_stream
+        .set_read_timeout(Some(SOCKET_TEST_TIMEOUT))
         .unwrap();
+    let mut first = vec![0_u8; 100 * 1024];
+    stalled_stream.read_exact(&mut first).unwrap();
+
+    let mut slow = Client::new(&fixture);
+    pipeline(&mut slow.ws);
+    let stream = slow.ws.websocket.into_inner();
+    stream.set_read_timeout(Some(SOCKET_TEST_TIMEOUT)).unwrap();
     let mut websocket = WebSocket::from_raw_socket(
         MobileReader {
             stream,
@@ -154,11 +161,20 @@ fn named_file_chunks_complete_on_a_websocket_reading_at_mobile_rate() {
             expected[offset..offset + CHUNK_BYTES]
         );
     }
+
+    // Wait for the server's verdict before draining any more of this peer.
+    // Reading sooner would relieve the backpressure under test.
+    assert!(wait_for_write_timeout(&fixture));
+    assert!(first.len() + drain_disconnected_peer(stalled_stream) < expected.len() / 3 * 4);
 }
 
-fn wait_for_write_timeout(fixture: &NamedFileServer, within: Duration) -> bool {
+fn wait_for_write_timeout(fixture: &NamedFileServer) -> bool {
     let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
-    let found = wait_for_log_contains(&log, "timed out writing websocket api message", within);
+    let found = wait_for_log_contains(
+        &log,
+        "timed out writing websocket api message",
+        SOCKET_TEST_TIMEOUT,
+    );
     if !found {
         let text = fs::read_to_string(&log).unwrap_or_default();
         eprintln!(
@@ -177,79 +193,6 @@ fn drain_disconnected_peer(mut stream: &TcpStream) -> usize {
         Err(err) => panic!("expected a disconnected WebSocket peer: {err}"),
     }
     buffered.len()
-}
-
-#[test]
-fn named_file_chunks_drop_a_websocket_that_stops_reading() {
-    let _lock = test_lock();
-    let fixture = NamedFileServer::start();
-    let mut client = Client::new(&fixture);
-    let expected = pipeline_full_chunks(&fixture, &mut client.ws);
-    let mut stream = client.ws.websocket.get_ref();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let mut first = vec![0_u8; 100 * 1024];
-    stream.read_exact(&mut first).unwrap();
-    let stopped = Instant::now();
-    assert!(wait_for_write_timeout(&fixture, Duration::from_secs(23)));
-    assert!(first.len() + drain_disconnected_peer(stream) < expected.len() / 3 * 4);
-    eprintln!(
-        "stalled chunk connection closed after {:?}",
-        stopped.elapsed()
-    );
-}
-
-#[test]
-fn websocket_small_messages_keep_the_five_second_write_timeout() {
-    let _lock = test_lock();
-    let fixture = NamedFileServer::start();
-    let mut client = Client::new(&fixture);
-    let ping = request("ping", json!({}));
-    let baseline = client.ws.request(&ping);
-    assert_eq!(baseline["result"]["type"], "pong");
-    assert!(baseline.to_string().len() < 4096);
-    let stream = client.ws.websocket.get_ref();
-    constrain_receive_buffer(stream);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_millis(250)))
-        .unwrap();
-
-    // Queue ordinary pings without reading their replies. A single pong
-    // fits into an empty kernel send buffer even if the client never reads.
-    let started = Instant::now();
-    let mut sent = 0;
-    for _ in 0..12_000 {
-        match client.ws.websocket.send(Message::text(ping.as_str())) {
-            Ok(()) => sent += 1,
-            Err(tungstenite::Error::Io(err))
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                break;
-            }
-            Err(err) => panic!("failed to queue ping: {err}"),
-        }
-    }
-    assert!(
-        wait_for_write_timeout(
-            &fixture,
-            Duration::from_secs(8).saturating_sub(started.elapsed())
-        ),
-        "queued {sent} pings in {:?}",
-        started.elapsed()
-    );
-    assert!(started.elapsed() >= Duration::from_secs(4));
-    drain_disconnected_peer(client.ws.websocket.get_ref());
-    eprintln!(
-        "stalled ping connection closed after {:?}",
-        started.elapsed()
-    );
 }
 
 #[test]
