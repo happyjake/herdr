@@ -62,14 +62,16 @@ struct PiFile {
 struct ClaudeFile {
     model: Option<String>,
     effort_level: Option<String>,
-    #[serde(default, rename = "permissions", deserialize_with = "read_claude_mode")]
-    permission_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClaudePermissionsFile {
+    permissions: Option<JsonObject<ClaudePermissions>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudePermissions {
-    #[serde(default, deserialize_with = "read_permission_string")]
     default_mode: Option<String>,
 }
 
@@ -84,20 +86,13 @@ struct CodexFile {
 }
 
 fn read_permission_string<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    input.deserialize_any(PermissionValue::String)
-}
-
-fn read_claude_mode<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
-    input.deserialize_any(PermissionValue::ClaudeMode)
+    input.deserialize_any(PermissionString)
 }
 
 // Consume other valid settings shapes without keeping their contents.
-enum PermissionValue {
-    String,
-    ClaudeMode,
-}
+struct PermissionString;
 
-impl<'de> Visitor<'de> for PermissionValue {
+impl<'de> Visitor<'de> for PermissionString {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,7 +100,7 @@ impl<'de> Visitor<'de> for PermissionValue {
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(matches!(self, Self::String).then(|| value.to_owned()))
+        Ok(Some(value.to_owned()))
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -134,14 +129,8 @@ impl<'de> Visitor<'de> for PermissionValue {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-        let input = MapAccessDeserializer::new(map);
-        match self {
-            Self::String => {
-                IgnoredAny::deserialize(input)?;
-                Ok(None)
-            }
-            Self::ClaudeMode => Ok(ClaudePermissions::deserialize(input)?.default_mode),
-        }
+        IgnoredAny::deserialize(MapAccessDeserializer::new(map))?;
+        Ok(None)
     }
 }
 
@@ -163,7 +152,7 @@ struct CodexCacheLevel {
     effort: Option<String>,
 }
 
-// Serde's struct deserializer can accept positional arrays. The cache exposes
+// Serde's struct deserializer can accept positional arrays. Expose
 // values from named properties only, including in nested objects.
 struct JsonObject<T>(T);
 
@@ -244,19 +233,7 @@ fn read_settings_with(
         }
         Err(reason) => (Err(reason), Vec::new()),
     };
-    let claude = read_json::<ClaudeFile>(
-        claude_dir.map(|dir| dir.join("settings.json")).as_deref(),
-        MAX_SETTINGS_BYTES,
-    )
-    .map(|file| AgentDefault {
-        model: file.model,
-        effort: file.effort_level,
-        permissions: file.permission_mode.map(|mode| AgentPermissionsDefault {
-            approval: None,
-            sandbox: None,
-            mode: Some(mode),
-        }),
-    });
+    let claude = read_claude_default(claude_dir.map(|dir| dir.join("settings.json")).as_deref());
     let codex = read_file(
         codex_dir
             .as_ref()
@@ -294,6 +271,27 @@ fn read_settings_with(
         },
         agy,
     }
+}
+
+fn read_claude_default(path: Option<&Path>) -> Result<AgentDefault, AgentSettingsReason> {
+    let text = read_file(path, MAX_SETTINGS_BYTES)?;
+    let file: ClaudeFile = parse_json(&text)?;
+    // Read permissions separately so the model and effort parser can skip
+    // values that exceed JSON number or nesting limits during decoding.
+    let permissions = parse_json::<ClaudePermissionsFile>(&text)
+        .ok()
+        .and_then(|file| file.permissions)
+        .and_then(|JsonObject(permissions)| permissions.default_mode)
+        .map(|mode| AgentPermissionsDefault {
+            approval: None,
+            sandbox: None,
+            mode: Some(mode),
+        });
+    Ok(AgentDefault {
+        model: file.model,
+        effort: file.effort_level,
+        permissions,
+    })
 }
 
 fn read_codex_models(dir: Option<&Path>) -> Vec<CodexModel> {
@@ -455,7 +453,11 @@ fn read_json<T: serde::de::DeserializeOwned>(
     max_bytes: u64,
 ) -> Result<T, AgentSettingsReason> {
     let text = read_file(path, max_bytes)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    parse_json(&text)
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, AgentSettingsReason> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // Serde structs also accept positional arrays; settings require named keys.
     if !text.trim_start().starts_with('{') {
         return Err(AgentSettingsReason::Unreadable);
@@ -692,6 +694,32 @@ mod tests {
                 answer["claude"]["default"],
                 json!({"model":"chosen","effort":"high","permissions":permissions}),
                 "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_settings_keeps_claude_defaults_with_out_of_range_or_deep_permission_values() {
+        use serde_json::{json, Value};
+
+        let fixture = Fixture::new();
+        let deep_value = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        for (case, mode) in [
+            ("number out of range", "1e400"),
+            ("deeply nested value", deep_value.as_str()),
+        ] {
+            fixture.write(
+                ".claude/settings.json",
+                &format!(
+                    r#"{{"model":"chosen","effortLevel":"high","permissions":{{"defaultMode":{mode}}}}}"#
+                ),
+            );
+            let answer = fixture.read();
+            assert_eq!(answer["claude"]["reason"], Value::Null, "{case}");
+            assert_eq!(
+                answer["claude"]["default"],
+                json!({"model":"chosen","effort":"high","permissions":null}),
+                "{case}"
             );
         }
     }
