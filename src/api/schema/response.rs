@@ -20,7 +20,8 @@ use super::plugins::{
 };
 use super::search_sessions::SessionHit;
 use super::server::{
-    AgentSettings, AgyAgentSettings, PiAgentSettings, PlaceInfo, ServerCapabilities,
+    AgyAgentSettings, ClaudeAgentSettings, CodexAgentSettings, PiAgentSettings, PlaceInfo,
+    ServerCapabilities,
 };
 use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
@@ -103,8 +104,8 @@ pub enum ResponseResult {
     },
     ServerAgentSettings {
         pi: PiAgentSettings,
-        claude: AgentSettings,
-        codex: AgentSettings,
+        claude: ClaudeAgentSettings,
+        codex: CodexAgentSettings,
         agy: AgyAgentSettings,
     },
     ServerSearchSessions {

@@ -116,6 +116,22 @@ pub struct AgentDefault {
     #[serde(deserialize_with = "required_nullable")]
     #[schemars(schema_with = "nullable_schema::<String>")]
     pub effort: Option<String>,
+    /// User-level permission strings, if any were configured.
+    #[serde(default)]
+    pub permissions: Option<AgentPermissionsDefault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentPermissionsDefault {
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(schema_with = "nullable_schema::<String>")]
+    pub approval: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(schema_with = "nullable_schema::<String>")]
+    pub sandbox: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    #[schemars(schema_with = "nullable_schema::<String>")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -156,6 +172,34 @@ pub struct PiAgentSettings {
     /// The models `enabledModels` names, as `provider/id` in pattern order,
     /// expanded against `pi --list-models`; empty when unset or unreadable.
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ClaudeAgentSettings {
+    #[serde(flatten)]
+    pub settings: AgentSettings,
+    /// Herdr's Claude Code aliases, independent of the settings file.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CodexAgentSettings {
+    #[serde(flatten)]
+    pub settings: AgentSettings,
+    /// Listed models in cache order. Empty when the cache is unavailable.
+    #[serde(default)]
+    pub models: Vec<CodexModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CodexModel {
+    /// The slug accepted by Codex's `-m` flag.
+    pub id: String,
+    /// The display name, or the slug if the cache omits it.
+    pub name: String,
+    /// Supported reasoning efforts in cache order.
+    pub efforts: Vec<String>,
 }
 
 /// One model agy offers: the id its `--model` flag takes and the name agy

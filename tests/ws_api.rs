@@ -687,15 +687,26 @@ fn agent_settings_websocket_reads_fixture_home_without_leaking_secrets_to_tracin
     fs::write(
         claude_dir.join("settings.json"),
         r#"{
-        "model":"sonnet", "effortLevel":"high", "env":{"TOKEN":"claude-private-token"}
+        "model":"sonnet", "effortLevel":"high", "permissions":{"defaultMode":"custom-mode"},
+        "env":{"TOKEN":"claude-private-token"}
     }"#,
     )
     .unwrap();
     fs::write(
         codex_dir.join("config.toml"),
-        "model = 'model'\nmodel_reasoning_effort = 'high'\n[env]\nTOKEN = 'codex-private-token'\n",
+        "model = 'model'\nmodel_reasoning_effort = 'high'\napproval_policy = 'custom-policy'\nsandbox_mode = 'custom-sandbox'\n[env]\nTOKEN = 'codex-private-token'\n",
     )
     .unwrap();
+    let codex_cache_path = codex_dir.join("models_cache.json");
+    let codex_cache = r#"{
+        "identity":"cache-identity-secret",
+        "models":[
+            {"slug":"model","display_name":"Listed Model","visibility":"list",
+             "supported_reasoning_levels":[{"effort":"high","description":"cache-effort-secret"}]},
+            {"slug":"hidden","visibility":"hide"}
+        ]
+    }"#;
+    fs::write(&codex_cache_path, codex_cache).unwrap();
     // The server lists agy's models by running `agy models`; this one is first
     // on the server's PATH, so the answer does not depend on the machine.
     let bin_dir = base.join("bin");
@@ -773,9 +784,11 @@ fn agent_settings_websocket_reads_fixture_home_without_leaking_secrets_to_tracin
         response,
         serde_json::json!({"id":"settings_present", "result":{
             "type":"server_agent_settings",
-            "pi":{"default":{"model":"provider/model", "effort":"xhigh"}, "reason":null, "models":["provider/second", "provider/first", "provider/third"]},
-            "claude":{"default":{"model":"sonnet", "effort":"high"}, "reason":null},
-            "codex":{"default":{"model":"model", "effort":"high"}, "reason":null},
+            "pi":{"default":{"model":"provider/model", "effort":"xhigh", "permissions":null}, "reason":null, "models":["provider/second", "provider/first", "provider/third"]},
+            "claude":{"default":{"model":"sonnet", "effort":"high", "permissions":{"approval":null, "sandbox":null, "mode":"custom-mode"}},
+                      "reason":null, "models":["fable", "opus", "sonnet", "haiku"]},
+            "codex":{"default":{"model":"model", "effort":"high", "permissions":{"approval":"custom-policy", "sandbox":"custom-sandbox", "mode":null}},
+                     "reason":null, "models":[{"id":"model", "name":"Listed Model", "efforts":["high"]}]},
             "agy":{"models":[
                 {"id":"gemini-pro-orchestrator-argon", "name":"Orchestrator (Argon)"},
                 {"id":"gemini-4-argon-high", "name":"Gemini 4 Argon (High)"}
@@ -823,6 +836,16 @@ fn agent_settings_websocket_reads_fixture_home_without_leaking_secrets_to_tracin
         assert_eq!(missing["result"], expected);
         fs::write(path, original).unwrap();
     }
+    fs::write(
+        &codex_cache_path,
+        r#"{"models":["cache-malformed-secret"]}"#,
+    )
+    .unwrap();
+    let mut expected = response["result"].clone();
+    expected["codex"]["models"] = serde_json::json!([]);
+    let bad_cache = r#"{"id":"settings_bad_cache","method":"server.agent_settings","params":{}}"#;
+    assert_eq!(ws.request(bad_cache)["result"], expected);
+    fs::write(&codex_cache_path, codex_cache).unwrap();
     let final_request = r#"{"id":"settings_final","method":"server.agent_settings","params":{}}"#;
     assert_eq!(ws.request(final_request)["result"], response["result"]);
     let log_path = server_log_path(&config_home);
@@ -854,6 +877,9 @@ fn agent_settings_websocket_reads_fixture_home_without_leaking_secrets_to_tracin
         "pi-malformed-secret",
         "claude-malformed-secret",
         "codex-malformed-secret",
+        "cache-identity-secret",
+        "cache-effort-secret",
+        "cache-malformed-secret",
     ] {
         assert!(
             !log.contains(secret),

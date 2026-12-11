@@ -2653,13 +2653,74 @@ fn agent_settings_request_and_response_round_trip() {
     for reason in ["no_settings", "unreadable"] {
         let response = serde_json::json!({"id":"req", "result": {
             "type":"server_agent_settings",
-            "pi":{"default":{"model":"provider/model", "effort":"high"}, "reason":null, "models":["provider/second", "provider/first"]},
-            "claude":{"default":{"model":null, "effort":null}, "reason":null},
-            "codex":{"default":null, "reason":reason},
+            "pi":{"default":{"model":"provider/model", "effort":"high", "permissions":null}, "reason":null, "models":["provider/second", "provider/first"]},
+            "claude":{"default":null, "reason":reason, "models":["fable", "opus", "sonnet", "haiku"]},
+            "codex":{"default":{"model":null, "effort":"high", "permissions":{"approval":"custom-policy", "sandbox":null, "mode":null}},
+                     "reason":null, "models":[{"id":"model-id", "name":"Model Name", "efforts":["low","high"]}]},
             "agy":{"models":[{"id":"model-id", "name":"Model Name"}]}
         }});
         let decoded: SuccessResponse = serde_json::from_value(response.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), response);
+    }
+}
+
+#[test]
+fn agent_settings_older_and_current_clients_accept_additive_fields() {
+    #[derive(Debug, Deserialize, Serialize)]
+    struct LegacyAgentDefault {
+        model: Option<String>,
+        effort: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct LegacyAgentSettings {
+        default: Option<LegacyAgentDefault>,
+        reason: Option<AgentSettingsReason>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct LegacyPiAgentSettings {
+        #[serde(flatten)]
+        settings: LegacyAgentSettings,
+        models: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum LegacyResult {
+        ServerAgentSettings {
+            pi: LegacyPiAgentSettings,
+            claude: LegacyAgentSettings,
+            codex: LegacyAgentSettings,
+            agy: AgyAgentSettings,
+        },
+    }
+
+    let old = serde_json::json!({
+        "type":"server_agent_settings",
+        "pi":{"default":{"model":null, "effort":null}, "reason":null, "models":[]},
+        "claude":{"default":{"model":"sonnet", "effort":null}, "reason":null},
+        "codex":{"default":{"model":"chosen", "effort":"high"}, "reason":null},
+        "agy":{"models":[]}
+    });
+    let mut new = old.clone();
+    new["pi"]["default"]["permissions"] = serde_json::Value::Null;
+    new["claude"]["default"]["permissions"] =
+        serde_json::json!({"approval":null, "sandbox":null, "mode":"custom-mode"});
+    new["claude"]["models"] = serde_json::json!(["fable", "opus", "sonnet", "haiku"]);
+    new["codex"]["default"]["permissions"] = serde_json::Value::Null;
+    new["codex"]["models"] = serde_json::json!([{"id":"chosen", "name":"Chosen", "efforts":[]}]);
+    let legacy: LegacyResult = serde_json::from_value(new).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), old);
+
+    let current: ResponseResult = serde_json::from_value(old).unwrap();
+    let normalized = serde_json::to_value(current).unwrap();
+    for agent in ["pi", "claude", "codex"] {
+        assert_eq!(normalized[agent]["models"], serde_json::json!([]));
+        assert_eq!(
+            normalized[agent]["default"].get("permissions"),
+            Some(&serde_json::Value::Null)
+        );
     }
 }
 
@@ -2676,11 +2737,16 @@ fn agent_settings_schema_requires_nullable_keys() {
     let schema = protocol_schema_document();
     let definitions = &schema["schemas"]["success_response"]["$defs"];
     for (name, keys) in [
-        ("AgentDefault", ["model", "effort"]),
-        ("AgentSettings", ["default", "reason"]),
-        ("PiAgentSettings", ["default", "reason"]),
+        ("AgentDefault", &["model", "effort"][..]),
+        (
+            "AgentPermissionsDefault",
+            &["approval", "sandbox", "mode"][..],
+        ),
+        ("PiAgentSettings", &["default", "reason"][..]),
+        ("ClaudeAgentSettings", &["default", "reason"][..]),
+        ("CodexAgentSettings", &["default", "reason"][..]),
     ] {
-        for key in keys {
+        for &key in keys {
             let definition = &definitions[name];
             assert!(
                 definition["required"]

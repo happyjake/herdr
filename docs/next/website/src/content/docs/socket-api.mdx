@@ -117,12 +117,22 @@ Raw socket method names use dot notation:
 `server.agent_settings {}` returns `{type:"server_agent_settings", pi,
 claude, codex, agy}`. Check for `capabilities.agent_settings: true` in the pong
 before calling it; an absent flag means the server does not support it.
-Each agent block always includes `default` and `reason`. A readable settings
-file yields `default: {model, effort}` and `reason: null`, with null for any
-missing field. A missing file yields `default: null, reason: "no_settings"`;
-an unreadable, malformed, non-regular, or oversized file yields
-`default: null, reason: "unreadable"`. Each file is limited to 1 MiB, and a
-failure affects only that agent. Pi also always includes `models`: the models
+The `pi`, `claude`, and `codex` blocks always include `default` and `reason`.
+A readable settings file yields `default: {model, effort, permissions}` and
+`reason: null`, with null for missing defaults. A missing file yields
+`default: null, reason: "no_settings"`.
+An unreadable, malformed, non-regular, or oversized file yields
+`default: null, reason: "unreadable"`. The settings files are limited to 1 MiB
+each. A failure affects only that agent's settings.
+
+`permissions` is null for Pi and when the settings file has no supported
+permission strings. Otherwise, it holds `{approval, sandbox, mode}`. Codex
+reads `approval` and `sandbox` from the top-level `approval_policy` and
+`sandbox_mode` in `config.toml`. Claude Code reads `mode` from
+`permissions.defaultMode` in its user settings. The server returns these
+strings as written and uses null for missing or non-string values.
+
+Pi also always includes `models`, the models
 that pi's `enabledModels` patterns name, as pi expands them when it starts,
 each once as `provider/id` in pattern order, with a pattern's `:level` thinking
 suffix kept. A glob such as `provider/*` lists each model it matches, by
@@ -138,6 +148,20 @@ that the shell's startup files set count. A key added to those files counts
 from the next hourly listing. While pi has not listed,
 `models` keeps the patterns without `*` or `?` as written. `models` is `[]`
 when `enabledModels` is unset or the settings file is unavailable.
+
+`claude.models` always contains `["fable", "opus", "sonnet", "haiku"]`, even
+when the settings file is unavailable. `codex.models` contains the entries
+with `visibility: "list"` from `models_cache.json` in the same directory as
+`config.toml`, in cache order. Each entry has an `id` (the slug Codex's `-m`
+flag takes), a `name` (the display name, falling back to the slug), and
+`efforts` (the supported reasoning efforts in cache order). Entries without
+a slug are skipped, and missing reasoning levels yield `efforts: []`. A
+missing, unreadable, malformed, or oversized cache yields `codex.models: []`.
+The cache is limited to 8 MiB and is read on every request independently of
+the settings file. Older servers may omit `claude.models`, `codex.models`,
+and `default.permissions`. Treat the missing lists as `[]` and missing
+permissions as null.
+
 `agy` holds only `models`: every `{id, name}` that `agy models` lists, in its
 order, where `id` is what agy's `--model` flag takes. That listing goes over
 the network and takes seconds, so the server starts it when it starts, keeps
