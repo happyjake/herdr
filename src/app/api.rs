@@ -45,11 +45,13 @@ impl KeptPanePresentation {
 }
 
 /// The one place a `pane.agent_status_changed` payload is built, so every
-/// publisher reports the pane's kept fields alongside its status.
+/// publisher reports the pane's kept fields alongside its status, and the
+/// status with the date that names it: the pair is taken as one argument so
+/// no publisher can date one status with another one's time.
 fn pane_agent_status_changed_event(
     pane_id: String,
     workspace_id: String,
-    agent_status: crate::api::schema::AgentStatus,
+    (agent_status, agent_status_changed_at): (crate::api::schema::AgentStatus, u64),
     completion_seq: Option<u64>,
     agent: Option<String>,
     presentation: crate::terminal::EffectivePresentation,
@@ -62,6 +64,7 @@ fn pane_agent_status_changed_event(
             workspace_id,
             agent_status,
             completion_seq,
+            agent_status_changed_at: Some(agent_status_changed_at),
             agent,
             title: presentation.title,
             display_agent: presentation.display_agent,
@@ -916,7 +919,7 @@ impl App {
             let event = pane_agent_status_changed_event(
                 pane_id,
                 workspace_id,
-                agent_status,
+                (agent_status, update.reported_status_changed_at),
                 self.state
                     .terminal_id_for_pane(update.ws_idx, update.pane_id)
                     .and_then(|id| self.state.terminals.get(&id))
@@ -958,7 +961,11 @@ impl App {
         Some(pane_agent_status_changed_event(
             public_pane_id,
             self.public_workspace_id(ws_idx),
-            pane.reported_agent_status(pane_agent_status(terminal.state, pane.seen)),
+            // The pair exactly as `pane.get` would report it now.
+            pane.reported_agent_status_pair_at(
+                pane_agent_status(terminal.state, pane.seen),
+                crate::pane::unix_now_secs(),
+            ),
             terminal.last_agent_completion_seq,
             terminal.effective_agent_label().map(str::to_string),
             terminal.effective_presentation(),

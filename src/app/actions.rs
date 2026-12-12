@@ -174,6 +174,10 @@ pub struct PaneStateUpdate {
     /// Captured before recording the live reading can close a restore window.
     pub previous_reported_status: crate::api::schema::AgentStatus,
     pub reported_status: crate::api::schema::AgentStatus,
+    /// The date naming `reported_status`, read with it as one pair. An
+    /// update published after the pane has moved again still dates its own
+    /// status, never the later one.
+    pub reported_status_changed_at: u64,
     /// Freeze this with the pair: a delayed placeholder must stay unpublished
     /// even if another update resolves its window before event delivery.
     pub status_unresolved: bool,
@@ -199,6 +203,7 @@ impl PaneStateUpdate {
         terminal: &crate::terminal::TerminalState,
     ) -> Self {
         let presentation = terminal.effective_presentation();
+        let (reported_status, reported_status_changed_at) = pane.agent_status_pair();
         Self {
             pane_id,
             ws_idx,
@@ -207,7 +212,8 @@ impl PaneStateUpdate {
             previous_state: terminal.state,
             previous_seen: pane.seen,
             previous_reported_status,
-            reported_status: pane.agent_status(),
+            reported_status,
+            reported_status_changed_at,
             status_unresolved: pane.agent_status_resolution_due_at().is_some(),
             previous_presentation: presentation.clone(),
             agent_label: terminal.effective_agent_label().map(str::to_string),
@@ -356,6 +362,9 @@ impl AppState {
                     false,
                     crate::events::StatusReading::Incidental,
                 )?;
+                let (reported_status, reported_status_changed_at) = self.workspaces[ws_idx]
+                    .pane_state(pane_id)?
+                    .agent_status_pair();
                 let update = PaneStateUpdate {
                     pane_id,
                     ws_idx,
@@ -364,7 +373,8 @@ impl AppState {
                     previous_state: change.previous_state,
                     previous_seen,
                     previous_reported_status,
-                    reported_status: self.workspaces[ws_idx].pane_state(pane_id)?.agent_status(),
+                    reported_status,
+                    reported_status_changed_at,
                     status_unresolved: self.workspaces[ws_idx]
                         .pane_state(pane_id)?
                         .agent_status_resolution_due_at()
@@ -2297,7 +2307,7 @@ impl AppState {
         let seen =
             self.apply_pane_state_change(ws_idx, pane_id, &change, suppress_completion, reading)?;
         let pane = self.workspaces[ws_idx].pane_state(pane_id)?;
-        let reported_status = pane.agent_status();
+        let (reported_status, reported_status_changed_at) = pane.agent_status_pair();
         let status_unresolved = pane.agent_status_resolution_due_at().is_some();
         let update = PaneStateUpdate {
             pane_id,
@@ -2308,6 +2318,7 @@ impl AppState {
             previous_seen,
             previous_reported_status,
             reported_status,
+            reported_status_changed_at,
             status_unresolved,
             previous_presentation: change.previous_presentation.clone(),
             agent_label: if agent_released {

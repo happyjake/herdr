@@ -626,6 +626,10 @@ fall inside one second, so a client can tell two transitions apart by their
 dates alone. A burst of changes can run the date a few seconds ahead of the
 wall clock until the clock passes it.
 
+The `pane.agent_status_changed` event carries the same date beside its
+`agent_status`, so a subscriber can name a transition by its date as it hears
+it, without reading the pane.
+
 The date is captured with the session, so it survives a server restart and a
 live handoff: a pane that has been working for an hour still reads as an hour
 old to a client that connects to the new process.
@@ -1520,6 +1524,37 @@ the second case. `PaneInfo.label` in `pane.get`, `session.snapshot`, and the
 `pane.rename` response is unchanged and stays omitted when unset;
 `PaneInfo.pinned`, `PaneInfo.label_source` and `PaneInfo.label_at` are always
 present there too.
+
+The payload also carries `agent_status_changed_at`, the unix second that dates
+the payload's `agent_status`. It is the per-pane date
+`PaneInfo.agent_status_changed_at` reports, read together with the status, so a
+`pane.get` that follows reports the same value for as long as the pane holds
+that status. An event for a status change carries the new date that names the
+change: later than every date the pane published before, even when two changes
+fall inside one second. An event that only reports presentation carries the
+standing date unchanged. Servers that predate the field omit the key; clients
+must read its absence as "no date given", not as a timestamp, and can date the
+transition by reading the pane instead.
+
+```json
+{
+  "event": "pane.agent_status_changed",
+  "data": {
+    "pane_id": "w1:p1",
+    "workspace_id": "w1",
+    "agent_status": "blocked",
+    "completion_seq": null,
+    "agent_status_changed_at": 1797088434,
+    "agent": "claude",
+    "label": null,
+    "label_source": null,
+    "label_at": null,
+    "name_kept_through": null,
+    "pinned": false,
+    "flag": null
+  }
+}
+```
 
 `pane.rename` takes an optional `source`, today only `"editor"`, which marks a
 name a client's own automatic namer wrote rather than one a person typed. Every

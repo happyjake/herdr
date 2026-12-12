@@ -723,6 +723,15 @@
                 "agent_status": {
                   "$ref": "#/schemas/event/$defs/AgentStatus"
                 },
+                "agent_status_changed_at": {
+                  "description": "Unix seconds that date `agent_status`: the per-pane date\n`PaneInfo.agent_status_changed_at` reports for this status, read\ntogether with it. Omitted by servers that predate the field.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "completion_seq": {
                   "default": null,
                   "description": "The current idle completed work. Always serialized; null means no completion.",
@@ -7770,6 +7779,15 @@
             "agent_status": {
               "$ref": "#/schemas/subscription_event/$defs/AgentStatus"
             },
+            "agent_status_changed_at": {
+              "description": "Unix seconds that date `agent_status`: the per-pane date\n`PaneInfo.agent_status_changed_at` reports for this status, read\ntogether with it, so a `pane.get` that follows reports the same value\nwhile the pane holds this status.\n\nAn event for a status change carries the new date that names the\nchange, later than every date the pane published before, even when two\nchanges fall inside one second. An event that only reports\npresentation carries the standing date unchanged.\n\nAdditive and optional: servers that predate it omit the key, and\nabsent has to stay distinguishable from a real date.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "completion_seq": {
               "default": null,
               "description": "The current idle completed work. Always serialized; null means no completion.",
@@ -9492,6 +9510,15 @@
                 },
                 "agent_status": {
                   "$ref": "#/schemas/success_response/$defs/AgentStatus"
+                },
+                "agent_status_changed_at": {
+                  "description": "Unix seconds that date `agent_status`: the per-pane date\n`PaneInfo.agent_status_changed_at` reports for this status, read\ntogether with it. Omitted by servers that predate the field.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "completion_seq": {
                   "default": null,

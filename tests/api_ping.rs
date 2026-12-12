@@ -2837,6 +2837,13 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
         ),
     );
     assert_eq!(pane["result"]["pane"]["agent_status"], "done");
+    let done_at = pane["result"]["pane"]["agent_status_changed_at"].as_u64();
+    assert!(done_at.is_some(), "pane.get dates the status: {pane}");
+    assert_eq!(
+        status_event["data"]["agent_status_changed_at"].as_u64(),
+        done_at,
+        "the live event carries the date pane.get reports for it: {status_event}"
+    );
 
     let mut already_done_reader = open_subscription(
         &socket_path,
@@ -2854,6 +2861,11 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
     assert_eq!(initial_status_event["data"]["pane_id"], background_pane_id);
     assert_eq!(initial_status_event["data"]["agent_status"], "done");
     assert_eq!(initial_status_event["data"]["agent"], "pi");
+    assert_eq!(
+        initial_status_event["data"]["agent_status_changed_at"].as_u64(),
+        done_at,
+        "the seeded event dates the status as pane.get does: {initial_status_event}"
+    );
 
     let focused_tab_id = created["result"]["workspace"]["active_tab_id"]
         .as_str()

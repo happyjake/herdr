@@ -1177,6 +1177,7 @@ fn the_status_event_carries_the_labels_provenance_beside_the_label() {
         workspace_id: "workspace_1".into(),
         agent_status: AgentStatus::Working,
         completion_seq: None,
+        agent_status_changed_at: None,
         agent: Some("pi".into()),
         title: None,
         display_agent: None,
@@ -1208,6 +1209,67 @@ fn the_status_event_carries_the_labels_provenance_beside_the_label() {
         json["label_source"].is_null() && json["label_at"].is_null(),
         "both keys stay present and null, as the label and the pin do: {json}"
     );
+}
+
+#[test]
+fn the_status_event_date_is_optional_in_both_event_forms() {
+    let legacy = serde_json::json!({
+        "pane_id": "pane_1",
+        "workspace_id": "workspace_1",
+        "agent_status": "blocked",
+    });
+    let mut legacy_envelope = serde_json::json!({
+        "event": "pane_agent_status_changed", "data": legacy.clone(),
+    });
+    legacy_envelope["data"]["type"] = "pane_agent_status_changed".into();
+
+    // A payload from a server that predates the field reads as undated and
+    // writes back without the key.
+    let subscription: PaneAgentStatusChangedEvent = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(subscription.agent_status_changed_at, None);
+    let envelope: EventEnvelope = serde_json::from_value(legacy_envelope.clone()).unwrap();
+    let EventData::PaneAgentStatusChanged {
+        agent_status_changed_at,
+        ..
+    } = &envelope.data
+    else {
+        panic!("status event");
+    };
+    assert_eq!(*agent_status_changed_at, None);
+    assert!(serde_json::to_value(&subscription)
+        .unwrap()
+        .get("agent_status_changed_at")
+        .is_none());
+    assert!(serde_json::to_value(&envelope).unwrap()["data"]
+        .get("agent_status_changed_at")
+        .is_none());
+
+    // A dated payload keeps its date through both forms.
+    let mut dated = legacy;
+    dated["agent_status_changed_at"] = 1_700_000_042u64.into();
+    let subscription: PaneAgentStatusChangedEvent = serde_json::from_value(dated.clone()).unwrap();
+    assert_eq!(subscription.agent_status_changed_at, Some(1_700_000_042));
+    assert_eq!(
+        serde_json::to_value(&subscription).unwrap()["agent_status_changed_at"],
+        1_700_000_042u64
+    );
+    let mut dated_envelope = legacy_envelope;
+    dated_envelope["data"]["agent_status_changed_at"] = 1_700_000_042u64.into();
+    let envelope: EventEnvelope = serde_json::from_value(dated_envelope).unwrap();
+    assert_eq!(
+        serde_json::to_value(&envelope).unwrap()["data"]["agent_status_changed_at"],
+        1_700_000_042u64
+    );
+
+    // The published schema never requires it, so a validating client that
+    // knows the field accepts an undated payload from an older server.
+    let schema = protocol_schema_document();
+    let event = &schema["schemas"]["subscription_event"]["$defs"]["PaneAgentStatusChangedEvent"];
+    assert!(event["properties"]["agent_status_changed_at"].is_object());
+    assert!(!event["required"]
+        .as_array()
+        .unwrap()
+        .contains(&"agent_status_changed_at".into()));
 }
 
 #[test]

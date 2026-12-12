@@ -317,6 +317,17 @@ impl PaneState {
         self.agent_status
     }
 
+    /// The last recorded reported pair: the status and the date that names
+    /// its transition, read together.
+    ///
+    /// Event writers capture this with the status they publish, so a
+    /// payload's date always dates exactly that payload's status, even if the
+    /// pane moves again before the payload is delivered. While a restore
+    /// window is live this is the captured pair, which the API reports too.
+    pub fn agent_status_pair(&self) -> (AgentStatus, u64) {
+        (self.agent_status, self.agent_status_changed_at)
+    }
+
     /// Unix seconds at which this pane's current agent status began.
     #[cfg(test)]
     pub fn agent_status_changed_at(&self) -> u64 {

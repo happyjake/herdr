@@ -825,6 +825,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
                     workspace_id: data.workspace_id,
                     agent_status: data.agent_status,
                     completion_seq: data.completion_seq,
+                    agent_status_changed_at: data.agent_status_changed_at,
                     agent: data.agent,
                     title: data.title,
                     display_agent: data.display_agent,

@@ -4442,6 +4442,153 @@ mod tests {
         );
     }
 
+    /// The `pane.agent_status_changed` payloads published for one pane, read
+    /// as JSON the way a subscriber reads them: each status beside the date
+    /// it carries.
+    fn dated_status_events(app: &App, public_pane_id: &str) -> Vec<(String, Option<u64>)> {
+        app.event_hub
+            .events_after(0)
+            .into_iter()
+            .filter(|(_, event)| {
+                event.event == crate::api::schema::EventKind::PaneAgentStatusChanged
+            })
+            .map(|(_, event)| serde_json::to_value(event).unwrap())
+            .filter(|event| event["data"]["pane_id"] == public_pane_id)
+            .map(|event| {
+                (
+                    event["data"]["agent_status"].as_str().unwrap().to_string(),
+                    event["data"]["agent_status_changed_at"].as_u64(),
+                )
+            })
+            .collect()
+    }
+
+    fn publish_hook_state(app: &mut App, pane_id: PaneId, state: AgentState) {
+        app.handle_internal_event(crate::events::AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:pi".into(),
+            agent_label: "pi".into(),
+            state,
+            message: None,
+            seq: None,
+            session_ref: None,
+            cancelled: false,
+        });
+    }
+
+    #[tokio::test]
+    async fn a_status_event_carries_the_date_a_following_pane_read_reports() {
+        let (mut app, public_pane_id, _rx) = app_with_mouse_runtime(b"", 1);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+
+        for state in [
+            AgentState::Blocked,
+            AgentState::Working,
+            AgentState::Blocked,
+        ] {
+            let published = dated_status_events(&app, &public_pane_id).len();
+            publish_hook_state(&mut app, pane_id, state);
+            let events = dated_status_events(&app, &public_pane_id);
+            assert_eq!(events.len(), published + 1, "one move, one event");
+            let (status, date) = events.last().unwrap().clone();
+            let pane = requested_pane_info(&mut app, &public_pane_id);
+
+            assert_eq!(pane["agent_status"], status.as_str());
+            assert!(date.is_some(), "the live event is dated: {events:?}");
+            assert_eq!(
+                date,
+                pane["agent_status_changed_at"].as_u64(),
+                "the event names the transition the pane read names: {pane}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_events_inside_one_clock_tick_carry_strictly_increasing_dates() {
+        let (mut app, public_pane_id, _rx) = app_with_mouse_runtime(b"", 1);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        // Hold the pane's published floor a minute ahead of the clock, as a
+        // burst of moves leaves it: no move here can take its date from the
+        // clock, so all of them fall inside one tick of the pane's dating.
+        let floor = crate::pane::unix_now_secs() + 60;
+        app.state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .backdate_agent_status_for_test(floor);
+
+        for state in [
+            AgentState::Blocked,
+            AgentState::Working,
+            AgentState::Blocked,
+        ] {
+            publish_hook_state(&mut app, pane_id, state);
+        }
+
+        assert_eq!(
+            dated_status_events(&app, &public_pane_id),
+            vec![
+                ("blocked".to_string(), Some(floor + 1)),
+                ("working".to_string(), Some(floor + 2)),
+                ("blocked".to_string(), Some(floor + 3)),
+            ]
+        );
+        assert_eq!(
+            requested_pane_info(&mut app, &public_pane_id)["agent_status_changed_at"].as_u64(),
+            Some(floor + 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_resolution_event_keeps_its_own_date_behind_a_later_move() {
+        use crate::api::schema::AgentStatus;
+        let (mut app, public_id, pane_id) =
+            app_with_restored_status(crate::pane::unix_now_secs() - 600, AgentStatus::Done);
+        let due_at = app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .agent_status_resolution_due_at()
+            .unwrap();
+        // The expired window resolves here, but its event waits in the queue
+        // until the next publication, which a later classification makes.
+        app.state.sync_agent_status_clocks();
+        publish_agent_state(
+            &mut app,
+            pane_id,
+            AgentState::Working,
+            crate::events::StatusReading::Verdict,
+        );
+
+        let events = dated_status_events(&app, &public_id);
+        let pane = requested_pane_info(&mut app, &public_id);
+        let working_at = pane["agent_status_changed_at"].as_u64();
+        assert_eq!(
+            events,
+            vec![
+                ("unknown".to_string(), Some(due_at)),
+                ("working".to_string(), working_at),
+            ]
+        );
+        assert!(working_at.unwrap() > due_at);
+    }
+
+    #[tokio::test]
+    async fn a_kept_presentation_event_carries_the_captured_date_the_pane_read_reports() {
+        let (mut app, public_id, pane_id) = app_with_restored_status(
+            crate::pane::unix_now_secs(),
+            crate::api::schema::AgentStatus::Done,
+        );
+        app.emit_pane_kept_presentation_changed(0, pane_id);
+
+        assert_eq!(
+            dated_status_events(&app, &public_id),
+            vec![("done".to_string(), Some(SNAPSHOT_AT))]
+        );
+        assert_eq!(
+            requested_pane_info(&mut app, &public_id)["agent_status_changed_at"],
+            SNAPSHOT_AT
+        );
+    }
+
     #[tokio::test]
     async fn api_pane_info_dates_a_mid_window_hook_transition_at_the_transition() {
         let restored_at = crate::pane::unix_now_secs();

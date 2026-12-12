@@ -409,6 +409,20 @@ pub struct PaneAgentStatusChangedEvent {
     /// The current idle completed work. Always serialized; null means no completion.
     #[serde(default)]
     pub completion_seq: Option<u64>,
+    /// Unix seconds that date `agent_status`: the per-pane date
+    /// `PaneInfo.agent_status_changed_at` reports for this status, read
+    /// together with it, so a `pane.get` that follows reports the same value
+    /// while the pane holds this status.
+    ///
+    /// An event for a status change carries the new date that names the
+    /// change, later than every date the pane published before, even when two
+    /// changes fall inside one second. An event that only reports
+    /// presentation carries the standing date unchanged.
+    ///
+    /// Additive and optional: servers that predate it omit the key, and
+    /// absent has to stay distinguishable from a real date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status_changed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -575,6 +589,11 @@ pub enum EventData {
         /// The current idle completed work. Always serialized; null means no completion.
         #[serde(default)]
         completion_seq: Option<u64>,
+        /// Unix seconds that date `agent_status`: the per-pane date
+        /// `PaneInfo.agent_status_changed_at` reports for this status, read
+        /// together with it. Omitted by servers that predate the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_status_changed_at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

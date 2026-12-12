@@ -265,6 +265,7 @@ impl ActiveSubscription {
                         workspace_id: probe.workspace_id,
                         agent_status: probe.agent_status,
                         completion_seq: probe.completion_seq,
+                        agent_status_changed_at: probe.agent_status_changed_at,
                         agent: probe.agent,
                         title: probe.title,
                         display_agent: probe.display_agent,
@@ -486,6 +487,7 @@ impl ActiveAgentStatusChangedSubscription {
             workspace_id,
             agent_status,
             completion_seq,
+            agent_status_changed_at,
             agent,
             title,
             display_agent,
@@ -552,6 +554,9 @@ impl ActiveAgentStatusChangedSubscription {
                 workspace_id,
                 agent_status,
                 completion_seq,
+                // The date belongs to the entry's own status, not to the
+                // kept fields, so a setup-window entry still speaks for it.
+                agent_status_changed_at,
                 agent,
                 title,
                 display_agent,
@@ -628,6 +633,7 @@ impl ActiveAgentStatusChangedSubscription {
                 workspace_id: pane.workspace_id,
                 agent_status: current_status,
                 completion_seq: pane.completion_seq,
+                agent_status_changed_at: pane.agent_status_changed_at,
                 agent: pane.agent,
                 title: pane.title,
                 display_agent: pane.display_agent,
@@ -805,6 +811,7 @@ mod tests {
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,
                 completion_seq: None,
+                agent_status_changed_at: None,
                 agent: Some("pi".into()),
                 title: title.map(str::to_string),
                 display_agent: None,
@@ -945,6 +952,90 @@ mod tests {
         }
     }
 
+    /// Every way a status subscription delivers an event — the seeded
+    /// initial event, a published entry (inside and after the setup window),
+    /// and the snapshot fallback — carries the status's date, and omits the
+    /// key only where the source had no date to give.
+    #[test]
+    fn status_subscription_carries_the_status_date_from_every_source() {
+        const PROBED_AT: u64 = 1_700_000_000;
+        const PUBLISHED_AT: u64 = 1_700_000_042;
+        let mut pane = pane_info_with_scroll(None);
+        pane.agent_status = AgentStatus::Idle;
+        assert_eq!(pane.agent_status_changed_at, Some(PROBED_AT));
+        let event_hub = EventHub::default();
+        let (api_tx, mut api_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let probe = pane.clone();
+        let responder = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let response = serde_json::json!({
+                    "id": message.request.id,
+                    "result": { "type": "pane_info", "pane": probe },
+                });
+                message.respond_to.send(response.to_string()).unwrap();
+            }
+        });
+        let mut subscription = ActiveSubscription::new(
+            Subscription::PaneAgentStatusChanged {
+                pane_id: pane.pane_id.clone(),
+                agent_status: Some(AgentStatus::Idle),
+            },
+            "dated",
+            0,
+            &api_tx,
+            &event_hub,
+            0,
+        )
+        .unwrap();
+        let initial = subscription.poll_batch(&api_tx, &event_hub).unwrap();
+        drop(api_tx);
+        responder.join().unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            initial[0]["data"]["agent_status_changed_at"],
+            serde_json::json!(PROBED_AT)
+        );
+
+        let ActiveSubscription::AgentStatusChanged(mut subscription) = subscription else {
+            panic!("agent status subscription");
+        };
+        for (published, expected) in [
+            (Some(PUBLISHED_AT), Some(serde_json::json!(PUBLISHED_AT))),
+            (None, None),
+        ] {
+            let mut event = presentation_event(None);
+            let EventData::PaneAgentStatusChanged {
+                agent_status,
+                agent_status_changed_at,
+                ..
+            } = &mut event.data
+            else {
+                panic!("status event");
+            };
+            *agent_status = AgentStatus::Idle;
+            *agent_status_changed_at = published;
+            for sequence in [0, 1] {
+                let replay = subscription
+                    .event_from_history(sequence, event.clone())
+                    .unwrap();
+                let json = serde_json::to_value(replay).unwrap();
+                assert_eq!(
+                    json["data"].get("agent_status_changed_at"),
+                    expected.as_ref(),
+                    "entry at sequence {sequence}: {json}"
+                );
+            }
+        }
+        subscription.last_status = Some(AgentStatus::Working);
+        let snapshot = subscription.event_from_snapshot(pane).unwrap();
+        let json = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(
+            json["data"]["agent_status_changed_at"],
+            serde_json::json!(PROBED_AT)
+        );
+    }
+
     #[test]
     fn lifecycle_subscription_skips_history_but_keeps_setup_window_events() {
         let event_hub = EventHub::default();
@@ -1046,6 +1137,7 @@ mod tests {
                         workspace_id: "workspace_1".into(),
                         agent_status: AgentStatus::Working,
                         completion_seq: None,
+                        agent_status_changed_at: None,
                         agent: Some("pi".into()),
                         title: Some("stale initial snapshot".into()),
                         display_agent: None,
@@ -1201,6 +1293,7 @@ mod tests {
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,
                 completion_seq: None,
+                agent_status_changed_at: None,
                 agent: Some("pi".into()),
                 title: None,
                 display_agent: None,
@@ -1239,6 +1332,7 @@ mod tests {
             workspace_id: "workspace_1".into(),
             agent_status: AgentStatus::Working,
             completion_seq: None,
+            agent_status_changed_at: None,
             agent: Some("pi".into()),
             title: None,
             display_agent: None,
@@ -1430,6 +1524,7 @@ mod tests {
             workspace_id: "workspace_1".into(),
             agent_status: AgentStatus::Working,
             completion_seq: None,
+            agent_status_changed_at: None,
             agent: Some("pi".into()),
             title: None,
             display_agent: None,
@@ -1927,6 +2022,7 @@ mod tests {
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,
                 completion_seq: None,
+                agent_status_changed_at: None,
                 agent: Some("pi".into()),
                 title: Some("short lived".into()),
                 display_agent: None,
