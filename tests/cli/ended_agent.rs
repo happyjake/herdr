@@ -370,13 +370,18 @@ async fn ended_agent_exit_update_carries_the_final_shell_timestamp() {
 async fn ended_agent_command_respawn_publishes_identity_without_a_status_change() {
     let mut session = Session::new();
     let reporter = InPaneReporter::write(&session.base, "custom-command", &session.socket);
+    // The stand-in is a shell script. Run it under a shell that waits for it:
+    // a pane command that is a shell alone in its foreground process group
+    // looks like a shell idle at its prompt, which ends a self-reported agent,
+    // and the stand-in is alone whenever it is between child processes.
+    let command = format!("'{}' & wait", reporter.command());
     let mut stream = UnixStream::connect(&session.socket).unwrap();
     writeln!(
         stream,
         "{}",
         json!({
             "id":"command-pane", "method":"layout.apply",
-            "params":{"root":{"type":"pane", "command":["/bin/sh", reporter.command()]}}
+            "params":{"root":{"type":"pane", "command":["/bin/sh", "-c", command]}}
         })
     )
     .unwrap();
