@@ -102,7 +102,23 @@ fn spawn_server(
     config_home: &Path,
     runtime_dir: &Path,
     api_socket_path: &Path,
+    client_socket_path: &Path,
+) -> SpawnedHerdr {
+    spawn_server_with_env(
+        config_home,
+        runtime_dir,
+        api_socket_path,
+        client_socket_path,
+        &[],
+    )
+}
+
+fn spawn_server_with_env(
+    config_home: &Path,
+    runtime_dir: &Path,
+    api_socket_path: &Path,
     _client_socket_path: &Path,
+    extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
     fs::create_dir_all(config_home.join("herdr")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
@@ -131,6 +147,9 @@ fn spawn_server(
     cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
     cmd.env_remove("HERDR_ENV");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     let child = pair.slave.spawn_command(cmd).unwrap();
     register_spawned_herdr_pid(child.process_id());
@@ -579,14 +598,76 @@ fn server_log_path(config_home: &Path) -> PathBuf {
 }
 
 fn wait_for_exit(child: &mut Box<dyn Child + Send + Sync>, timeout: Duration) -> bool {
+    exit_status_within(child, timeout).is_some()
+}
+
+fn exit_status_within(
+    child: &mut Box<dyn Child + Send + Sync>,
+    timeout: Duration,
+) -> Option<portable_pty::ExitStatus> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if child.try_wait().ok().flatten().is_some() {
+        if let Some(status) = child.try_wait().ok().flatten() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    None
+}
+
+fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
             return true;
         }
         thread::sleep(Duration::from_millis(25));
     }
     false
+}
+
+/// A server held at the debug-build startup barrier: its sockets are bound,
+/// and the event loop has not yet taken over stop signals.
+struct StartingServer {
+    spawned: SpawnedHerdr,
+    pid: libc::pid_t,
+    barrier: PathBuf,
+}
+
+impl StartingServer {
+    fn release(&self) {
+        fs::write(self.barrier.join(format!("{}.release", self.pid)), []).unwrap();
+    }
+}
+
+fn spawn_server_held_in_startup(
+    base: &Path,
+    config_home: &Path,
+    runtime_dir: &Path,
+    api_socket: &Path,
+    client_socket: &Path,
+) -> StartingServer {
+    let barrier = base.join("startup-barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let spawned = spawn_server_with_env(
+        config_home,
+        runtime_dir,
+        api_socket,
+        client_socket,
+        &[("HERDR_TEST_STARTUP_BARRIER", barrier.to_str().unwrap())],
+    );
+    support::drain_unused_pty_output(&**spawned._master.as_ref().expect("server PTY"));
+    let pid = spawned.child.process_id().expect("server pid") as libc::pid_t;
+    assert!(
+        wait_for_path(&barrier.join(format!("{pid}.entered")), LIFECYCLE_TIMEOUT),
+        "server did not reach the startup barrier within {LIFECYCLE_TIMEOUT:?}"
+    );
+    assert!(api_socket.exists() && client_socket.exists());
+    StartingServer {
+        spawned,
+        pid,
+        barrier,
+    }
 }
 
 /// The first line of an exited server's log that contains `needle`. The server
@@ -673,4 +754,115 @@ fn server_stop_request_logs_its_caller() {
     assert!(line.contains(&expected), "{line}");
 
     cleanup_spawned_herdr(spawned, base);
+}
+
+#[test]
+fn a_stop_signal_during_startup_takes_the_shutdown_path() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    let mut server = spawn_server_held_in_startup(
+        &base,
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &client_socket,
+    );
+
+    assert_eq!(unsafe { libc::kill(server.pid, libc::SIGTERM) }, 0);
+    assert!(
+        !wait_for_exit(&mut server.spawned.child, Duration::from_millis(300)),
+        "a stop during startup must wait for the shutdown path, not end the server"
+    );
+    server.release();
+
+    let status = exit_status_within(&mut server.spawned.child, LIFECYCLE_TIMEOUT)
+        .unwrap_or_else(|| panic!("server must stop within {LIFECYCLE_TIMEOUT:?} of startup"));
+    assert!(status.success(), "server must exit normally: {status:?}");
+    let log = server_log_path(&config_home);
+    exited_server_log_line(&log, "stop signal arrived during startup");
+    let line = exited_server_log_line(&log, "server shutdown initiated");
+    assert!(line.contains("reason=SIGTERM"), "{line}");
+    assert!(!api_socket.exists(), "API socket must be removed");
+    assert!(!client_socket.exists(), "client socket must be removed");
+
+    cleanup_spawned_herdr(server.spawned, base);
+}
+
+#[test]
+fn a_second_stop_signal_during_startup_ends_the_server_at_once() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    let mut server = spawn_server_held_in_startup(
+        &base,
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &client_socket,
+    );
+
+    assert_eq!(unsafe { libc::kill(server.pid, libc::SIGINT) }, 0);
+    assert!(
+        !wait_for_exit(&mut server.spawned.child, Duration::from_millis(300)),
+        "the first stop during startup must wait for the shutdown path"
+    );
+    assert_eq!(unsafe { libc::kill(server.pid, libc::SIGTERM) }, 0);
+
+    let status =
+        exit_status_within(&mut server.spawned.child, LIFECYCLE_TIMEOUT).unwrap_or_else(|| {
+            panic!("a second stop must end the server within {LIFECYCLE_TIMEOUT:?}")
+        });
+    assert!(
+        status.signal().is_some(),
+        "a second stop during startup must end the server by the signal: {status:?}"
+    );
+    // Neither the shutdown path nor the stalled-startup fallback ended it.
+    let log = fs::read_to_string(server_log_path(&config_home)).unwrap_or_default();
+    assert!(!log.contains("server shutdown initiated"), "{log}");
+    assert!(!log.contains("did not reach the event loop"), "{log}");
+
+    cleanup_spawned_herdr(server.spawned, base);
+}
+
+#[test]
+fn a_stop_signal_during_a_stalled_startup_still_ends_the_server() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    let mut server = spawn_server_held_in_startup(
+        &base,
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &client_socket,
+    );
+
+    // The barrier is never released: startup stalls past the stop's grace period.
+    assert_eq!(unsafe { libc::kill(server.pid, libc::SIGTERM) }, 0);
+    let status =
+        exit_status_within(&mut server.spawned.child, LIFECYCLE_TIMEOUT).unwrap_or_else(|| {
+            panic!(
+                "a stop during a stalled startup must end the server within {LIFECYCLE_TIMEOUT:?}"
+            )
+        });
+    assert!(
+        status.signal().is_some(),
+        "a stalled startup must end by the stop signal: {status:?}"
+    );
+    exited_server_log_line(
+        &server_log_path(&config_home),
+        "server startup did not reach the event loop after a stop signal",
+    );
+
+    cleanup_spawned_herdr(server.spawned, base);
 }

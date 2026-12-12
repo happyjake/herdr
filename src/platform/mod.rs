@@ -251,6 +251,17 @@ pub(crate) fn spawn_server_signal_monitor(
 pub(crate) fn ignore_server_hangup() {}
 
 #[cfg(not(unix))]
+pub(crate) fn defer_server_stop_signals() {}
+
+#[cfg(not(unix))]
+pub(crate) fn watch_deferred_server_stop() {}
+
+#[cfg(not(unix))]
+pub(crate) fn take_deferred_server_stop() -> Option<ServerQuitSignal> {
+    None
+}
+
+#[cfg(not(unix))]
 pub(crate) fn local_stream_peer_description(_stream: &crate::ipc::LocalStream) -> Option<String> {
     None
 }
@@ -717,8 +728,9 @@ impl PtyInputGuard {
 pub(crate) mod unix_image_files;
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    begin_cli_output, end_cli_output, forward_remote_bridge_stdio, ignore_server_hangup,
-    local_stream_peer_description, spawn_server_signal_monitor, ChildPipe, RemoteBridgeWake,
+    begin_cli_output, defer_server_stop_signals, end_cli_output, forward_remote_bridge_stdio,
+    ignore_server_hangup, local_stream_peer_description, spawn_server_signal_monitor,
+    take_deferred_server_stop, watch_deferred_server_stop, ChildPipe, RemoteBridgeWake,
 };
 
 mod client_state;

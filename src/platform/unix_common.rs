@@ -362,6 +362,120 @@ pub(crate) fn ignore_server_hangup() {
     }
 }
 
+/// A SIGINT or SIGTERM that arrived before the event loop took over stop
+/// signals: none, the signal number, or one of the two final states below.
+static DEFERRED_STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(NO_STOP);
+const NO_STOP: libc::c_int = 0;
+/// The event loop handles stop signals; deferral is over.
+const STOP_HANDED_OVER: libc::c_int = -1;
+/// Startup outlived the grace period after a stop; the process is ending.
+const STOP_FORCED: libc::c_int = -2;
+
+/// How long startup may still run after a deferred stop before the server
+/// ends as an unhandled stop signal would have ended it.
+const DEFERRED_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ends the process by `signal` with its default action. Async-signal-safe.
+fn terminate_by(signal: libc::c_int) {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(signal, &action, std::ptr::null_mut());
+        // Inside a handler for `signal` this stays pending until it returns.
+        libc::raise(signal);
+    }
+}
+
+extern "C" fn defer_stop_signal(signal: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    match DEFERRED_STOP.compare_exchange(NO_STOP, signal, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(STOP_HANDED_OVER) | Err(STOP_FORCED) => {}
+        // A second stop before the event loop runs ends the server at once,
+        // as any stop signal did before the event loop existed.
+        Err(_) => terminate_by(signal),
+    }
+}
+
+/// Installed at process start, like [`ignore_server_hangup`], so a SIGINT or
+/// SIGTERM that arrives while the server is starting is kept for the event
+/// loop, which takes it over with [`take_deferred_server_stop`] and shuts down
+/// normally. Once handed over, this handler does nothing: the event loop's own
+/// handlers, installed after it, decide what every later signal does.
+pub(crate) fn defer_server_stop_signals() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = defer_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
+/// Bounds how long a deferred stop waits for startup: if the event loop has
+/// not taken it over within [`DEFERRED_STOP_GRACE`], the server ends by the
+/// signal's default action. The thread exits once the event loop takes over.
+pub(crate) fn watch_deferred_server_stop() {
+    use std::sync::atomic::Ordering;
+    let spawned = std::thread::Builder::new()
+        .name("deferred-stop".into())
+        .spawn(|| {
+            let mut stop_seen_at = None;
+            loop {
+                match DEFERRED_STOP.load(Ordering::Acquire) {
+                    STOP_HANDED_OVER | STOP_FORCED => return,
+                    NO_STOP => {}
+                    signal => {
+                        let seen_at = *stop_seen_at.get_or_insert_with(std::time::Instant::now);
+                        if seen_at.elapsed() >= DEFERRED_STOP_GRACE
+                            && DEFERRED_STOP
+                                .compare_exchange(
+                                    signal,
+                                    STOP_FORCED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            tracing::warn!(
+                                signal = %stop_signal_name(signal),
+                                grace_secs = DEFERRED_STOP_GRACE.as_secs(),
+                                "server startup did not reach the event loop after a stop signal; exiting without the shutdown path"
+                            );
+                            terminate_by(signal);
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "failed to start the deferred stop watchdog");
+    }
+}
+
+fn stop_signal_name(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGINT => "SIGINT",
+        libc::SIGTERM => "SIGTERM",
+        _ => "unknown",
+    }
+}
+
+/// Ends the deferral, returning the stop that arrived before the event loop
+/// installed its handlers, if any. Call it after installing them, so no
+/// signal falls between the two.
+pub(crate) fn take_deferred_server_stop() -> Option<super::ServerQuitSignal> {
+    use std::sync::atomic::Ordering;
+    match DEFERRED_STOP.swap(STOP_HANDED_OVER, Ordering::AcqRel) {
+        libc::SIGINT => Some(super::ServerQuitSignal::Interrupt),
+        libc::SIGTERM => Some(super::ServerQuitSignal::Terminate),
+        _ => None,
+    }
+}
+
 /// Routes SIGINT and SIGTERM to `on_quit`, and logs SIGHUP without stopping.
 pub(crate) fn spawn_server_signal_monitor(
     on_quit: impl Fn(super::ServerQuitSignal) + Send + Sync + 'static,

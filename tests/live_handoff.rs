@@ -983,6 +983,106 @@ fn live_handoff_preserves_named_session_socket_paths() {
     cleanup_test_base(&base);
 }
 
+/// Whether `pid` is still running. A replacement server is not this test's
+/// child, so after it exits it can linger as a zombie of the source server,
+/// which `kill(pid, 0)` still reports as present.
+fn process_running(pid: libc::pid_t) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let stat = stat.trim();
+    // Z: zombie; E (macOS): exiting.
+    !stat.is_empty() && !stat.contains('Z') && !stat.contains('E')
+}
+
+#[test]
+fn live_handoff_replacement_takes_the_shutdown_path_for_a_stop_during_its_startup() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    // Debug builds hold each server at this barrier just before its event loop
+    // takes over stop signals; the replacement inherits it from the source.
+    let barrier = base.join("startup-barrier");
+    fs::create_dir_all(&barrier).unwrap();
+    let timeout = Duration::from_secs(60);
+
+    let spawned = spawn_server_with_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        &[("HERDR_TEST_STARTUP_BARRIER", barrier.to_str().unwrap())],
+    );
+    let old_pid = spawned.child.process_id().expect("source server pid");
+    fs::write(barrier.join(format!("{old_pid}.release")), []).unwrap();
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let _stop_replacement = StopTestServerOnDrop(api_socket.clone());
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
+    ));
+    let deadline = Instant::now() + timeout;
+    let new_pid = loop {
+        let arrived = fs::read_dir(&barrier)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                name.strip_suffix(".entered")?.parse::<u32>().ok()
+            })
+            .find(|pid| *pid != old_pid);
+        if let Some(pid) = arrived {
+            break pid as libc::pid_t;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement server did not reach the startup barrier within {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    assert_eq!(unsafe { libc::kill(new_pid, libc::SIGTERM) }, 0);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        process_running(new_pid),
+        "a stop during startup must wait for the shutdown path, not end the replacement"
+    );
+    fs::write(barrier.join(format!("{new_pid}.release")), []).unwrap();
+
+    let deadline = Instant::now() + timeout;
+    while process_running(new_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "replacement server must stop within {timeout:?} of startup"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let log_path = config_home.join("herdr-dev/herdr-server.log");
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log.contains("stop signal arrived during startup"),
+        "{}:\n{log}",
+        log_path.display()
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains("server shutdown initiated")
+                && line.contains("reason=SIGTERM")),
+        "{}:\n{log}",
+        log_path.display()
+    );
+    assert!(!api_socket.exists(), "API socket must be removed");
+    assert!(!client_socket.exists(), "client socket must be removed");
+
+    drop(spawned);
+    cleanup_test_base(&base);
+}
+
 #[test]
 fn live_handoff_ignores_leaked_default_socket_env_for_named_session() {
     let _lock = test_lock();

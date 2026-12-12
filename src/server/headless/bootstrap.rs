@@ -6,8 +6,16 @@ pub fn run_server() -> io::Result<()> {
     crate::platform::ignore_server_hangup();
     let args: Vec<String> = std::env::args().collect();
     let handoff_import = args.get(2).map(String::as_str) == Some("--handoff-import");
+    // A handoff importer defers stop signals only once the handoff commits:
+    // until then a stop ends it at once and the old server rolls back.
+    if !handoff_import {
+        crate::platform::defer_server_stop_signals();
+    }
     let process_context = crate::platform::prepare_server_process(handoff_import);
     init_logging();
+    if !handoff_import {
+        crate::platform::watch_deferred_server_stop();
+    }
     if let Some(warning) = launcher_warning {
         warn!("{warning}");
     }
@@ -146,6 +154,7 @@ pub fn run_server() -> io::Result<()> {
         );
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();
+        wait_at_test_startup_barrier();
 
         server.run().await
     });
@@ -288,6 +297,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server.set_websocket_api(loaded_config.config.websocket_api.clone(), ws_server);
         crate::server::handoff::report_ready(&mut received.stream)?;
         crate::server::handoff::wait_committed(&mut received.stream)?;
+        // This server now owns the session: a stop must take the shutdown path.
+        crate::platform::defer_server_stop_signals();
+        crate::platform::watch_deferred_server_stop();
         server.app.assume_handoff_ownership();
         server.app.unpause_handoff_readers();
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
@@ -296,6 +308,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();
+        wait_at_test_startup_barrier();
         server.run().await
     });
 
@@ -308,6 +321,31 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
 fn run_handoff_import_server(_socket_path: &Path, _token: &str) -> io::Result<()> {
     Err(io::Error::other("live handoff is only supported on Unix"))
 }
+
+/// Test hook: holds startup just before the event loop takes over stop
+/// signals, so a test can deliver one while the server is still starting.
+/// Writes `<pid>.entered` in the named directory and waits, bounded, for
+/// `<pid>.release` there.
+#[cfg(debug_assertions)]
+fn wait_at_test_startup_barrier() {
+    let Some(dir) = std::env::var_os("HERDR_TEST_STARTUP_BARRIER") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let pid = std::process::id();
+    if let Err(err) = std::fs::write(dir.join(format!("{pid}.entered")), []) {
+        warn!(%err, "test startup barrier could not record its arrival");
+        return;
+    }
+    let release = dir.join(format!("{pid}.release"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn wait_at_test_startup_barrier() {}
 
 fn print_ready_message(api_socket: &Path, client_socket: &Path) {
     let message = format!(

@@ -422,6 +422,12 @@ impl HeadlessServer {
             server_stop.request(ShutdownReason::Signal(signal));
             let _ = quit_notify.try_send(ServerEvent::QuitSignal);
         });
+        // A stop that arrived while the server was starting shuts it down now.
+        if let Some(signal) = crate::platform::take_deferred_server_stop() {
+            info!(%signal, "stop signal arrived during startup; shutting down");
+            self.server_stop.request(ShutdownReason::Signal(signal));
+            let _ = self.server_event_tx.try_send(ServerEvent::QuitSignal);
+        }
         let quit_notify = self.server_event_tx.clone();
         let _host_shutdown = crate::platform::HostShutdownMonitor::start(
             self.host_shutdown_requested.clone(),
