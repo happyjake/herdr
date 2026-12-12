@@ -576,8 +576,11 @@ fn auto_close_preserves_main_checkout_and_worktree_group_refusals() {
     let session = Session::new(
         "[auto_close]\nmode = 'report'\nplain_shell_age_secs = 0\npass_floor_secs = 1\n",
     );
+    // The shell creates a redirect's file before it writes to it, so write
+    // under another name and rename: the file appears only once it is whole.
     let observed_home = session.base.join("observed-home");
-    session.request("pane.send_input", json!({"pane_id":session.pane,"text":format!("printf '%s' \"$HOME\" > '{}'", observed_home.display()),"keys":["Enter"]}));
+    let partial = session.base.join("observed-home.partial");
+    session.request("pane.send_input", json!({"pane_id":session.pane,"text":format!("printf '%s' \"$HOME\" > '{}' && mv '{}' '{}'", partial.display(), partial.display(), observed_home.display()),"keys":["Enter"]}));
     crate::support::wait_for_file(&observed_home, Duration::from_secs(5));
     assert_eq!(
         fs::read_to_string(&observed_home).unwrap(),
