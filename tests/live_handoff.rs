@@ -3715,6 +3715,7 @@ fn oversized_replay_importer(base: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = base.join("oversized-importer.py");
     fs::write(&script, format!(r#"#!/usr/bin/env python3
+import errno
 import pathlib
 import socket
 import struct
@@ -3749,7 +3750,13 @@ try:
     assert ack == b"validated replay-frames\n"
     source.sendall(ack)
     replacement.sendall(struct.pack("<8sIQ", b"HRD-RPL1", 0, 32 * 1024 * 1024 + 1))
-    replacement.shutdown(socket.SHUT_WR)
+    # The importer can refuse the header and close before this runs; macOS
+    # then reports the socket as not connected.
+    try:
+        replacement.shutdown(socket.SHUT_WR)
+    except OSError as err:
+        if err.errno != errno.ENOTCONN:
+            raise
     _, error = child.communicate(timeout=10)
     assert child.returncode != 0
     assert b"handoff aggregate replay exceeds limit" in error, error
