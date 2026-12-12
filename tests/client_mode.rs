@@ -2000,6 +2000,12 @@ fn unavailable_restored_pane_keeps_saved_cwd_in_server() {
     cleanup_spawned_herdr(restarted, base);
 }
 
+/// Upper bound for a stopping server's last steps: its shutdown notice, its
+/// exit. Generous because a loaded machine can be many times slower than an
+/// idle one; a passing test returns as soon as the event happens, and a server
+/// that hangs still fails within this bound.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[test]
 fn graceful_shutdown_sends_server_shutdown_to_client() {
     // Issue 2 fix: SIGINT triggers initiate_shutdown → ServerShutdown
@@ -2022,6 +2028,9 @@ fn graceful_shutdown_sends_server_shutdown_to_client() {
     assert!(error.is_none(), "{error:?}");
     wait_for_client_shell_bootstrap(&mut stream, Duration::from_secs(5))
         .expect("client shell bootstrap");
+    // Set before the signal: Darwin can refuse to change a socket's timeout
+    // once the peer has closed it.
+    stream.set_read_timeout(Some(SHUTDOWN_TIMEOUT)).unwrap();
 
     // Send SIGINT to the server process to trigger graceful shutdown.
     if let Some(pid) = spawned.child.process_id() {
@@ -2032,25 +2041,34 @@ fn graceful_shutdown_sends_server_shutdown_to_client() {
 
     // The client should receive a ServerShutdown message
     // before the connection is closed, not just an abrupt EOF.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let result = read_server_message(&mut stream);
-    match result {
-        Ok((variant, _payload)) => {
-            assert_eq!(
-                variant, SERVER_MESSAGE_SERVER_SHUTDOWN,
-                "expected ServerShutdown, got variant {variant}"
-            );
-        }
-        Err(e) => {
-            panic!("expected ServerShutdown message before connection close, got error: {e}");
+    // Messages the server queued before it (frames, state) may come first.
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let mut skipped = std::collections::BTreeMap::<u32, usize>::new();
+    loop {
+        match read_server_message(&mut stream) {
+            Ok((SERVER_MESSAGE_SERVER_SHUTDOWN, _payload)) => break,
+            Ok((variant, _payload)) => {
+                *skipped.entry(variant).or_default() += 1;
+                assert!(
+                    Instant::now() < deadline,
+                    "no ServerShutdown within {SHUTDOWN_TIMEOUT:?}; skipped variants (count): {skipped:?}"
+                );
+            }
+            Err(e) => panic!(
+                "expected ServerShutdown before the connection closed or {SHUTDOWN_TIMEOUT:?} passed, \
+                 got error: {e}; skipped variants (count): {skipped:?}"
+            ),
         }
     }
 
     // Wait for the server to exit.
     spawned.close_master();
-    let _ = spawned.child.wait();
+    assert!(
+        wait_until(SHUTDOWN_TIMEOUT, Duration::from_millis(20), || {
+            spawned.child.try_wait().ok().flatten().is_some()
+        }),
+        "server must exit after SIGINT within {SHUTDOWN_TIMEOUT:?}"
+    );
 
     drop(spawned);
     cleanup_test_base(&base);

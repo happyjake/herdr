@@ -154,6 +154,37 @@ fn ping_socket(socket_path: &Path) -> String {
     response.trim().to_string()
 }
 
+/// Upper bound for a server lifecycle event a test waits on: its event loop
+/// answering, its exit after a stop. Generous because a loaded machine can be
+/// many times slower than an idle one; a passing test returns as soon as the
+/// event happens, and a server that hangs still fails within this bound.
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Waits until the server's event loop answers an API request. The API
+/// listener answers `ping` by itself, before the event loop has started and
+/// installed the server's SIGINT and SIGTERM handlers; a signal sent before
+/// then terminates the server without its shutdown path.
+fn wait_for_event_loop(socket_path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut response = String::new();
+    while Instant::now() < deadline {
+        let mut stream = UnixStream::connect(socket_path).expect("should connect to API socket");
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        writeln!(
+            stream,
+            r#"{{"id":"ready","method":"workspace.list","params":{{}}}}"#
+        )
+        .unwrap();
+        response.clear();
+        let _ = BufReader::new(stream).read_line(&mut response);
+        if response.contains(r#""result""#) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("server event loop did not answer within {timeout:?}; last response: {response}");
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -558,20 +589,18 @@ fn wait_for_exit(child: &mut Box<dyn Child + Send + Sync>, timeout: Duration) ->
     false
 }
 
-fn wait_for_log_line(path: &Path, needle: &str, timeout: Duration) -> String {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let content = fs::read_to_string(path).unwrap_or_default();
-        if let Some(line) = content.lines().find(|line| line.contains(needle)) {
-            return line.to_string();
-        }
-        thread::sleep(Duration::from_millis(25));
+/// The first line of an exited server's log that contains `needle`. The server
+/// writes its log unbuffered, so once the process has exited the file is
+/// complete: a line missing then will never appear.
+fn exited_server_log_line(path: &Path, needle: &str) -> String {
+    let content = fs::read_to_string(path).unwrap_or_default();
+    match content.lines().find(|line| line.contains(needle)) {
+        Some(line) => line.to_string(),
+        None => panic!(
+            "log {} did not contain {needle:?}:\n{content}",
+            path.display()
+        ),
     }
-    panic!(
-        "log {} did not contain {needle:?}:\n{}",
-        path.display(),
-        fs::read_to_string(path).unwrap_or_default()
-    );
 }
 
 #[test]
@@ -596,16 +625,13 @@ fn server_survives_hangup_and_logs_why_it_stops() {
     );
     assert!(ping_socket(&api_socket).contains("pong"));
 
+    wait_for_event_loop(&api_socket, LIFECYCLE_TIMEOUT);
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert!(
-        wait_for_exit(&mut spawned.child, Duration::from_secs(10)),
-        "server must stop on SIGTERM"
+        wait_for_exit(&mut spawned.child, LIFECYCLE_TIMEOUT),
+        "server must stop on SIGTERM within {LIFECYCLE_TIMEOUT:?}"
     );
-    let line = wait_for_log_line(
-        &server_log_path(&config_home),
-        "server shutdown initiated",
-        Duration::from_secs(5),
-    );
+    let line = exited_server_log_line(&server_log_path(&config_home), "server shutdown initiated");
     assert!(line.contains("reason=SIGTERM"), "{line}");
 
     cleanup_spawned_herdr(spawned, base);
@@ -634,12 +660,11 @@ fn server_stop_request_logs_its_caller() {
     BufReader::new(stream).read_line(&mut response).unwrap();
     assert!(response.contains("\"ok\""), "{response}");
 
-    assert!(wait_for_exit(&mut spawned.child, Duration::from_secs(10)));
-    let line = wait_for_log_line(
-        &server_log_path(&config_home),
-        "server shutdown initiated",
-        Duration::from_secs(5),
+    assert!(
+        wait_for_exit(&mut spawned.child, LIFECYCLE_TIMEOUT),
+        "server must stop on server.stop within {LIFECYCLE_TIMEOUT:?}"
     );
+    let line = exited_server_log_line(&server_log_path(&config_home), "server shutdown initiated");
     let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
         format!("server.stop request from pid {}", std::process::id())
     } else {

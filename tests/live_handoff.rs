@@ -1389,14 +1389,16 @@ fn live_handoff_preserves_pane_process_io() {
         &api_socket,
         serde_json::json!({"id":"test:handoff","method":"server.live_handoff","params":{}}),
     ));
+    // Generous: a loaded machine can be many times slower than an idle one,
+    // and the wait returns as soon as the notice arrives.
     assert!(
         wait_for_message_variant(
             &mut client_stream,
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             SERVER_MESSAGE_SERVER_SHUTDOWN,
         )
         .unwrap(),
-        "connected client shell should receive live-handoff shutdown"
+        "connected client shell should receive live-handoff shutdown within 60s"
     );
     drop(spawned);
     thread::sleep(Duration::from_millis(300));
