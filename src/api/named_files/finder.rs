@@ -804,26 +804,51 @@ mod tests {
             .filter_map(|group| group.candidates().next())
     }
 
+    /// CPU time the calling thread has used so far.
+    #[cfg(unix)]
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec for the call to fill.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    /// Without a per-thread clock, the wall clock since the first call.
+    #[cfg(not(unix))]
+    fn thread_cpu_time() -> std::time::Duration {
+        static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        FIRST.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     #[test]
     fn named_files_finder_caps_rows_and_scales_linearly_with_unclosed_quotes() {
         use std::hint::black_box;
-        use std::time::Instant;
+        use std::time::Duration;
 
         let hostile = |quotes| format!("{}/", "“x ".repeat(quotes));
         let small = hostile(144);
         let large = hostile(720);
+        // CPU time, not wall time: on a busy machine the longer run loses more
+        // of its wall time to waiting for a core, which is not work it did.
         let measure = |row: &str, repetitions| {
-            let started = Instant::now();
+            let started = thread_cpu_time();
             for _ in 0..repetitions {
                 assert_eq!(candidates(black_box(row)).count(), 0);
             }
-            started.elapsed()
+            thread_cpu_time() - started
         };
         measure(&small, 1);
         measure(&large, 1);
-        let fastest = |row: &str| (0..3).map(|_| measure(row, 32)).min().unwrap();
-        let small_time = fastest(&small);
-        let large_time = fastest(&large);
+        // Alternate the two so both are measured under the same conditions.
+        let (mut small_time, mut large_time) = (Duration::MAX, Duration::MAX);
+        for _ in 0..5 {
+            small_time = small_time.min(measure(&small, 32));
+            large_time = large_time.min(measure(&large, 32));
+        }
         assert!(
             large_time < small_time * 16,
             "{small_time:?} vs {large_time:?} for 5× as many quotes"
