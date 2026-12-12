@@ -177,25 +177,31 @@ fn auto_close_off_is_silent_and_config_reloads() {
 
 impl Session {
     fn agent(&self, kind: &str) -> crate::support::InPaneReporter {
-        let agent =
-            crate::support::InPaneReporter::write_with_composer(&self.base, kind, &self.socket);
-        let output = run_cli(&self.socket, &["pane", "run", &self.pane, &agent.command()]);
+        self.agent_in(&self.pane, &self.base, kind)
+    }
+
+    /// Starts a stand-in `kind` agent in `pane`, its files under `dir`, and
+    /// waits until the pane reports it idle.
+    fn agent_in(&self, pane: &str, dir: &Path, kind: &str) -> crate::support::InPaneReporter {
+        fs::create_dir_all(dir).unwrap();
+        let agent = crate::support::InPaneReporter::write_with_composer(dir, kind, &self.socket);
+        let output = run_cli(&self.socket, &["pane", "run", pane, &agent.command()]);
         assert!(output.status.success(), "{output:?}");
         agent.wait_until_started(Duration::from_secs(10));
         assert!(wait_until(
             Duration::from_secs(10),
             Duration::from_millis(50),
-            || self.request("pane.get", json!({"pane_id":self.pane}))["pane"]["agent"] == kind
+            || self.request("pane.get", json!({"pane_id":pane}))["pane"]["agent"] == kind
         ));
         self.request(
             "pane.report_agent",
-            json!({"pane_id":self.pane,"source":"custom:test","agent":kind,"state":"idle","seq":1}),
+            json!({"pane_id":pane,"source":"custom:test","agent":kind,"state":"idle","seq":1}),
         );
         assert!(wait_until(
             Duration::from_secs(10),
             Duration::from_millis(50),
             || {
-                let pane = self.request("pane.get", json!({"pane_id":self.pane}));
+                let pane = self.request("pane.get", json!({"pane_id":pane}));
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
@@ -818,16 +824,75 @@ fn auto_close_split_workspace_siblings_name_the_single_pane_home() {
     }
 }
 
+/// A restored agent pane whose resume has not run yet is spared.
+///
+/// A restore window closes as soon as anything classifies the pane. A pane
+/// that comes back as a plain shell is classified by the detector's first
+/// reading, a fraction of a second after its shell starts, so asking right
+/// after the restart races that reading. Here the pane is held unresolved by
+/// its queued resume instead: the first resume after a restart runs at once,
+/// a pinned agent in the first workspace takes it, and the restore spacing
+/// keeps the agent in the second workspace waiting. The plan is read once the
+/// first resume has run.
 #[test]
 fn auto_close_unresolved_agent_restore_is_exempt() {
-    let config = "[auto_close]\nmode = 'report'\ndormant_age_secs = 0\nplain_shell_age_secs = 0\npass_floor_secs = 1\ndebrief = false\n";
+    let config = "[auto_close]\nmode = 'report'\ndormant_age_secs = 0\nplain_shell_age_secs = 0\npass_floor_secs = 1\ndebrief = false\n[session]\nstartup_per_agent_delay_ms = 600000\n";
     let mut session = Session::new(config);
-    let _agent = session.agent("pi");
+    let resumed = session.base.join("first-resumed");
+    let first_resume = session.base.join("first-resume.sh");
+    fs::write(
+        &first_resume,
+        format!(
+            "echo resumed > '{}'\nexec /bin/sleep 600\n",
+            resumed.display()
+        ),
+    )
+    .unwrap();
+    let waiting_resume = session.base.join("waiting-resume.sh");
+    fs::write(&waiting_resume, "exec /bin/sleep 600\n").unwrap();
+
+    let _first = session.agent("pi");
+    session.request(
+        "pane.report_agent",
+        json!({"pane_id":session.pane,"source":"custom:test","agent":"pi","state":"idle","seq":2,
+            "resume_argv":["sh", first_resume.display().to_string()]}),
+    );
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":true}),
+    );
+    let created = run_cli_json(
+        &session.socket,
+        &[
+            "workspace",
+            "create",
+            "--cwd",
+            session.base.to_str().unwrap(),
+        ],
+    );
+    let waiting = created["result"]["root_pane"]["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _waiting_agent = session.agent_in(&waiting, &session.base.join("waiting"), "pi");
+    session.request(
+        "pane.report_agent",
+        json!({"pane_id":waiting,"source":"custom:test","agent":"pi","state":"idle","seq":2,
+            "resume_argv":["sh", waiting_resume.display().to_string()]}),
+    );
     session.stop();
     let before = session.reports().len();
+
     session.start(config);
+    crate::support::wait_for_file(&resumed, Duration::from_secs(60));
     let plan = session.plan();
-    assert_eq!(plan["spared"][0]["exemption"], "restore-window", "{plan}");
+    let spared = plan["spared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["pane_id"].as_str() == Some(waiting.as_str()))
+        .unwrap_or_else(|| panic!("the waiting agent pane is not spared: {plan}"));
+    assert_eq!(spared["exemption"], "restore-window", "{plan}");
     assert_eq!(session.reports().len(), before);
 }
 
