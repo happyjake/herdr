@@ -26,6 +26,15 @@ impl NamedFileServer {
     }
 
     fn start_with(base: PathBuf, config_tail: &str, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with_listener(base, config_tail, extra_env, true)
+    }
+
+    fn start_with_listener(
+        base: PathBuf,
+        config_tail: &str,
+        extra_env: &[(&str, &str)],
+        listen: bool,
+    ) -> Self {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
         let config_home = base.join("config");
@@ -41,11 +50,20 @@ impl NamedFileServer {
             &runtime_dir,
             Some(&socket_path),
             None,
-            &format!("{}\n{config_tail}", websocket_section(port)),
+            &format!(
+                "{}\n{config_tail}",
+                if listen {
+                    websocket_section(port)
+                } else {
+                    String::new()
+                }
+            ),
             &env,
         );
         wait_for_socket(&socket_path, Duration::from_secs(5));
-        wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+        if listen {
+            wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+        }
         Self {
             server: Some(WsTestServer {
                 base,

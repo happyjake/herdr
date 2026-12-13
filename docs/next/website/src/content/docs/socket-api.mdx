@@ -1844,7 +1844,8 @@ release it. The reply is `ok`, including when the ticket is already gone.
 
 Use the WebSocket endpoint's host, port, and path prefix, changing
 `ws` to `http` or `wss` to `https`, then append `path`. The address
-has no query or WebSocket credential. The ticket itself grants access.
+works whether the proxy preserves or strips the endpoint prefix. It has
+no query or WebSocket credential. The ticket itself grants access.
 
 A `GET` without a range returns the whole file with status 200.
 A single `Range: bytes=a-b`, `bytes=a-`, or `bytes=-n` returns 206

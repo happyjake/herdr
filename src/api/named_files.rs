@@ -8,7 +8,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
+    },
     time::{Duration, Instant},
 };
 
@@ -44,7 +47,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         max_bytes: open::MAX_BYTES,
         files: true,
         preview: Some(2),
-        ticket_ttl_ms: Some(open::TICKET_TTL_MS),
+        ticket_ttl_ms: None,
     }
 }
 
@@ -53,6 +56,7 @@ pub(crate) struct SharedNamedFiles {
     listing: Arc<RwLock<Arc<Listing>>>,
     access: Arc<open::OpenState>,
     policy_worker: PolicyWorker,
+    ticket_listener: Arc<RwLock<Weak<AtomicBool>>>,
 }
 
 impl SharedNamedFiles {
@@ -62,13 +66,15 @@ impl SharedNamedFiles {
                 config,
                 ..Listing::default()
             }))),
-            access: Arc::default(),
-            policy_worker: PolicyWorker::default(),
+            ..Self::default()
         }
     }
 
     pub(crate) fn apply_reloaded_config(&self, config: &NamedFilesConfig) {
         let mut current = self.listing.write().unwrap_or_else(PoisonError::into_inner);
+        if !config.enabled {
+            self.access.invalidate_tickets();
+        }
         *current = Arc::new(Listing {
             config: config.clone(),
             ..Listing::default()
@@ -103,6 +109,22 @@ impl SharedNamedFiles {
 
     pub(super) fn max_export_bytes(&self) -> u64 {
         self.access.max_bytes
+    }
+
+    pub(super) fn register_ticket_listener(&self, running: &Arc<AtomicBool>) {
+        *self
+            .ticket_listener
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(running);
+    }
+
+    pub(super) fn ticket_ttl_ms(&self) -> Option<u64> {
+        self.ticket_listener
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .filter(|running| running.load(Ordering::Relaxed))
+            .map(|_| open::TICKET_TTL_MS)
     }
 }
 

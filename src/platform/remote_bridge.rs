@@ -8,15 +8,8 @@ use std::time::Duration;
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn now() -> io::Result<u64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
     // This clock includes suspend, so short maintenance wakes can reap old bridges.
-    if unsafe { libc::clock_gettime(super::REMOTE_BRIDGE_CLOCK, &mut time) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((time.tv_sec as u64) * 1_000_000_000 + time.tv_nsec as u64)
+    Ok(super::suspend_inclusive_time()?.as_nanos() as u64)
 }
 
 #[derive(Clone)]

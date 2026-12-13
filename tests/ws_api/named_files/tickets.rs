@@ -314,7 +314,7 @@ fn named_file_ticket_renewal_keeps_address_and_outlives_original_expiry() {
         renew(&fixture, &pane, &marks["expired.bin"], &stable)["error"]["code"],
         "ticket_unknown"
     );
-    assert_not_found(&fixture, &format!("{}/expired.bin", path(&stable)), &stable);
+    assert_not_found(&fixture, &format!("{}-other", path(&stable)), &stable);
 
     let dropped = issued_for(&fixture, &pane, &marks["expired.bin"]);
     assert_eq!(http(&fixture, "GET", path(&dropped), "").status, 200);
@@ -735,6 +735,9 @@ fn named_file_preview_two_names_media_from_bytes() {
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let png = images::png(1, 1, [50, 80, 130]);
+    let mut large_iso_box = MP4.to_vec();
+    large_iso_box.resize(9000, 0);
+    large_iso_box[..4].copy_from_slice(&9000_u32.to_be_bytes());
     let files: &[(&str, &[u8], &str, &str, &str)] = &[
         ("one.bin", MP3, "other", "audio", "audio/mpeg"),
         (
@@ -752,6 +755,13 @@ fn named_file_preview_two_names_media_from_bytes() {
             "audio/wav",
         ),
         ("four.bin", MP4, "other", "video", "video/mp4"),
+        (
+            "large-box.bin",
+            &large_iso_box,
+            "other",
+            "video",
+            "video/mp4",
+        ),
         (
             "movie.bin",
             b"\0\0\0\x14ftypqt  \0\0\0\0qt  ",
@@ -822,4 +832,372 @@ fn named_file_preview_two_names_media_from_bytes() {
             assert!(opened.get("text").is_none() && opened.get("image").is_none());
         }
     }
+}
+
+#[test]
+fn named_file_ticket_reads_proxy_prefixes_and_absolute_targets() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("track.bin"), MP3).unwrap();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let issued = issued_for(&fixture, &pane, &marks["track.bin"]);
+    for target in [
+        format!("/proxy/endpoint{}", path(&issued)),
+        format!("http://localhost/proxy/endpoint{}", path(&issued)),
+        format!("http://localhost{}", path(&issued)),
+    ] {
+        let reply = http(&fixture, "GET", &target, "");
+        assert_eq!(reply.status, 200, "{target}");
+        assert_eq!(reply.body, MP3);
+    }
+    for target in [
+        format!("{}/extra", path(&issued)),
+        "/proxy/file/t.invalid".into(),
+    ] {
+        let mut peer = connect_http(
+            &fixture,
+            &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty());
+    }
+}
+
+#[test]
+fn named_file_upgrade_headers_alone_do_not_divert_file_requests() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("track.bin"), MP3).unwrap();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let issued = issued_for(&fixture, &pane, &marks["track.bin"]);
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+    let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert_eq!(http(&fixture, "GET", path(&issued), upgrade).body, MP3);
+    assert_eq!(http(&fixture, "GET", path(&issued), key).body, MP3);
+    assert_eq!(
+        http(
+            &fixture,
+            "OPTIONS",
+            path(&issued),
+            &format!("{upgrade}{key}")
+        )
+        .status,
+        405
+    );
+    assert_eq!(
+        http(&fixture, "POST", path(&issued), &format!("{upgrade}{key}")).status,
+        405
+    );
+}
+
+#[test]
+fn named_file_router_and_handshake_share_one_deadline() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_WS_HANDSHAKE_TIMEOUT_MS", "700")],
+    );
+    let mut peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(1150)))
+        .unwrap();
+    peer.write_all(b"GET /file/t_example HTTP/1.1\r\nHost: local")
+        .unwrap();
+    assert_eq!(
+        peer.read(&mut [0; 1])
+            .expect("the router must consume at most one handshake budget"),
+        0
+    );
+}
+
+#[test]
+fn named_file_disabling_invalidates_existing_tickets() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("track.bin"), MP3).unwrap();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let id = &marks["track.bin"];
+    let original = issued_for(&fixture, &pane, id);
+    assert_eq!(http(&fixture, "GET", path(&original), "").body, MP3);
+    fixture.reload("enabled = false");
+    fixture.reload("enabled = true");
+    let fresh = issued_for(&fixture, &pane, id);
+    assert_not_found(&fixture, path(&original), &fresh);
+    assert_eq!(
+        renew(&fixture, &pane, id, &original)["error"]["code"],
+        "ticket_unknown"
+    );
+}
+
+#[test]
+fn named_file_unix_only_server_refuses_tickets_but_previews_media() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with_listener(unique_test_dir(), "", &[], false);
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("track.bin"), MP3).unwrap();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let id = &marks["track.bin"];
+    let opened = fixture.request(
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":id,"preview":2}),
+    );
+    let file = &result(&opened)["file"];
+    assert_eq!(file["kind"], "audio");
+    let pong = fixture.request("ping", json!({}));
+    let features = &pong["result"]["capabilities"]["named_files"];
+    assert_eq!(features["preview"], 2);
+    assert!(features.get("ticket_ttl_ms").is_none());
+    assert_eq!(
+        issue(&fixture, &pane, id, file["version"].as_str().unwrap())["error"]["code"],
+        "ticket_refused"
+    );
+}
+
+fn assert_rejected_media(files: &[(&str, &[u8], &str)]) {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("positive.bin"), MP3).unwrap();
+    for (name, contents, _) in files {
+        fs::write(fixture.home.join(name), contents).unwrap();
+    }
+    let mut names = vec!["positive.bin"];
+    names.extend(files.iter().map(|(name, ..)| *name));
+    let marks = listed(&fixture, &pane, &names);
+    let positive = issued_for(&fixture, &pane, &marks["positive.bin"]);
+    assert_eq!(http(&fixture, "GET", path(&positive), "").body, MP3);
+    for (name, _, kind) in files {
+        let id = &marks[*name];
+        let reply = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2}),
+        );
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], *kind, "{name}");
+        if *kind == "text" {
+            assert!(opened["text"]["content"].is_string());
+        }
+        let response = issue(
+            &fixture,
+            &pane,
+            id,
+            opened["file"]["version"].as_str().unwrap(),
+        );
+        assert_eq!(response["error"]["code"], "ticket_refused", "{name}");
+    }
+}
+
+#[test]
+fn named_file_iso_media_requires_a_plausible_box() {
+    assert_rejected_media(&[
+        ("discussion.txt", b"The ftyp box is discussed here.", "text"),
+        ("truncated.bin", b"\0\0\0\x18ftypisom", "other"),
+        (
+            "bad-brand.bin",
+            b"\0\0\0\x10ftyp\0\x01\x02\x03\0\0\0\0",
+            "other",
+        ),
+    ]);
+}
+
+#[test]
+fn named_file_audio_requires_structurally_valid_headers() {
+    assert_rejected_media(&[
+        ("tag.txt", b"ID3 is a tag\n", "text"),
+        ("ogg.txt", b"OggS header\n", "text"),
+        ("ogg-flags.bin", b"OggS\0\x08", "other"),
+        ("id3-version.bin", b"ID3\xff\0\0\0\0\0\0", "other"),
+        ("id3-size.bin", b"ID3\x04\0\0\x80\0\0\0", "other"),
+        ("mpeg.bin", b"\xff\xfb\x90", "other"),
+        ("adts.bin", b"\xff\xf1\x50", "other"),
+        ("mpeg-emphasis.bin", b"\xff\xfb\x90\x66", "other"),
+        ("adts-flags.bin", b"\xff\xf1\x7c\x80", "other"),
+    ]);
+}
+
+#[test]
+fn named_file_ticket_refusal_trace_uses_effective_svg_and_text_kinds() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("diagram.svg"), b"<svg/>").unwrap();
+    fs::write(fixture.home.join("notes.txt"), b"fixture").unwrap();
+    let marks = listed(&fixture, &pane, &["diagram.svg", "notes.txt"]);
+    for (name, kind) in [("diagram.svg", "svg"), ("notes.txt", "text")] {
+        let id = &marks[name];
+        let reply = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2}),
+        );
+        let file = &result(&reply)["file"];
+        assert_eq!(file["kind"], kind);
+        assert_eq!(
+            issue(&fixture, &pane, id, file["version"].as_str().unwrap())["error"]["code"],
+            "ticket_refused"
+        );
+    }
+    let lines = ticket_trace(&fixture);
+    let kinds: Vec<_> = lines
+        .iter()
+        .filter(|line| line["event"] == "ticket")
+        .map(|line| line["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["svg", "text"]);
+}
+
+fn ticket_trace(fixture: &NamedFileServer) -> Vec<Value> {
+    let server = fixture.server.as_ref().unwrap();
+    fs::read_to_string(server_log_path(&server.config_home).with_file_name("named-files.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn named_file_dropping_a_ticket_cuts_an_in_flight_read() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("small.txt"), MP3).unwrap();
+    let (pane, _, small, issued) = large_track(&fixture);
+    let mut peers = park_eight_readers(&fixture, &issued);
+    drop_ticket(&fixture, &issued);
+    let bytes = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    assert!(bytes < STALL_BYTES, "a revoked stream sent {bytes} bytes");
+    drop(peers);
+    let control = issued_for(&fixture, &pane, &small);
+    assert_not_found(&fixture, path(&issued), &control);
+}
+
+#[test]
+fn named_file_renewal_extends_in_flight_reads_until_the_new_deadline() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let clock = base.join("clock");
+    fs::write(&clock, "1000000").unwrap();
+    let fixture = NamedFileServer::start_with(
+        base,
+        "",
+        &[("HERDR_TEST_NAMED_FILE_CLOCK", clock.to_str().unwrap())],
+    );
+    fs::write(fixture.home.join("small.txt"), MP3).unwrap();
+    let (pane, id, _, issued) = large_track(&fixture);
+    let mut peers = park_eight_readers(&fixture, &issued);
+    fs::write(&clock, "1450000").unwrap();
+    let renewed = renew(&fixture, &pane, &id, &issued);
+    assert_eq!(ticket(&renewed)["ticket"], issued["ticket"]);
+    fs::write(&clock, "1600000").unwrap();
+    let read = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    assert_eq!(read, STALL_BYTES);
+    fs::write(&clock, "2050000").unwrap();
+    let read = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    assert!(read < STALL_BYTES);
+}
+
+#[test]
+fn named_file_ninth_read_is_refused_before_file_judgement() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("small.txt"), MP3).unwrap();
+    let (pane, _, small, issued) = large_track(&fixture);
+    let gone = issued_for(&fixture, &pane, &small);
+    assert_eq!(http(&fixture, "HEAD", path(&gone), "").status, 200);
+    let peers = park_eight_readers(&fixture, &issued);
+    fs::remove_file(fixture.home.join("small.txt")).unwrap();
+    let ninth = http(&fixture, "HEAD", path(&gone), "");
+    assert_eq!(
+        ninth.status, 503,
+        "disk judgement would discover the deleted file"
+    );
+    assert_eq!(ninth.headers["retry-after"], "1");
+    assert!(!ticket_trace(&fixture)
+        .iter()
+        .any(|line| line["event"] == "read"));
+    drop(peers);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match http(&fixture, "HEAD", path(&gone), "").status {
+            404 => break,
+            503 => assert!(Instant::now() < deadline),
+            other => panic!("unexpected HTTP status {other}"),
+        }
+    }
+    assert!(ticket_trace(&fixture)
+        .iter()
+        .any(|line| line["event"] == "read" && line["outcome"] == "file_gone"));
+}
+
+#[test]
+fn named_file_partial_send_does_not_double_the_stall_budget() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILE_WRITE_TIMEOUT_MS", "1000")],
+    );
+    fs::write(fixture.home.join("small.txt"), b"fixture").unwrap();
+    let (_, _, _, issued) = large_track(&fixture);
+    let start = Instant::now();
+    let _peers = park_eight_readers(&fixture, &issued);
+    loop {
+        let status = http(&fixture, "HEAD", path(&issued), "").status;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1650),
+            "write stalled for {elapsed:?}"
+        );
+        if status == 200 {
+            break;
+        }
+        assert_eq!(status, 503);
+    }
+}
+
+#[test]
+fn named_file_cancelled_ranges_do_not_warn() {
+    use std::os::fd::AsRawFd;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("small.txt"), b"fixture").unwrap();
+    let (_, _, _, issued) = large_track(&fixture);
+    let peers = park_eight_readers(&fixture, &issued);
+    for peer in peers {
+        let reset = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the descriptor is open and the option points at a linger value.
+        let result = unsafe {
+            libc::setsockopt(
+                peer.get_ref().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const reset).cast(),
+                std::mem::size_of_val(&reset) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        drop(peer);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = http(&fixture, "GET", path(&issued), "Range: bytes=0-9\r\n");
+        if reply.status == 206 {
+            assert_eq!(reply.body, MP3);
+            break;
+        }
+        assert_eq!(reply.status, 503);
+        assert!(Instant::now() < deadline);
+    }
+    let log = fs::read_to_string(server_log_path(
+        &fixture.server.as_ref().unwrap().config_home,
+    ))
+    .unwrap();
+    assert!(!log.contains("websocket api connection failed"), "{log}");
 }

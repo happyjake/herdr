@@ -194,24 +194,52 @@ pub(crate) fn write_client_stream(
         let remaining = timeout
             .checked_sub(progress.elapsed())
             .ok_or_else(timed_out)?;
-        let mut descriptor = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut descriptor, 1, wait_ms) };
-        if ready == 0 {
+        if !poll_writable(socket.as_raw_fd(), remaining)? {
             return Err(timed_out());
-        }
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
         }
     }
     Ok(())
+}
+
+fn poll_writable(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: poll receives one initialized descriptor.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, wait_ms) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(ready != 0)
+}
+
+pub(crate) fn wait_tcp_writable(
+    stream: &std::net::TcpStream,
+    timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    poll_writable(stream.as_raw_fd(), timeout).map(|_| ())
+}
+
+pub(crate) fn suspend_inclusive_time() -> std::io::Result<std::time::Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one initialized timespec.
+    if unsafe { libc::clock_gettime(super::SUSPEND_INCLUSIVE_CLOCK, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::time::Duration::new(
+        time.tv_sec as u64,
+        time.tv_nsec as u32,
+    ))
 }
 
 pub(crate) fn wait_client_stream_readable(

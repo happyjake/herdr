@@ -18,6 +18,7 @@ use crate::platform::named_file;
 use super::super::{FileLookup, PaneFiles};
 use super::{
     encode_result, lookup, media, Failure, OpenFacts, OpenState, OpenedFile, SharedNamedFiles,
+    TextPreview,
 };
 
 pub(in crate::api) const TICKET_TTL_MS: u64 = 600_000;
@@ -26,10 +27,9 @@ const MAX_TICKETS: usize = 64;
 const MAX_HTTP_READS: usize = 8;
 
 pub(super) struct Tickets {
-    entries: Mutex<VecDeque<Entry>>,
+    registry: Mutex<Registry>,
     reads: Semaphore,
     last_unknown: Mutex<Option<Instant>>,
-    started: Instant,
     #[cfg(debug_assertions)]
     test_clock: Option<std::path::PathBuf>,
 }
@@ -37,14 +37,19 @@ pub(super) struct Tickets {
 impl Default for Tickets {
     fn default() -> Self {
         Self {
-            entries: Mutex::default(),
+            registry: Mutex::default(),
             reads: Semaphore::new(MAX_HTTP_READS),
             last_unknown: Mutex::default(),
-            started: Instant::now(),
             #[cfg(debug_assertions)]
             test_clock: std::env::var_os("HERDR_TEST_NAMED_FILE_CLOCK").map(Into::into),
         }
     }
+}
+
+#[derive(Default)]
+struct Registry {
+    entries: VecDeque<Entry>,
+    generation: u64,
 }
 
 struct Binding {
@@ -69,9 +74,15 @@ struct Entry {
     deadline: Duration,
 }
 
+impl Entry {
+    fn live(&self, now: &Now) -> bool {
+        self.binding.pane.strong_count() != 0 && now.tick < self.deadline
+    }
+}
+
 struct Now {
     epoch_ms: u64,
-    elapsed: Duration,
+    tick: Duration,
 }
 
 impl Now {
@@ -88,40 +99,74 @@ impl Now {
 }
 
 impl Tickets {
-    fn now(&self) -> Now {
+    fn now(&self) -> Result<Now, Failure> {
         #[cfg(debug_assertions)]
-        if let Some(ms) = self
+        if let Some(clocks) = self
             .test_clock
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| text.trim().parse().ok())
         {
-            return Now {
-                epoch_ms: ms,
-                elapsed: Duration::from_millis(ms),
-            };
+            let mut clocks = clocks.split_ascii_whitespace();
+            if let Some(epoch_ms) = clocks.next().and_then(|ms| ms.parse().ok()) {
+                let tick_ms = clocks
+                    .next()
+                    .and_then(|ms| ms.parse().ok())
+                    .unwrap_or(epoch_ms);
+                return Ok(Now {
+                    epoch_ms,
+                    tick: Duration::from_millis(tick_ms),
+                });
+            }
         }
-        Now {
+        Ok(Now {
             epoch_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
-            elapsed: self.started.elapsed(),
-        }
+            tick: crate::platform::suspend_inclusive_time().map_err(|_| Failure::Refused)?,
+        })
+    }
+
+    fn generation(&self) -> u64 {
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
+    }
+
+    fn invalidate(&self) {
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.entries.clear();
+        registry.generation += 1;
     }
 
     fn get(&self, ticket: &str) -> Option<Arc<Binding>> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = entries.iter().find(|entry| entry.ticket == ticket)?;
-        (entry.binding.pane.strong_count() != 0 && self.now().elapsed < entry.deadline)
+        let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = registry
+            .entries
+            .iter()
+            .find(|entry| entry.ticket == ticket)?;
+        entry
+            .live(&self.now().ok()?)
             .then(|| Arc::clone(&entry.binding))
     }
 
-    fn issue(&self, id: &str, binding: Binding) -> Result<String, Failure> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = self.now();
+    fn check_live(&self, ticket: &str, binding: &Arc<Binding>) -> Result<(), Failure> {
+        self.get(ticket)
+            .filter(|current| Arc::ptr_eq(current, binding))
+            .map(|_| ())
+            .ok_or(Failure::TicketUnknown)
+    }
+
+    fn issue(&self, id: &str, generation: u64, binding: Binding) -> Result<String, Failure> {
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        if registry.generation != generation {
+            return Err(Failure::Off);
+        }
+        let entries = &mut registry.entries;
+        let now = self.now()?;
         let ticket = loop {
             let mut random = [0; 16];
             getrandom::fill(&mut random).map_err(|_| Failure::Refused)?;
@@ -131,32 +176,30 @@ impl Tickets {
             }
         };
         let reply = now.reply(id, &ticket)?;
-        entries
-            .retain(|entry| now.elapsed < entry.deadline && entry.binding.pane.strong_count() != 0);
+        entries.retain(|entry| entry.live(&now));
         if entries.len() == MAX_TICKETS {
             entries.pop_front();
         }
         entries.push_back(Entry {
             ticket,
             binding: Arc::new(binding),
-            deadline: now.elapsed.saturating_add(TICKET_TTL),
+            deadline: now.tick.saturating_add(TICKET_TTL),
         });
         Ok(reply)
     }
 
     fn renew(&self, id: &str, ticket: &str, binding: &Arc<Binding>) -> Result<String, Failure> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = self.now();
-        let entry = entries
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.now()?;
+        let entry = registry
+            .entries
             .iter_mut()
             .find(|entry| {
-                entry.ticket == ticket
-                    && Arc::ptr_eq(&entry.binding, binding)
-                    && now.elapsed < entry.deadline
+                entry.ticket == ticket && Arc::ptr_eq(&entry.binding, binding) && entry.live(&now)
             })
             .ok_or(Failure::TicketUnknown)?;
         let reply = now.reply(id, ticket)?;
-        entry.deadline = now.elapsed.saturating_add(TICKET_TTL);
+        entry.deadline = now.tick.saturating_add(TICKET_TTL);
         Ok(reply)
     }
 
@@ -183,18 +226,25 @@ pub(in crate::api) fn handle_ticket(
 ) -> String {
     let state = &shared.access;
     let mut trace = OpenFacts::default();
-    let result = match (&params.version, &params.ticket) {
-        (Some(version), None) => state.with_file(
+    let generation = state.tickets.generation();
+    let result = match (shared.ticket_ttl_ms(), &params.version, &params.ticket) {
+        (None, _, _) => Err(Failure::TicketRefused),
+        (Some(_), Some(version), None) => state.with_file(
             shared,
             || lookup(api_tx, &params.pane_id, &params.file_id),
             &mut trace,
-            |path, _, mut opened, trace, listed| {
+            |path, policy, mut opened, trace, listed| {
                 if state.version(opened.facts)? != *version {
                     return Err(Failure::Changed);
                 }
                 let prefix = opened.sniff_prefix()?;
                 let (kind, media_type) = media::ticket_kind(&prefix, path, opened.facts.size);
-                trace.kind = Some(kind);
+                trace.kind = Some(if kind == PaneFileKind::Text {
+                    let file = state.file_info(path, policy, opened.facts)?;
+                    TextPreview::read(&id, path, file, &mut opened, prefix, None)?.kind()
+                } else {
+                    kind
+                });
                 state.check_version(&opened, version)?;
                 if !matches!(
                     kind,
@@ -204,6 +254,7 @@ pub(in crate::api) fn handle_ticket(
                 }
                 state.tickets.issue(
                     &id,
+                    generation,
                     Binding {
                         pane_id: params.pane_id.clone(),
                         pane: listed.pane,
@@ -216,7 +267,9 @@ pub(in crate::api) fn handle_ticket(
                 )
             },
         ),
-        (None, Some(ticket)) => state.renew_ticket(&id, ticket, &params, shared, &mut trace),
+        (Some(_), None, Some(ticket)) => {
+            state.renew_ticket(&id, ticket, &params, shared, &mut trace)
+        }
         _ => Err(Failure::BadTicketParams),
     };
     if !matches!((&params.version, &params.ticket), (None, Some(_))) {
@@ -241,15 +294,20 @@ pub(in crate::api) fn handle_ticket_drop(
     shared
         .access
         .tickets
-        .entries
+        .registry
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .entries
         .retain(|entry| entry.ticket != params.ticket);
     encode_result(&id, ResponseResult::Ok {})
         .unwrap_or_else(|failure| error_response_json(id, failure.code(), failure.message().into()))
 }
 
 impl OpenState {
+    pub(in crate::api::named_files) fn invalidate_tickets(&self) {
+        self.tickets.invalidate();
+    }
+
     fn renew_ticket(
         &self,
         id: &str,
@@ -305,14 +363,24 @@ pub(in crate::api) struct TicketRead<'a> {
     state: &'a OpenState,
     opened: OpenedFile,
     binding: Arc<Binding>,
+    ticket: &'a str,
     trace: OpenFacts,
     _read: SemaphorePermit<'a>,
 }
 
 pub(in crate::api) fn open_ticket<'a>(
     shared: &'a SharedNamedFiles,
-    ticket: &str,
+    ticket: &'a str,
     peer: Option<SocketAddr>,
+) -> Result<TicketRead<'a>, TicketReadError> {
+    open_ticket_with_admission(shared, ticket, peer, || shared.access.wait_for_reader())
+}
+
+fn open_ticket_with_admission<'a>(
+    shared: &'a SharedNamedFiles,
+    ticket: &'a str,
+    peer: Option<SocketAddr>,
+    wait_for_reader: impl FnOnce() -> Result<SemaphorePermit<'a>, Failure>,
 ) -> Result<TicketRead<'a>, TicketReadError> {
     let state = &shared.access;
     let Some(binding) = state.tickets.get(ticket) else {
@@ -324,33 +392,39 @@ pub(in crate::api) fn open_ticket<'a>(
         }
         return Err(TicketReadError::NotFound);
     };
+    let read = state
+        .tickets
+        .reads
+        .try_acquire()
+        .map_err(|_| TicketReadError::Busy)?;
     let mut trace = OpenFacts {
         kind: Some(binding.kind),
         ..OpenFacts::default()
     };
-    let file = state.with_admitted_file(
-        shared,
-        || Ok(binding.lookup()),
-        || state.wait_for_reader(),
-        &mut trace,
-        |_, _, opened, _, _| {
-            if state.version(opened.facts)? != binding.version {
-                return Err(Failure::Changed);
-            }
-            Ok(opened)
-        },
-    );
+    let file = (|| {
+        let slot = wait_for_reader()?;
+        state.tickets.check_live(ticket, &binding)?;
+        state.with_admitted_file(
+            shared,
+            || Ok(binding.lookup()),
+            || Ok(slot),
+            &mut trace,
+            |_, _, opened, _, _| {
+                if state.version(opened.facts)? != binding.version {
+                    return Err(Failure::Changed);
+                }
+                Ok(opened)
+            },
+        )
+    })();
     match file {
         Ok(opened) => Ok(TicketRead {
             state,
             opened,
             binding,
+            ticket,
             trace,
-            _read: state
-                .tickets
-                .reads
-                .try_acquire()
-                .map_err(|_| TicketReadError::Busy)?,
+            _read: read,
         }),
         Err(failure) => {
             state.trace_read_failure(&binding, failure, trace);
@@ -384,6 +458,7 @@ impl TicketRead<'_> {
     pub(in crate::api) fn read_slice(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         let result = (|| {
             let _slot = self.state.wait_for_reader()?;
+            self.state.tickets.check_live(self.ticket, &self.binding)?;
             let read = named_file::read_exact_at(&self.opened.file, bytes, offset);
             self.state
                 .check_version(&self.opened, &self.binding.version)?;
@@ -394,5 +469,169 @@ impl TicketRead<'_> {
                 .trace_read_failure(&self.binding, failure, std::mem::take(&mut self.trace));
             io::Error::other(failure.message())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registered_file(path: &std::path::Path) -> (Arc<PaneFiles>, String) {
+        let pane = Arc::new(PaneFiles::default());
+        let id = pane
+            .0
+            .lock()
+            .unwrap()
+            .remember(Arc::new(super::super::super::ListedFile {
+                canonical: path.to_owned(),
+                spelling: path.to_owned(),
+            }))
+            .unwrap();
+        (pane, id)
+    }
+
+    fn credential(dir: &std::path::Path) -> CredentialContext {
+        CredentialContext::local_socket(crate::api::SharedCredentialRegistry::open(
+            dir.join("credentials.json"),
+        ))
+    }
+
+    fn ready_policy(shared: &SharedNamedFiles, dir: &std::path::Path) {
+        assert!(shared
+            .access
+            .trace
+            .set(super::super::Trace::new(dir, 64 * 1024))
+            .is_ok());
+        shared.start_policy_worker();
+        shared.wait_for_reloaded_policy();
+    }
+
+    #[test]
+    fn named_file_issue_crossing_disable_cannot_publish_a_ticket() {
+        use crate::api::schema::Method;
+        use std::sync::atomic::AtomicBool;
+
+        let (dir, path) = super::super::tests::fixture();
+        std::fs::write(&path, b"ID3\x04\0\0\0\0\0\0").unwrap();
+        let shared = SharedNamedFiles::default();
+        let listening = Arc::new(AtomicBool::new(true));
+        shared.register_ticket_listener(&listening);
+        ready_policy(&shared, &dir);
+        let (pane, id) = registered_file(&path);
+        let (api_tx, mut app) = tokio::sync::mpsc::unbounded_channel();
+        let params = PaneFileTicketParams {
+            pane_id: "pane".into(),
+            file_id: id.clone(),
+            ticket: None,
+            version: Some(
+                shared
+                    .access
+                    .version(named_file::inspect(&path).unwrap())
+                    .unwrap(),
+            ),
+        };
+        let credential = credential(&dir);
+        std::thread::scope(|scope| {
+            let shared = &shared;
+            let issuing = scope
+                .spawn(move || handle_ticket("test".into(), params, &api_tx, shared, &credential));
+            let received = app.blocking_recv().unwrap();
+            let Method::InternalNamedFile { found, .. } = received.request.method else {
+                panic!("expected a pending file lookup");
+            };
+            shared.apply_reloaded_config(&crate::config::NamedFilesConfig {
+                enabled: false,
+                ..Default::default()
+            });
+            shared.apply_reloaded_config(&crate::config::NamedFilesConfig::default());
+            shared.wait_for_reloaded_policy();
+            found.set(pane.lookup_for_open(&id).unwrap()).unwrap();
+            received
+                .respond_to
+                .send(encode_result("", ResponseResult::Ok {}).unwrap())
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&issuing.join().unwrap()).unwrap();
+            assert_eq!(reply["error"]["code"], "named_files_off", "{reply}");
+        });
+        assert!(shared
+            .access
+            .tickets
+            .registry
+            .lock()
+            .unwrap()
+            .entries
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn named_file_read_admission_revalidates_the_binding_after_waiting() {
+        let (dir, path) = super::super::tests::fixture();
+        let shared = SharedNamedFiles::default();
+        ready_policy(&shared, &dir);
+        let (pane, id) = registered_file(&path);
+        let state = &shared.access;
+        let binding = Binding {
+            pane_id: "pane".into(),
+            pane: Arc::downgrade(&pane),
+            file_id: id,
+            version: state.version(named_file::inspect(&path).unwrap()).unwrap(),
+            media_type: "audio/mpeg",
+            kind: PaneFileKind::Audio,
+            credential: credential(&dir),
+        };
+        let reply = state
+            .tickets
+            .issue("test", state.tickets.generation(), binding)
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let ticket = reply["result"]["ticket"].as_str().unwrap();
+        assert!(open_ticket(&shared, ticket, None).is_ok());
+        let response = open_ticket_with_admission(&shared, ticket, None, || {
+            state.tickets.registry.lock().unwrap().entries.clear();
+            state.admit()
+        });
+        assert!(matches!(response, Err(TicketReadError::NotFound)));
+        assert_eq!(state.tickets.reads.available_permits(), MAX_HTTP_READS);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn named_file_ticket_expires_when_the_suspend_clock_advances_alone() {
+        let (dir, _) = super::super::tests::fixture();
+        let clock = dir.join("clock");
+        std::fs::write(&clock, "1000").unwrap();
+        let tickets = Tickets {
+            test_clock: Some(clock.clone()),
+            ..Tickets::default()
+        };
+        let pane = Arc::new(PaneFiles::default());
+        let reply = tickets
+            .issue(
+                "test",
+                tickets.generation(),
+                Binding {
+                    pane_id: "pane".into(),
+                    pane: Arc::downgrade(&pane),
+                    file_id: "file".into(),
+                    version: "version".into(),
+                    media_type: "audio/mpeg",
+                    kind: PaneFileKind::Audio,
+                    credential: CredentialContext::local_socket(
+                        crate::api::SharedCredentialRegistry::open(dir.join("credentials.json")),
+                    ),
+                },
+            )
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let ticket = reply["result"]["ticket"].as_str().unwrap();
+        assert_eq!(reply["result"]["expires_ms"], 601000);
+        assert!(tickets.get(ticket).is_some());
+        // Only the suspend-inclusive tick moved. The reported wall clock
+        // and the real process's elapsed awake time cannot expire the ticket.
+        std::fs::write(&clock, "1000 601000").unwrap();
+        assert!(tickets.get(ticket).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

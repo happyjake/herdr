@@ -3233,14 +3233,14 @@
               "type": "string"
             },
             "ticket": {
-              "description": "The existing ticket when renewing it.",
+              "description": "The existing ticket when renewing it. Provide exactly one of version and ticket.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "version": {
-              "description": "The version from an open when issuing a ticket.",
+              "description": "The version from an open when issuing a ticket. Provide exactly one of version and ticket.",
               "type": [
                 "string",
                 "null"

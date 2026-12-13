@@ -294,6 +294,38 @@ pub(crate) fn wait_client_stream_readable(
     Ok(())
 }
 
+pub(crate) fn suspend_inclusive_time() -> std::io::Result<Duration> {
+    // SAFETY: GetTickCount64 takes no arguments and includes time spent asleep.
+    let ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    Ok(Duration::from_millis(ms))
+}
+
+pub(crate) fn wait_tcp_writable(
+    stream: &std::net::TcpStream,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLWRNORM, WSAEINTR, WSAPOLLFD,
+    };
+
+    let mut descriptor = WSAPOLLFD {
+        fd: stream.as_raw_socket() as usize,
+        events: POLLWRNORM,
+        revents: 0,
+    };
+    let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: WSAPoll receives one initialized descriptor.
+    if unsafe { WSAPoll(&mut descriptor, 1, wait_ms) } < 0 {
+        // SAFETY: WSAGetLastError takes no arguments.
+        let code = unsafe { WSAGetLastError() };
+        if code != WSAEINTR {
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn forward_remote_bridge_stdio(
     stream: crate::ipc::LocalStream,
     _idle_timeout: bool,

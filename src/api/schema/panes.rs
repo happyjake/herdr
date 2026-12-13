@@ -1283,10 +1283,10 @@ pub struct PaneFileChunkParams {
 pub struct PaneFileTicketParams {
     pub pane_id: String,
     pub file_id: String,
-    /// The version from an open when issuing a ticket.
+    /// The version from an open when issuing a ticket. Provide exactly one of version and ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The existing ticket when renewing it.
+    /// The existing ticket when renewing it. Provide exactly one of version and ticket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
 }

@@ -730,7 +730,8 @@ pub(crate) mod unix_image_files;
 pub(crate) use unix_common::{
     begin_cli_output, defer_server_stop_signals, end_cli_output, forward_remote_bridge_stdio,
     ignore_server_hangup, local_stream_peer_description, spawn_server_signal_monitor,
-    take_deferred_server_stop, watch_deferred_server_stop, ChildPipe, RemoteBridgeWake,
+    suspend_inclusive_time, take_deferred_server_stop, wait_tcp_writable,
+    watch_deferred_server_stop, ChildPipe, RemoteBridgeWake,
 };
 
 mod client_state;

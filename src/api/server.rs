@@ -919,6 +919,7 @@ fn handle_request(
                 capabilities.named_files = None;
             } else if let Some(named_files) = &mut capabilities.named_files {
                 named_files.max_bytes = live.named_files.max_export_bytes();
+                named_files.ticket_ttl_ms = live.named_files.ticket_ttl_ms();
             }
         }
         return serde_json::to_string(&SuccessResponse {

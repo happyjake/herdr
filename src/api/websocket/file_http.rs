@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use tungstenite::http::Uri;
 
 use crate::api::named_files::{
     open_ticket, SharedNamedFiles, TicketRead, TicketReadError, CHUNK_BYTES,
@@ -42,14 +44,27 @@ fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> Option<Requ
     else {
         return None;
     };
-    let path = target.split('?').next()?;
-    let ticket = path.strip_prefix("/file/")?.to_owned();
+    let uri: Uri = target.parse().ok()?;
+    let (_, ticket) = uri.path().rsplit_once("/file/")?;
+    if ticket.is_empty()
+        || !ticket
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    {
+        return None;
+    }
+    let ticket = ticket.to_owned();
     let method = method.to_owned();
     let mut range = None;
     let mut repeated_range = false;
+    let mut websocket_upgrade = false;
+    let mut websocket_key = false;
     loop {
         let line = next_line(reader, preface)?;
         if line.is_empty() {
+            if method == "GET" && websocket_upgrade && websocket_key {
+                return None;
+            }
             return Some(Request {
                 method,
                 ticket,
@@ -63,7 +78,10 @@ fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> Option<Requ
                 .split(|&byte| byte == b',')
                 .any(|value| value.trim_ascii().eq_ignore_ascii_case(b"websocket"))
         {
-            return None;
+            websocket_upgrade = true;
+        }
+        if header.eq_ignore_ascii_case(b"sec-websocket-key") && !value.trim_ascii().is_empty() {
+            websocket_key = true;
         }
         if header.eq_ignore_ascii_case(b"range") {
             repeated_range |= range.is_some();
@@ -82,23 +100,24 @@ fn next_line<'a>(reader: &mut impl BufRead, preface: &'a mut Vec<u8>) -> Option<
 }
 
 pub(super) fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     request: Request,
     shared: &SharedNamedFiles,
     peer: Option<SocketAddr>,
 ) -> io::Result<()> {
+    let mut writer = ProgressWriter::new(stream, stalled_write_timeout())?;
     if !matches!(request.method.as_str(), "GET" | "HEAD") {
         return empty(
-            &mut stream,
+            &mut writer,
             "405 Method Not Allowed",
             "Allow: GET, HEAD\r\n",
         );
     }
     let mut read = match open_ticket(shared, &request.ticket, peer) {
         Ok(read) => read,
-        Err(TicketReadError::NotFound) => return empty(&mut stream, "404 Not Found", ""),
+        Err(TicketReadError::NotFound) => return empty(&mut writer, "404 Not Found", ""),
         Err(TicketReadError::Busy) => {
-            return empty(&mut stream, "503 Service Unavailable", "Retry-After: 1\r\n");
+            return empty(&mut writer, "503 Service Unavailable", "Retry-After: 1\r\n");
         }
     };
     let size = read.size();
@@ -112,15 +131,15 @@ pub(super) fn serve(
         ),
         ByteRange::Unsatisfiable => {
             return empty(
-                &mut stream,
+                &mut writer,
                 "416 Range Not Satisfiable",
                 &format!("Content-Range: bytes */{size}\r\n"),
             );
         }
     };
-    stream.set_write_timeout(Some(stalled_write_timeout()))?;
+    writer.last_progress = Instant::now();
     let media_type = read.media_type();
-    stream.write_all(
+    writer.write_all(
         format!(
             "HTTP/1.1 {status}\r\n\
          Content-Length: {length}\r\n\
@@ -136,20 +155,21 @@ pub(super) fn serve(
         .as_bytes(),
     )?;
     if request.method == "GET" {
-        send_body(&mut stream, &mut read, start, length)?;
+        send_body(&mut writer, &mut read, start, length)?;
     }
     Ok(())
 }
 
-fn empty(stream: &mut TcpStream, status: &str, extra: &str) -> io::Result<()> {
-    stream.write_all(
+fn empty(writer: &mut ProgressWriter, status: &str, extra: &str) -> io::Result<()> {
+    writer.last_progress = Instant::now();
+    writer.write_all(
         format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n{extra}Connection: close\r\n\r\n")
             .as_bytes(),
     )
 }
 
 fn send_body(
-    stream: &mut TcpStream,
+    writer: &mut ProgressWriter,
     read: &mut TicketRead<'_>,
     start: u64,
     mut length: u64,
@@ -161,11 +181,53 @@ fn send_body(
         read.read_slice(offset, &mut bytes[..count])?;
         // The file-read permit has already been returned. A write can
         // block on the peer without consuming a file-read slot.
-        stream.write_all(&bytes[..count])?;
+        writer.write_all(&bytes[..count])?;
         offset += count as u64;
         length -= count as u64;
     }
     Ok(())
+}
+
+struct ProgressWriter {
+    stream: TcpStream,
+    timeout: Duration,
+    last_progress: Instant,
+}
+
+impl ProgressWriter {
+    fn new(stream: TcpStream, timeout: Duration) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            timeout,
+            last_progress: Instant::now(),
+        })
+    }
+
+    fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let remaining = self
+                .timeout
+                .checked_sub(self.last_progress.elapsed())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "file reader stopped taking bytes")
+                })?;
+            match self.stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    bytes = &bytes[written..];
+                    self.last_progress = Instant::now();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    crate::platform::wait_tcp_writable(&self.stream, remaining)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn stalled_write_timeout() -> Duration {

@@ -421,6 +421,19 @@ fn pane_file_typed_client_accepts_an_unfamiliar_kind() {
 }
 
 #[test]
+fn named_file_ticket_schema_explains_the_exclusive_inputs() {
+    let schema = protocol_schema_document();
+    let properties = &schema["schemas"]["request"]["$defs"]["PaneFileTicketParams"]["properties"];
+    for field in ["version", "ticket"] {
+        let description = properties[field]["description"].as_str().unwrap();
+        assert!(
+            description.contains("Provide exactly one of version and ticket."),
+            "{description}"
+        );
+    }
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),

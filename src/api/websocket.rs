@@ -47,8 +47,6 @@ use crate::ipc::is_connection_closed_error;
 
 /// Overall budget for completing the HTTP upgrade, including auth.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Per-syscall socket timeout during the blocking handshake phase.
-const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Budget for control frames and small API replies.
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Allow larger API replies to drain at this rate, with the base time as slack.
@@ -393,6 +391,7 @@ pub fn start_websocket_server_with_capabilities(
 
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
+    let named_files = live.named_files.clone();
     let token = SharedWebSocketToken::new(spec.token);
     // The registry reads the managing credential through the live slot, so a
     // `herdr pair` rotation applied by a config reload is recognized as a
@@ -437,6 +436,7 @@ pub fn start_websocket_server_with_capabilities(
         debug!("websocket api server thread exiting");
     })?;
 
+    named_files.register_ticket_listener(&running);
     let handle = WebSocketServerHandle {
         thread: Some(thread),
         running,
@@ -570,23 +570,34 @@ fn handle_ws_connection(
     let peer = stream.peer_addr().ok();
     // Accepted streams can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
     let mut stream = WsTcpStream::new(stream);
-    stream.begin_read_budget(HANDSHAKE_TIMEOUT);
-    match file_http::route(&mut stream) {
+    let deadline = Instant::now() + handshake_timeout();
+    stream.read_deadline = Some(deadline);
+    stream.begin_write_deadline(deadline);
+    let route = file_http::route(&mut stream);
+    if Instant::now() >= deadline {
+        return Ok(());
+    }
+    match route {
         file_http::Route::File(request) => {
-            return file_http::serve(stream.stream, request, &live.named_files, peer);
+            return ignore_closed_connection(file_http::serve(
+                stream.stream,
+                request,
+                &live.named_files,
+                peer,
+            ));
         }
         file_http::Route::WebSocket(bytes) => stream.preface = Some(Cursor::new(bytes)),
     }
-    stream.clear_deadlines();
-    stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
-
     let mut auth_error = None;
     let mut authenticated: Option<crate::api::credentials::HandshakeOutcome> = None;
-    let websocket = match accept_websocket(stream, credentials, &mut auth_error, &mut authenticated)
-    {
+    let websocket = match accept_websocket(
+        stream,
+        deadline,
+        credentials,
+        &mut auth_error,
+        &mut authenticated,
+    ) {
         Ok(websocket) => websocket,
         Err(err) => {
             match auth_error {
@@ -671,10 +682,27 @@ fn handle_ws_connection(
     let _ = transport.close_with_deadline(None, deadline);
     let _ = transport.flush_with_deadline(deadline);
 
+    ignore_closed_connection(result)
+}
+
+fn ignore_closed_connection(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(err) if is_connection_closed_error(&err) => Ok(()),
         result => result,
     }
+}
+
+fn handshake_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(timeout) = std::env::var("HERDR_TEST_WS_HANDSHAKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+    {
+        return timeout.min(HANDSHAKE_TIMEOUT);
+    }
+    HANDSHAKE_TIMEOUT
 }
 
 /// Avoid Nagle/delayed-ACK latency cliffs for sparse API frames.
@@ -814,6 +842,7 @@ fn format_peer(peer: Option<SocketAddr>) -> String {
 
 fn accept_websocket(
     stream: WsTcpStream,
+    deadline: Instant,
     credentials: &crate::api::SharedCredentialRegistry,
     auth_error: &mut Option<WsAuthError>,
     authenticated: &mut Option<crate::api::credentials::HandshakeOutcome>,
@@ -855,7 +884,6 @@ fn accept_websocket(
         .max_message_size(Some(MAX_INITIAL_REQUEST_BYTES))
         .max_frame_size(Some(MAX_INITIAL_REQUEST_BYTES));
 
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut pending = match tungstenite::accept_hdr_with_config(stream, callback, Some(config)) {
         Ok(websocket) => return Ok(websocket),
         Err(HandshakeError::Failure(err)) => return Err(err),

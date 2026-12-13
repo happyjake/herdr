@@ -220,11 +220,11 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let listed = lookup()?.ok_or(Failure::Unknown)?;
+        let _permit = admit()?;
         let current = shared.current();
         if !current.config.enabled {
             return Err(Failure::Off);
         }
-        let _permit = admit()?;
         let policy = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &policy.policy;
         let judged = match policy.judge_open(&listed.file.spelling) {
@@ -254,25 +254,12 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         let prefix = opened.sniff_prefix()?;
-        let mut file = PaneFileInfo {
-            name: path
-                .file_name()
-                .ok_or(Failure::Refused)?
-                .to_string_lossy()
-                .into_owned(),
-            path: policy.display_path(path),
-            size: opened.facts.size,
-            modified_ms: opened.facts.modified_ms,
-            version: self.version(opened.facts)?,
-            kind: PaneFileKind::Other,
-            media_type: "application/octet-stream".into(),
-            exportable: opened.facts.size <= self.max_bytes,
-        };
+        let mut file = self.file_info(path, policy, opened.facts)?;
 
         if let Some((kind, media_type)) = params
             .preview
             .filter(|&level| level == 2)
-            .and_then(|_| media::preview(&prefix, path))
+            .and_then(|_| media::preview(&prefix, path, opened.facts.size))
         {
             file.kind = kind;
             file.media_type = media_type.into();
@@ -280,7 +267,7 @@ impl OpenState {
             return encode(id, file, None, None);
         }
 
-        let window = match sniff(&prefix, opened.facts.size) {
+        match sniff(&prefix, opened.facts.size) {
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
                 if let Some(budget) = picture_budget(id, &file) {
@@ -297,30 +284,38 @@ impl OpenState {
                         return encode(id, file, None, Some(image));
                     }
                 }
-                None
             }
-            Sniffed::Other(media_type) => {
-                file.media_type = media_type.into();
-                None
-            }
+            Sniffed::Other(media_type) => file.media_type = media_type.into(),
             Sniffed::Text => {
-                if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
-                    trace.kind = Some(PaneFileKind::Svg);
-                    return Ok(reply);
-                }
-                file.kind = PaneFileKind::Text;
-                file.media_type = text_media_type(path).into();
-                let budget = content_budget(id, &file)?;
-                text::window(&mut opened.file, file.size, budget, params.place)
-                    .map_err(|_| Failure::Refused)?
+                let preview = TextPreview::read(id, path, file, &mut opened, prefix, params.place)?;
+                trace.kind = Some(preview.kind());
+                return preview.encode(id);
             }
-        };
-        if file.kind == PaneFileKind::Text && window.is_none() {
-            file.kind = PaneFileKind::Other;
-            file.media_type = "application/octet-stream".into();
         }
         trace.kind = Some(file.kind);
-        encode(id, file, window, None)
+        encode(id, file, None, None)
+    }
+
+    fn file_info(
+        &self,
+        path: &Path,
+        policy: &Policy,
+        facts: Facts,
+    ) -> Result<PaneFileInfo, Failure> {
+        Ok(PaneFileInfo {
+            name: path
+                .file_name()
+                .ok_or(Failure::Refused)?
+                .to_string_lossy()
+                .into_owned(),
+            path: policy.display_path(path),
+            size: facts.size,
+            modified_ms: facts.modified_ms,
+            version: self.version(facts)?,
+            kind: PaneFileKind::Other,
+            media_type: "application/octet-stream".into(),
+            exportable: facts.size <= self.max_bytes,
+        })
     }
 
     fn version(&self, facts: Facts) -> Result<String, Failure> {
@@ -333,6 +328,50 @@ impl OpenState {
             .as_ref()
             .ok_or(Failure::Refused)?;
         Ok(version_for(key, facts))
+    }
+}
+
+enum TextPreview {
+    Svg(String),
+    Window(PaneFileInfo, Option<PaneFileText>),
+}
+
+impl TextPreview {
+    fn read(
+        id: &str,
+        path: &Path,
+        mut file: PaneFileInfo,
+        opened: &mut OpenedFile,
+        prefix: Vec<u8>,
+        place: Option<crate::api::schema::PaneFilePlace>,
+    ) -> Result<Self, Failure> {
+        if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
+            return Ok(Self::Svg(reply));
+        }
+        file.kind = PaneFileKind::Text;
+        file.media_type = text_media_type(path).into();
+        let budget = content_budget(id, &file)?;
+        let window = text::window(&mut opened.file, file.size, budget, place)
+            .map_err(|_| Failure::Refused)?;
+        if window.is_none() {
+            file.kind = PaneFileKind::Other;
+            file.media_type = "application/octet-stream".into();
+        }
+        Ok(Self::Window(file, window))
+    }
+
+    fn kind(&self) -> PaneFileKind {
+        match self {
+            Self::Svg(_) => PaneFileKind::Svg,
+            Self::Window(file, _) => file.kind,
+        }
+    }
+
+    fn encode(self, id: &str) -> Result<String, Failure> {
+        match self {
+            Self::Svg(reply) => Ok(reply),
+            Self::Window(file, window) => encode(id, file, window, None),
+        }
     }
 }
 
@@ -570,7 +609,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+    pub(super) fn fixture() -> (std::path::PathBuf, std::path::PathBuf) {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
         let dir = std::env::temp_dir()
@@ -670,6 +709,45 @@ mod tests {
         );
         drop(claimed);
         assert!(state.admit().is_ok());
+    }
+
+    #[test]
+    fn named_file_judgement_uses_policy_published_during_admission() {
+        let (dir, path) = fixture();
+        let shared = SharedNamedFiles::default();
+        shared.start_policy_worker();
+        shared.wait_for_reloaded_policy();
+        let state = &shared.access;
+        let lookup = || {
+            Ok(Some(FileLookup {
+                file: super::super::ListedFile {
+                    canonical: path.clone(),
+                    spelling: path.clone(),
+                },
+                pane: std::sync::Weak::new(),
+            }))
+        };
+        let mut trace = OpenFacts::default();
+        state
+            .with_file(&shared, lookup, &mut trace, |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let result = state.with_admitted_file(
+            &shared,
+            lookup,
+            || {
+                let config = crate::config::NamedFilesConfig {
+                    extra_secrets: vec!["report.txt".into()],
+                    ..Default::default()
+                };
+                shared.apply_reloaded_config(&config);
+                shared.wait_for_reloaded_policy();
+                state.admit()
+            },
+            &mut trace,
+            |_, _, _, _, _| Ok(()),
+        );
+        assert_eq!(result, Err(Failure::Refused));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(any(unix, windows))]
