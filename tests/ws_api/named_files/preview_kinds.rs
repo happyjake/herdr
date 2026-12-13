@@ -27,6 +27,83 @@ fn named_file_preview_capabilities_include_the_probe_and_byte_places() {
 }
 
 #[test]
+fn named_file_preview_classifies_ascii_pdf_before_text() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+
+    let stream = "BT /F1 12 Tf 10 40 Td (Hello) Tj ET";
+    let content = format!(
+        "<< /Length {} >>\nstream\n{stream}\nendstream",
+        stream.len()
+    );
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 144 72] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        &content,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+    }
+    let xref = pdf.len();
+    let size = offsets.len() + 1;
+    writeln!(pdf, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for offset in offsets {
+        writeln!(pdf, "{offset:010} 00000 n ").unwrap();
+    }
+    writeln!(
+        pdf,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+    )
+    .unwrap();
+    assert!(pdf.is_ascii() && !pdf.contains(&0));
+
+    let notes = "Notes about PDFs\nThey start with %PDF-1.4\n";
+    let files = [
+        ("document.pdf", pdf.as_slice()),
+        ("header.txt", b"%PDF-1.4\n"),
+    ];
+    for (name, bytes) in files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    fs::write(fixture.home.join("notes.txt"), notes).unwrap();
+    let marks = listed(
+        &fixture,
+        &pane,
+        &["document.pdf", "header.txt", "notes.txt"],
+    );
+    let mut client = Client::new(&fixture);
+    let reply = preview(&mut client, &pane, &marks["notes.txt"]);
+    assert_eq!(result(&reply)["file"]["kind"], "text");
+    assert_eq!(result(&reply)["text"]["content"], notes);
+
+    for (name, bytes) in files {
+        let id = &marks[name];
+        let reply = preview(&mut client, &pane, id);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], "pdf", "{name}");
+        assert_eq!(opened["file"]["media_type"], "application/pdf", "{name}");
+        for field in ["text", "image", "head_b64"] {
+            assert!(opened.get(field).is_none(), "{name} includes {field}");
+        }
+        let chunk = client.both(
+            "pane.file.chunk",
+            json!({"pane_id":pane,"file_id":id,"version":opened["file"]["version"],"offset":0}),
+        );
+        assert_eq!(
+            chunk["result"],
+            json!({"type":"pane_file_chunk","offset":0,"bytes_b64":STANDARD.encode(bytes),"eof":true}),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn named_file_preview_ignores_places_on_non_text_kinds() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
@@ -619,6 +696,13 @@ fn named_file_preview_and_ticket_share_the_kind_decision() {
             tar(b"GIF89a-notes.txt"),
             "archive",
             "application/x-tar",
+            "ticket_refused",
+        ),
+        (
+            "gif.txt",
+            b"GIF89a1234567".to_vec(),
+            "text",
+            "text/plain",
             "ticket_refused",
         ),
         (

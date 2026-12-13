@@ -1738,9 +1738,10 @@ previews use `width_px`, which defaults to 1,024 pixels.
 Pass `preview: 2` when the pong advertises that level. The server then
 identifies audio, video, and PDF by their bytes and returns `kind: "audio"`,
 `"video"`, or `"pdf"` with the container's `media_type`. These replies
-carry file metadata only. The server checks for text before matching
-binary media headers. Use a ticket for audio or video and
-`pane.file.chunk` for PDF. Omitting `preview` gives the level 1 reply.
+carry file metadata only. The server checks the PDF header before checking
+for text, then matches other binary media headers. Use a ticket for audio
+or video and `pane.file.chunk` for PDF. Omitting `preview` gives the level 1
+reply.
 
 A successful reply has `type: "pane_file"` and a `file` object with
 `name`, `path`, `size`, `modified_ms`, `version`, `kind`,

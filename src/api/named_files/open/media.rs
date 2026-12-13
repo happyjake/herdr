@@ -9,6 +9,12 @@ use super::{accepts_text, archive, image, raster, text_media_type, OpenedFile, S
 pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
     const OTHER: Sniffed = Sniffed::Other("application/octet-stream");
 
+    if matches!(
+        bytes.strip_prefix(b"%PDF-"),
+        Some([b'0'..=b'9', b'.', b'0'..=b'9', b'\r' | b'\n', ..])
+    ) {
+        return Sniffed::Container(PaneFileKind::Pdf, "application/pdf");
+    }
     let size = opened.facts.size;
     if accepts_text(bytes, size) {
         return Sniffed::Text;
@@ -59,26 +65,9 @@ pub(super) fn container(
     path: &Path,
     opened: &OpenedFile,
 ) -> Option<(PaneFileKind, &'static str)> {
-    use PaneFileKind::{Audio, Image, Pdf, Video};
+    use PaneFileKind::{Audio, Image, Video};
     let file_size = opened.facts.size;
 
-    if matches!(
-        bytes,
-        [
-            b'%',
-            b'P',
-            b'D',
-            b'F',
-            b'-',
-            b'0'..=b'9',
-            b'.',
-            b'0'..=b'9',
-            b'\r' | b'\n',
-            ..
-        ]
-    ) {
-        return Some((Pdf, "application/pdf"));
-    }
     if let Some((kind, media_type)) = iso_media(bytes, file_size) {
         return Some((kind, media_type));
     }
