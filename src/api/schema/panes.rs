@@ -1262,6 +1262,7 @@ pub struct PaneFilesEntry {
 pub struct PaneFileOpenParams {
     pub pane_id: String,
     pub file_id: String,
+    /// An object place specifies exactly one of line, from_byte, and before_byte. Other fields are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<PaneFilePlace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1302,13 +1303,88 @@ pub struct PaneFileTicketDropParams {
     pub ticket: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
+#[schemars(transform = reject_conflicting_place_selectors)]
 pub enum PaneFilePlace {
     Edge(PaneFileEdge),
-    Line { line: std::num::NonZeroU64 },
-    FromByte { from_byte: u64 },
-    BeforeByte { before_byte: u64 },
+    Line {
+        line: std::num::NonZeroU64,
+    },
+    FromByte {
+        from_byte: u64,
+    },
+    BeforeByte {
+        before_byte: u64,
+    },
+    /// The server rejects conflicting selectors as invalid_params.
+    #[serde(skip)]
+    ConflictingSelectors,
+}
+
+fn reject_conflicting_place_selectors(schema: &mut schemars::Schema) {
+    schema.insert(
+        "not".into(),
+        serde_json::json!({
+            "type": "object",
+            "anyOf": [
+                {"required": ["line", "from_byte"]},
+                {"required": ["line", "before_byte"]},
+                {"required": ["from_byte", "before_byte"]}
+            ]
+        }),
+    );
+}
+
+impl<'de> Deserialize<'de> for PaneFilePlace {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::{de::Error as _, Deserialize};
+        use serde_json::Value;
+
+        // Keep explicit null and invalid values present for the conflict check.
+        fn present<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Value>, D::Error> {
+            Value::deserialize(deserializer).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Edge(PaneFileEdge),
+            Object {
+                #[serde(default, deserialize_with = "present")]
+                line: Option<Value>,
+                #[serde(default, deserialize_with = "present")]
+                from_byte: Option<Value>,
+                #[serde(default, deserialize_with = "present")]
+                before_byte: Option<Value>,
+            },
+        }
+
+        let (line, from_byte, before_byte) = match Input::deserialize(deserializer)? {
+            Input::Edge(edge) => return Ok(Self::Edge(edge)),
+            Input::Object {
+                line,
+                from_byte,
+                before_byte,
+            } => (line, from_byte, before_byte),
+        };
+        match (line, from_byte, before_byte) {
+            (Some(value), None, None) => {
+                serde_json::from_value(value).map(|line| Self::Line { line })
+            }
+            (None, Some(value), None) => {
+                serde_json::from_value(value).map(|from_byte| Self::FromByte { from_byte })
+            }
+            (None, None, Some(value)) => {
+                serde_json::from_value(value).map(|before_byte| Self::BeforeByte { before_byte })
+            }
+            (None, None, None) => return Err(D::Error::custom("missing pane file place selector")),
+            _ => return Ok(Self::ConflictingSelectors),
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

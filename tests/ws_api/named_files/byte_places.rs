@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::MetadataExt as _;
 
 fn check_window(window: &Value, source: &str, start: usize, end: usize, first_line: usize) {
     assert_eq!(window["start_byte"], start);
@@ -8,20 +9,14 @@ fn check_window(window: &Value, source: &str, start: usize, end: usize, first_li
     assert_eq!(window["more_after"], end < source.len());
     assert!(source.is_char_boundary(start) && source.is_char_boundary(end));
     assert!(window["content"].as_str().unwrap().as_bytes() == &source.as_bytes()[start..end]);
-    for edge in [start, end] {
-        assert_ne!(
-            source.as_bytes().get(edge.wrapping_sub(1)..=edge),
-            Some(&b"\r\n"[..])
-        );
-    }
 }
 
 #[test]
-fn named_file_byte_places_snap_inside_lines_and_clamp_at_file_edges() {
+fn named_file_byte_places_adjust_only_utf8_boundaries_and_clamp_at_eof() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    let source = "one\r\ntwö\nlast";
+    let source = "one\r\ntw𐍈\nlast";
     fs::write(fixture.home.join("lines.txt"), source).unwrap();
     let marks = listed(&fixture, &pane, &["lines.txt"]);
     let id = &marks["lines.txt"];
@@ -29,13 +24,17 @@ fn named_file_byte_places_snap_inside_lines_and_clamp_at_file_edges() {
     let size = source.len();
     for (place, start, end, line) in [
         (json!({"from_byte":0}), 0, size, 1),
-        (json!({"from_byte":2}), 5, size, 2),
-        (json!({"from_byte":8}), 10, size, 3),
+        (json!({"from_byte":2}), 2, size, 1),
+        (json!({"from_byte":8}), 11, size, 2),
+        (json!({"from_byte":9}), 11, size, 2),
+        (json!({"from_byte":10}), 11, size, 2),
         (json!({"from_byte":size}), size, size, 3),
         (json!({"from_byte":u64::MAX}), size, size, 3),
         (json!({"before_byte":0}), 0, 0, 1),
-        (json!({"before_byte":2}), 0, 0, 1),
-        (json!({"before_byte":8}), 0, 5, 1),
+        (json!({"before_byte":2}), 0, 2, 1),
+        (json!({"before_byte":8}), 0, 7, 1),
+        (json!({"before_byte":9}), 0, 7, 1),
+        (json!({"before_byte":10}), 0, 7, 1),
         (json!({"before_byte":size}), 0, size, 1),
         (json!({"before_byte":u64::MAX}), 0, size, 1),
     ] {
@@ -46,7 +45,42 @@ fn named_file_byte_places_snap_inside_lines_and_clamp_at_file_edges() {
         "pane.file.open",
         json!({"pane_id":pane,"file_id":id,"preview":2,"place":{"from_byte":2,"future":true}}),
     );
-    check_window(&result(&with_preview)["text"], source, 5, size, 2);
+    check_window(&result(&with_preview)["text"], source, 2, size, 1);
+}
+
+#[test]
+fn named_file_byte_places_require_exactly_one_object_selector() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("lines.txt"), "one\ntwo\n").unwrap();
+    let marks = listed(&fixture, &pane, &["lines.txt"]);
+    let id = &marks["lines.txt"];
+    let mut client = Client::new(&fixture);
+    for place in [
+        json!({"line":2,"from_byte":10}),
+        json!({"line":2,"before_byte":10}),
+        json!({"from_byte":10,"before_byte":20}),
+        json!({"from_byte":-1,"before_byte":20}),
+        json!({"line":null,"from_byte":10,"before_byte":20}),
+    ] {
+        assert_eq!(
+            client.open(&pane, id, place)["error"]["code"],
+            "invalid_params"
+        );
+    }
+    for place in [
+        json!({}),
+        json!([1]),
+        json!({"line":null}),
+        json!({"from_byte":-1}),
+        json!({"before_byte":1.5}),
+    ] {
+        assert_eq!(
+            client.open(&pane, id, place)["error"]["code"],
+            "invalid_request"
+        );
+    }
 }
 
 #[test]
@@ -58,21 +92,38 @@ fn named_file_byte_places_walk_twenty_mib_in_each_direction() {
         writeln!(source, "{line:05} {payload}").unwrap();
     }
     assert_eq!(source.len(), 20 * 1024 * 1024);
-    check_walks(&source);
+    check_walks(&source, false);
 }
 
 #[test]
 fn named_file_byte_places_walk_through_a_long_unicode_line() {
     let source = format!("header\r\n{}\r\nlast🙂", "𐍈é€".repeat(420_000));
-    check_walks(&source);
+    check_walks(&source, false);
 }
 
-fn check_walks(source: &str) {
+#[test]
+fn named_file_byte_places_walk_a_single_line_across_cache_eviction() {
+    check_walks(&"x".repeat(3 * 1024 * 1024), true);
+}
+
+fn check_walks(source: &str, evict: bool) {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     fs::write(fixture.home.join("walk.txt"), source).unwrap();
-    let marks = listed(&fixture, &pane, &["walk.txt"]);
+    let mut names = vec!["walk.txt".to_owned()];
+    if evict {
+        for index in 0..16 {
+            let name = format!("decoy-{index}.txt");
+            fs::write(fixture.home.join(&name), "decoy\n").unwrap();
+            names.push(name);
+        }
+    }
+    let marks = listed(
+        &fixture,
+        &pane,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     let id = &marks["walk.txt"];
     let mut client = Client::new(&fixture);
     let size = source.len();
@@ -104,12 +155,25 @@ fn check_walks(source: &str) {
                 place = json!({"from_byte":cursor});
             }
             check_window(window, source, start, end, line);
+            for edge in [start, end] {
+                assert_ne!(
+                    source.as_bytes().get(edge.wrapping_sub(1)..=edge),
+                    Some(&b"\r\n"[..])
+                );
+            }
             if !backward {
                 line += line_breaks(content);
             }
             pages.push(content.to_owned());
             if cursor == if backward { 0 } else { size } {
                 break;
+            }
+            for name in &names[1..] {
+                let reply = fixture.request(
+                    "pane.file.open",
+                    json!({"pane_id":pane,"file_id":marks[name]}),
+                );
+                assert_eq!(result(&reply)["text"]["content"], "decoy\n");
             }
         }
         assert!(pages.len() >= 3);
@@ -118,6 +182,124 @@ fn check_walks(source: &str) {
         }
         assert!(pages.concat() == source);
     }
+}
+
+#[test]
+fn named_file_byte_places_answer_the_same_after_a_rewrite_or_cold_open() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("rewrite.txt");
+    fs::write(&path, "abc").unwrap();
+    let marks = listed(&fixture, &pane, &["rewrite.txt"]);
+    let mut client = Client::new(&fixture);
+    let old = client.open(&pane, &marks["rewrite.txt"], json!("end"));
+    assert_eq!(result(&old)["text"]["end_byte"], 3);
+    let inode = fs::metadata(&path).unwrap().ino();
+    let source = "012345\nok\n";
+    fs::write(&path, source).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    let place = json!({"from_byte":3});
+    let warm = client.open(&pane, &marks["rewrite.txt"], place.clone());
+
+    let cold_fixture = NamedFileServer::start();
+    let cold_pane = cold_fixture.pane();
+    fs::write(cold_fixture.home.join("rewrite.txt"), source).unwrap();
+    let cold_marks = listed(&cold_fixture, &cold_pane, &["rewrite.txt"]);
+    let cold = Client::new(&cold_fixture).open(&cold_pane, &cold_marks["rewrite.txt"], place);
+    assert_eq!(result(&warm)["text"], result(&cold)["text"]);
+    check_window(&result(&warm)["text"], source, 3, source.len(), 1);
+}
+
+#[test]
+fn named_file_byte_places_are_independent_of_other_panes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let other = fixture.pane();
+    let source = "x".repeat(3 * 1024 * 1024);
+    for name in ["walk.txt", "seed.txt"] {
+        fs::write(fixture.home.join(name), &source).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &["walk.txt", "seed.txt"]);
+    let other_marks = listed(&fixture, &other, &["walk.txt"]);
+    let mut client = Client::new(&fixture);
+    let seed = client.open(&pane, &marks["seed.txt"], json!("start"));
+    let byte = result(&seed)["text"]["end_byte"].as_u64().unwrap();
+    let place = json!({"from_byte":byte});
+    let before = client.open(&pane, &marks["walk.txt"], place.clone());
+    let peer = Client::new(&fixture).open(&other, &other_marks["walk.txt"], json!("start"));
+    assert_eq!(result(&peer)["text"]["end_byte"], byte);
+    let after = client.open(&pane, &marks["walk.txt"], place);
+    assert!(
+        before == after,
+        "another pane changed the window at byte {byte}"
+    );
+    assert_eq!(result(&after)["text"]["start_byte"], byte);
+    assert_eq!(result(&after)["text"]["first_line"], 1);
+}
+
+#[test]
+fn named_file_byte_places_keep_the_lf_of_a_crlf_completed_by_append() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("split.txt");
+    fs::write(&path, "one\r").unwrap();
+    let marks = listed(&fixture, &pane, &["split.txt"]);
+    let mut client = Client::new(&fixture);
+    let before = client.open(&pane, &marks["split.txt"], json!("end"));
+    check_window(&result(&before)["text"], "one\r", 0, 4, 1);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"\ntwo\n")
+        .unwrap();
+    let after = client.open(
+        &pane,
+        &marks["split.txt"],
+        json!({"from_byte":result(&before)["text"]["end_byte"]}),
+    );
+    check_window(&result(&after)["text"], "one\r\ntwo\n", 4, 9, 1);
+    assert_eq!(result(&after)["text"]["content"], "\ntwo\n");
+}
+
+#[test]
+fn named_file_byte_places_report_the_line_containing_an_interior_offset() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let source = "a\nb\nc\nd\ne\nf\nseventh\neighth\n";
+    fs::write(fixture.home.join("lines.txt"), source).unwrap();
+    let marks = listed(&fixture, &pane, &["lines.txt"]);
+    let reply = Client::new(&fixture).open(&pane, &marks["lines.txt"], json!({"from_byte":15}));
+    check_window(&result(&reply)["text"], source, 15, source.len(), 7);
+}
+
+#[test]
+fn named_file_byte_places_refresh_checkpoints_after_an_in_place_rewrite() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("counts.txt");
+    let tail = "z".repeat(1_100_000);
+    fs::write(&path, format!("{}{tail}", "a\n".repeat(32_768))).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let marks = listed(&fixture, &pane, &["counts.txt"]);
+    let mut client = Client::new(&fixture);
+    let before = client.open(&pane, &marks["counts.txt"], json!("end"));
+    assert!(result(&before)["text"]["start_byte"].as_u64().unwrap() > 65_536);
+    assert_eq!(result(&before)["text"]["first_line"], 32_769);
+    // The rewrite grows the file and leaves the bytes at the old tail intact.
+    fs::write(&path, format!("{}\n{tail}z", "x".repeat(65_535))).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    let after = client.open(&pane, &marks["counts.txt"], json!("end"));
+    assert_ne!(
+        result(&before)["file"]["version"],
+        result(&after)["file"]["version"]
+    );
+    assert_eq!(result(&after)["text"]["first_line"], 2);
 }
 
 #[test]

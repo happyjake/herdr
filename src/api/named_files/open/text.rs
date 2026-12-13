@@ -1,10 +1,9 @@
 mod cache;
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{PaneFileEdge, PaneFilePlace, PaneFileText};
-use crate::platform::named_file::{self, Facts};
+use crate::platform::named_file::Facts;
 
 use super::MAX_BYTES;
 pub(super) use cache::Cache;
@@ -24,29 +23,17 @@ impl Line {
 }
 
 pub(super) fn window(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     facts: Facts,
     budget: usize,
     place: Option<PaneFilePlace>,
     cache: &Cache,
 ) -> io::Result<Option<PaneFileText>> {
-    let pages = cache.pages(facts);
-    let window = page(file, facts.size, budget, place, &pages)?;
-    if let Some(window) = &window {
-        // Most reply edges are line starts already. Keep the other edges
-        // so a subsequent request can continue from a cut within a line.
-        let start_cut = (window.start_byte > 0
-            && read_at(file, window.start_byte - 1, 1).is_ok_and(|bytes| bytes != b"\n"))
-        .then_some(window.start_byte);
-        let end_cut = (!window.content.is_empty() && !window.content.ends_with('\n'))
-            .then_some(window.end_byte);
-        pages.remember_cuts(start_cut, end_cut);
-    }
-    Ok(window)
+    page(file, facts.size, budget, place, &cache.pages(facts))
 }
 
 fn page(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     size: u64,
     budget: usize,
     place: Option<PaneFilePlace>,
@@ -58,12 +45,12 @@ fn page(
         }
         Some(PaneFilePlace::Edge(PaneFileEdge::End)) => backward(file, size, budget, size, pages),
         Some(PaneFilePlace::FromByte { from_byte }) => {
-            let byte = snap(file, size, from_byte, Direction::Forward, pages)?;
+            let byte = character_boundary(file, size, from_byte, Direction::Forward)?;
             let number = pages.line_number(file, size, byte)?.unwrap_or(1);
             forward(file, size, budget, Line { byte, number })
         }
         Some(PaneFilePlace::BeforeByte { before_byte }) => {
-            let end = snap(file, size, before_byte, Direction::Backward, pages)?;
+            let end = character_boundary(file, size, before_byte, Direction::Backward)?;
             backward(file, size, budget, end, pages)
         }
         Some(PaneFilePlace::Line { line }) => {
@@ -89,6 +76,7 @@ fn page(
                 Ok(window)
             }
         }
+        Some(PaneFilePlace::ConflictingSelectors) => Err(io::ErrorKind::InvalidInput.into()),
     }
 }
 
@@ -97,49 +85,40 @@ enum Direction {
     Backward,
 }
 
-fn snap(
-    file: &mut File,
+fn character_boundary(
+    file: &mut (impl Read + Seek),
     size: u64,
     at: u64,
     direction: Direction,
-    pages: &Pages,
 ) -> io::Result<u64> {
     let at = at.min(size);
     if at == 0 || at == size {
         return Ok(at);
     }
-    let mut edge = [0; 2];
-    named_file::read_exact_at(file, &mut edge, at - 1)?;
-    if edge[0] == b'\n' || (edge[1] & 0xc0 != 0x80 && edge != *b"\r\n" && pages.has_cut(at)) {
-        return Ok(at);
-    }
-    match direction {
-        Direction::Forward => {
-            let line = scan(file, at, size, |offset, bytes| {
-                let lf = bytes.iter().position(|&byte| byte == b'\n')?;
-                Some(offset + lf as u64 + 1)
-            })?;
-            Ok(line.unwrap_or(size))
-        }
-        Direction::Backward => {
-            let mut end = at;
-            let mut buffer = vec![0; SCAN_BLOCK];
-            while end > 0 {
-                let start = end.saturating_sub(SCAN_BLOCK as u64);
-                let bytes = &mut buffer[..(end - start) as usize];
-                named_file::read_exact_at(file, bytes, start)?;
-                if let Some(lf) = bytes.iter().rposition(|&byte| byte == b'\n') {
-                    return Ok(start + lf as u64 + 1);
-                }
-                end = start;
-            }
-            Ok(0)
-        }
-    }
+    // A UTF-8 character can have at most three continuation bytes.
+    let (start, end) = match direction {
+        Direction::Forward => (at, at.saturating_add(4).min(size)),
+        Direction::Backward => (at.saturating_sub(3), at + 1),
+    };
+    let mut buffer = [0; 4];
+    let bytes = &mut buffer[..(end - start) as usize];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(bytes)?;
+    let character_start = |byte: &u8| *byte & 0xc0 != 0x80;
+    let boundary = match direction {
+        Direction::Forward => bytes
+            .iter()
+            .position(character_start)
+            .or_else(|| (bytes.len() < 4).then_some(bytes.len())),
+        Direction::Backward => bytes.iter().rposition(character_start),
+    };
+    boundary
+        .map(|index| start + index as u64)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn locate_line(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     size: u64,
     budget: usize,
     wanted: u64,
@@ -151,7 +130,7 @@ fn locate_line(
     let mut history = std::collections::VecDeque::from([(Line::START, 0u64)]);
     let mut number = 1;
     let mut escaped = 0;
-    scan(file, 0, end, |offset, bytes| {
+    scan(file, end, |offset, bytes| {
         for (index, &byte) in bytes.iter().enumerate() {
             escaped += escape_cost(byte) as u64;
             if byte != b'\n' {
@@ -180,7 +159,7 @@ fn locate_line(
 }
 
 fn forward(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     size: u64,
     budget: usize,
     start: Line,
@@ -225,7 +204,7 @@ fn forward(
 }
 
 fn backward(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     size: u64,
     budget: usize,
     end: u64,
@@ -311,7 +290,7 @@ pub(super) fn valid_utf8_prefix(bytes: &[u8], cut: bool) -> Option<usize> {
     }
 }
 
-pub(super) fn read_at(file: &mut File, at: u64, len: usize) -> io::Result<Vec<u8>> {
+pub(super) fn read_at(file: &mut (impl Read + Seek), at: u64, len: usize) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(at))?;
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)?;
@@ -319,13 +298,13 @@ pub(super) fn read_at(file: &mut File, at: u64, len: usize) -> io::Result<Vec<u8
 }
 
 fn scan<T>(
-    file: &mut File,
-    mut offset: u64,
+    file: &mut (impl Read + Seek),
     end: u64,
     mut visit: impl FnMut(u64, &[u8]) -> Option<T>,
 ) -> io::Result<Option<T>> {
-    file.seek(SeekFrom::Start(offset))?;
+    file.seek(SeekFrom::Start(0))?;
     let mut buf = vec![0; SCAN_BLOCK];
+    let mut offset = 0;
     while offset < end {
         let len = (end - offset).min(buf.len() as u64) as usize;
         let block = &mut buf[..len];
@@ -350,22 +329,96 @@ fn escape_cost(byte: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write as _;
 
-    #[test]
-    fn named_file_windows_keep_crlf_pairs_at_both_boundaries() {
+    struct CountedFile {
+        file: File,
+        bytes_read: usize,
+    }
+
+    impl Read for CountedFile {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = self.file.read(bytes)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountedFile {
+        fn seek(&mut self, seek: SeekFrom) -> io::Result<u64> {
+            self.file.seek(seek)
+        }
+    }
+
+    fn temporary_file() -> (std::path::PathBuf, File) {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
         let path = std::env::temp_dir().join(format!(
             "named-file-window-{:016x}",
             u64::from_ne_bytes(random)
         ));
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn named_file_byte_places_bound_disk_reads_on_a_large_single_line() {
+        let (path, mut file) = temporary_file();
+        let block = vec![b'x'; 1024 * 1024];
+        for _ in 0..65 {
+            file.write_all(&block).unwrap();
+        }
+        let size = file.metadata().unwrap().len();
+        let budget = 1024 * 1024;
+        let pages = Pages::default();
+        let mut file = CountedFile {
+            file,
+            bytes_read: 0,
+        };
+        let windows = [
+            (
+                PaneFilePlace::FromByte { from_byte: 1 },
+                1,
+                1 + budget as u64,
+            ),
+            (
+                PaneFilePlace::BeforeByte {
+                    before_byte: size - 1,
+                },
+                size - 1 - budget as u64,
+                size - 1,
+            ),
+        ]
+        .map(|(place, start, end)| {
+            file.bytes_read = 0;
+            let text = page(&mut file, size, budget, Some(place), &pages);
+            (text, file.bytes_read, start, end)
+        });
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        for (text, bytes_read, start, end) in windows {
+            assert!(
+                bytes_read <= budget + 5,
+                "read {bytes_read} bytes for {start}..{end}"
+            );
+            let text = text.unwrap().unwrap();
+            assert_eq!(
+                (text.start_byte, text.end_byte, text.first_line),
+                (start, end, None)
+            );
+            assert_eq!(text.content.len(), budget);
+        }
+    }
+
+    #[test]
+    fn named_file_windows_keep_crlf_pairs_at_both_boundaries() {
+        let (path, mut file) = temporary_file();
         let contents = b"abcdef\r\nabcdefghij\r\n";
         file.write_all(contents).unwrap();
         let size = contents.len() as u64;

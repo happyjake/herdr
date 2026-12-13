@@ -24,8 +24,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileStatParams,
-    PaneFileText, PanePictureMediaType, Request, ResponseResult, SuccessResponse,
+    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFilePlace,
+    PaneFileStatParams, PaneFileText, PanePictureMediaType, Request, ResponseResult,
+    SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -128,6 +129,13 @@ pub(in crate::api) fn handle_open(
     shared: &SharedNamedFiles,
     credential: &CredentialContext,
 ) -> String {
+    if params.place == Some(PaneFilePlace::ConflictingSelectors) {
+        return error_response_json(
+            id,
+            "invalid_params",
+            "a place object must have exactly one of line, from_byte, and before_byte".into(),
+        );
+    }
     let state = &shared.access;
     let mut facts = OpenFacts::default();
     let response = state.open(

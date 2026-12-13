@@ -1752,21 +1752,29 @@ file's identity, size, or change time. Files up to 64 MiB are exportable.
 Text replies carry a `text` object with `content`, `start_byte`,
 `end_byte` (exclusive), `more_before`, and `more_after`. The server
 keeps the complete JSON reply under 1 MiB, splitting within a line on a
-UTF-8 character boundary when necessary and keeping CRLF pairs intact.
+UTF-8 character boundary when necessary. It keeps CRLF pairs intact at
+the boundaries it chooses.
 LF ends a line in the file and in the returned text. A lone CR is content.
 
 When the pong advertises `capabilities.named_files.byte_places: true`,
 pass `{"from_byte": N}` to start a window at byte offset N, or
 `{"before_byte": N}` to end a window at N. Pass the preceding window's
 `end_byte` to page forward or its `start_byte` to page backward, including
-through lines longer than one window. Other offsets within a line move
-forward to the next line start or backward to the preceding line start,
-respectively. Offsets beyond the file clamp to its end. A backward
-window ending at zero or a forward window starting at the end is empty.
-Both places work with any preview level.
+through lines longer than one window. The server takes N as given. If
+it falls inside a UTF-8 character, it moves forward for `from_byte` or
+backward for `before_byte` by at most three bytes. A byte place may fall
+within a line or a CRLF pair. The server keeps no history of returned
+offsets, so the same place on the same bytes gives the same window.
+Offsets beyond the file clamp to its end. A backward window ending at
+zero or a forward window starting at the end is empty. Both places work
+with any preview level.
 
-For files up to 64 MiB, `first_line` gives the one-based line at the
-start of the window. Above that ceiling, a line request searches only the
+An object place specifies exactly one of `line`, `from_byte`, and
+`before_byte`. Multiple selectors return `invalid_params`. The server
+ignores other fields.
+
+For files up to 64 MiB, `first_line` gives the one-based line containing
+the window's first byte. Above that ceiling, a line request searches only the
 first 64 MiB and returns the last window if it cannot find the line there.
 
 The server checks the bytes for type. PNG, JPEG, and GIF previews
@@ -1813,8 +1821,9 @@ When the pong advertises `capabilities.named_files.stat: true`, call
 `type: "pane_file_stat"` with the same `version`, `size` in bytes, and
 `modified_ms` in Unix milliseconds as an open of the current file.
 
-The server applies the same hand-over policy and refusal codes as for
-an open. It takes the file's metadata without opening it for reading.
+The server applies the same hand-over policy and opens and verifies the
+file as it does for a preview. It returns metadata from that descriptor
+and closes it without reading file content.
 A successful probe writes no trace line. Refusals are traced as opens.
 Poll at most once every three seconds per visible preview, and stop
 polling after a refusal.

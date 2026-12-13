@@ -9,6 +9,42 @@ fn trace_file(fixture: &NamedFileServer) -> PathBuf {
 }
 
 #[test]
+fn named_file_stat_refuses_an_unreadable_file_like_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("report.txt");
+    fs::write(&path, "fixture\n").unwrap();
+    let marks = listed(&fixture, &pane, &["report.txt"]);
+    let id = &marks["report.txt"];
+    let mut client = Client::new(&fixture);
+    let opened = client.open(&pane, id, Value::Null);
+    assert_eq!(result(&opened)["text"]["content"], "fixture\n");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let opened = client.open(&pane, id, Value::Null);
+    assert_eq!(opened["error"]["code"], "file_refused");
+    let probed = stat(&mut client, &pane, id);
+    assert_eq!(probed, opened);
+
+    let events = client.trace();
+    assert_eq!(events.len(), 6);
+    let normalize = |mut event: Value| {
+        event.as_object_mut().unwrap().remove("ts");
+        event
+    };
+    assert_eq!(normalize(events[2].clone()), normalize(events[4].clone()));
+    assert_eq!(normalize(events[3].clone()), normalize(events[5].clone()));
+    assert_eq!(events[2]["outcome"], "file_refused");
+    assert_eq!(events[2]["size"], 8);
+}
+
+#[test]
 fn named_file_stat_matches_open_across_append_rewrite_and_replace() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

@@ -3167,7 +3167,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "An object place specifies exactly one of line, from_byte, and before_byte. Other fields are ignored."
             },
             "preview": {
               "description": "Request the advertised preview level for additional file kinds.",
@@ -3237,7 +3238,30 @@
               ],
               "type": "object"
             }
-          ]
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "line",
+                  "from_byte"
+                ]
+              },
+              {
+                "required": [
+                  "line",
+                  "before_byte"
+                ]
+              },
+              {
+                "required": [
+                  "from_byte",
+                  "before_byte"
+                ]
+              }
+            ],
+            "type": "object"
+          }
         },
         "PaneFileStatParams": {
           "properties": {
