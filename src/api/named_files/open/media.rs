@@ -1,13 +1,18 @@
+mod audio;
+
 use std::path::Path;
 
 use crate::api::schema::PaneFileKind;
 
+use super::OpenedFile;
+
 pub(super) fn container(
     bytes: &[u8],
     path: &Path,
-    file_size: u64,
+    opened: &OpenedFile,
 ) -> Option<(PaneFileKind, &'static str)> {
     use PaneFileKind::{Audio, Image, Pdf, Video};
+    let file_size = opened.facts.size;
 
     if matches!(
         bytes,
@@ -56,47 +61,8 @@ pub(super) fn container(
     ) && file_size >= 42
     {
         "audio/flac"
-    } else if let [0xff, flags, rate, frame_flags, ..] = *bytes {
-        if flags & 0xf6 == 0xf0 && (rate >> 2) & 0x0f < 13 {
-            let header_len = if flags & 1 == 0 { 9 } else { 7 };
-            let rest = bytes.get(4..header_len)?;
-            let frame_len = (u64::from(frame_flags & 3) << 11)
-                | (u64::from(rest[0]) << 3)
-                | u64::from(rest[1] >> 5);
-            if frame_len < header_len as u64 || frame_len > file_size {
-                return None;
-            }
-            "audio/aac"
-        } else if flags & 0xe0 == 0xe0
-            && flags & 0x18 != 0x08
-            && flags & 0x06 != 0
-            && rate & 0xf0 != 0xf0
-            && rate & 0x0c != 0x0c
-            && frame_flags & 0x03 != 0x02
-        {
-            "audio/mpeg"
-        } else {
-            return None;
-        }
-    } else if matches!(
-        bytes,
-        [
-            b'I',
-            b'D',
-            b'3',
-            0..=254,
-            0..=254,
-            _,
-            0..=127,
-            0..=127,
-            0..=127,
-            0..=127,
-            ..
-        ]
-    ) {
-        "audio/mpeg"
     } else {
-        return None;
+        audio::media_type(bytes, opened)?
     };
     Some((Audio, media_type))
 }
@@ -199,10 +165,14 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
     })
 }
 
-pub(super) fn ticket_kind(bytes: &[u8], path: &Path, size: u64) -> (PaneFileKind, &'static str) {
+pub(super) fn ticket_kind(
+    bytes: &[u8],
+    path: &Path,
+    opened: &OpenedFile,
+) -> (PaneFileKind, &'static str) {
     use PaneFileKind::{Image, Other, Text};
 
-    match super::sniff_level_two(bytes, path, size) {
+    match super::sniff_level_two(bytes, path, opened) {
         super::Sniffed::Raster(format) => (Image, format.media_type()),
         super::Sniffed::Other(media_type) => (Other, media_type),
         super::Sniffed::Text => (Text, super::text_media_type(path)),

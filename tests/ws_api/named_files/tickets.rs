@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 
-const MP3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00";
+const MP3: &[u8] = include_bytes!("fixtures/id3.mp3");
 const MP4: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
 
 fn file_version(fixture: &NamedFileServer, pane: &str, id: &str) -> String {
@@ -133,34 +133,37 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
     let version = file_version(&fixture, &pane, id);
     let issued = issue(&fixture, &pane, id, &version);
     let path = ticket(&issued)["path"].as_str().unwrap();
+    let size = MP3.len();
+    let last = size - 1;
+    let suffix = size - 3;
     for (method, range, status, content_range, body) in [
         ("GET", "", 200, None, MP3),
         (
             "GET",
             "Range: bytes=1-4\r\n",
             206,
-            Some("bytes 1-4/10"),
+            Some((1, 4)),
             &MP3[1..=4],
         ),
         (
             "GET",
             "rAnGe: bytes=7-\r\n",
             206,
-            Some("bytes 7-9/10"),
+            Some((7, last)),
             &MP3[7..],
         ),
         (
             "GET",
             "Range: bytes=-3\r\n",
             206,
-            Some("bytes 7-9/10"),
-            &MP3[7..],
+            Some((suffix, last)),
+            &MP3[suffix..],
         ),
         (
             "GET",
-            "Range: bytes=8-99\r\n",
+            "Range: bytes=8-9999\r\n",
             206,
-            Some("bytes 8-9/10"),
+            Some((8, last)),
             &MP3[8..],
         ),
         ("GET", "Range: bytes=0-1,5-6\r\n", 200, None, MP3),
@@ -176,7 +179,7 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
             "HEAD",
             "Range: bytes=1-4\r\n",
             206,
-            Some("bytes 1-4/10"),
+            Some((1, 4)),
             &MP3[1..=4],
         ),
     ] {
@@ -184,8 +187,8 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
         assert_eq!(response.status, status, "{method} {range}");
         assert_eq!(response.body, if method == "HEAD" { &[] } else { body });
         assert_eq!(
-            response.headers.get("content-range").map(String::as_str),
-            content_range
+            response.headers.get("content-range").cloned(),
+            content_range.map(|(start, end)| format!("bytes {start}-{end}/{size}"))
         );
         assert_eq!(response.headers["content-length"], body.len().to_string());
         assert_eq!(response.headers["accept-ranges"], "bytes");
@@ -203,10 +206,14 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
         assert_eq!(response.headers["connection"], "close");
         assert!(!response.headers.contains_key("access-control-allow-origin"));
     }
-    for range in ["bytes=10-", "bytes=11-12", "bytes=999999999999999999999-"] {
+    for range in [
+        format!("bytes={size}-"),
+        format!("bytes={}-{}", size + 1, size + 2),
+        "bytes=999999999999999999999-".into(),
+    ] {
         let response = http(&fixture, "GET", path, &format!("Range: {range}\r\n"));
         assert_eq!(response.status, 416);
-        assert_eq!(response.headers["content-range"], "bytes */10");
+        assert_eq!(response.headers["content-range"], format!("bytes */{size}"));
         assert!(response.body.is_empty());
     }
     for method in ["POST", "OPTIONS"] {
@@ -1060,6 +1067,94 @@ fn named_file_audio_requires_structurally_valid_headers() {
 }
 
 #[test]
+fn named_file_audio_requires_two_matching_frames() {
+    let mut single_mp3 = include_bytes!("fixtures/frame.mp3")[..72].to_vec();
+    single_mp3.extend_from_slice(b"\xff\xe7\x18\xc4");
+    let mut different_channel = include_bytes!("fixtures/audio.aac").to_vec();
+    different_channel[14] ^= 0xc0;
+    assert_rejected_media(&[
+        ("layer-two.bin", b"\xff\xfd\x10\0", "other"),
+        (
+            "reserved-profile.bin",
+            b"\xff\xf9\xd0\x80\x01\x1f\xfc\0",
+            "other",
+        ),
+        ("utf16-prefix.txt", b"\xff\xfeH\0", "other"),
+        ("utf16.txt", b"\xff\xfeH\0e\0l\0l\0o\0\n\0", "other"),
+        ("mismatched-mpeg.bin", &single_mp3, "other"),
+        ("mismatched-aac.bin", &different_channel, "other"),
+        ("tag-only.bin", b"ID3\x04\0\0\0\0\0\0", "other"),
+    ]);
+}
+
+fn tagged_audio(size: usize, frames: &[u8]) -> Vec<u8> {
+    let mut bytes = b"ID3\x04\0\0\0\0\0\0".to_vec();
+    for (index, field) in bytes[6..10].iter_mut().rev().enumerate() {
+        *field = ((size >> (7 * index)) & 0x7f) as u8;
+    }
+    bytes.resize(bytes.len() + size, 0);
+    bytes.extend_from_slice(frames);
+    bytes
+}
+
+#[test]
+fn named_file_audio_probes_frames_past_the_sniff_prefix() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    // Both tags end inside the sniffing budget. The second frame starts outside it.
+    let mp3 = tagged_audio(8150, include_bytes!("fixtures/frame.mp3"));
+    let aac = tagged_audio(8175, include_bytes!("fixtures/audio.aac"));
+    let absent = tagged_audio(8150, &include_bytes!("fixtures/frame.mp3")[..72]);
+    let long_tag = tagged_audio(128 * 1024, &[]);
+    let files: &[(&str, &[u8], &str)] = &[
+        (
+            "tagged-mp3.bin",
+            include_bytes!("fixtures/id3.mp3"),
+            "audio/mpeg",
+        ),
+        (
+            "raw-mp3.bin",
+            include_bytes!("fixtures/frame.mp3"),
+            "audio/mpeg",
+        ),
+        (
+            "raw-aac.bin",
+            include_bytes!("fixtures/audio.aac"),
+            "audio/aac",
+        ),
+        ("offset-mp3.bin", &mp3, "audio/mpeg"),
+        ("offset-aac.bin", &aac, "audio/aac"),
+        ("long-tag.bin", &long_tag, "audio/mpeg"),
+        ("no-second-frame.bin", &absent, "application/octet-stream"),
+    ];
+    for (name, bytes, _) in files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names: Vec<_> = files.iter().map(|(name, ..)| *name).collect();
+    let marks = listed(&fixture, &pane, &names);
+    for (name, bytes, media_type) in files {
+        let id = &marks[*name];
+        let opened = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2}),
+        );
+        let file = &result(&opened)["file"];
+        assert_eq!(file["media_type"], *media_type, "{name}");
+        let issued = issue(&fixture, &pane, id, file["version"].as_str().unwrap());
+        if *name == "no-second-frame.bin" {
+            assert_eq!(file["kind"], "other");
+            assert_eq!(issued["error"]["code"], "ticket_refused");
+        } else {
+            assert_eq!(file["kind"], "audio");
+            let response = http(&fixture, "GET", path(ticket(&issued)), "");
+            assert_eq!(response.body, *bytes);
+            assert_eq!(response.headers["content-type"], *media_type);
+        }
+    }
+}
+
+#[test]
 fn named_file_media_signatures_leave_accepted_text_byte_identical() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
@@ -1396,7 +1491,7 @@ fn named_file_cancelled_ranges_do_not_warn() {
     loop {
         let reply = http(&fixture, "GET", path(&issued), "Range: bytes=0-9\r\n");
         if reply.status == 206 {
-            assert_eq!(reply.body, MP3);
+            assert_eq!(reply.body, MP3[..10]);
             break;
         }
         assert_eq!(reply.status, 503);

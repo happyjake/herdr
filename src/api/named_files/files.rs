@@ -103,7 +103,7 @@ fn describe_files(
 
 impl PaneFiles {
     fn newest_files(&self) -> (Vec<(String, IdEntry)>, usize) {
-        let table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         // Copy only the requested window, then release the table before disk work.
         let entries = table
             .oldest_first

@@ -63,8 +63,12 @@ struct Binding {
 }
 
 impl Binding {
+    fn live_pane(&self) -> Option<Arc<PaneFiles>> {
+        self.pane.upgrade().filter(|pane| !pane.is_retired())
+    }
+
     fn lookup(&self) -> Option<FileLookup> {
-        self.pane.upgrade()?.lookup_for_open(&self.file_id)
+        self.live_pane()?.lookup_for_open(&self.file_id)
     }
 }
 
@@ -76,7 +80,7 @@ struct Entry {
 
 impl Entry {
     fn live(&self, now: &Now) -> bool {
-        self.binding.pane.strong_count() != 0 && now.tick < self.deadline
+        now.tick < self.deadline && self.binding.live_pane().is_some()
     }
 }
 
@@ -176,6 +180,9 @@ impl Tickets {
             }
         };
         let reply = now.reply(id, &ticket)?;
+        if binding.live_pane().is_none() {
+            return Err(Failure::Unknown);
+        }
         entries.retain(|entry| entry.live(&now));
         if entries.len() == MAX_TICKETS {
             entries.pop_front();
@@ -238,7 +245,7 @@ pub(in crate::api) fn handle_ticket(
                     return Err(Failure::Changed);
                 }
                 let prefix = opened.sniff_prefix()?;
-                let (kind, media_type) = media::ticket_kind(&prefix, path, opened.facts.size);
+                let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
                 trace.kind = Some(if kind == PaneFileKind::Text {
                     let file = state.file_info(path, policy, opened.facts)?;
                     TextPreview::read(&id, path, file, &mut opened, prefix, None)?.kind()
@@ -479,7 +486,7 @@ mod tests {
     fn registered_file(path: &std::path::Path) -> (Arc<PaneFiles>, String) {
         let pane = Arc::new(PaneFiles::default());
         let id = pane
-            .0
+            .ids
             .lock()
             .unwrap()
             .remember(
@@ -510,12 +517,72 @@ mod tests {
     }
 
     #[test]
+    fn named_file_ticket_stops_when_a_retired_pane_table_is_still_held() {
+        let (dir, path) = super::super::tests::fixture();
+        let shared = SharedNamedFiles::default();
+        ready_policy(&shared, &dir);
+        let (pane, file_id) = registered_file(&path);
+        let state = &shared.access;
+        let binding = || Binding {
+            pane_id: "pane".into(),
+            pane: Arc::downgrade(&pane),
+            file_id: file_id.clone(),
+            version: state.version(named_file::inspect(&path).unwrap()).unwrap(),
+            media_type: "audio/mpeg",
+            kind: PaneFileKind::Audio,
+            credential: credential(&dir),
+        };
+        let issued = state
+            .tickets
+            .issue("test", state.tickets.generation(), binding())
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&issued).unwrap();
+        let ticket = reply["result"]["ticket"].as_str().unwrap();
+        let mut read = open_ticket(&shared, ticket, None).ok().unwrap();
+        let mut byte = [0];
+        read.read_slice(0, &mut byte).unwrap();
+        assert_eq!(byte, *b"f");
+
+        let pending_issue = binding();
+        let outstanding_listing = Arc::clone(&pane);
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::EventHub::default(),
+        );
+        app.retire_named_file_table_for_test(pane);
+        assert_eq!(Arc::strong_count(&outstanding_listing), 1);
+        let slice = read.read_slice(1, &mut byte);
+        let renewal = state.renew_ticket(
+            "renew",
+            ticket,
+            &PaneFileTicketParams {
+                pane_id: "pane".into(),
+                file_id,
+                version: None,
+                ticket: Some(ticket.into()),
+            },
+            &shared,
+            &mut OpenFacts::default(),
+        );
+        let issue = state
+            .tickets
+            .issue("pending", state.tickets.generation(), pending_issue);
+        assert!(slice.is_err(), "a retired pane still served the next byte");
+        assert_eq!(renewal, Err(Failure::TicketUnknown));
+        assert_eq!(issue, Err(Failure::Unknown));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn named_file_issue_crossing_disable_cannot_publish_a_ticket() {
         use crate::api::schema::Method;
         use std::sync::atomic::AtomicBool;
 
         let (dir, path) = super::super::tests::fixture();
-        std::fs::write(&path, b"ID3\x04\0\0\0\0\0\0").unwrap();
+        std::fs::write(&path, b"RIFF\x0c\0\0\0WAVEdata\0\0\0\0").unwrap();
         let shared = SharedNamedFiles::default();
         let listening = Arc::new(AtomicBool::new(true));
         shared.register_ticket_listener(&listening);

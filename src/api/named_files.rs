@@ -640,7 +640,11 @@ impl DiskAnswers {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct PaneFiles(Mutex<IdTable>);
+pub(crate) struct PaneFiles {
+    ids: Mutex<IdTable>,
+    // A listing or a pane read can still hold the table after the pane closes.
+    retired: AtomicBool,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileLookup {
@@ -655,8 +659,16 @@ impl PartialEq for FileLookup {
 }
 
 impl PaneFiles {
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
     fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
-        let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         let marks: Vec<_> = found
             .into_iter()
             .filter_map(
@@ -679,7 +691,7 @@ impl PaneFiles {
     }
 
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {
-        self.0
+        self.ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .by_id
@@ -1885,7 +1897,7 @@ mod tests {
         assert_eq!(reply[2].id, initial[0].id);
         assert!(reply.iter().all(|mark| table.lookup(&mark.id).is_some()));
         assert!(table.lookup(&initial[1].id).is_none());
-        assert_eq!(table.0.lock().unwrap().by_id.len(), MAX_PANE_FILES);
+        assert_eq!(table.ids.lock().unwrap().by_id.len(), MAX_PANE_FILES);
     }
 
     #[test]
@@ -1919,12 +1931,12 @@ mod tests {
                 .remember(file(index), format!("alias-{index}.md").into())
                 .unwrap()
         };
-        let id = remember(&mut table.0.lock().unwrap(), 0);
+        let id = remember(&mut table.ids.lock().unwrap(), 0);
         assert_eq!(table.lookup(&id).as_ref(), Some(file(0).as_ref()));
         assert!(other.lookup(&id).is_none());
-        assert_ne!(remember(&mut other.0.lock().unwrap(), 0), id);
+        assert_ne!(remember(&mut other.ids.lock().unwrap(), 0), id);
         {
-            let mut entries = table.0.lock().unwrap();
+            let mut entries = table.ids.lock().unwrap();
             for index in 1..MAX_PANE_FILES {
                 remember(&mut entries, index);
             }
@@ -1933,6 +1945,6 @@ mod tests {
             entries.evict_oldest_except(std::iter::once(newest.as_str()));
         }
         assert!(table.lookup(&id).is_none());
-        assert_ne!(remember(&mut table.0.lock().unwrap(), 0), id);
+        assert_ne!(remember(&mut table.ids.lock().unwrap(), 0), id);
     }
 }

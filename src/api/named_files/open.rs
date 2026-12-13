@@ -257,7 +257,7 @@ impl OpenState {
         let mut file = self.file_info(path, policy, opened.facts)?;
 
         let kind = if params.preview == Some(2) {
-            sniff_level_two(&prefix, path, file.size)
+            sniff_level_two(&prefix, path, &opened)
         } else {
             sniff(&prefix, file.size)
         };
@@ -424,7 +424,8 @@ fn accepts_text(bytes: &[u8], size: u64) -> bool {
     text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some()
 }
 
-fn sniff_level_two(bytes: &[u8], path: &Path, size: u64) -> Sniffed {
+fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
+    let size = opened.facts.size;
     if accepts_text(bytes, size) {
         return Sniffed::Text;
     }
@@ -433,7 +434,7 @@ fn sniff_level_two(bytes: &[u8], path: &Path, size: u64) -> Sniffed {
     {
         return Sniffed::Raster(format);
     }
-    match media::container(bytes, path, size) {
+    match media::container(bytes, path, opened) {
         Some((kind, media_type)) => Sniffed::Container(kind, media_type),
         None => Sniffed::Other("application/octet-stream"),
     }

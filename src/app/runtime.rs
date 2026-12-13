@@ -51,8 +51,21 @@ impl App {
 
     pub(crate) fn release_retired_named_files(&mut self) {
         for pane in self.state.retired_pane_records.drain(..) {
-            self.named_file_panes.remove(&pane);
+            if let Some(table) = self.named_file_panes.remove(&pane) {
+                table.retire();
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_named_file_table_for_test(
+        &mut self,
+        table: std::sync::Arc<crate::api::named_files::PaneFiles>,
+    ) {
+        let pane = crate::layout::PaneId::alloc();
+        self.named_file_panes.insert(pane, table);
+        self.state.retire_pane_records([pane]);
+        self.release_retired_named_files();
     }
 
     /// Classify every pane whose restored status claim has run out, dating
