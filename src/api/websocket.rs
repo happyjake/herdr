@@ -19,6 +19,8 @@
 //!   second *streaming* request is refused, with `stream_busy`.
 
 mod file_http;
+#[cfg(all(test, unix))]
+mod handshake_tests;
 
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -726,6 +728,7 @@ fn configure_accepted_ws_stream(stream: &TcpStream) -> io::Result<()> {
 
 fn configure_established_ws_stream(stream: &mut WsTcpStream) -> io::Result<()> {
     stream.clear_deadlines();
+    stream.handshaking = false;
     stream.set_nodelay(true)?;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(CONNECTION_POLL_INTERVAL))?;
@@ -737,6 +740,7 @@ struct WsTcpStream {
     preface: Option<Cursor<Vec<u8>>>,
     read_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
+    handshaking: bool,
 }
 
 impl WsTcpStream {
@@ -746,6 +750,7 @@ impl WsTcpStream {
             preface: None,
             read_deadline: None,
             write_deadline: None,
+            handshaking: true,
         }
     }
 
@@ -810,45 +815,73 @@ impl WsTcpStream {
             .saturating_duration_since(now)
             .max(Duration::from_millis(1)))
     }
+
+    fn with_deadline<T>(
+        &mut self,
+        deadline: Option<Instant>,
+        kind: &'static str,
+        mut operation: impl FnMut(&mut Self, Option<Duration>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let timeout = deadline
+                .map(|deadline| Self::timeout_until(deadline, kind))
+                .transpose()?;
+            match operation(self, timeout) {
+                // The handshake socket is blocking. Linux counts socket timeouts
+                // in ticks and may report WouldBlock a tick before the deadline.
+                Err(error)
+                    if self.handshaking
+                        && deadline.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
 impl Read for WsTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let timeout = self
-            .read_deadline
-            .map(|deadline| Self::timeout_until(deadline, "read"))
-            .transpose()?;
-        if let Some(preface) = self.preface.as_mut() {
-            let replayed = preface.read(buf)?;
-            if preface.position() as usize == preface.get_ref().len() {
-                self.preface = None;
+        self.with_deadline(self.read_deadline, "read", |stream, timeout| {
+            if let Some(preface) = stream.preface.as_mut() {
+                let replayed = preface.read(buf)?;
+                if preface.position() as usize == preface.get_ref().len() {
+                    stream.preface = None;
+                }
+                if replayed != 0 {
+                    return Ok(replayed);
+                }
             }
-            if replayed != 0 {
-                return Ok(replayed);
+            if timeout.is_some() {
+                stream.set_read_timeout(timeout)?;
             }
-        }
-        if timeout.is_some() {
-            self.stream.set_read_timeout(timeout)?;
-        }
-        self.stream.read(buf)
+            stream.stream.read(buf)
+        })
     }
 }
 
 impl Write for WsTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(deadline) = self.write_deadline {
-            self.stream
-                .set_write_timeout(Some(Self::timeout_until(deadline, "write")?))?;
-        }
-        self.stream.write(buf)
+        self.with_deadline(self.write_deadline, "write", |stream, timeout| {
+            if timeout.is_some() {
+                stream.set_write_timeout(timeout)?;
+            }
+            stream.stream.write(buf)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(deadline) = self.write_deadline {
-            self.stream
-                .set_write_timeout(Some(Self::timeout_until(deadline, "write")?))?;
-        }
-        self.stream.flush()
+        self.with_deadline(self.write_deadline, "write", |stream, timeout| {
+            if timeout.is_some() {
+                stream.set_write_timeout(timeout)?;
+            }
+            stream.stream.flush()
+        })
     }
 }
 
@@ -1789,6 +1822,7 @@ mod tests {
         let err = stream.write(&[1]).unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stream.flush().unwrap_err().kind(), io::ErrorKind::TimedOut);
         drop(stream);
         drop(client);
     }

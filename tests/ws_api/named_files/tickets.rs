@@ -1441,6 +1441,78 @@ fn named_file_media_fragments_cannot_get_tickets() {
     ]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn named_file_websocket_handshake_survives_stop_and_continue() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let server = fixture.server.as_ref().unwrap();
+    let pid = libc::pid_t::try_from(server.child.pid().unwrap()).unwrap();
+    let mut peer = TcpStream::connect(server.ws_addr).unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: local").unwrap();
+
+    // Wait for Tungstenite's 4 KiB handshake read after the router has
+    // replayed the request line. The router's buffered read is 8 KiB.
+    assert!(
+        support::wait_until(Duration::from_secs(4), Duration::from_millis(5), || {
+            fs::read_dir(format!("/proc/{pid}/task"))
+                .unwrap()
+                .flatten()
+                .any(|task| {
+                    let path = task.path();
+                    let name = fs::read_to_string(path.join("comm")).unwrap_or_default();
+                    if name.trim_end() != "herdr-ws-conn" {
+                        return false;
+                    }
+                    let call = fs::read_to_string(path.join("syscall")).unwrap_or_default();
+                    let mut fields = call.split_whitespace();
+                    let number = fields
+                        .next()
+                        .and_then(|number| number.parse::<libc::c_long>().ok());
+                    (number == Some(libc::SYS_recvfrom) || number == Some(libc::SYS_read))
+                        && fields.nth(2) == Some("0x1000")
+                })
+        }),
+        "server never blocked in the WebSocket handshake read"
+    );
+    // SAFETY: This PID is the server child owned by the fixture.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut status = 0;
+    loop {
+        // SAFETY: The fixture owns this child and status points to writable storage.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        if waited < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFSTOPPED(status),
+            "server exited before it could resume"
+        );
+        // SAFETY: waitpid confirmed that the child is stopped and still alive.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        break;
+    }
+
+    write!(peer, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n").unwrap();
+    let mut peer = BufReader::with_capacity(1, peer);
+    assert_eq!(response_head(&mut peer).0, 101);
+    let mut socket = WsClient {
+        websocket: WebSocket::from_raw_socket(
+            ClientSocket {
+                stream: peer.into_inner(),
+                handshaking: false,
+            },
+            tungstenite::protocol::Role::Client,
+            None,
+        ),
+    };
+    assert_eq!(
+        socket.request(&request("ping", json!({})))["result"]["type"],
+        "pong"
+    );
+}
+
 #[test]
 fn named_file_request_drips_cannot_extend_the_handshake_deadline() {
     let _lock = test_lock();
