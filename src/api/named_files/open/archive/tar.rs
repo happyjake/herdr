@@ -17,7 +17,7 @@ pub(super) trait Stream {
 impl<R: Read + Seek> Stream for Source<'_, R> {
     fn check_read(&self, len: u64) -> Parsed<()> {
         if len > self.size - self.position {
-            return Err(Stop::Invalid);
+            return Err(Stop::Eof);
         }
         if len > self.available(self.position) {
             return Err(Stop::Limit);
@@ -30,11 +30,10 @@ impl<R: Read + Seek> Stream for Source<'_, R> {
     }
 
     fn skip(&mut self, len: u64) -> Parsed<()> {
-        self.position = self
-            .position
-            .checked_add(len)
-            .filter(|&end| end <= self.size)
-            .ok_or(Stop::Invalid)?;
+        if len > self.size - self.position {
+            return Err(Stop::Eof);
+        }
+        self.position += len;
         Ok(())
     }
 
@@ -73,10 +72,12 @@ impl<R: Read> Stream for Gzip<R> {
     }
 
     fn skip(&mut self, mut len: u64) -> Parsed<()> {
-        self.check_read(len)?;
         let mut buf = [0; 8192];
         while len != 0 {
-            let take = len.min(buf.len() as u64) as usize;
+            let take = len.min(self.left).min(buf.len() as u64) as usize;
+            if take == 0 {
+                return Err(Stop::Limit);
+            }
             self.read(&mut buf[..take])?;
             len -= take as u64;
         }
@@ -123,11 +124,7 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
                     let mut name = [0; RAW_NAME_BYTES];
                     let take = raw_size.min(name.len() as u64) as usize;
                     stream.read(&mut name[..take])?;
-                    let raw = field(&name[..take]);
-                    next.name = Some(Name {
-                        bytes: raw.to_vec(),
-                        clipped: raw.len() == take && raw_size > take as u64,
-                    });
+                    next.name = Some(field(&name[..take]).to_vec());
                     stream.skip(padded(raw_size)? - take as u64)?;
                 }
                 b'K' => stream.skip(padded(raw_size)?)?,
@@ -152,14 +149,35 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
         }
 
         let attrs = std::mem::take(&mut next);
-        let size = attrs.size.or(defaults.size).unwrap_or(raw_size);
-        let name = attrs.name.as_ref().or(defaults.name.as_ref());
+        let stored_size = attrs.size.or(defaults.size).unwrap_or(raw_size);
+        let mut name = attrs.name.as_deref().or(defaults.name.as_deref());
+        if defaults.sparse.is_some() {
+            return Ok(true);
+        }
+        let logical_size = match (kind, attrs.sparse.as_ref()) {
+            (b'S', None) => {
+                let Some(size) = old_gnu_sparse_size(&mut stream, &header)? else {
+                    return Ok(true);
+                };
+                size
+            }
+            (b'0' | 0, Some(sparse)) => {
+                let Some((sparse_name, size)) = sparse.display() else {
+                    return Ok(true);
+                };
+                name = sparse_name.or(name);
+                size
+            }
+            (_, Some(_)) => return Ok(true),
+            (_, None) => stored_size,
+        };
+        let padding = padded(stored_size)? - stored_size;
         let short_name;
-        let (name, clipped) = if let Some(name) = name {
-            (name.bytes.as_slice(), name.clipped)
+        let name = if let Some(name) = name {
+            name
         } else {
             short_name = header_name(&header);
-            (short_name.as_slice(), false)
+            &short_name
         };
         if name.is_empty() {
             return Err(Stop::Invalid);
@@ -167,14 +185,51 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
         let modified_ms = attrs.modified_ms.or(defaults.modified_ms).or_else(|| {
             let raw = &header[136..148];
             (!raw.iter().all(|&byte| matches!(byte, 0 | b' ')))
-                .then(|| number(raw)?.checked_mul(1000)?.try_into().ok())
+                .then(|| number(raw)?.checked_mul(1000))
                 .flatten()
         });
-        if !index.push(name, clipped, size, modified_ms, kind == b'5')? {
+        if !index.push(
+            &String::from_utf8_lossy(name),
+            logical_size,
+            modified_ms,
+            kind == b'5',
+        )? {
             return Ok(true);
         }
-        stream.skip(padded(size)?)?;
+        match stream.skip(stored_size) {
+            Err(Stop::Eof) => return Ok(true),
+            result => result?,
+        }
+        stream.skip(padding)?;
         pending = false;
+    }
+}
+
+fn old_gnu_sparse_size(
+    stream: &mut impl Stream,
+    header: &[u8; BLOCK as usize],
+) -> Parsed<Option<u64>> {
+    let real_size = &header[483..495];
+    if header[257..265] != *b"ustar  \0" || field(real_size).is_empty() {
+        return Ok(None);
+    }
+    let Some(size) = number(real_size).filter(|&size| size >= 0) else {
+        return Ok(None);
+    };
+    let mut extended = header[482];
+    loop {
+        match extended {
+            0 | b'0' => return Ok(Some(u64::try_from(size).unwrap_or(u64::MAX))),
+            1 | b'1' => {
+                let mut block = [0; BLOCK as usize];
+                match stream.read(&mut block) {
+                    Err(Stop::Eof) => return Ok(None),
+                    result => result?,
+                }
+                extended = block[504];
+            }
+            _ => return Ok(None),
+        }
     }
 }
 
@@ -248,14 +303,55 @@ fn header_name(header: &[u8; BLOCK as usize]) -> Vec<u8> {
 
 #[derive(Default)]
 struct Attributes {
-    name: Option<Name>,
+    name: Option<Vec<u8>>,
     size: Option<u64>,
-    modified_ms: Option<i64>,
+    modified_ms: Option<i128>,
+    sparse: Option<PaxSparse>,
 }
 
-struct Name {
-    bytes: Vec<u8>,
-    clipped: bool,
+#[derive(Default)]
+struct PaxSparse {
+    name: Option<Vec<u8>>,
+    size: Option<u64>,
+    real_size: Option<u64>,
+    major: Option<u64>,
+    minor: Option<u64>,
+    has_map: bool,
+    unsupported: bool,
+}
+
+impl PaxSparse {
+    fn read(&mut self, key: &[u8], value: &[u8]) -> Option<()> {
+        match key {
+            b"name" => self.name = bounded_name(value),
+            b"size" => self.size = Some(decimal_text(value)?.parse().unwrap_or(u64::MAX)),
+            b"realsize" => self.real_size = Some(decimal_text(value)?.parse().unwrap_or(u64::MAX)),
+            b"major" => self.major = Some(decimal(value)?),
+            b"minor" => self.minor = Some(decimal(value)?),
+            b"map" => self.has_map = true,
+            // The tar header's stored size already includes the sparse payload.
+            b"numblocks" | b"offset" | b"numbytes" => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn display(&self) -> Option<(Option<&[u8]>, u64)> {
+        let name_required = match (self.major, self.minor) {
+            (None, None) => self.has_map,
+            (Some(0), Some(0)) => false,
+            (Some(0), Some(1)) | (Some(1), Some(0)) => true,
+            _ => return None,
+        };
+        if self.unsupported || (name_required && self.name.is_none()) {
+            return None;
+        }
+        Some((self.name.as_deref(), self.real_size.or(self.size)?))
+    }
+}
+
+fn bounded_name(bytes: &[u8]) -> Option<Vec<u8>> {
+    (!bytes.is_empty()).then(|| bytes[..bytes.len().min(RAW_NAME_BYTES)].to_vec())
 }
 
 fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
@@ -277,13 +373,9 @@ fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
             .position(|&byte| byte == b'=')
             .ok_or(Stop::Invalid)?;
         let value = &field[equal + 1..];
-        match &field[..equal] {
-            b"path" => {
-                attrs.name = (!value.is_empty()).then(|| Name {
-                    bytes: value[..value.len().min(RAW_NAME_BYTES)].to_vec(),
-                    clipped: value.len() > RAW_NAME_BYTES,
-                })
-            }
+        let key = &field[..equal];
+        match key {
+            b"path" => attrs.name = bounded_name(value),
             b"size" => {
                 attrs.size = if value.is_empty() {
                     None
@@ -298,27 +390,38 @@ fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
                     Some(pax_time(value).ok_or(Stop::Invalid)?)
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(key) = key.strip_prefix(b"GNU.sparse.") {
+                    let sparse = attrs.sparse.get_or_insert_with(PaxSparse::default);
+                    sparse.unsupported |= sparse.read(key, value).is_none();
+                }
+            }
         }
     }
     Ok(())
 }
 
 fn decimal<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
+    decimal_text(bytes)?.parse().ok()
+}
+
+fn decimal_text(bytes: &[u8]) -> Option<&str> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    std::str::from_utf8(bytes).ok()?.parse().ok()
+    std::str::from_utf8(bytes).ok()
 }
 
-fn pax_time(bytes: &[u8]) -> Option<i64> {
+fn pax_time(bytes: &[u8]) -> Option<i128> {
     let (negative, data) = if let Some(data) = bytes.strip_prefix(b"-") {
         (true, data)
     } else {
         (false, bytes)
     };
     let mut parts = data.splitn(2, |&byte| byte == b'.');
-    let seconds: i128 = decimal(parts.next()?)?;
+    let seconds = decimal_text(parts.next()?)?
+        .parse::<i128>()
+        .unwrap_or(i128::MAX);
     let fraction = parts.next().unwrap_or_default();
     if !fraction.iter().all(u8::is_ascii_digit) {
         return None;
@@ -329,6 +432,6 @@ fn pax_time(bytes: &[u8]) -> Option<i64> {
         .chain(b"000".iter().copied())
         .take(3)
         .fold(0, |ms, byte| ms * 10 + i128::from(byte - b'0'));
-    let time = seconds.checked_mul(1000)?.checked_add(ms)?;
-    (if negative { -time } else { time }).try_into().ok()
+    let time = seconds.saturating_mul(1000).saturating_add(ms);
+    Some(if negative { -time } else { time })
 }

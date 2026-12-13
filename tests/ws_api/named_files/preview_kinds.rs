@@ -229,7 +229,14 @@ fn named_file_preview_archive_names_are_verbatim_display_text() {
     fs::create_dir_all(fixture.home.join("nested/subdir")).unwrap();
     fs::create_dir(fixture.home.join(".ssh")).unwrap();
     fs::write(fixture.home.join(".ssh/id_ed25519"), b"synthetic sentinel").unwrap();
-    let zip = fixtures::zip(&[traversal.as_bytes(), b"z-folder/", b"a\xff\n\x1b"], 0);
+    let zip = fixtures::zip_with_metadata(
+        &[
+            (traversal.as_bytes(), 0, &[]),
+            (b"z-folder/", 0, &[]),
+            (b"a\xff\n\x1b", 1 << 11, &[]),
+        ],
+        0,
+    );
     let mut tar = Vec::new();
     fixtures::tar_entry(&mut tar, traversal.as_bytes(), b'0', b"abc");
     fixtures::tar_entry(&mut tar, b"z-folder/", b'5', b"");
@@ -276,6 +283,41 @@ fn named_file_preview_archive_names_are_verbatim_display_text() {
             "{name}"
         );
         assert!(opened.get("head_b64").is_none(), "{opened}");
+    }
+}
+
+#[test]
+fn named_file_preview_interrupted_tar_keeps_the_headers_read() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let mut tar = Vec::new();
+    fixtures::tar_entry(&mut tar, b"first", b'0', b"abc");
+    tar.extend(fixtures::tar_header(b"last", 4096, b'0'));
+    tar.extend(b"partial payload");
+    let gzip = fixtures::gzip(&tar);
+    let cases = [
+        ("interrupted.tar", tar, "tar"),
+        ("interrupted.tgz", gzip, "tar.gz"),
+    ];
+    for (name, bytes, _) in &cases {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names = cases.each_ref().map(|case| case.0);
+    let marks = listed(&fixture, &pane, &names);
+    let mut client = Client::new(&fixture);
+    for (name, _, format) in &cases {
+        let reply = preview(&mut client, &pane, &marks[*name]);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], "archive", "{name}");
+        assert_eq!(
+            opened["archive"],
+            json!({"format":format,"more":true,"entries":[
+                {"name":"first","size":3,"modified_ms":1700000000000_i64,"dir":false},
+                {"name":"last","size":4096,"modified_ms":1700000000000_i64,"dir":false}
+            ]}),
+            "{name}"
+        );
     }
 }
 

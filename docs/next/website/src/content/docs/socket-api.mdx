@@ -1807,15 +1807,22 @@ ticket when the client supports the media type, the file is at most
 
 At level 2 a ZIP, tar, or gzipped tar can return `kind: "archive"`.
 The `archive` object has `format` (`zip`, `tar`, or `tar.gz`), `entries`
-in archive order, and `more`. Each entry has `name`, uncompressed `size`
-in bytes, `dir`, and `modified_ms` in Unix milliseconds when available.
-ZIP's DOS timestamps are interpreted as UTC. Entry names are display
-text. Invalid UTF-8, control characters, and bidi controls are replaced
-with U+FFFD. Names are capped at 1,024 UTF-8 bytes. The server reads at
+in archive order, and `more`. Each entry has `name` and `dir`. When
+available, `size` gives the uncompressed size in bytes and `modified_ms`
+gives Unix milliseconds. Values with magnitude above 2^53 − 1 are omitted.
+ZIP's DOS timestamps are interpreted as UTC. ZIP names use a valid
+Unicode Path extra field when present, then UTF-8 when flagged or valid,
+and code page 437 otherwise. Entry names are display text. Invalid
+UTF-8, control characters, and bidi controls are replaced with U+FFFD.
+Names are capped at 1,024 UTF-8 bytes. The server reads at
 most 16 MiB of archive bytes and walks at most 16 MiB of inflated tar
 data for gzip. The index has at most 1,000 entries and uses at most
 768 KiB for serialized entries, with room reserved for the reply
-envelope. `more` is true if a limit cut an entry name or the index.
+envelope. `more` is true when entries were left out or the server
+reached a read limit. A tar or gzipped tar interrupted during a member's
+data returns the entries whose headers were read and `more: true`.
+Supported sparse tar members report their logical sizes. An unsupported
+sparse layout ends the index at that member with `more: true`.
 Tar uses the `ustar` signature or, for gzip, a `.tgz` or `.tar.gz`
 suffix. Damaged archives and ZIP packages with `.docx`, `.xlsx`,
 `.pptx`, `.jar`, `.apk`, `.ipa`, or `.epub` suffixes are `other`.

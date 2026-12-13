@@ -15,6 +15,7 @@ const READ_BYTES: u64 = 16 * 1024 * 1024;
 const ENTRY_COUNT: usize = 1000;
 const ENTRY_JSON_BYTES: usize = 768 * 1024;
 const NAME_BYTES: usize = 1024;
+const MAX_EXACT_INTEGER: u64 = (1 << 53) - 1;
 // A final UTF-8 character can span the display boundary.
 const RAW_NAME_BYTES: usize = NAME_BYTES + 4;
 
@@ -52,6 +53,7 @@ impl Format {
             Self::Zip => "application/zip",
             Self::Tar => "application/x-tar",
             Self::TarGz => "application/gzip",
+            Self::Unknown => "application/octet-stream",
         }
     }
 }
@@ -138,16 +140,16 @@ fn index(
     let mut index = Index {
         entries: Vec::new(),
         budget,
-        clipped_names: false,
     };
     let more = match match format {
         Format::Zip => zip::walk(source, &mut index),
         Format::Tar => tar::walk(source, &mut index),
         Format::TarGz => tar::walk(tar::Gzip::new(source), &mut index),
+        Format::Unknown => return None,
     } {
-        Ok(more) => more || index.clipped_names,
+        Ok(more) => more,
         Err(Stop::Limit) => true,
-        Err(Stop::Invalid) => return None,
+        Err(Stop::Invalid | Stop::Eof) => return None,
     };
     Some(PaneFileArchive {
         format,
@@ -159,6 +161,7 @@ fn index(
 #[derive(Debug)]
 enum Stop {
     Invalid,
+    Eof,
     Limit,
 }
 
@@ -166,6 +169,8 @@ impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
         if error.get_ref().is_some_and(|error| error.is::<ReadLimit>()) {
             Self::Limit
+        } else if error.kind() == io::ErrorKind::UnexpectedEof {
+            Self::Eof
         } else {
             Self::Invalid
         }
@@ -201,7 +206,7 @@ impl<R: Read + Seek> Source<'_, R> {
     fn read_at(&mut self, at: u64, bytes: &mut [u8]) -> Parsed<()> {
         let end = at.checked_add(bytes.len() as u64).ok_or(Stop::Invalid)?;
         if end > self.size {
-            return Err(Stop::Invalid);
+            return Err(Stop::Eof);
         }
         if bytes.len() as u64 > self.available(at) {
             return Err(Stop::Limit);
@@ -232,7 +237,7 @@ impl<R: Read + Seek> Read for Source<'_, R> {
         }
         self.read_at(self.position, &mut output[..count])
             .map_err(|stop| match stop {
-                Stop::Invalid => io::Error::from(io::ErrorKind::UnexpectedEof),
+                Stop::Invalid | Stop::Eof => io::Error::from(io::ErrorKind::UnexpectedEof),
                 Stop::Limit => io::Error::other(ReadLimit),
             })?;
         Ok(count)
@@ -242,24 +247,21 @@ impl<R: Read + Seek> Read for Source<'_, R> {
 struct Index {
     entries: Vec<PaneFileArchiveEntry>,
     budget: usize,
-    clipped_names: bool,
 }
 
 impl Index {
     fn push(
         &mut self,
-        name: &[u8],
-        name_clipped: bool,
+        name: &str,
         size: u64,
-        modified_ms: Option<i64>,
+        modified_ms: Option<i128>,
         dir: bool,
     ) -> Parsed<bool> {
         if self.entries.len() == ENTRY_COUNT {
             return Ok(false);
         }
         let mut display = String::new();
-        self.clipped_names |= name_clipped;
-        for ch in String::from_utf8_lossy(name).chars() {
+        for ch in name.chars() {
             let ch = if ch.is_control()
                 || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             {
@@ -268,15 +270,16 @@ impl Index {
                 ch
             };
             if display.len() + ch.len_utf8() > NAME_BYTES {
-                self.clipped_names = true;
                 break;
             }
             display.push(ch);
         }
         let entry = PaneFileArchiveEntry {
             name: display,
-            size,
-            modified_ms,
+            size: (size <= MAX_EXACT_INTEGER).then_some(size),
+            modified_ms: modified_ms
+                .and_then(|ms| i64::try_from(ms).ok())
+                .filter(|ms| ms.unsigned_abs() <= MAX_EXACT_INTEGER),
             dir,
         };
         let bytes = serde_json::to_vec(&entry).map_err(|_| Stop::Invalid)?.len()

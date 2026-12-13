@@ -1,10 +1,21 @@
+use std::borrow::Cow;
 use std::io::{Read, Seek};
 
-use super::{Index, Parsed, Source, Stop};
+use super::{Index, Parsed, Source, Stop, NAME_BYTES, RAW_NAME_BYTES};
 
 const END: usize = 22;
 const LOCAL: u64 = 30;
 const CENTRAL: u64 = 46;
+const UTF8_FLAG: u16 = 1 << 11;
+const CP437_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+];
 
 struct Directory {
     start: u64,
@@ -46,6 +57,8 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
         let mut local = u64::from(le32(&header, 42));
         let mut disk = u32::from(le16(&header, 34));
         let mut modified_ms = None;
+        let mut unicode_name = None;
+        let mut name_crc = None;
         let mut zip64 = false;
         let mut extra = &fields[name_len..name_len + extra_len];
         while !extra.is_empty() {
@@ -70,6 +83,9 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
                 0x5455 if data.len() >= 5 && data[0] & 1 != 0 => {
                     modified_ms = Some(i64::from(le32(data, 1) as i32) * 1000);
                 }
+                0x7075 if unicode_name.is_none() => {
+                    unicode_name = unicode_path(data, name, &mut name_crc);
+                }
                 _ => {}
             }
         }
@@ -81,13 +97,8 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
         let attributes = le32(&header, 38);
         let dir =
             name.ends_with(b"/") || attributes & 0x10 != 0 || attributes >> 16 & 0xf000 == 0x4000;
-        if !index.push(
-            &name[..name.len().min(super::RAW_NAME_BYTES)],
-            name.len() > super::RAW_NAME_BYTES,
-            size,
-            modified_ms,
-            dir,
-        )? {
+        let name = unicode_name.map_or_else(|| decode_name(name, le16(&header, 8)), Cow::Borrowed);
+        if !index.push(&name, size, modified_ms.map(i128::from), dir)? {
             return Ok(true);
         }
     }
@@ -104,6 +115,42 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
         }
     }
     Ok(false)
+}
+
+fn decode_name(name: &[u8], flags: u16) -> Cow<'_, str> {
+    if flags & UTF8_FLAG != 0 {
+        String::from_utf8_lossy(&name[..name.len().min(RAW_NAME_BYTES)])
+    } else if let Ok(name) = std::str::from_utf8(name) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(
+            name.iter()
+                .take(NAME_BYTES)
+                .map(|&byte| {
+                    if byte.is_ascii() {
+                        char::from(byte)
+                    } else {
+                        CP437_HIGH[usize::from(byte - 128)]
+                    }
+                })
+                .collect(),
+        )
+    }
+}
+
+fn unicode_path<'a>(data: &'a [u8], name: &[u8], name_crc: &mut Option<u32>) -> Option<&'a str> {
+    let [1, a, b, c, d, path @ ..] = data else {
+        return None;
+    };
+    let path = std::str::from_utf8(path)
+        .ok()
+        .filter(|path| !path.is_empty())?;
+    let crc = name_crc.get_or_insert_with(|| {
+        let mut crc = flate2::Crc::new();
+        crc.update(name);
+        crc.sum()
+    });
+    (*crc == u32::from_le_bytes([*a, *b, *c, *d])).then_some(path)
 }
 
 fn validate_local(
@@ -142,7 +189,7 @@ fn directory(source: &mut Source<'_, impl Read + Seek>) -> Parsed<Directory> {
             match end_record(source, start + offset as u64, record) {
                 Ok(directory) => return Ok(directory),
                 Err(Stop::Invalid) => continue,
-                Err(Stop::Limit) => return Err(Stop::Limit),
+                Err(stop) => return Err(stop),
             }
         }
     }

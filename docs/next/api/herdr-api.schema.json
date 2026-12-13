@@ -10516,18 +10516,21 @@
             "size": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
             "name",
-            "size",
             "dir"
           ],
           "type": "object"
         },
         "PaneFileArchiveFormat": {
-          "enum": [
+          "description": "The archive format. Clients accept future format strings.",
+          "examples": [
             "zip",
             "tar",
             "tar.gz"

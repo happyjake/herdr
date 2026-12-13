@@ -1454,7 +1454,7 @@ pub struct PaneFileOriginal {
     pub animated: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneFileArchiveFormat {
     #[serde(rename = "zip")]
     Zip,
@@ -1462,6 +1462,23 @@ pub enum PaneFileArchiveFormat {
     Tar,
     #[serde(rename = "tar.gz")]
     TarGz,
+    /// A future format received by a client.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+impl schemars::JsonSchema for PaneFileArchiveFormat {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PaneFileArchiveFormat".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "The archive format. Clients accept future format strings.",
+            "examples": ["zip", "tar", "tar.gz"]
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1474,7 +1491,8 @@ pub struct PaneFileArchive {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileArchiveEntry {
     pub name: String,
-    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_ms: Option<i64>,
     pub dir: bool,

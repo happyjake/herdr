@@ -353,9 +353,10 @@ fn avif(bytes: &[u8]) -> Option<[u32; 2]> {
                 u32::from_be_bytes([h1, h2, h3, h4]),
             )?;
             // An auxiliary image or thumbnail can also have an ispe.
-            if px.replace(size).is_some() {
+            if px.is_some_and(|previous| previous != size) {
                 return None;
             }
+            px = Some(size);
         }
     }
     px
@@ -506,6 +507,17 @@ mod tests {
             );
         }
         bytes[32..36].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(describe(&bytes, Format::Avif), (None, false));
+    }
+
+    #[test]
+    fn named_image_avif_keeps_agreeing_dimensions() {
+        let mut bytes = b"\0\0\0\x14ftypavif\0\0\0\0avif\0\0\0\x44meta\0\0\0\0\0\0\0\x38iprp\0\0\0\x30ipco\0\0\0\x14ispe\0\0\0\0\0\0\x27\x10\0\0\x27\x10\0\0\0\x14ispe\0\0\0\0\0\0\x27\x10\0\0\x27\x10".to_vec();
+        assert_eq!(
+            describe(&bytes, Format::Avif),
+            (Some([10_000, 10_000]), false)
+        );
+        *bytes.last_mut().unwrap() = 0x0f;
         assert_eq!(describe(&bytes, Format::Avif), (None, false));
     }
 }

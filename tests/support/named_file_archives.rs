@@ -1,9 +1,14 @@
 use std::io::Write;
 
 pub fn zip(names: &[&[u8]], comment_bytes: u16) -> Vec<u8> {
+    let entries: Vec<_> = names.iter().map(|&name| (name, 0, &[][..])).collect();
+    zip_with_metadata(&entries, comment_bytes)
+}
+
+pub fn zip_with_metadata(entries: &[(&[u8], u16, &[u8])], comment_bytes: u16) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut directory = Vec::new();
-    for &name in names {
+    for &(name, flags, extra) in entries {
         let dir = name.ends_with(b"/");
         let size = if dir { 0u32 } else { 3u32 };
         let crc = if dir { 0u32 } else { 0x3524_41c2u32 }; // CRC-32 of abc
@@ -12,6 +17,7 @@ pub fn zip(names: &[&[u8]], comment_bytes: u16) -> Vec<u8> {
         let mut local = [0; 30];
         local[..4].copy_from_slice(b"PK\x03\x04");
         local[4] = 20;
+        local[6..8].copy_from_slice(&flags.to_le_bytes());
         local[12] = 0x21; // 1980-01-01
         local[14..18].copy_from_slice(&crc.to_le_bytes());
         local[18..22].copy_from_slice(&size.to_le_bytes());
@@ -28,15 +34,17 @@ pub fn zip(names: &[&[u8]], comment_bytes: u16) -> Vec<u8> {
         central[4] = 20;
         central[6..28].copy_from_slice(&local[4..26]);
         central[28..30].copy_from_slice(&len.to_le_bytes());
+        central[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
         central[32..34].copy_from_slice(&comment_bytes.to_le_bytes());
         central[42..46].copy_from_slice(&offset.to_le_bytes());
         directory.extend(central);
         directory.extend(name);
+        directory.extend(extra);
         directory.resize(directory.len() + usize::from(comment_bytes), b'-');
     }
     let offset = bytes.len() as u32;
     let size = directory.len() as u32;
-    let count = names.len() as u16;
+    let count = entries.len() as u16;
     bytes.extend(directory);
     bytes.extend(b"PK\x05\x06\0\0\0\0");
     bytes.extend(count.to_le_bytes());

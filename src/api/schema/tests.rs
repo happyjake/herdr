@@ -529,6 +529,55 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
 }
 
 #[test]
+fn pane_file_typed_client_accepts_an_unfamiliar_archive_format() {
+    let reply = serde_json::json!({
+        "id": "preview",
+        "result": {
+            "type": "pane_file",
+            "file": {
+                "name": "data.arc", "path": "~/data.arc", "size": 17, "modified_ms": 10,
+                "version": "v_test", "kind": "archive", "media_type": "application/octet-stream",
+                "exportable": true
+            },
+            "archive": {
+                "format": "future_format", "entries": [{"name": "file", "size": 3, "dir": false}],
+                "more": true
+            }
+        }
+    });
+    let parsed = crate::api::client::parse_response_value(reply.clone()).unwrap();
+    let ResponseResult::PaneFile {
+        file,
+        archive: Some(archive),
+        ..
+    } = parsed.result
+    else {
+        panic!("expected file metadata and archive index");
+    };
+    assert_eq!(file.kind, PaneFileKind::Archive);
+    assert_eq!(file.name, "data.arc");
+    assert_eq!(
+        serde_json::to_value(&archive.entries).unwrap(),
+        reply["result"]["archive"]["entries"]
+    );
+    assert!(archive.more);
+    assert!(serde_json::to_value(archive.format).is_err());
+
+    let mut bad = reply;
+    bad["result"]["archive"]["format"] = 42.into();
+    assert!(crate::api::client::parse_response_value(bad).is_err());
+
+    let schema = protocol_schema_document();
+    let format = &schema["schemas"]["success_response"]["$defs"]["PaneFileArchiveFormat"];
+    assert_eq!(format["type"], "string");
+    assert!(format.get("enum").is_none());
+    assert_eq!(
+        format["examples"],
+        serde_json::json!(["zip", "tar", "tar.gz"])
+    );
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),
