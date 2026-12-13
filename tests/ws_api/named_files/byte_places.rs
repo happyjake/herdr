@@ -12,6 +12,81 @@ fn check_window(window: &Value, source: &str, start: usize, end: usize, first_li
 }
 
 #[test]
+fn named_file_open_classifies_each_placed_window_by_its_own_bytes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("late.md");
+    let mut source = late_nul_markdown();
+    let end = source.len();
+    fs::write(&path, &source).unwrap();
+    let marks = listed(&fixture, &pane, &["late.md"]);
+    let mut client = Client::new(&fixture);
+    let mut open = |preview, place| {
+        client.both(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":marks["late.md"],"preview":preview,"place":place}),
+        )
+    };
+    for preview in [1, 2] {
+        let no_place = open(preview, Value::Null);
+        assert_eq!(result(&no_place)["file"]["kind"], "other");
+        assert!(result(&no_place).get("text").is_none());
+        let first = open(preview, json!({"before_byte":1}));
+        assert_eq!(result(&first)["file"]["kind"], "text");
+        check_window(&result(&first)["text"], &source, 0, 1, 1);
+        let tail = open(preview, json!({"from_byte":end}));
+        assert_eq!(result(&tail)["file"]["kind"], "text");
+        check_window(&result(&tail)["text"], &source, end, end, 1);
+    }
+
+    // Give the line selector enough context to start beyond the first line.
+    let appended = format!("\n{}", "tail\n".repeat(201));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(appended.as_bytes())
+        .unwrap();
+    source.push_str(&appended);
+    let start = end + 1;
+    for preview in [1, 2] {
+        let line = open(preview, json!({"line":202}));
+        let byte = open(preview, json!({"from_byte":start}));
+        assert_eq!(line, byte);
+        assert_eq!(result(&line)["file"]["kind"], "text");
+        check_window(&result(&line)["text"], &source, start, source.len(), 2);
+    }
+}
+
+#[test]
+fn named_file_byte_places_without_a_character_boundary_return_other() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let mut source = late_nul_markdown().into_bytes();
+    let run = source.len();
+    source.extend_from_slice(b"\x80\x81\x82\x83tail");
+    fs::write(fixture.home.join("late.md"), &source).unwrap();
+    let marks = listed(&fixture, &pane, &["late.md"]);
+    let mut client = Client::new(&fixture);
+    let mut open = |preview, place| {
+        client.both(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":marks["late.md"],"preview":preview,"place":place}),
+        )
+    };
+    for preview in [1, 2] {
+        let invalid_window = open(preview, json!({"from_byte":run - 1}));
+        assert_eq!(result(&invalid_window)["file"]["kind"], "other");
+        assert!(result(&invalid_window).get("text").is_none());
+        for place in [json!({"from_byte":run}), json!({"before_byte":run + 3})] {
+            assert_eq!(open(preview, place), invalid_window);
+        }
+    }
+}
+
+#[test]
 fn named_file_byte_places_adjust_only_utf8_boundaries_and_clamp_at_eof() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

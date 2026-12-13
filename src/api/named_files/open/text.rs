@@ -45,12 +45,17 @@ fn page(
         }
         Some(PaneFilePlace::Edge(PaneFileEdge::End)) => backward(file, size, budget, size, pages),
         Some(PaneFilePlace::FromByte { from_byte }) => {
-            let byte = character_boundary(file, size, from_byte, Direction::Forward)?;
+            let Some(byte) = character_boundary(file, size, from_byte, Direction::Forward)? else {
+                return Ok(None);
+            };
             let number = pages.line_number(file, size, byte)?.unwrap_or(1);
             forward(file, size, budget, Line { byte, number })
         }
         Some(PaneFilePlace::BeforeByte { before_byte }) => {
-            let end = character_boundary(file, size, before_byte, Direction::Backward)?;
+            let Some(end) = character_boundary(file, size, before_byte, Direction::Backward)?
+            else {
+                return Ok(None);
+            };
             backward(file, size, budget, end, pages)
         }
         Some(PaneFilePlace::Line { line }) => {
@@ -90,10 +95,10 @@ fn character_boundary(
     size: u64,
     at: u64,
     direction: Direction,
-) -> io::Result<u64> {
+) -> io::Result<Option<u64>> {
     let at = at.min(size);
     if at == 0 || at == size {
-        return Ok(at);
+        return Ok(Some(at));
     }
     // A UTF-8 character can have at most three continuation bytes.
     let (start, end) = match direction {
@@ -112,9 +117,7 @@ fn character_boundary(
             .or_else(|| (bytes.len() < 4).then_some(bytes.len())),
         Direction::Backward => bytes.iter().rposition(character_start),
     };
-    boundary
-        .map(|index| start + index as u64)
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    Ok(boundary.map(|index| start + index as u64))
 }
 
 fn locate_line(
@@ -331,6 +334,17 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write as _;
+
+    #[test]
+    fn named_file_byte_places_propagate_boundary_read_errors() {
+        let mut file = io::Cursor::new(b"ab");
+        let pages = Pages::default();
+        let place = Some(PaneFilePlace::FromByte { from_byte: 1 });
+        assert_eq!(
+            page(&mut file, 5, 16, place, &pages).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+    }
 
     struct CountedFile {
         file: File,

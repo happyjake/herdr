@@ -1769,6 +1769,10 @@ Offsets beyond the file clamp to its end. A backward window ending at
 zero or a forward window starting at the end is empty. Both places work
 with any preview level.
 
+For a file identified as text, the server evaluates each requested window
+by its own bytes. A window with non-text bytes or a byte place with no
+character boundary within three bytes returns `kind: "other"` with no content.
+
 An object place specifies exactly one of `line`, `from_byte`, and
 `before_byte`. Multiple selectors return `invalid_params`. The server
 ignores other fields. Both preview levels ignore a valid place on a

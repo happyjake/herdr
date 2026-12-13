@@ -131,13 +131,18 @@ fn result(reply: &Value) -> &Value {
     &reply["result"]
 }
 
+fn late_nul_markdown() -> String {
+    let mut source = "x".repeat(20_000);
+    source.push('\0');
+    source
+}
+
 #[test]
 fn named_file_open_sniffs_bytes_and_traces_both_transports() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    let mut bad_late = vec![b'x'; 20_000];
-    bad_late.push(0);
+    let bad_late = late_nul_markdown();
     let files: &[(&str, &[u8], &str, &str)] = &[
         (
             "notes.md",
@@ -162,7 +167,12 @@ fn named_file_open_sniffs_bytes_and_traces_both_transports() {
             "other",
             "application/octet-stream",
         ),
-        ("late.md", &bad_late, "other", "application/octet-stream"),
+        (
+            "late.md",
+            bad_late.as_bytes(),
+            "other",
+            "application/octet-stream",
+        ),
         ("png.txt", b"\x89PNG\r\n\x1a\n", "other", "image/png"),
         ("jpeg.txt", b"\xff\xd8\xff", "other", "image/jpeg"),
         ("gif.txt", b"GIF89a", "other", "image/gif"),
