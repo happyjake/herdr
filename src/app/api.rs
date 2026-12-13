@@ -1552,6 +1552,7 @@ impl App {
                 );
             }
             Method::PaneFileOpen(_)
+            | Method::PaneFileStat(_)
             | Method::PaneFileChunk(_)
             | Method::PaneFileTicket(_)
             | Method::PaneFileTicketDrop(_) => {

@@ -1272,6 +1272,12 @@ pub struct PaneFileOpenParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileStatParams {
+    pub pane_id: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileChunkParams {
     pub pane_id: String,
     pub file_id: String,
@@ -1301,6 +1307,8 @@ pub struct PaneFileTicketDropParams {
 pub enum PaneFilePlace {
     Edge(PaneFileEdge),
     Line { line: std::num::NonZeroU64 },
+    FromByte { from_byte: u64 },
+    BeforeByte { before_byte: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

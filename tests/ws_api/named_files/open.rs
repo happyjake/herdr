@@ -1,10 +1,14 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+#[path = "byte_places.rs"]
+mod byte_places;
 #[path = "chunks.rs"]
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "stat.rs"]
+mod stat;
 #[path = "tickets.rs"]
 mod tickets;
 #[path = "wrapped.rs"]

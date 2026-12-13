@@ -638,7 +638,8 @@ fn named_files_capability_and_listing_follow_live_config() {
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
     );
     let limits = json!({
-        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"preview":2,"ticket_ttl_ms":600000
+        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"preview":2,
+        "ticket_ttl_ms":600000,"stat":true,"byte_places":true
     });
     assert_eq!(
         ws.request(&ping)["result"]["capabilities"]["named_files"],

@@ -1,9 +1,14 @@
+mod cache;
+
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{PaneFileEdge, PaneFilePlace, PaneFileText};
+use crate::platform::named_file::{self, Facts};
 
 use super::MAX_BYTES;
+pub(super) use cache::Cache;
+use cache::Pages;
 
 const CONTEXT_LINES: usize = 200;
 const SCAN_BLOCK: usize = 64 * 1024;
@@ -20,15 +25,47 @@ impl Line {
 
 pub(super) fn window(
     file: &mut File,
+    facts: Facts,
+    budget: usize,
+    place: Option<PaneFilePlace>,
+    cache: &Cache,
+) -> io::Result<Option<PaneFileText>> {
+    let pages = cache.pages(facts);
+    let window = page(file, facts.size, budget, place, &pages)?;
+    if let Some(window) = &window {
+        // Most reply edges are line starts already. Keep the other edges
+        // so a subsequent request can continue from a cut within a line.
+        let start_cut = (window.start_byte > 0
+            && read_at(file, window.start_byte - 1, 1).is_ok_and(|bytes| bytes != b"\n"))
+        .then_some(window.start_byte);
+        let end_cut = (!window.content.is_empty() && !window.content.ends_with('\n'))
+            .then_some(window.end_byte);
+        pages.remember_cuts(start_cut, end_cut);
+    }
+    Ok(window)
+}
+
+fn page(
+    file: &mut File,
     size: u64,
     budget: usize,
     place: Option<PaneFilePlace>,
+    pages: &Pages,
 ) -> io::Result<Option<PaneFileText>> {
     match place {
         None | Some(PaneFilePlace::Edge(PaneFileEdge::Start)) => {
             forward(file, size, budget, Line::START)
         }
-        Some(PaneFilePlace::Edge(PaneFileEdge::End)) => tail(file, size, budget),
+        Some(PaneFilePlace::Edge(PaneFileEdge::End)) => backward(file, size, budget, size, pages),
+        Some(PaneFilePlace::FromByte { from_byte }) => {
+            let byte = snap(file, size, from_byte, Direction::Forward, pages)?;
+            let number = pages.line_number(file, size, byte)?.unwrap_or(1);
+            forward(file, size, budget, Line { byte, number })
+        }
+        Some(PaneFilePlace::BeforeByte { before_byte }) => {
+            let end = snap(file, size, before_byte, Direction::Backward, pages)?;
+            backward(file, size, budget, end, pages)
+        }
         Some(PaneFilePlace::Line { line }) => {
             let line = line.get();
             let first = forward(file, size, budget, Line::START)?;
@@ -39,7 +76,7 @@ pub(super) fn window(
                 return Ok(first);
             }
             let Some((context, target)) = locate_line(file, size, budget, line)? else {
-                return tail(file, size, budget);
+                return backward(file, size, budget, size, pages);
             };
             let window = forward(file, size, budget, context)?;
             if window
@@ -51,6 +88,52 @@ pub(super) fn window(
             } else {
                 Ok(window)
             }
+        }
+    }
+}
+
+enum Direction {
+    Forward,
+    Backward,
+}
+
+fn snap(
+    file: &mut File,
+    size: u64,
+    at: u64,
+    direction: Direction,
+    pages: &Pages,
+) -> io::Result<u64> {
+    let at = at.min(size);
+    if at == 0 || at == size {
+        return Ok(at);
+    }
+    let mut edge = [0; 2];
+    named_file::read_exact_at(file, &mut edge, at - 1)?;
+    if edge[0] == b'\n' || (edge[1] & 0xc0 != 0x80 && edge != *b"\r\n" && pages.has_cut(at)) {
+        return Ok(at);
+    }
+    match direction {
+        Direction::Forward => {
+            let line = scan(file, at, size, |offset, bytes| {
+                let lf = bytes.iter().position(|&byte| byte == b'\n')?;
+                Some(offset + lf as u64 + 1)
+            })?;
+            Ok(line.unwrap_or(size))
+        }
+        Direction::Backward => {
+            let mut end = at;
+            let mut buffer = vec![0; SCAN_BLOCK];
+            while end > 0 {
+                let start = end.saturating_sub(SCAN_BLOCK as u64);
+                let bytes = &mut buffer[..(end - start) as usize];
+                named_file::read_exact_at(file, bytes, start)?;
+                if let Some(lf) = bytes.iter().rposition(|&byte| byte == b'\n') {
+                    return Ok(start + lf as u64 + 1);
+                }
+                end = start;
+            }
+            Ok(0)
         }
     }
 }
@@ -68,7 +151,7 @@ fn locate_line(
     let mut history = std::collections::VecDeque::from([(Line::START, 0u64)]);
     let mut number = 1;
     let mut escaped = 0;
-    scan(file, end, |offset, bytes| {
+    scan(file, 0, end, |offset, bytes| {
         for (index, &byte) in bytes.iter().enumerate() {
             escaped += escape_cost(byte) as u64;
             if byte != b'\n' {
@@ -141,10 +224,16 @@ fn forward(
     ))
 }
 
-fn tail(file: &mut File, size: u64, budget: usize) -> io::Result<Option<PaneFileText>> {
+fn backward(
+    file: &mut File,
+    size: u64,
+    budget: usize,
+    end: u64,
+    pages: &Pages,
+) -> io::Result<Option<PaneFileText>> {
     // One extra byte tells whether the longest suffix already starts a line.
-    let len = size.min(budget as u64 + 1) as usize;
-    let offset = size - len as u64;
+    let len = end.min(budget as u64 + 1) as usize;
+    let offset = end - len as u64;
     let mut bytes = read_at(file, offset, len)?;
     let mut remaining = budget;
     let fit = bytes
@@ -188,16 +277,7 @@ fn tail(file: &mut File, size: u64, budget: usize) -> io::Result<Option<PaneFile
     }
     bytes.drain(..start);
     let from = offset + start as u64;
-    let first_line = if size <= MAX_BYTES {
-        let mut number = 1;
-        scan::<()>(file, from, |_, bytes| {
-            number += bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
-            None
-        })?;
-        Some(number)
-    } else {
-        None
-    };
+    let first_line = pages.line_number(file, size, from)?;
     Ok(make_window(bytes, from, size, first_line))
 }
 
@@ -240,12 +320,12 @@ pub(super) fn read_at(file: &mut File, at: u64, len: usize) -> io::Result<Vec<u8
 
 fn scan<T>(
     file: &mut File,
+    mut offset: u64,
     end: u64,
     mut visit: impl FnMut(u64, &[u8]) -> Option<T>,
 ) -> io::Result<Option<T>> {
-    file.seek(SeekFrom::Start(0))?;
+    file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0; SCAN_BLOCK];
-    let mut offset = 0;
     while offset < end {
         let len = (end - offset).min(buf.len() as u64) as usize;
         let block = &mut buf[..len];
@@ -290,13 +370,16 @@ mod tests {
         file.write_all(contents).unwrap();
         let size = contents.len() as u64;
 
-        let start = window(&mut file, size, 8, None).unwrap().unwrap();
+        let pages = Pages::default();
+        let start = page(&mut file, size, 8, None, &pages).unwrap().unwrap();
         assert_eq!(start.content, "abcdef");
         assert_eq!(start.end_byte, 6);
         assert!(start.more_after);
 
         let end_place = Some(PaneFilePlace::Edge(PaneFileEdge::End));
-        let end = window(&mut file, size, 8, end_place).unwrap().unwrap();
+        let end = page(&mut file, size, 8, end_place, &pages)
+            .unwrap()
+            .unwrap();
         assert_eq!(end.content, "ghij\r\n");
         assert_eq!(end.first_line, Some(2));
         assert_eq!(end.end_byte, size);
@@ -304,7 +387,9 @@ mod tests {
 
         // For a suffix whose budget fits the final LF alone, leave both
         // bytes behind rather than returning a split line ending.
-        let end = window(&mut file, size, 2, end_place).unwrap().unwrap();
+        let end = page(&mut file, size, 2, end_place, &pages)
+            .unwrap()
+            .unwrap();
         assert_eq!(end.content, "");
         assert_eq!(end.start_byte, size);
         drop(file);

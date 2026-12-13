@@ -286,6 +286,11 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<PaneFileImage>,
     },
+    PaneFileStat {
+        version: String,
+        size: u64,
+        modified_ms: i64,
+    },
     PaneFileChunk {
         offset: u64,
         bytes_b64: String,

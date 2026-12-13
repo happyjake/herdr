@@ -995,6 +995,13 @@ fn handle_request(
             &live.named_files,
             credentials,
         ),
+        Method::PaneFileStat(params) => super::named_files::handle_stat(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
         Method::PaneFileChunk(params) => super::named_files::handle_chunk(
             request.id,
             params,

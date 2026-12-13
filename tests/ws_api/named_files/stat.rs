@@ -1,0 +1,137 @@
+use super::*;
+
+fn stat(client: &mut Client<'_>, pane: &str, id: &str) -> Value {
+    client.both("pane.file.stat", json!({"pane_id":pane,"file_id":id}))
+}
+
+fn trace_file(fixture: &NamedFileServer) -> PathBuf {
+    server_log_path(&fixture.server.as_ref().unwrap().config_home).with_file_name("named-files.log")
+}
+
+#[test]
+fn named_file_stat_matches_open_across_append_rewrite_and_replace() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("report.txt");
+    fs::write(&path, "first\n").unwrap();
+    let marks = listed(&fixture, &pane, &["report.txt"]);
+    let id = &marks["report.txt"];
+    let mut client = Client::new(&fixture);
+    let mut last = Value::Null;
+    for content in [
+        "first\n",
+        "first\nsecond\n",
+        "third\nfourth\n",
+        "fifth\nsixth!\n",
+    ] {
+        let trace_before = fs::read(trace_file(&fixture)).ok();
+        let reply = stat(&mut client, &pane, id);
+        assert_eq!(fs::read(trace_file(&fixture)).ok(), trace_before);
+        let probe = &reply["result"];
+        assert_eq!(probe["type"], "pane_file_stat", "{reply}");
+        assert_eq!(probe["size"], content.len());
+        let file_time = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            probe["modified_ms"].as_u64().unwrap() as u128,
+            file_time.duration_since(UNIX_EPOCH).unwrap().as_millis()
+        );
+        assert!(probe["version"].as_str().unwrap().starts_with("v_"));
+        assert_ne!(probe["version"], last);
+        last = probe["version"].clone();
+        let reply = client.open(&pane, id, Value::Null);
+        let opened = result(&reply);
+        assert_eq!(opened["text"]["content"], content);
+        assert_eq!(
+            *probe,
+            json!({
+                "type":"pane_file_stat",
+                "version":opened["file"]["version"],
+                "size":opened["file"]["size"],
+                "modified_ms":opened["file"]["modified_ms"]
+            })
+        );
+        // The successful open is the positive control for the trace check.
+        assert_ne!(fs::read(trace_file(&fixture)).ok(), trace_before);
+        match content {
+            "first\n" => fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"second\n")
+                .unwrap(),
+            "first\nsecond\n" => fs::write(&path, "third\nfourth\n").unwrap(),
+            "third\nfourth\n" => {
+                let replacement = fixture.home.join("replacement.txt");
+                fs::write(&replacement, "fifth\nsixth!\n").unwrap();
+                fs::rename(replacement, &path).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn named_file_stat_applies_current_policy_and_traces_refusals_like_open() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let names = ["allowed.txt", "gone.txt", "alias.txt", "restricted.txt"];
+    for name in names {
+        fs::write(fixture.home.join(name), "fixture\n").unwrap();
+    }
+    let marks = listed(&fixture, &pane, &names);
+    let mut client = Client::new(&fixture);
+
+    fs::remove_file(fixture.home.join("gone.txt")).unwrap();
+    fs::remove_file(fixture.home.join("alias.txt")).unwrap();
+    fs::create_dir(fixture.home.join(".ssh")).unwrap();
+    fs::write(fixture.home.join(".ssh/key.txt"), "fixture\n").unwrap();
+    std::os::unix::fs::symlink(".ssh/key.txt", fixture.home.join("alias.txt")).unwrap();
+    fixture.reload("extra_secrets = [\"restricted.txt\"]\n");
+
+    for (id, code) in [
+        ("f_unlisted", "file_unknown"),
+        (&marks["gone.txt"], "file_gone"),
+        (&marks["alias.txt"], "file_refused"),
+        (&marks["restricted.txt"], "file_refused"),
+        (&marks["allowed.txt"], "named_files_off"),
+    ] {
+        let allowed = &marks["allowed.txt"];
+        assert_eq!(
+            stat(&mut client, &pane, allowed)["result"]["type"],
+            "pane_file_stat"
+        );
+        assert_eq!(
+            client.open(&pane, allowed, Value::Null)["result"]["type"],
+            "pane_file"
+        );
+        if code == "named_files_off" {
+            fixture.reload("enabled = false\n");
+        }
+        let before = client.trace().len();
+        let refused = stat(&mut client, &pane, id);
+        assert_eq!(refused["error"]["code"], code, "{refused}");
+        assert_eq!(refused, client.open(&pane, id, Value::Null));
+        let events = client.trace();
+        assert_eq!(events.len(), before + 4);
+        let (probes, opens) = events[before..].split_at(2);
+        for (probe, open) in probes.iter().zip(opens) {
+            for field in [
+                "event",
+                "outcome",
+                "file_id",
+                "pane_id",
+                "path",
+                "size",
+                "kind",
+                "credential_id",
+                "label",
+                "local",
+            ] {
+                assert_eq!(probe[field], open[field], "{field}");
+            }
+            assert_eq!(probe["outcome"], code);
+        }
+    }
+}

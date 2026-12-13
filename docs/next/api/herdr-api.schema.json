@@ -3210,8 +3210,49 @@
                 "line"
               ],
               "type": "object"
+            },
+            {
+              "properties": {
+                "from_byte": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "from_byte"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "before_byte": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "before_byte"
+              ],
+              "type": "object"
             }
           ]
+        },
+        "PaneFileStatParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id"
+          ],
+          "type": "object"
         },
         "PaneFileTicketDropParams": {
           "properties": {
@@ -6965,6 +7006,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.stat",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileStatParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.file.chunk",
               "type": "string"
             },
@@ -10289,6 +10346,10 @@
         },
         "NamedFilesCapability": {
           "properties": {
+            "byte_places": {
+              "description": "The server supports the two byte places in `pane.file.open`.",
+              "type": "boolean"
+            },
             "chunk_bytes": {
               "format": "uint64",
               "minimum": 0,
@@ -10311,6 +10372,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "stat": {
+              "description": "The server supports `pane.file.stat`.",
+              "type": "boolean"
             },
             "ticket_ttl_ms": {
               "description": "Lifetime of a file ticket from issue or renewal.",
@@ -13704,6 +13769,33 @@
               "required": [
                 "type",
                 "file"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "modified_ms": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "pane_file_stat",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "version",
+                "size",
+                "modified_ms"
               ],
               "type": "object"
             },

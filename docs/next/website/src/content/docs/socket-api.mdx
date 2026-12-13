@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.file.open`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1755,11 +1755,19 @@ keeps the complete JSON reply under 1 MiB, splitting within a line on a
 UTF-8 character boundary when necessary and keeping CRLF pairs intact.
 LF ends a line in the file and in the returned text. A lone CR is content.
 
+When the pong advertises `capabilities.named_files.byte_places: true`,
+pass `{"from_byte": N}` to start a window at byte offset N, or
+`{"before_byte": N}` to end a window at N. Pass the preceding window's
+`end_byte` to page forward or its `start_byte` to page backward, including
+through lines longer than one window. Other offsets within a line move
+forward to the next line start or backward to the preceding line start,
+respectively. Offsets beyond the file clamp to its end. A backward
+window ending at zero or a forward window starting at the end is empty.
+Both places work with any preview level.
+
 For files up to 64 MiB, `first_line` gives the one-based line at the
 start of the window. Above that ceiling, a line request searches only the
 first 64 MiB and returns the last window if it cannot find the line there.
-In this version a single line longer than two windows shows only its
-start and end. Export gives the whole file.
 
 The server checks the bytes for type. PNG, JPEG, and GIF previews
 use `kind: "image"`. The `image` object carries the encoded copy as
@@ -1797,6 +1805,19 @@ credential id and label or `local: true`. Records include the resolved
 path, size, and kind as available. An unknown id records the id itself.
 The trace contains no file content. It rotates at 5 MiB and keeps one
 earlier file as `named-files.log.1`.
+
+## Probing a named file for changes
+
+When the pong advertises `capabilities.named_files.stat: true`, call
+`pane.file.stat` with `pane_id` and `file_id`. A successful reply has
+`type: "pane_file_stat"` with the same `version`, `size` in bytes, and
+`modified_ms` in Unix milliseconds as an open of the current file.
+
+The server applies the same hand-over policy and refusal codes as for
+an open. It takes the file's metadata without opening it for reading.
+A successful probe writes no trace line. Refusals are traced as opens.
+Poll at most once every three seconds per visible preview, and stop
+polling after a refusal.
 
 ## Exporting a named file
 

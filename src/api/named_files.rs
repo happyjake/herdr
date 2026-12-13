@@ -26,7 +26,7 @@ use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessPr
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
-pub(super) use open::{handle_chunk, handle_open};
+pub(super) use open::{handle_chunk, handle_open, handle_stat};
 pub(super) use open::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError,
 };
@@ -48,6 +48,8 @@ pub(crate) fn capability() -> NamedFilesCapability {
         files: true,
         preview: Some(2),
         ticket_ttl_ms: None,
+        stat: true,
+        byte_places: true,
     }
 }
 

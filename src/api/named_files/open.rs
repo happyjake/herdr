@@ -24,8 +24,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileText,
-    PanePictureMediaType, Request, ResponseResult, SuccessResponse,
+    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFileStatParams,
+    PaneFileText, PanePictureMediaType, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -46,6 +46,7 @@ pub(super) struct OpenState {
     pub(super) max_bytes: u64,
     readers: Semaphore,
     version_key: OnceLock<Option<[u8; 32]>>,
+    text_windows: text::Cache,
     trace: OnceLock<Trace>,
     tickets: ticket::Tickets,
 }
@@ -64,6 +65,7 @@ impl Default for OpenState {
             max_bytes,
             readers: Semaphore::new(FILE_READS),
             version_key: OnceLock::new(),
+            text_windows: text::Cache::default(),
             trace: OnceLock::new(),
             tickets: ticket::Tickets::default(),
         }
@@ -180,6 +182,44 @@ fn lookup(
     }
 }
 
+pub(in crate::api) fn handle_stat(
+    id: String,
+    params: PaneFileStatParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+    credential: &CredentialContext,
+) -> String {
+    let state = &shared.access;
+    let mut trace = OpenFacts::default();
+    match state.with_file(
+        shared,
+        || lookup(api_tx, &params.pane_id, &params.file_id),
+        &mut trace,
+        |_, _, opened, _, _| {
+            encode_result(
+                &id,
+                ResponseResult::PaneFileStat {
+                    version: state.version(opened.facts)?,
+                    size: opened.facts.size,
+                    modified_ms: opened.facts.modified_ms,
+                },
+            )
+        },
+    ) {
+        Ok(response) => response,
+        Err(failure) => {
+            state.trace.get_or_init(Trace::for_server).open(
+                &params.pane_id,
+                &params.file_id,
+                failure.code(),
+                credential,
+                trace,
+            );
+            error_response_json(id, failure.code(), failure.message().into())
+        }
+    }
+}
+
 impl OpenState {
     fn admit(&self) -> Result<SemaphorePermit<'_>, Failure> {
         self.readers.try_acquire().map_err(|_| Failure::Busy)
@@ -289,7 +329,15 @@ impl OpenState {
                 file.media_type = media_type.into();
             }
             Sniffed::Text => {
-                let preview = TextPreview::read(id, path, file, &mut opened, prefix, params.place)?;
+                let preview = TextPreview::read(
+                    id,
+                    path,
+                    file,
+                    &mut opened,
+                    prefix,
+                    params.place,
+                    &self.text_windows,
+                )?;
                 trace.kind = Some(preview.kind());
                 return preview.encode(id);
             }
@@ -346,6 +394,7 @@ impl TextPreview {
         opened: &mut OpenedFile,
         prefix: Vec<u8>,
         place: Option<crate::api::schema::PaneFilePlace>,
+        cache: &text::Cache,
     ) -> Result<Self, Failure> {
         if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
             return Ok(Self::Svg(reply));
@@ -353,7 +402,7 @@ impl TextPreview {
         file.kind = PaneFileKind::Text;
         file.media_type = text_media_type(path).into();
         let budget = content_budget(id, &file)?;
-        let window = text::window(&mut opened.file, file.size, budget, place)
+        let window = text::window(&mut opened.file, opened.facts, budget, place, cache)
             .map_err(|_| Failure::Refused)?;
         if window.is_none() {
             file.kind = PaneFileKind::Other;

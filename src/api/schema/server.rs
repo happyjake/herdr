@@ -385,4 +385,10 @@ pub struct NamedFilesCapability {
     /// Lifetime of a file ticket from issue or renewal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_ttl_ms: Option<u64>,
+    /// The server supports `pane.file.stat`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stat: bool,
+    /// The server supports the two byte places in `pane.file.open`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub byte_places: bool,
 }
