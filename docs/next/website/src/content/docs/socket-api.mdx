@@ -1679,8 +1679,9 @@ increases each time the pane gets a new file id.
 
 For a file that still resolves, `gone` is false, `size` is in bytes, and
 `modified_ms` is in Unix milliseconds. A missing file has `gone: true`
-and omits `size` and `modified_ms`. The server omits any file the current
-policy refuses. The server checks each file afresh on every request.
+and omits `size` and `modified_ms`. The server omits unresolved paths
+that cross a symlink and any file the current policy refuses. It checks
+each file afresh on every request.
 It sends no `kind`, reads no file contents, and writes no named-file trace
 line. The request returns `named_files_off` when the operator has disabled
 named files and `pane_not_found` for an unknown pane.

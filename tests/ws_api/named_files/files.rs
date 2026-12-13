@@ -215,26 +215,82 @@ fn pane_files_rejudges_deleted_and_refused_paths_without_reading() {
 }
 
 #[test]
+fn pane_files_reports_plain_deletions_and_omits_unresolved_links() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let sub = fixture.home.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::create_dir(fixture.home.join(".ssh")).unwrap();
+    for name in ["plain.md", "absent_refused.md", "sub/report.md"] {
+        fs::write(fixture.home.join(name), b"fixture").unwrap();
+    }
+    let pane = fixture.pane();
+    fixture.print(
+        &pane,
+        "plain.md\nabsent_refused.md\nsub/report.md\nrows ready\n",
+    );
+    let read = fixture.request("pane.read", read_params(&pane, 12));
+    let marks = read["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 3, "{read}");
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(entries(&list()).len(), 3);
+
+    fs::remove_file(fixture.home.join("plain.md")).unwrap();
+    let replaced = fixture.home.join("absent_refused.md");
+    fs::remove_file(&replaced).unwrap();
+    symlink(".ssh/id_ed25519", replaced).unwrap();
+    fs::rename(&sub, fixture.home.join("previous-sub")).unwrap();
+    symlink(".ssh", sub).unwrap();
+
+    for target_exists in [false, true] {
+        if target_exists {
+            fs::write(fixture.home.join(".ssh/id_ed25519"), b"fixture").unwrap();
+            fs::write(fixture.home.join(".ssh/report.md"), b"fixture").unwrap();
+        }
+        let reply = list();
+        let files = entries(&reply);
+        assert_eq!(files.len(), 1, "{reply}");
+        assert_eq!(files[0]["id"], marks[0]["id"]);
+        assert_eq!(files[0]["printed"], "plain.md");
+        assert_eq!(files[0]["gone"], true);
+        assert_eq!(reply["result"]["more"], true);
+    }
+}
+
+#[test]
 fn pane_files_omits_a_gone_alias_to_a_now_refused_target() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     fs::write(fixture.home.join("archive.md"), b"fixture").unwrap();
     let alias = fixture.home.join("alias.md");
     std::os::unix::fs::symlink("archive.md", &alias).unwrap();
+    fs::create_dir(fixture.home.join("vault")).unwrap();
+    let plan = fixture.home.join("vault/client-plan.md");
+    fs::write(&plan, b"fixture").unwrap();
+    std::os::unix::fs::symlink("vault/client-plan.md", fixture.home.join("current.md")).unwrap();
     let pane = fixture.pane();
-    fixture.print(&pane, "alias.md\nrows ready\n");
+    fixture.print(&pane, "alias.md\ncurrent.md\nrows ready\n");
     let read = fixture.request("pane.read", read_params(&pane, 10));
-    let id = &read["result"]["read"]["files"][0]["id"];
-    assert!(id.is_string());
+    let marks = read["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 2, "{read}");
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    let initial = list();
+    let files = entries(&initial);
+    assert_eq!(files.len(), 2, "{initial}");
+    assert_eq!(files[0]["id"], marks[1]["id"]);
+    assert_eq!(files[0]["path"], "~/vault/client-plan.md");
 
     fs::remove_file(alias).unwrap();
-    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
     let before = list();
-    assert_eq!(entries(&before)[0]["id"], *id);
-    assert_eq!(entries(&before)[0]["gone"], true);
-    assert_eq!(entries(&before)[0]["path"], "~/archive.md");
+    let entry = &entries(&before)[1];
+    assert_eq!(entry["id"], marks[0]["id"]);
+    assert_eq!(entry["gone"], true);
+    assert_eq!(entry["path"], "~/archive.md");
 
-    fixture.reload("extra_secrets = ['archive.md']\n");
+    fs::remove_file(plan).unwrap();
+    fixture.reload("extra_secrets = ['archive.md', '**/vault/**']\n");
     let after = list();
     assert!(entries(&after).is_empty(), "{after}");
 }
@@ -354,6 +410,11 @@ fn pane_files_is_scoped_to_one_pane_and_follows_live_config() {
         fixture.request("pane.get", json!({"pane_id":unknown}))
     );
     assert_eq!(files(&unknown)["error"]["code"], "pane_not_found");
+
+    let closed = fixture.request("pane.close", json!({"pane_id":second}));
+    assert_eq!(closed["result"]["type"], "ok", "{closed}");
+    assert_eq!(files(&second)["error"]["code"], "pane_not_found");
+    assert_eq!(entries(&files(&first))[0]["id"], *first_id);
 
     fixture.reload("enabled = false\n");
     assert_eq!(files(&first)["error"]["code"], "named_files_off");

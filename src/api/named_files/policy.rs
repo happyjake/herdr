@@ -211,6 +211,19 @@ impl Policy {
         }
     }
 
+    pub(super) fn judge_listing(&self, spelling: &Path) -> Result<Option<JudgedFile>, Refusal> {
+        match self.judge_open(spelling) {
+            Ok(judged) => Ok(Some(judged)),
+            Err(rejected)
+                if matches!(rejected.reason, Refusal::Gone)
+                    && crate::platform::named_file::is_missing_without_links(spelling) =>
+            {
+                Ok(None)
+            }
+            Err(_) => Err(Refusal::Refused),
+        }
+    }
+
     pub(super) fn display_path(&self, canonical: &Path) -> String {
         let home = self
             .home

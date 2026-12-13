@@ -624,14 +624,16 @@ fn named_files_capability_and_listing_follow_live_config() {
         ws.request(&ping)["result"]["capabilities"]["named_files"],
         limits
     );
-    assert_eq!(
-        ws.request(&read)["result"]["read"]["files"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let listed = ws.request(&read);
+    let marks = listed["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 1, "{listed}");
+    let files = request("pane.files", json!({"pane_id":pane}));
+    let before = ws.request(&files);
+    assert_eq!(before["result"]["files"][0]["id"], marks[0]["id"]);
     fixture.reload("extra_secrets = [\"*.md\"]\n");
+    let after = ws.request(&files);
+    assert_eq!(after["result"]["files"], json!([]), "{after}");
+    assert_eq!(after["result"]["more"], true);
     assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
 
     fixture.reload("enabled = false\n");
@@ -706,7 +708,15 @@ fn named_files_extra_roots_apply_to_an_existing_pane() {
         marked["result"]["read"]["files"][0]["parts"][0]["text"],
         "external.md"
     );
+    let files = request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(
+        ws.request(&files)["result"]["files"][0]["id"],
+        marked["result"]["read"]["files"][0]["id"]
+    );
     fixture.reload("extra_roots = []\n");
+    let refused = ws.request(&files);
+    assert_eq!(refused["result"]["files"], json!([]), "{refused}");
+    assert_eq!(refused["result"]["more"], true);
     assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
 }
 

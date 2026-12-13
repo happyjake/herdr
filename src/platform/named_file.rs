@@ -71,7 +71,7 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 #[cfg(unix)]
 fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
     use std::ffi::CString;
-    use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+    use std::os::unix::ffi::OsStrExt as _;
     use std::path::Component;
 
     let mut parts = path.components();
@@ -83,10 +83,7 @@ fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
     };
     // Resolve from directory descriptors so a parent replaced by a link
     // after canonicalization cannot redirect inspection or open.
-    let mut dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(DIR_FLAGS)
-        .open("/")?;
+    let mut dir = open_root_dir()?;
     for part in parts {
         let Component::Normal(directory) = part else {
             return Err(not_regular());
@@ -94,6 +91,16 @@ fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
         dir = open_at(&dir, &CString::new(directory.as_bytes())?, DIR_FLAGS)?;
     }
     Ok((dir, CString::new(name.as_bytes())?))
+}
+
+#[cfg(unix)]
+fn open_root_dir() -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(DIR_FLAGS)
+        .open("/")
 }
 
 #[cfg(unix)]
@@ -186,11 +193,10 @@ fn no_follow(options: &mut OpenOptions) {
 fn no_follow(_options: &mut OpenOptions) {}
 
 #[cfg(unix)]
-pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
+fn lstat_at(parent: &File, name: &std::ffi::CStr) -> io::Result<libc::stat> {
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd as _;
 
-    let (parent, name) = checked_parent(path)?;
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // The parent descriptor and no-follow flag pin the lookup to the checked
     // directory without opening the file for data access.
@@ -205,7 +211,73 @@ pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
     {
         return Err(io::Error::last_os_error());
     }
-    let stat = unsafe { stat.assume_init() };
+    Ok(unsafe { stat.assume_init() })
+}
+
+pub(crate) fn is_missing_without_links(path: &Path) -> bool {
+    matches!(lstat_components(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+#[cfg(unix)]
+fn lstat_components(path: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+
+    let mut parts = path.components().peekable();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(not_regular());
+    }
+    let mut parent = open_root_dir()?;
+    while let Some(part) = parts.next() {
+        let name = CString::new(part.as_os_str().as_bytes())?;
+        let stat = lstat_at(&parent, &name)?;
+        if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(not_regular());
+        }
+        if parts.peek().is_some() {
+            // Pin the parent for the next lstat without following a link
+            // that might replace this directory after the check.
+            parent = open_at(&parent, &name, DIR_FLAGS)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn lstat_components(path: &Path) -> io::Result<()> {
+    use std::path::{Component, PathBuf};
+
+    if !path.is_absolute() {
+        return Err(not_regular());
+    }
+    let mut prefix = PathBuf::new();
+    for part in path.components() {
+        prefix.push(part.as_os_str());
+        if matches!(part, Component::Prefix(_)) {
+            continue;
+        }
+        let metadata = prefix.symlink_metadata()?;
+        if metadata.is_symlink() {
+            return Err(not_regular());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(not_regular());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
+    let (parent, name) = checked_parent(path)?;
+    let stat = lstat_at(&parent, &name)?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(not_regular());
     }

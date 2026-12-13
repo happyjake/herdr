@@ -9,10 +9,7 @@ use crate::api::{
     ApiRequestSender,
 };
 
-use super::{
-    policy::{Policy, Refusal},
-    IdEntry, PaneFiles, SharedNamedFiles,
-};
+use super::{policy::Policy, IdEntry, PaneFiles, SharedNamedFiles};
 
 const MAX_FILES: usize = 512;
 const JUDGMENT_BUDGET: Duration = Duration::from_secs(2);
@@ -120,25 +117,12 @@ impl PaneFiles {
 }
 
 fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntry> {
-    let metadata = match policy.judge_open(&entry.file.spelling) {
-        Ok(metadata) => Some(metadata),
-        // The lookup has already checked the spelling. A missing path still
-        // needs a policy check on the remembered canonical path we display.
-        Err(rejected)
-            if matches!(rejected.reason, Refusal::Gone)
-                && policy.allows_canonical(&entry.original.canonical) =>
-        {
-            None
-        }
-        Err(_) => return None,
-    };
-    if entry.original.spelling != entry.file.spelling
-        && matches!(
-            policy.judge_open(&entry.original.spelling),
-            Err(rejected) if matches!(rejected.reason, Refusal::Refused)
-        )
-    {
+    let metadata = policy.judge_listing(&entry.file.spelling).ok()?;
+    if metadata.is_none() && !policy.allows_canonical(&entry.original.canonical) {
         return None;
+    }
+    if entry.original.spelling != entry.file.spelling {
+        policy.judge_listing(&entry.original.spelling).ok()?;
     }
     let canonical = metadata
         .as_ref()
