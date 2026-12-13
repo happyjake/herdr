@@ -256,18 +256,12 @@ impl OpenState {
         let prefix = opened.sniff_prefix()?;
         let mut file = self.file_info(path, policy, opened.facts)?;
 
-        if let Some((kind, media_type)) = params
-            .preview
-            .filter(|&level| level == 2)
-            .and_then(|_| media::preview(&prefix, path, opened.facts.size))
-        {
-            file.kind = kind;
-            file.media_type = media_type.into();
-            trace.kind = Some(kind);
-            return encode(id, file, None, None);
-        }
-
-        match sniff(&prefix, opened.facts.size) {
+        let kind = if params.preview == Some(2) {
+            sniff_level_two(&prefix, path, file.size)
+        } else {
+            sniff(&prefix, file.size)
+        };
+        match kind {
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
                 if let Some(budget) = picture_budget(id, &file) {
@@ -286,6 +280,14 @@ impl OpenState {
                 }
             }
             Sniffed::Other(media_type) => file.media_type = media_type.into(),
+            Sniffed::Container(PaneFileKind::Image, "image/avif") => {}
+            Sniffed::Container(PaneFileKind::Image, media_type) => {
+                file.media_type = media_type.into()
+            }
+            Sniffed::Container(kind, media_type) => {
+                file.kind = kind;
+                file.media_type = media_type.into();
+            }
             Sniffed::Text => {
                 let preview = TextPreview::read(id, path, file, &mut opened, prefix, params.place)?;
                 trace.kind = Some(preview.kind());
@@ -415,6 +417,26 @@ enum Sniffed {
     Text,
     Raster(raster::Format),
     Other(&'static str),
+    Container(PaneFileKind, &'static str),
+}
+
+fn accepts_text(bytes: &[u8], size: u64) -> bool {
+    text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some()
+}
+
+fn sniff_level_two(bytes: &[u8], path: &Path, size: u64) -> Sniffed {
+    if accepts_text(bytes, size) {
+        return Sniffed::Text;
+    }
+    if let Some(format) =
+        raster::Format::sniff(bytes).filter(|format| format.has_header(bytes, size))
+    {
+        return Sniffed::Raster(format);
+    }
+    match media::container(bytes, path, size) {
+        Some((kind, media_type)) => Sniffed::Container(kind, media_type),
+        None => Sniffed::Other("application/octet-stream"),
+    }
 }
 
 fn sniff(bytes: &[u8], size: u64) -> Sniffed {
@@ -427,7 +449,7 @@ fn sniff(bytes: &[u8], size: u64) -> Sniffed {
     if bytes.starts_with(b"%PDF-") {
         return Sniffed::Other("application/pdf");
     }
-    if text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some() {
+    if accepts_text(bytes, size) {
         Sniffed::Text
     } else {
         Sniffed::Other("application/octet-stream")

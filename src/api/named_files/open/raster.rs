@@ -44,6 +44,52 @@ impl Format {
             Self::Gif => "image/gif",
         }
     }
+
+    /// Check the fixed header without asking the image decoder to open it.
+    pub(super) fn has_header(self, bytes: &[u8], file_size: u64) -> bool {
+        match self {
+            Self::Png => {
+                bytes.get(8..16) == Some(b"\0\0\0\x0dIHDR")
+                    && bytes.get(16..33).is_some_and(|header| {
+                        header[..4] != [0; 4]
+                            && header[4..8] != [0; 4]
+                            && matches!(
+                                (header[8], header[9]),
+                                (1 | 2 | 4 | 8 | 16, 0) | (8 | 16, 2 | 4 | 6) | (1 | 2 | 4 | 8, 3)
+                            )
+                            && header[10] == 0
+                            && header[11] == 0
+                            && header[12] <= 1
+                    })
+            }
+            Self::Gif => bytes.get(6..13).is_some_and(|screen| {
+                let palette_bytes = if screen[4] & 0x80 != 0 {
+                    3_u64 << ((screen[4] & 7) + 1)
+                } else {
+                    0
+                };
+                screen[..2] != [0; 2] && screen[2..4] != [0; 2] && 13 + palette_bytes <= file_size
+            }),
+            Self::Jpeg => {
+                let Some(marker_offset) = bytes[2..]
+                    .iter()
+                    .position(|&byte| byte != 0xff)
+                    .map(|offset| offset + 2)
+                else {
+                    return false;
+                };
+                let marker = bytes[marker_offset];
+                (0xc0..=0xfe).contains(&marker)
+                    && !(0xd0..=0xd9).contains(&marker)
+                    && bytes
+                        .get(marker_offset + 1..marker_offset + 3)
+                        .is_some_and(|length| {
+                            let length = u64::from(u16::from_be_bytes([length[0], length[1]]));
+                            length >= 2 && marker_offset as u64 + 1 + length <= file_size
+                        })
+            }
+        }
+    }
 }
 
 pub(super) fn preview(

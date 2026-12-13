@@ -24,20 +24,20 @@ pub(super) struct Request {
     range: Option<String>,
 }
 
-pub(super) fn route(stream: &mut WsTcpStream) -> Route {
+pub(super) fn route(stream: &mut WsTcpStream) -> io::Result<Route> {
     let mut reader = BufReader::new(stream);
     let mut preface = Vec::new();
-    if let Some(request) = file_request(&mut reader, &mut preface) {
-        return Route::File(request);
+    if let Some(request) = file_request(&mut reader, &mut preface)? {
+        return Ok(Route::File(request));
     }
     // Replay the lines inspected and any bytes the buffered read fetched
     // beyond them. Tungstenite owns the original request on every WS path.
     preface.extend_from_slice(reader.buffer());
-    Route::WebSocket(preface)
+    Ok(Route::WebSocket(preface))
 }
 
-fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> Option<Request> {
-    let line = std::str::from_utf8(next_line(reader, preface)?).ok()?;
+fn file_target(line: &[u8]) -> Option<(&str, String)> {
+    let line = std::str::from_utf8(line).ok()?;
     let mut words = line.split(' ');
     let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
         (words.next(), words.next(), words.next(), words.next())
@@ -53,25 +53,32 @@ fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> Option<Requ
     {
         return None;
     }
-    let ticket = ticket.to_owned();
+    Some((method, ticket.to_owned()))
+}
+
+fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> io::Result<Option<Request>> {
+    let Some((method, ticket)) = next_line(reader, preface)?.and_then(file_target) else {
+        return Ok(None);
+    };
     let method = method.to_owned();
     let mut range = None;
     let mut repeated_range = false;
     let mut websocket_upgrade = false;
     let mut websocket_key = false;
-    loop {
-        let line = next_line(reader, preface)?;
+    while let Some(line) = next_line(reader, preface)? {
         if line.is_empty() {
             if method == "GET" && websocket_upgrade && websocket_key {
-                return None;
+                return Ok(None);
             }
-            return Some(Request {
+            return Ok(Some(Request {
                 method,
                 ticket,
                 range: if repeated_range { None } else { range },
-            });
+            }));
         }
-        let colon = line.iter().position(|&byte| byte == b':')?;
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+            return Ok(None);
+        };
         let (header, value) = (&line[..colon], &line[colon + 1..]);
         if header.eq_ignore_ascii_case(b"upgrade")
             && value
@@ -88,15 +95,18 @@ fn file_request(reader: &mut impl BufRead, preface: &mut Vec<u8>) -> Option<Requ
             range = Some(String::from_utf8_lossy(value.trim_ascii()).into_owned());
         }
     }
+    Ok(None)
 }
 
-fn next_line<'a>(reader: &mut impl BufRead, preface: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+fn next_line<'a>(
+    reader: &mut impl BufRead,
+    preface: &'a mut Vec<u8>,
+) -> io::Result<Option<&'a [u8]>> {
     let start = preface.len();
     reader
         .take((MAX_HTTP_HEAD - start) as u64)
-        .read_until(b'\n', preface)
-        .ok()?;
-    preface[start..].strip_suffix(b"\r\n")
+        .read_until(b'\n', preface)?;
+    Ok(preface[start..].strip_suffix(b"\r\n"))
 }
 
 pub(super) fn serve(

@@ -235,7 +235,11 @@ fn named_file_ticket_issues_only_for_audio_video_and_images() {
         ("track.bin", MP3, "audio/mpeg"),
         ("clip.bin", MP4, "video/mp4"),
         ("picture.bin", &png, "image/png"),
-        ("webp.bin", b"RIFF\x10\0\0\0WEBPVP8 ", "image/webp"),
+        (
+            "webp.bin",
+            include_bytes!("fixtures/lossless.webp"),
+            "image/webp",
+        ),
         ("avif.bin", b"\0\0\0\x14ftypavif\0\0\0\0avif", "image/avif"),
     ];
     let refused: &[(&str, &[u8])] = &[
@@ -738,23 +742,30 @@ fn named_file_preview_two_names_media_from_bytes() {
     let mut large_iso_box = MP4.to_vec();
     large_iso_box.resize(9000, 0);
     large_iso_box[..4].copy_from_slice(&9000_u32.to_be_bytes());
+    let wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
     let files: &[(&str, &[u8], &str, &str, &str)] = &[
-        ("one.bin", MP3, "other", "audio", "audio/mpeg"),
+        (
+            "one.bin",
+            include_bytes!("fixtures/id3.mp3"),
+            "other",
+            "audio",
+            "audio/mpeg",
+        ),
         (
             "two.bin",
-            b"\x00\x00\x00\x18ftypM4A \0\0\0\0M4A isom",
+            include_bytes!("fixtures/audio.m4a"),
             "other",
             "audio",
             "audio/mp4",
         ),
+        ("three.bin", wave, "other", "audio", "audio/wav"),
         (
-            "three.bin",
-            b"RIFF\x24\0\0\0WAVEfmt ",
+            "four.bin",
+            include_bytes!("fixtures/video.mp4"),
             "other",
-            "audio",
-            "audio/wav",
+            "video",
+            "video/mp4",
         ),
-        ("four.bin", MP4, "other", "video", "video/mp4"),
         (
             "large-box.bin",
             &large_iso_box,
@@ -764,42 +775,60 @@ fn named_file_preview_two_names_media_from_bytes() {
         ),
         (
             "movie.bin",
-            b"\0\0\0\x14ftypqt  \0\0\0\0qt  ",
+            include_bytes!("fixtures/video.mov"),
             "other",
             "video",
             "video/quicktime",
         ),
         (
             "five.bin",
-            b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm",
+            include_bytes!("fixtures/video.webm"),
             "other",
             "video",
             "video/webm",
         ),
         (
             "audio.weba",
-            b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska",
+            include_bytes!("fixtures/audio.weba"),
             "other",
             "audio",
             "audio/webm",
         ),
         (
             "layer-three.bin",
-            b"\xff\xfb\x90\x64",
+            include_bytes!("fixtures/frame.mp3"),
             "other",
             "audio",
             "audio/mpeg",
         ),
-        ("ogg.bin", b"OggS\0\0", "other", "audio", "audio/ogg"),
-        ("flac.bin", b"fLaC\0\0", "other", "audio", "audio/flac"),
+        (
+            "ogg.bin",
+            include_bytes!("fixtures/audio.ogg"),
+            "other",
+            "audio",
+            "audio/ogg",
+        ),
+        (
+            "flac.bin",
+            include_bytes!("fixtures/audio.flac"),
+            "other",
+            "audio",
+            "audio/flac",
+        ),
         (
             "aac.bin",
-            b"\xff\xf1\x50\x80\0\xff\xfc",
+            include_bytes!("fixtures/audio.aac"),
             "other",
             "audio",
             "audio/aac",
         ),
-        ("six.bin", b"%PDF-1.7\n", "other", "pdf", "application/pdf"),
+        (
+            "six.bin",
+            include_bytes!("fixtures/blank.pdf"),
+            "other",
+            "pdf",
+            "application/pdf",
+        ),
         ("notes.txt", b"fixture\n", "text", "text", "text/plain"),
         ("picture.bin", &png, "image", "image", "image/png"),
     ];
@@ -830,6 +859,17 @@ fn named_file_preview_two_names_media_from_bytes() {
         assert_eq!(opened["file"]["version"], result(&old)["file"]["version"]);
         if old_kind != kind {
             assert!(opened.get("text").is_none() && opened.get("image").is_none());
+        }
+        if matches!(*kind, "audio" | "video") {
+            let issued = issue(
+                &fixture,
+                &pane,
+                &marks[*name],
+                opened["file"]["version"].as_str().unwrap(),
+            );
+            let response = http(&fixture, "HEAD", path(ticket(&issued)), "");
+            assert_eq!(response.status, 200, "{name}");
+            assert_eq!(response.headers["content-type"], *media_type, "{name}");
         }
     }
 }
@@ -1017,6 +1057,173 @@ fn named_file_audio_requires_structurally_valid_headers() {
         ("mpeg-emphasis.bin", b"\xff\xfb\x90\x66", "other"),
         ("adts-flags.bin", b"\xff\xf1\x7c\x80", "other"),
     ]);
+}
+
+#[test]
+fn named_file_media_signatures_leave_accepted_text_byte_identical() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let examples: &[(&str, &[u8])] = &[
+        ("id3.txt", b"ID3 tags in MP3 files..."),
+        ("ogg.txt", b"OggS ..."),
+        ("flac.txt", b"fLaC ..."),
+        ("wave.txt", b"RIFF vs WAVE..."),
+        ("iso.txt", b"The ftyp box in MP4 files names brands."),
+        // Every byte is UTF-8, even the fields that make this look like an
+        // ID3 header. Classification must follow the existing text sniff.
+        ("printable-tag.txt", b"ID3\x04\x01\x20\x20\x20\x20 prose"),
+    ];
+    for (name, contents) in examples {
+        fs::write(fixture.home.join(name), contents).unwrap();
+    }
+    let names: Vec<_> = examples.iter().map(|(name, _)| *name).collect();
+    let marks = listed(&fixture, &pane, &names);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    for name in names {
+        let id = &marks[name];
+        let mut params = json!({"pane_id":pane,"file_id":id,"preview":1});
+        let legacy = raw_reply(&mut ws, "pane.file.open", params.clone());
+        let reply: Value = serde_json::from_str(&legacy).unwrap();
+        let file = &result(&reply)["file"];
+        assert_eq!(file["kind"], "text", "{name}");
+        params["preview"] = 2.into();
+        assert_eq!(
+            raw_reply(&mut ws, "pane.file.open", params),
+            legacy,
+            "{name}"
+        );
+        assert_eq!(
+            issue(&fixture, &pane, id, file["version"].as_str().unwrap())["error"]["code"],
+            "ticket_refused",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn named_file_media_fragments_cannot_get_tickets() {
+    assert_rejected_media(&[
+        ("tag.bin", b"ID3\x04\0\0\0\0\0", "other"),
+        ("page.bin", b"OggS\0\0", "other"),
+        ("stream.bin", b"fLaC\0\0\0\x22", "other"),
+        ("wave.bin", b"RIFF\x24\0\0\0WAVE", "other"),
+        ("ebml-text.txt", b"\x1a\x45\xdf\xa3\x40", "text"),
+        ("ebml.bin", b"\x1a\x45\xdf\xa3\x20\0", "other"),
+        ("layer.bin", b"\xff\xfb\x90", "other"),
+        ("aac.bin", b"\xff\xf1\x50\x80\0\xff", "other"),
+        ("aac-crc.bin", b"\xff\xf0\x50\x80\x01\x3f\xfc", "other"),
+        ("iso.bin", b"\0\0\0\x0cftypisom", "other"),
+        ("png.bin", b"\x89PNG\r\n\x1a\n", "other"),
+        ("jpeg.bin", b"\xff\xd8\xff", "other"),
+        ("gif.txt", b"GIF89a", "text"),
+        ("webp.bin", b"RIFF\x10\0\0\0WEBP", "other"),
+    ]);
+}
+
+#[test]
+fn named_file_request_drips_cannot_extend_the_handshake_deadline() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("track.bin"), MP3).unwrap();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let issued = issued_for(&fixture, &pane, &marks["track.bin"]);
+    let addr = fixture.server.as_ref().unwrap().ws_addr;
+    let check_normal_clients = || {
+        let mut socket = WsClient::connect(addr, TEST_TOKEN);
+        assert_eq!(
+            socket.request(&request("ping", json!({})))["result"]["type"],
+            "pong"
+        );
+        assert_eq!(
+            http(&fixture, "GET", path(&issued), "Range: bytes=1-4\r\n").body,
+            MP3[1..=4]
+        );
+    };
+    check_normal_clients();
+    std::thread::scope(|scope| {
+        for target in ["/", path(&issued)] {
+            for ending in ["", "\r\nHost: local"] {
+                scope.spawn(move || {
+                    let mut peer = TcpStream::connect(addr).unwrap();
+                    write!(peer, "GET {target} HTTP/1.1{ending}").unwrap();
+                    let started = Instant::now();
+                    let deadline = started + Duration::from_secs(11);
+                    loop {
+                        let now = Instant::now();
+                        assert!(
+                            now < deadline,
+                            "dripping peer outlived the handshake budget on {target}"
+                        );
+                        peer.set_read_timeout(Some((deadline - now).min(Duration::from_secs(2))))
+                            .unwrap();
+                        match peer.read(&mut [0; 1]) {
+                            Ok(0) => break,
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                                break
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "dripping peer outlived the handshake budget"
+                                );
+                                if let Err(error) = peer.write_all(b"x") {
+                                    assert!(matches!(
+                                        error.kind(),
+                                        std::io::ErrorKind::BrokenPipe
+                                            | std::io::ErrorKind::ConnectionReset
+                                    ));
+                                    break;
+                                }
+                            }
+                            result => {
+                                panic!("unexpected response from incomplete request: {result:?}")
+                            }
+                        }
+                    }
+                    assert!(
+                        started.elapsed() >= Duration::from_secs(8),
+                        "dripping connection closed before its deadline"
+                    );
+                });
+            }
+        }
+    });
+    check_normal_clients();
+}
+
+#[test]
+fn named_file_in_flight_range_ends_when_the_file_is_rewritten() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("small.txt"), MP3).unwrap();
+    let (pane, _, small, issued) = large_track(&fixture);
+    let control = issued_for(&fixture, &pane, &small);
+    let mut peers = park_eight_readers(&fixture, &issued);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.home.join("large.bin"))
+        .unwrap();
+    file.seek(SeekFrom::Start(STALL_BYTES / 2)).unwrap();
+    file.write_all(b"replacement").unwrap();
+    file.set_len(LARGE_BYTES + 1).unwrap();
+    drop(file);
+    let bytes = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    assert!(
+        bytes < STALL_BYTES,
+        "the changed file still sent its entire range"
+    );
+    assert!(ticket_trace(&fixture)
+        .iter()
+        .any(|line| line["event"] == "read" && line["outcome"] == "file_changed"));
+    drop(peers);
+    assert_not_found(&fixture, path(&issued), &control);
 }
 
 #[test]

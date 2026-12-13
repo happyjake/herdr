@@ -398,6 +398,7 @@ pub fn start_websocket_server_with_capabilities(
     // rotation of that one credential without any further plumbing.
     credentials.attach_managing_token(token.clone());
 
+    let handshake_budget = handshake_timeout();
     let thread = crate::thread_spawn::spawn_named("herdr-ws-accept", move || {
         run_accept_loop(
             || listener.accept(),
@@ -405,6 +406,7 @@ pub fn start_websocket_server_with_capabilities(
             || wait_for_connection(&listener, WS_ACCEPT_POLL_INTERVAL),
             Duration::from_millis(50),
             |(stream, peer)| {
+                let deadline = Instant::now() + handshake_budget;
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
                 let capabilities = capabilities.clone();
@@ -417,6 +419,7 @@ pub fn start_websocket_server_with_capabilities(
                 crate::thread_spawn::spawn_named("herdr-ws-conn", move || {
                     if let Err(err) = handle_ws_connection(
                         stream,
+                        deadline,
                         &credentials,
                         &api_tx,
                         &event_hub,
@@ -556,6 +559,7 @@ fn bind_with_addr_in_use_retry(addr: SocketAddr) -> io::Result<TcpListener> {
 
 fn handle_ws_connection(
     stream: TcpStream,
+    deadline: Instant,
     credentials: &crate::api::SharedCredentialRegistry,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -571,10 +575,20 @@ fn handle_ws_connection(
     // Accepted streams can inherit the listener's nonblocking mode.
     stream.set_nonblocking(false)?;
     let mut stream = WsTcpStream::new(stream);
-    let deadline = Instant::now() + handshake_timeout();
     stream.read_deadline = Some(deadline);
     stream.begin_write_deadline(deadline);
-    let route = file_http::route(&mut stream);
+    let route = match file_http::route(&mut stream) {
+        Ok(route) => route,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return Ok(())
+        }
+        Err(error) => return ignore_closed_connection(Err(error)),
+    };
     if Instant::now() >= deadline {
         return Ok(());
     }
@@ -800,6 +814,10 @@ impl WsTcpStream {
 
 impl Read for WsTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = self
+            .read_deadline
+            .map(|deadline| Self::timeout_until(deadline, "read"))
+            .transpose()?;
         if let Some(preface) = self.preface.as_mut() {
             let replayed = preface.read(buf)?;
             if preface.position() as usize == preface.get_ref().len() {
@@ -809,9 +827,8 @@ impl Read for WsTcpStream {
                 return Ok(replayed);
             }
         }
-        if let Some(deadline) = self.read_deadline {
-            self.stream
-                .set_read_timeout(Some(Self::timeout_until(deadline, "read")?))?;
+        if timeout.is_some() {
+            self.stream.set_read_timeout(timeout)?;
         }
         self.stream.read(buf)
     }
@@ -1745,6 +1762,19 @@ mod tests {
             "{err:?}"
         );
         trickle.join().unwrap();
+    }
+
+    #[test]
+    fn route_read_deadline_exhaustion_is_not_a_websocket_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut stream = WsTcpStream::new(stream);
+        stream.read_deadline = Some(Instant::now());
+        assert!(matches!(
+            file_http::route(&mut stream),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
     }
 
     #[test]

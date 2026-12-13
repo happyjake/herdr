@@ -482,10 +482,13 @@ mod tests {
             .0
             .lock()
             .unwrap()
-            .remember(Arc::new(super::super::super::ListedFile {
-                canonical: path.to_owned(),
-                spelling: path.to_owned(),
-            }))
+            .remember(
+                Arc::new(super::super::super::ListedFile {
+                    canonical: path.to_owned(),
+                    spelling: path.to_owned(),
+                }),
+                path.file_name().unwrap().to_string_lossy().as_ref().into(),
+            )
             .unwrap();
         (pane, id)
     }

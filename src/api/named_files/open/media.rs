@@ -2,20 +2,34 @@ use std::path::Path;
 
 use crate::api::schema::PaneFileKind;
 
-pub(super) fn preview(
+pub(super) fn container(
     bytes: &[u8],
     path: &Path,
     file_size: u64,
 ) -> Option<(PaneFileKind, &'static str)> {
-    use PaneFileKind::{Audio, Pdf, Video};
+    use PaneFileKind::{Audio, Image, Pdf, Video};
 
-    if bytes.starts_with(b"%PDF-") {
+    if matches!(
+        bytes,
+        [
+            b'%',
+            b'P',
+            b'D',
+            b'F',
+            b'-',
+            b'0'..=b'9',
+            b'.',
+            b'0'..=b'9',
+            b'\r' | b'\n',
+            ..
+        ]
+    ) {
         return Some((Pdf, "application/pdf"));
     }
     if let Some((kind, media_type)) = iso_media(bytes, file_size) {
-        return (kind != PaneFileKind::Image).then_some((kind, media_type));
+        return Some((kind, media_type));
     }
-    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+    if has_ebml_header(bytes, file_size) {
         let audio = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("weba"));
@@ -25,14 +39,33 @@ pub(super) fn preview(
             (Video, "video/webm")
         });
     }
-    let media_type = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-        "audio/wav"
-    } else if matches!(bytes, [b'O', b'g', b'g', b'S', 0, 0..=7, ..]) {
+    if bytes.starts_with(b"RIFF") {
+        let (format, chunk, length) = riff_first_chunk(bytes, file_size)?;
+        return match format {
+            b"WAVE" if chunk != b"fmt " || length >= 16 => Some((Audio, "audio/wav")),
+            b"WEBP" if has_webp_header(bytes, chunk, length) => Some((Image, "image/webp")),
+            _ => None,
+        };
+    }
+
+    let media_type = if has_ogg_header(bytes, file_size) {
         "audio/ogg"
-    } else if bytes.starts_with(b"fLaC") {
+    } else if matches!(
+        bytes.get(..8),
+        Some([b'f', b'L', b'a', b'C', 0 | 0x80, 0, 0, 34])
+    ) && file_size >= 42
+    {
         "audio/flac"
     } else if let [0xff, flags, rate, frame_flags, ..] = *bytes {
         if flags & 0xf6 == 0xf0 && (rate >> 2) & 0x0f < 13 {
+            let header_len = if flags & 1 == 0 { 9 } else { 7 };
+            let rest = bytes.get(4..header_len)?;
+            let frame_len = (u64::from(frame_flags & 3) << 11)
+                | (u64::from(rest[0]) << 3)
+                | u64::from(rest[1] >> 5);
+            if frame_len < header_len as u64 || frame_len > file_size {
+                return None;
+            }
             "audio/aac"
         } else if flags & 0xe0 == 0xe0
             && flags & 0x18 != 0x08
@@ -45,18 +78,81 @@ pub(super) fn preview(
         } else {
             return None;
         }
-    } else if let [b'I', b'D', b'3', 2..=4, 0..=254, _, size @ ..] = bytes {
-        if !size
-            .get(..4)
-            .is_some_and(|size| size.iter().all(|byte| byte & 0x80 == 0))
-        {
-            return None;
-        }
+    } else if matches!(
+        bytes,
+        [
+            b'I',
+            b'D',
+            b'3',
+            0..=254,
+            0..=254,
+            _,
+            0..=127,
+            0..=127,
+            0..=127,
+            0..=127,
+            ..
+        ]
+    ) {
         "audio/mpeg"
     } else {
         return None;
     };
     Some((Audio, media_type))
+}
+
+fn has_ogg_header(bytes: &[u8], file_size: u64) -> bool {
+    let [b'O', b'g', b'g', b'S', 0, 0..=7, ..] = bytes else {
+        return false;
+    };
+    let Some(end) = bytes.get(26).map(|count| 27 + usize::from(*count)) else {
+        return false;
+    };
+    bytes.get(27..end).is_some_and(|segments| {
+        let payload = segments.iter().map(|&count| u64::from(count)).sum::<u64>();
+        end as u64 + payload <= file_size
+    })
+}
+
+fn has_webp_header(bytes: &[u8], chunk: &[u8; 4], length: u64) -> bool {
+    match (chunk, length) {
+        (b"VP8 ", 10..) => bytes.get(23..26) == Some(b"\x9d\x01\x2a"),
+        (b"VP8L", 5..) => matches!(bytes.get(20..25), Some([0x2f, _, _, _, 0..=31])),
+        (b"VP8X", 10) => bytes
+            .get(20..24)
+            .is_some_and(|header| header[0] & 0xc1 == 0 && header[1..] == [0; 3]),
+        _ => false,
+    }
+}
+
+fn riff_first_chunk(bytes: &[u8], file_size: u64) -> Option<(&[u8; 4], &[u8; 4], u64)> {
+    let riff_end = u64::from(u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?)) + 8;
+    let format = bytes.get(8..12)?.try_into().ok()?;
+    let chunk: &[u8; 4] = bytes.get(12..16)?.try_into().ok()?;
+    let length = u64::from(u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?));
+    (chunk.iter().all(|byte| (b' '..=b'~').contains(byte))
+        && riff_end <= file_size
+        && 20 + length + length % 2 <= riff_end)
+        .then_some((format, chunk, length))
+}
+
+fn has_ebml_header(bytes: &[u8], file_size: u64) -> bool {
+    let Some(encoded_size) = bytes.strip_prefix(b"\x1a\x45\xdf\xa3") else {
+        return false;
+    };
+    let Some(&first) = encoded_size.first().filter(|&&byte| byte != 0) else {
+        return false;
+    };
+    let length = first.leading_zeros() as usize + 1;
+    let Some(size) = encoded_size.get(..length) else {
+        return false;
+    };
+    let value = size[1..]
+        .iter()
+        .fold(u64::from(first & (0x7f >> (length - 1))), |value, &byte| {
+            (value << 8) | u64::from(byte)
+        });
+    value != 0 && value != (1_u64 << (7 * length)) - 1 && 4 + length as u64 + value <= file_size
 }
 
 fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str)> {
@@ -74,7 +170,7 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
         }
         size => (8, u64::from(size)),
     };
-    if box_size < start as u64 + 4 || box_size > file_size {
+    if box_size < start as u64 + 8 || box_size > file_size {
         return None;
     }
     let end = box_size.min(bytes.len() as u64) as usize;
@@ -106,17 +202,11 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
 pub(super) fn ticket_kind(bytes: &[u8], path: &Path, size: u64) -> (PaneFileKind, &'static str) {
     use PaneFileKind::{Image, Other, Text};
 
-    if let Some((kind, media_type)) = preview(bytes, path, size) {
-        return (kind, media_type);
-    }
-    if let Some((Image, media_type)) = iso_media(bytes, size) {
-        return (Image, media_type);
-    }
-    match super::sniff(bytes, size) {
+    match super::sniff_level_two(bytes, path, size) {
         super::Sniffed::Raster(format) => (Image, format.media_type()),
-        super::Sniffed::Other("image/webp") => (Image, "image/webp"),
         super::Sniffed::Other(media_type) => (Other, media_type),
         super::Sniffed::Text => (Text, super::text_media_type(path)),
+        super::Sniffed::Container(kind, media_type) => (kind, media_type),
     }
 }
 
