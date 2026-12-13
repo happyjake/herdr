@@ -140,16 +140,26 @@ fn named_file_jpeg_ignores_hostile_exif_and_orients_oversized_originals() {
     let pane = fixture.pane();
     let mut offset = exif(6, false);
     offset[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut early_offset = exif(6, false);
+    early_offset[10..14].copy_from_slice(&4u32.to_le_bytes());
     let mut count = exif(6, true);
     count[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
-    let mut cycle = exif(6, false);
-    let end = cycle.len();
-    cycle[end - 4..].copy_from_slice(&8u32.to_le_bytes());
+    let mut missing_link = exif(6, false);
+    missing_link.pop();
+    let mut wrong_type = exif(6, false);
+    wrong_type[18..20].copy_from_slice(&4u16.to_le_bytes());
+    let mut wrong_count = exif(6, true);
+    wrong_count[20..24].copy_from_slice(&2u32.to_be_bytes());
     let truncated = exif(6, false)[..17].to_vec();
     let malformed = [
         ("offset.jpg", offset),
+        ("early-offset.jpg", early_offset),
         ("count.jpg", count),
-        ("cycle.jpg", cycle),
+        ("missing-link.jpg", missing_link),
+        ("zero.jpg", exif(0, false)),
+        ("nine.jpg", exif(9, true)),
+        ("wrong-type.jpg", wrong_type),
+        ("wrong-count.jpg", wrong_count),
         ("truncated.jpg", truncated),
     ];
     let source = jpeg(UPRIGHT, [0, 1, 2, 3]);
@@ -158,33 +168,83 @@ fn named_file_jpeg_ignores_hostile_exif_and_orients_oversized_originals() {
         bytes.splice(2..2, segment(0xe1, data));
         fs::write(fixture.home.join(name), bytes).unwrap();
     }
-    let mut huge = source;
-    let sof = huge
-        .windows(2)
-        .position(|bytes| bytes == [0xff, 0xc0])
-        .unwrap();
-    huge[sof + 5..sof + 7].copy_from_slice(&50_000u16.to_be_bytes());
-    huge[sof + 7..sof + 9].copy_from_slice(&60_000u16.to_be_bytes());
-    // Keep the EXIF metadata past the initial sniff and after the frame header.
-    let after_sof = sof + 2 + usize::from(u16::from_be_bytes([huge[sof + 2], huge[sof + 3]]));
-    huge.splice(after_sof..after_sof, segment(0xe1, &exif(6, true)));
-    huge.splice(2..2, segment(0xe2, &vec![0; 9000]));
-    fs::write(fixture.home.join("huge.jpg"), huge).unwrap();
+    let mut late = source.strip_suffix(b"\xff\xd9").unwrap().to_vec();
+    late.extend(segment(0xe1, &exif(6, false)));
+    late.extend(b"\xff\xd9");
+    fs::write(fixture.home.join("after-scan.jpg"), late).unwrap();
+
+    // The first directory holds the orientation. Its link value is ignored.
+    let mut self_link = exif(6, false);
+    let link = self_link.len() - 4;
+    self_link[link..].copy_from_slice(&8u32.to_le_bytes());
+    let mut loop_link = exif(6, false);
+    loop_link[link..].copy_from_slice(&26u32.to_le_bytes());
+    loop_link.extend(b"\0\0\x08\0\0\0"); // Empty second directory linking back to the first.
+    let linked = [
+        ("self-link.jpg", "huge-self-link.jpg", self_link),
+        ("loop-link.jpg", "huge-loop-link.jpg", loop_link),
+    ];
+    let stored_sideways = jpeg([UPRIGHT[1], UPRIGHT[0]], [1, 3, 0, 2]);
+    for (name, huge_name, data) in &linked {
+        let app1 = segment(0xe1, data);
+        let mut bytes = stored_sideways.clone();
+        bytes.splice(2..2, app1.iter().copied());
+        fs::write(fixture.home.join(name), bytes).unwrap();
+        fs::write(fixture.home.join(huge_name), oversized_jpeg(&source, app1)).unwrap();
+    }
+    let mut overlong = segment(0xe1, &exif(6, true));
+    overlong[2..4].copy_from_slice(&u16::MAX.to_be_bytes());
+    fs::write(
+        fixture.home.join("overlong.jpg"),
+        oversized_jpeg(&source, overlong),
+    )
+    .unwrap();
     let names: Vec<_> = malformed
         .iter()
         .map(|(name, _)| *name)
-        .chain(["huge.jpg"])
+        .chain(["after-scan.jpg", "overlong.jpg"])
+        .chain(linked.iter().flat_map(|(name, huge, _)| [*name, *huge]))
         .collect();
     let marks = listed(&fixture, &pane, &names);
     let mut client = Client::new(&fixture);
-    for (name, _) in malformed {
+    for name in malformed
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(["after-scan.jpg"])
+    {
         let reply = open_image(&mut client, &pane, &marks[name], 2);
         assert_upright(&reply, name);
         assert_eq!(result(&reply)["original"]["px"], json!(UPRIGHT), "{name}");
     }
-    let reply = open_image(&mut client, &pane, &marks["huge.jpg"], 2);
-    let opened = result(&reply);
-    assert_eq!(opened["file"]["kind"], "image");
-    assert!(opened.get("image").is_none());
-    assert_eq!(opened["original"]["px"], json!([50_000, 60_000]));
+    for (name, _, _) in &linked {
+        let reply = open_image(&mut client, &pane, &marks[*name], 2);
+        assert_eq!(result(&reply)["original"]["px"], json!(UPRIGHT), "{name}");
+        assert_upright(&reply, name);
+    }
+    for (name, expected) in linked
+        .iter()
+        .map(|(_, name, _)| (*name, [50_000, 60_000]))
+        .chain([("overlong.jpg", [60_000, 50_000])])
+    {
+        let reply = open_image(&mut client, &pane, &marks[name], 2);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], "image", "{name}");
+        assert!(opened.get("image").is_none(), "{name}");
+        assert_eq!(opened["original"]["px"], json!(expected), "{name}");
+    }
+}
+
+fn oversized_jpeg(source: &[u8], app1: Vec<u8>) -> Vec<u8> {
+    let mut bytes = source.to_vec();
+    let sof = bytes
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xc0])
+        .unwrap();
+    bytes[sof + 5..sof + 7].copy_from_slice(&50_000u16.to_be_bytes());
+    bytes[sof + 7..sof + 9].copy_from_slice(&60_000u16.to_be_bytes());
+    // Keep the EXIF metadata past the initial sniff and after the frame header.
+    let after_sof = sof + 2 + usize::from(u16::from_be_bytes([bytes[sof + 2], bytes[sof + 3]]));
+    bytes.splice(after_sof..after_sof, app1);
+    bytes.splice(2..2, segment(0xe2, &vec![0; 9000]));
+    bytes
 }

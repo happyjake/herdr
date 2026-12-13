@@ -384,6 +384,26 @@ fn opening_picture_applies_all_eight_jpeg_orientations_to_its_displayed_corners(
 }
 
 #[test]
+fn opening_picture_keeps_jpeg_orientation_with_an_invalid_directory_link() {
+    let fixture = FixtureHome::new();
+    let [width, height] = CORNER_SIZE;
+    let mut exif = exif_segment(6, false);
+    let link = exif.len() - 4;
+    exif[link..].copy_from_slice(&u32::MAX.to_le_bytes());
+    let jpeg = configured_jpeg(width, height, &corner_pixels(), |encoder| {
+        encoder.add_app_segment(1, &exif).unwrap();
+    });
+    let path = record(&fixture, &[prompt("first", [inline("image/jpeg", jpeg)])]);
+    let copies = pictured(&path, PromptTrailAgent::Claude).pictures.unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        [copies[0].width, copies[0].height],
+        [height, width].map(u32::from)
+    );
+    assert_corners(&copies[0], [2, 0, 3, 1]);
+}
+
+#[test]
 fn opening_picture_ignores_malformed_and_out_of_range_jpeg_orientation() {
     let fixture = FixtureHome::new();
     let [width, height] = CORNER_SIZE;

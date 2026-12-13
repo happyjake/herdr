@@ -1800,6 +1800,8 @@ At level 2, `kind: "image"` carries `original` with the source
 `media_type`, `size` in bytes, and `px` when the header gives the
 dimensions as `[width, height]`. For JPEG, the server applies EXIF
 orientation before scaling and reports `px` and `source_px` as drawn.
+Like a browser, it reads the orientation entry in the first directory
+of the first EXIF segment without following the link to a further directory.
 Other formats use their stored orientation. Animated GIF, PNG, and WebP files
 carry `original.animated: true`. Still images omit that field. WebP,
 AVIF, and source images outside the server's decode limits carry

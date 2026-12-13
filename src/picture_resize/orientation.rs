@@ -32,20 +32,7 @@ impl ExifOrientation {
         let directory = data.get(offset..)?;
         let count = short(directory.get(..2)?.try_into().ok()?) as usize;
         let entries_end = 2 + count * 12;
-        let next = long(
-            directory
-                .get(entries_end..entries_end + 4)?
-                .try_into()
-                .ok()?,
-        ) as usize;
-        // Inspect the link for a malformed offset without traversing it.
-        if next != 0
-            && (next < 8
-                || (offset..offset + entries_end + 4).contains(&next)
-                || data.get(next..)?.len() < 2)
-        {
-            return None;
-        }
+        directory.get(entries_end..entries_end + 4)?;
         for entry in directory[2..entries_end].chunks_exact(12) {
             if short(entry[..2].try_into().ok()?) != 0x0112 {
                 continue;
