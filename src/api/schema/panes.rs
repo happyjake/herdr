@@ -1245,6 +1245,20 @@ pub struct PanePictureParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFilesEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub printed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<i64>,
+    pub seq: u64,
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileOpenParams {
     pub pane_id: String,
     pub file_id: String,

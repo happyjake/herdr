@@ -376,4 +376,7 @@ pub struct ServerCapabilities {
 pub struct NamedFilesCapability {
     pub chunk_bytes: u64,
     pub max_bytes: u64,
+    /// The server supports `pane.files`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
 }

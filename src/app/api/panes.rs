@@ -1861,6 +1861,21 @@ impl App {
         )
     }
 
+    pub(super) fn handle_pane_files_lookup(
+        &self,
+        id: String,
+        pane: &str,
+        capture: &crate::api::named_files::PaneFilesCapture,
+    ) -> String {
+        let Some(pane_id) = self.unique_terminal_pane(pane) else {
+            return pane_not_found(id, pane);
+        };
+        if let Some(table) = self.named_file_panes.get(&pane_id) {
+            capture.record(table);
+        }
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     pub(crate) fn lookup_named_file(
         &self,
         pane: &str,

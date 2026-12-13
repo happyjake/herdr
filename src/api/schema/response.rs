@@ -7,6 +7,7 @@ use super::events::EventEnvelope;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
 };
+use super::panes::PaneFilesEntry;
 use super::panes::{
     LayoutDescription, PaneEdgesResult, PaneFileImage, PaneFileInfo, PaneFileText,
     PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot, PaneMouseRouting, PaneMoveResult,
@@ -267,6 +268,10 @@ pub enum ResponseResult {
     },
     PaneRead {
         read: PaneReadResult,
+    },
+    PaneFiles {
+        files: Vec<PaneFilesEntry>,
+        more: bool,
     },
     PanePicture {
         fingerprint: String,

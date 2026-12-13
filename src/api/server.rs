@@ -984,6 +984,9 @@ fn handle_request(
         Method::PaneRead(params) if params.named_files && live.named_files.enabled() => {
             super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneFiles(params) => {
+            super::named_files::handle_files(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
             params,

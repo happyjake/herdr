@@ -210,7 +210,7 @@ fn named_file_chunks_are_stateless_ordered_or_pipelined_over_both_transports() {
     let caps = fixture.request("ping", json!({}));
     assert_eq!(
         caps["result"]["capabilities"]["named_files"],
-        json!({"chunk_bytes":CHUNK_BYTES,"max_bytes":64*1024*1024})
+        json!({"chunk_bytes":CHUNK_BYTES,"max_bytes":64*1024*1024,"files":true})
     );
     let opened = client.open(&pane, id, Value::Null);
     let version = result(&opened)["file"]["version"].as_str().unwrap();

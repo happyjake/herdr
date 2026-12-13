@@ -2,6 +2,8 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[path = "named_files/files.rs"]
+mod files;
 #[path = "named_files/open.rs"]
 mod open;
 
@@ -617,7 +619,7 @@ fn named_files_capability_and_listing_follow_live_config() {
         "pane.read",
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
     );
-    let limits = json!({"chunk_bytes":783360,"max_bytes":67108864});
+    let limits = json!({"chunk_bytes":783360,"max_bytes":67108864,"files":true});
     assert_eq!(
         ws.request(&ping)["result"]["capabilities"]["named_files"],
         limits

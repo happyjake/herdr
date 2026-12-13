@@ -6868,6 +6868,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.files",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.picture",
               "type": "string"
             },
@@ -10197,6 +10213,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "files": {
+              "description": "The server supports `pane.files`.",
+              "type": "boolean"
+            },
             "max_bytes": {
               "format": "uint64",
               "minimum": 0,
@@ -10393,6 +10413,54 @@
             "end_byte",
             "more_before",
             "more_after"
+          ],
+          "type": "object"
+        },
+        "PaneFilesEntry": {
+          "properties": {
+            "gone": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "modified_ms": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "printed": {
+              "type": "string"
+            },
+            "seq": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "path",
+            "printed",
+            "seq",
+            "gone"
           ],
           "type": "object"
         },
@@ -13440,6 +13508,29 @@
               "required": [
                 "type",
                 "read"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "files": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PaneFilesEntry"
+                  },
+                  "type": "array"
+                },
+                "more": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "pane_files",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "files",
+                "more"
               ],
               "type": "object"
             },

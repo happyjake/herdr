@@ -1531,6 +1531,9 @@ impl App {
                 return self.handle_pane_flag(request.id, params.pane_id, None)
             }
             Method::PaneRead(params) => return self.handle_pane_read(request.id, params),
+            Method::InternalPaneFiles { pane_id, capture } => {
+                return self.handle_pane_files_lookup(request.id, &pane_id, &capture);
+            }
             Method::InternalNamedFile {
                 pane_id,
                 file_id,
@@ -1540,6 +1543,13 @@ impl App {
                     let _ = found.set(file);
                 }
                 return responses::encode_success(request.id, ResponseResult::Ok {});
+            }
+            Method::PaneFiles(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "pane files requires a socket request",
+                );
             }
             Method::PaneFileOpen(_) | Method::PaneFileChunk(_) => {
                 return responses::encode_error(

@@ -51,7 +51,7 @@ fn not_regular() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
 }
 
-fn modified_ms(time: SystemTime) -> i64 {
+pub(crate) fn modified_ms(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_millis().min(i64::MAX as u128) as i64,
         Err(error) => -(error.duration().as_millis().min(i64::MAX as u128) as i64),

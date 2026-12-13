@@ -1,3 +1,4 @@
+mod files;
 mod finder;
 mod open;
 pub(crate) mod policy;
@@ -6,6 +7,7 @@ mod policy_cache;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    hash::Hash,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
     time::{Duration, Instant},
@@ -19,6 +21,8 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
+pub(super) use files::handle_files;
+pub(crate) use files::PaneFilesCapture;
 pub(super) use open::{handle_chunk, handle_open};
 use policy::Folders;
 pub(crate) use policy::ListedFile;
@@ -35,6 +39,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
     NamedFilesCapability {
         chunk_bytes: open::CHUNK_BYTES as u64,
         max_bytes: open::MAX_BYTES,
+        files: true,
     }
 }
 
@@ -219,11 +224,13 @@ impl Listing {
     }
 }
 
-type ConfirmedMark = (
-    Arc<ListedFile>,
-    Vec<NamedFilePart>,
-    Option<NamedFileLocation>,
-);
+#[derive(Debug, PartialEq, Eq)]
+struct ConfirmedMark {
+    file: Arc<ListedFile>,
+    parts: Vec<NamedFilePart>,
+    at: Option<NamedFileLocation>,
+    printed: Arc<str>,
+}
 
 struct BudgetExhausted;
 
@@ -365,7 +372,12 @@ fn find_single_marks<'a>(
             let at = candidate
                 .at
                 .filter(|_| uncertain_suffix != Some(candidate.bytes.end));
-            found.push((file, vec![part], at));
+            found.push(ConfirmedMark {
+                file,
+                parts: vec![part],
+                at,
+                printed: candidate.path.into(),
+            });
         }
         if exhausted || found.len() == MAX_MARKS {
             complete = !exhausted;
@@ -411,23 +423,25 @@ fn confirm_wrap(
     });
     for (candidate, a, b) in candidates {
         if let Some(file) = answer(candidate.path)? {
-            return Ok(Some((
+            return Ok(Some(ConfirmedMark {
                 file,
-                vec![part(line - 1, first, a), part(line, second, b)],
-                candidate.at,
-            )));
+                parts: vec![part(line - 1, first, a), part(line, second, b)],
+                at: candidate.at,
+                printed: candidate.path.into(),
+            }));
         }
     }
     Ok(None)
 }
 
 fn coverage(mark: &ConfirmedMark) -> usize {
-    mark.1.iter().map(|part| part.end - part.start).sum()
+    mark.parts.iter().map(|part| part.end - part.start).sum()
 }
 
 fn overlaps(a: &ConfirmedMark, b: &ConfirmedMark) -> bool {
-    a.1.iter().any(|a| {
-        b.1.iter()
+    a.parts.iter().any(|a| {
+        b.parts
+            .iter()
             .any(|b| a.line == b.line && a.start < b.end && b.start < a.end)
     })
 }
@@ -439,7 +453,7 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
     let mut occupied = BTreeMap::new();
     let mut winners = Vec::new();
     for wrap in wraps {
-        if wrap.1.iter().any(|part| {
+        if wrap.parts.iter().any(|part| {
             occupied
                 .range((part.line, 0)..(part.line, part.end))
                 .next_back()
@@ -447,8 +461,8 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
         }) {
             continue;
         }
-        let start = singles.partition_point(|mark| mark.1[0].line < wrap.1[0].line);
-        let end = singles.partition_point(|mark| mark.1[0].line <= wrap.1[1].line);
+        let start = singles.partition_point(|mark| mark.parts[0].line < wrap.parts[0].line);
+        let end = singles.partition_point(|mark| mark.parts[0].line <= wrap.parts[1].line);
         let overlapping: Vec<_> = (start..end)
             .filter(|&index| overlaps(&singles[index], &wrap))
             .collect();
@@ -459,7 +473,7 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
         if coverage(&wrap) <= covered {
             continue;
         }
-        for part in &wrap.1 {
+        for part in &wrap.parts {
             occupied.insert((part.line, part.start), part.end);
         }
         winners.push((wrap, overlapping));
@@ -467,7 +481,7 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
 
     // A replacement can free slots. Fill the remaining slots from the
     // newest disjoint wraps after those replacements have been applied.
-    winners.sort_by_key(|(mark, _)| std::cmp::Reverse((mark.1[0].line, mark.1[0].start)));
+    winners.sort_by_key(|(mark, _)| std::cmp::Reverse((mark.parts[0].line, mark.parts[0].start)));
     let mut keep = vec![true; singles.len()];
     let mut chosen = Vec::new();
     let mut extras = Vec::new();
@@ -488,12 +502,14 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
             .filter_map(|(mark, keep)| keep.then_some(mark)),
     );
     chosen.extend(extras.into_iter().take(MAX_MARKS - chosen.len()));
-    chosen.sort_by_key(|(_, parts, _)| (parts[0].line, parts[0].start));
+    chosen.sort_by_key(|mark| (mark.parts[0].line, mark.parts[0].start));
     chosen
 }
 
+type ReadCache = Mutex<DiskAnswers<CacheKey, Option<Arc<ListedFile>>>>;
+
 struct ReadAnswers<'a> {
-    cache: &'a Mutex<DiskAnswers>,
+    cache: &'a ReadCache,
     folders: Arc<Folders>,
     seen: HashMap<Box<str>, Option<Arc<ListedFile>>>,
     lookups_left: usize,
@@ -501,7 +517,7 @@ struct ReadAnswers<'a> {
 }
 
 impl<'a> ReadAnswers<'a> {
-    fn new(cache: &'a Mutex<DiskAnswers>, folders: Arc<Folders>) -> Self {
+    fn new(cache: &'a ReadCache, folders: Arc<Folders>) -> Self {
         Self {
             cache,
             folders,
@@ -556,19 +572,27 @@ struct CacheKey {
     folders: Arc<Folders>,
 }
 
-#[derive(Default)]
-struct DiskAnswers {
-    by_key: HashMap<CacheKey, Option<Arc<ListedFile>>>,
-    oldest_first: VecDeque<(Instant, CacheKey)>,
+struct DiskAnswers<K, V> {
+    by_key: HashMap<K, V>,
+    oldest_first: VecDeque<(Instant, K)>,
 }
 
-impl DiskAnswers {
-    fn get(&mut self, key: &CacheKey) -> Option<Option<Arc<ListedFile>>> {
+impl<K, V> Default for DiskAnswers<K, V> {
+    fn default() -> Self {
+        Self {
+            by_key: HashMap::new(),
+            oldest_first: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> DiskAnswers<K, V> {
+    fn get(&mut self, key: &K) -> Option<V> {
         self.expire(Instant::now());
         self.by_key.get(key).cloned()
     }
 
-    fn remember(&mut self, key: CacheKey, answer: Option<Arc<ListedFile>>) {
+    fn remember(&mut self, key: K, answer: V) {
         let now = Instant::now();
         self.expire(now);
         if self.by_key.contains_key(&key) {
@@ -606,13 +630,20 @@ impl PaneFiles {
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let marks: Vec<_> = found
             .into_iter()
-            .filter_map(|(file, parts, at)| {
-                Some(NamedFileMark {
-                    id: table.remember(file)?,
-                    parts,
-                    at,
-                })
-            })
+            .filter_map(
+                |ConfirmedMark {
+                     file,
+                     parts,
+                     at,
+                     printed,
+                 }| {
+                    Some(NamedFileMark {
+                        id: table.remember(file, printed)?,
+                        parts,
+                        at,
+                    })
+                },
+            )
             .collect();
         table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
         marks
@@ -624,22 +655,30 @@ impl PaneFiles {
             .unwrap_or_else(PoisonError::into_inner)
             .by_id
             .get(file_id)
-            .map(|file| (**file).clone())
+            .map(|entry| (*entry.file).clone())
     }
+}
+
+#[derive(Debug, Clone)]
+struct IdEntry {
+    file: Arc<ListedFile>,
+    printed: Arc<str>,
+    seq: u64,
 }
 
 #[derive(Debug, Default)]
 struct IdTable {
-    by_id: HashMap<String, Arc<ListedFile>>,
+    by_id: HashMap<String, IdEntry>,
     by_path: HashMap<PathBuf, String>,
     oldest_first: VecDeque<String>,
+    seq: u64,
 }
 
 impl IdTable {
-    fn remember(&mut self, file: Arc<ListedFile>) -> Option<String> {
+    fn remember(&mut self, file: Arc<ListedFile>, printed: Arc<str>) -> Option<String> {
         if let Some(id) = self.by_path.get(&file.canonical) {
             if let Some(stored) = self.by_id.get_mut(id) {
-                *stored = file;
+                stored.file = file;
             }
             return Some(id.clone());
         }
@@ -653,7 +692,15 @@ impl IdTable {
         };
         self.by_path.insert(file.canonical.clone(), id.clone());
         self.oldest_first.push_back(id.clone());
-        self.by_id.insert(id.clone(), file);
+        self.seq += 1;
+        self.by_id.insert(
+            id.clone(),
+            IdEntry {
+                file,
+                printed,
+                seq: self.seq,
+            },
+        );
         Some(id)
     }
 
@@ -667,8 +714,8 @@ impl IdTable {
             if excess == 0 || published.contains(id.as_str()) {
                 return true;
             }
-            if let Some(file) = self.by_id.remove(id) {
-                self.by_path.remove(&file.canonical);
+            if let Some(entry) = self.by_id.remove(id) {
+                self.by_path.remove(&entry.file.canonical);
                 excess -= 1;
             }
             false
@@ -691,16 +738,17 @@ mod tests {
     fn mark(line: usize, file: Arc<ListedFile>) -> ConfirmedMark {
         let text = file.spelling.display().to_string();
         let end = text.encode_utf16().count();
-        (
+        ConfirmedMark {
             file,
-            vec![NamedFilePart {
+            printed: text.as_str().into(),
+            parts: vec![NamedFilePart {
                 line,
                 start: 0,
                 end,
                 text,
             }],
-            None,
-        )
+            at: None,
+        }
     }
 
     fn list_fixture(text: &str, cols: u16, files: &[&str]) -> Vec<NamedFileMark> {
@@ -1033,7 +1081,7 @@ mod tests {
         });
         assert_eq!(attempted, ["new.md"]);
         assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].1[0].text, "new.md");
+        assert_eq!(marks[0].parts[0].text, "new.md");
     }
 
     #[test]
@@ -1218,7 +1266,12 @@ mod tests {
                         end: start + text.encode_utf16().count(),
                         text: text.to_owned(),
                     };
-                    found.push((file, vec![part], candidate.at));
+                    found.push(ConfirmedMark {
+                        file,
+                        parts: vec![part],
+                        at: candidate.at,
+                        printed: candidate.path.into(),
+                    });
                     if found.len() == MAX_MARKS {
                         break 'rows;
                     }
@@ -1395,7 +1448,7 @@ mod tests {
         assert_eq!(marks.len(), 1, "{marks:?}");
         let start = prefix.encode_utf16().count();
         assert_eq!(
-            marks[0].1,
+            marks[0].parts,
             [
                 NamedFilePart {
                     line: 0,
@@ -1645,7 +1698,7 @@ mod tests {
                 })
             });
             assert_eq!(marks.len(), 2);
-            assert!(marks.iter().all(|(_, parts, _)| parts.len() == 2));
+            assert!(marks.iter().all(|mark| mark.parts.len() == 2));
         }
         assert_eq!(disk_reads, ["docs/report.m", "docs/report.md"]);
     }
@@ -1728,7 +1781,7 @@ mod tests {
                 )
             })
             .into_iter()
-            .map(|(_, parts, _)| parts[0].text.clone())
+            .map(|mark| mark.parts[0].text.clone())
             .collect::<Vec<_>>()
         };
         assert_eq!(poll(), ["third.md", "fourth.md"]);
@@ -1768,8 +1821,8 @@ mod tests {
         );
         assert_eq!(looked_up, ["missing.md", "report.md"]);
         assert_eq!(marks.len(), 1);
-        assert_eq!(marks[0].1[0].text, "report.md");
-        assert_eq!(marks[0].1[0].line, 2);
+        assert_eq!(marks[0].parts[0].text, "report.md");
+        assert_eq!(marks[0].parts[0].line, 2);
     }
 
     #[test]
@@ -1823,20 +1876,25 @@ mod tests {
             })
         };
 
-        let id = table.0.lock().unwrap().remember(file(0)).unwrap();
+        let remember = |table: &mut IdTable, index| {
+            table
+                .remember(file(index), format!("alias-{index}.md").into())
+                .unwrap()
+        };
+        let id = remember(&mut table.0.lock().unwrap(), 0);
         assert_eq!(table.lookup(&id).as_ref(), Some(file(0).as_ref()));
         assert!(other.lookup(&id).is_none());
-        assert_ne!(other.0.lock().unwrap().remember(file(0)).unwrap(), id);
+        assert_ne!(remember(&mut other.0.lock().unwrap(), 0), id);
         {
             let mut entries = table.0.lock().unwrap();
             for index in 1..MAX_PANE_FILES {
-                entries.remember(file(index)).unwrap();
+                remember(&mut entries, index);
             }
-            assert_eq!(entries.remember(file(0)).unwrap(), id);
-            let newest = entries.remember(file(MAX_PANE_FILES)).unwrap();
+            assert_eq!(remember(&mut entries, 0), id);
+            let newest = remember(&mut entries, MAX_PANE_FILES);
             entries.evict_oldest_except(std::iter::once(newest.as_str()));
         }
         assert!(table.lookup(&id).is_none());
-        assert_ne!(table.0.lock().unwrap().remember(file(0)).unwrap(), id);
+        assert_ne!(remember(&mut table.0.lock().unwrap(), 0), id);
     }
 }
