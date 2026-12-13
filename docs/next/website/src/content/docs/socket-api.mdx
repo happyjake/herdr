@@ -1771,8 +1771,8 @@ with any preview level.
 
 An object place specifies exactly one of `line`, `from_byte`, and
 `before_byte`. Multiple selectors return `invalid_params`. The server
-ignores other fields. At preview level 2, audio, video, and image
-previews return `invalid_params` for any of these selectors.
+ignores other fields. Both preview levels ignore a valid place on a
+non-text file and return the same reply as an open without a place.
 
 For files up to 64 MiB, `first_line` gives the one-based line containing
 the window's first byte. Above that ceiling, a line request searches only the

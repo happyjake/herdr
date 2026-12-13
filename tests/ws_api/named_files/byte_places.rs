@@ -108,15 +108,36 @@ fn named_file_byte_places_follow_level_two_text_classification() {
 }
 
 #[test]
-fn named_file_level_two_media_refuses_line_and_byte_selectors() {
+fn named_file_non_text_previews_ignore_places_and_reject_conflicting_selectors() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let png = images::png(1, 1, [50, 80, 130]);
-    let files: &[(&str, &[u8], &str)] = &[
-        ("track.bin", include_bytes!("fixtures/frame.mp3"), "audio"),
-        ("clip.bin", include_bytes!("fixtures/video.mp4"), "video"),
-        ("picture.bin", &png, "image"),
+    let files: &[(&str, &[u8], [&str; 2])] = &[
+        (
+            "track.bin",
+            include_bytes!("fixtures/frame.mp3"),
+            ["other", "audio"],
+        ),
+        (
+            "aac.bin",
+            include_bytes!("fixtures/audio.aac"),
+            ["other", "audio"],
+        ),
+        (
+            "clip.bin",
+            include_bytes!("fixtures/video.mp4"),
+            ["other", "video"],
+        ),
+        ("picture.bin", &png, ["image", "image"]),
+        ("diagram.svg", b"<svg/>", ["svg", "svg"]),
+        (
+            "document.pdf",
+            include_bytes!("fixtures/blank.pdf"),
+            ["other", "pdf"],
+        ),
+        ("unknown.bin", b"\0\x01\0", ["other", "other"]),
+        ("notes.txt", b"fixture\n", ["text", "text"]),
     ];
     for (name, bytes, _) in files {
         fs::write(fixture.home.join(name), bytes).unwrap();
@@ -124,22 +145,37 @@ fn named_file_level_two_media_refuses_line_and_byte_selectors() {
     let names: Vec<_> = files.iter().map(|(name, ..)| *name).collect();
     let marks = listed(&fixture, &pane, &names);
     let mut client = Client::new(&fixture);
-    for (name, _, kind) in files {
-        let mut params = json!({"pane_id":pane,"file_id":marks[*name],"preview":2,"place":"start"});
-        let preview = client.both("pane.file.open", params.clone());
-        assert_eq!(result(&preview)["file"]["kind"], *kind, "{name}");
-        assert!(result(&preview).get("text").is_none(), "{name}");
-        for place in [
-            json!({"line":1}),
-            json!({"from_byte":1}),
-            json!({"before_byte":1}),
-        ] {
-            params["place"] = place.clone();
-            let reply = client.both("pane.file.open", params.clone());
+    for (name, _, kinds) in files {
+        for (level, kind) in [1, 2].into_iter().zip(kinds) {
+            let mut params = json!({"pane_id":pane,"file_id":marks[*name],"preview":level});
+            let preview = client.both("pane.file.open", params.clone());
             assert_eq!(
-                reply["error"]["code"], "invalid_params",
-                "{name} {place}: {reply}"
+                result(&preview)["file"]["kind"],
+                *kind,
+                "{name} level {level}"
             );
+
+            params["place"] = json!({"line":12,"from_byte":1});
+            let malformed = client.both("pane.file.open", params.clone());
+            assert_eq!(
+                malformed["error"]["code"], "invalid_params",
+                "{name} level {level}"
+            );
+
+            if *kind != "text" {
+                for place in [
+                    json!({"line":12}),
+                    json!({"from_byte":1}),
+                    json!({"before_byte":1}),
+                ] {
+                    params["place"] = place.clone();
+                    let reply = client.both("pane.file.open", params.clone());
+                    assert!(
+                        reply == preview,
+                        "{name} level {level} with {place} changed the reply"
+                    );
+                }
+            }
         }
     }
 }
