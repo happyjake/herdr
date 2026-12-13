@@ -121,7 +121,8 @@ fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntr
     if metadata.is_none() && !policy.allows_canonical(&entry.original.canonical) {
         return None;
     }
-    if entry.original.spelling != entry.file.spelling {
+    // Secret globs match the literal spelling, including dots and separators.
+    if entry.original.spelling.as_os_str() != entry.file.spelling.as_os_str() {
         policy.judge_listing(&entry.original.spelling).ok()?;
     }
     let canonical = metadata

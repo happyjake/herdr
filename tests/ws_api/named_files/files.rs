@@ -328,6 +328,32 @@ fn pane_files_omits_a_refused_first_spelling_even_when_open_accepts_the_latest()
 }
 
 #[test]
+fn pane_files_rechecks_the_raw_first_spelling() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::create_dir(fixture.home.join("notes")).unwrap();
+    fs::write(fixture.home.join("notes/plan.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    fixture.print(&pane, "notes/./plan.md\nnotes/plan.md\nrows ready\n");
+
+    let read = fixture.request("pane.read", read_params(&pane, 10));
+    let marks = read["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 2, "{read}");
+    assert_eq!(marks[0]["parts"][0]["text"], "notes/./plan.md");
+    assert_eq!(marks[1]["parts"][0]["text"], "notes/plan.md");
+    let id = &marks[0]["id"];
+    assert_eq!(*id, marks[1]["id"]);
+
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(entries(&list())[0]["printed"], "notes/./plan.md");
+    fixture.reload("extra_secrets = ['**/notes/./plan.md']\n");
+    let refused = list();
+    assert!(entries(&refused).is_empty(), "{refused}");
+    let open = fixture.request("pane.file.open", json!({"pane_id":pane,"file_id":id}));
+    assert_eq!(open["result"]["file"]["path"], "~/notes/plan.md", "{open}");
+}
+
+#[test]
 fn pane_files_limits_the_newest_entries_and_reports_more() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

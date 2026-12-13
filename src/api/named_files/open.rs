@@ -592,10 +592,15 @@ mod tests {
             named_file::descriptor_facts(&named_file::open_read(&checked).unwrap()).unwrap()
         );
         std::fs::rename(&parent, dir.join("previous-parent")).unwrap();
+        let missing = named_file::inspect(&checked);
         symlink(replacement, parent).unwrap();
         let inspected = named_file::inspect(&checked);
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(inspected.is_err(), "{inspected:?}");
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            inspected.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

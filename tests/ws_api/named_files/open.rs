@@ -495,6 +495,38 @@ fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
 }
 
 #[test]
+fn named_file_open_and_chunk_refuse_a_parent_redirected_to_a_secret_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let parent = fixture.home.join("notes");
+    let replacement = fixture.home.join(".ssh");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    fs::write(parent.join("report.txt"), b"fixture").unwrap();
+    fs::write(replacement.join("report.txt"), b"other fixture").unwrap();
+
+    let pane = fixture.pane();
+    let marks = listed(&fixture, &pane, &["notes/report.txt"]);
+    let id = &marks["notes/report.txt"];
+    let mut client = Client::new(&fixture);
+    let opened = client.open(&pane, id, Value::Null);
+    let file = result(&opened);
+    assert_eq!(file["text"]["content"], "fixture");
+    let chunk = json!({"pane_id":pane,"file_id":id,"version":file["file"]["version"],"offset":0});
+
+    fs::rename(&parent, fixture.home.join("previous-notes")).unwrap();
+    std::os::unix::fs::symlink(replacement, parent).unwrap();
+    assert_eq!(
+        client.open(&pane, id, Value::Null)["error"]["code"],
+        "file_refused"
+    );
+    assert_eq!(
+        client.both("pane.file.chunk", chunk)["error"]["code"],
+        "file_refused"
+    );
+}
+
+#[test]
 fn named_file_open_omits_line_numbers_above_export_ceiling() {
     use std::io::{Seek, SeekFrom};
     let _lock = test_lock();

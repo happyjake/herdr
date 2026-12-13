@@ -88,7 +88,19 @@ fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
         let Component::Normal(directory) = part else {
             return Err(not_regular());
         };
-        dir = open_at(&dir, &CString::new(directory.as_bytes())?, DIR_FLAGS)?;
+        let directory = CString::new(directory.as_bytes())?;
+        dir = open_at(&dir, &directory, DIR_FLAGS).map_err(|error| {
+            // A no-follow directory open can report ENOTDIR for a link.
+            let is_link = error.raw_os_error() == Some(libc::ELOOP)
+                || (error.kind() == io::ErrorKind::NotADirectory
+                    && lstat_at(&dir, &directory)
+                        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFLNK));
+            if is_link {
+                not_regular()
+            } else {
+                error
+            }
+        })?;
     }
     Ok((dir, CString::new(name.as_bytes())?))
 }
