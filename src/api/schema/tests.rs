@@ -434,6 +434,101 @@ fn named_file_ticket_schema_explains_the_exclusive_inputs() {
 }
 
 #[test]
+fn named_file_methods_and_replies_round_trip_in_advertised_order() {
+    use serde_json::json;
+
+    let cases = [
+        (
+            "pane.files",
+            json!({"pane_id":"w1:p1"}),
+            json!({"type":"pane_files","files":[],"more":false}),
+        ),
+        (
+            "pane.file.open",
+            json!({"pane_id":"w1:p1","file_id":"f_test","preview":2,"place":{"from_byte":1}}),
+            json!({
+                "type":"pane_file","file":{
+                    "name":"report.txt","path":"~/report.txt","size":2,"modified_ms":10,
+                    "version":"v_test","kind":"text","media_type":"text/plain","exportable":true
+                },
+                "text":{"content":"b","start_byte":1,"end_byte":2,"first_line":1,
+                    "more_before":true,"more_after":false}
+            }),
+        ),
+        (
+            "pane.file.stat",
+            json!({"pane_id":"w1:p1","file_id":"f_test"}),
+            json!({
+                "type":"pane_file_stat","version":"v_test","size":2,"modified_ms":10
+            }),
+        ),
+        (
+            "pane.file.chunk",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test","offset":0}),
+            json!({
+                "type":"pane_file_chunk","offset":0,"bytes_b64":"YWI=","eof":true
+            }),
+        ),
+        (
+            "pane.file.ticket",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test"}),
+            json!({
+                "type":"pane_file_ticket","ticket":"t_test","path":"/file/t_test","expires_ms":20
+            }),
+        ),
+        (
+            "pane.file.ticket.drop",
+            json!({"ticket":"t_test"}),
+            json!({"type":"ok"}),
+        ),
+    ];
+    let names = cases.each_ref().map(|(name, ..)| *name);
+    let is_named_file_method =
+        |name: &&str| *name == "pane.files" || name.starts_with("pane.file.");
+    let operations: Vec<_> = Method::OPERATIONS
+        .iter()
+        .map(|op| op.name)
+        .filter(is_named_file_method)
+        .collect();
+    assert_eq!(operations, names);
+
+    let schema = protocol_schema_document();
+    let schemas = schema["schemas"]["request"]["oneOf"].as_array().unwrap();
+    let declared: Vec<_> = schemas
+        .iter()
+        .filter_map(|entry| entry["properties"]["method"]["const"].as_str())
+        .filter(is_named_file_method)
+        .collect();
+    assert_eq!(declared, names);
+
+    let schema_replies = schema["schemas"]["success_response"]["$defs"]["ResponseResult"]["oneOf"]
+        .as_array()
+        .unwrap();
+    for (method, params, result) in cases {
+        let wire = json!({"id":"named-file","method":method,"params":params});
+        let parsed: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            crate::api::server::api_method_name_for_test(&parsed.method),
+            method
+        );
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+
+        let kind = result["type"].as_str().unwrap();
+        assert_eq!(
+            schema_replies
+                .iter()
+                .filter(|entry| entry["properties"]["type"]["const"] == kind)
+                .count(),
+            1,
+            "{kind}"
+        );
+        let wire = json!({"id":"named-file","result":result});
+        let parsed = crate::api::client::parse_response_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
+}
+
+#[test]
 fn request_round_trips_for_server_stop() {
     let request = Request {
         id: "req_stop".into(),

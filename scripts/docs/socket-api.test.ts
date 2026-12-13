@@ -7,9 +7,8 @@ test('the socket API lists the named-file methods together', async () => {
     'utf8',
   );
   const paneMethods = page.split('\n').find((line) => line.startsWith('| Pane |'));
-  for (const method of [
-    'pane.files', 'pane.file.open', 'pane.file.chunk', 'pane.file.ticket', 'pane.file.ticket.drop',
-  ]) {
-    expect(paneMethods).toContain(`\`${method}\``);
-  }
+  const methods = Array.from(paneMethods?.matchAll(/`(pane\.files|pane\.file\.[a-z.]+)`/g) ?? [], match => match[1]);
+  expect(methods).toEqual([
+    'pane.files', 'pane.file.open', 'pane.file.stat', 'pane.file.chunk', 'pane.file.ticket', 'pane.file.ticket.drop',
+  ]);
 });

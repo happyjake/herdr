@@ -9,6 +9,45 @@ fn trace_file(fixture: &NamedFileServer) -> PathBuf {
 }
 
 #[test]
+fn named_file_stat_reads_no_content() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let path = fixture.home.join("probe.txt");
+    fs::write(&path, "fixture\n").unwrap();
+    let marks = listed(&fixture, &pane, &["probe.txt"]);
+    let id = &marks["probe.txt"];
+    let file = fs::File::open(&path).unwrap();
+    let accessed = || file.metadata().unwrap().accessed().unwrap();
+    let reset = || {
+        let old = UNIX_EPOCH + Duration::from_secs(946_656_000);
+        file.set_times(fs::FileTimes::new().set_accessed(old))
+            .unwrap();
+    };
+    reset();
+    let before = accessed();
+    assert_eq!(fs::read(&path).unwrap(), b"fixture\n");
+    if accessed() == before {
+        eprintln!("skipping access-time check on a filesystem that leaves it unchanged on read");
+        return;
+    }
+
+    reset();
+    let before = accessed();
+    let mut client = Client::new(&fixture);
+    assert_eq!(
+        stat(&mut client, &pane, id)["result"]["type"],
+        "pane_file_stat"
+    );
+    assert_eq!(accessed(), before);
+    assert_eq!(
+        result(&client.open(&pane, id, Value::Null))["text"]["content"],
+        "fixture\n"
+    );
+    assert_ne!(accessed(), before);
+}
+
+#[test]
 fn named_file_stat_refuses_an_unreadable_file_like_open() {
     use std::os::unix::fs::PermissionsExt as _;
 

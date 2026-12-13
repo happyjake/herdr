@@ -248,8 +248,16 @@ pub(in crate::api) fn handle_ticket(
                 let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
                 trace.kind = Some(if kind == PaneFileKind::Text {
                     let file = state.file_info(path, policy, opened.facts)?;
-                    TextPreview::read(&id, path, file, &mut opened, prefix, None, &state.text_windows)?
-                        .kind()
+                    TextPreview::read(
+                        &id,
+                        path,
+                        file,
+                        &mut opened,
+                        prefix,
+                        None,
+                        &state.text_windows,
+                    )?
+                    .kind()
                 } else {
                     kind
                 });

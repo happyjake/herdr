@@ -83,6 +83,7 @@ enum Failure {
     Changed,
     TooLarge,
     BadOffset,
+    BadTextPlace,
     BadTicketParams,
     TicketRefused,
     TicketUnknown,
@@ -99,6 +100,7 @@ impl Failure {
             Self::Changed => "file_changed",
             Self::TooLarge => "file_too_large",
             Self::BadOffset => "invalid_params",
+            Self::BadTextPlace => "invalid_params",
             Self::BadTicketParams => "invalid_params",
             Self::TicketRefused => "ticket_refused",
             Self::TicketUnknown => "ticket_unknown",
@@ -115,6 +117,7 @@ impl Failure {
             Self::Changed => "the file version has changed",
             Self::TooLarge => "the file exceeds the export ceiling",
             Self::BadOffset => "offset must be a chunk boundary or the end of the file",
+            Self::BadTextPlace => "line and byte places require a text preview",
             Self::BadTicketParams => "provide exactly one of version and ticket",
             Self::TicketRefused => "the file kind does not support tickets",
             Self::TicketUnknown => "the file ticket is unknown or expired",
@@ -305,7 +308,25 @@ impl OpenState {
         let mut file = self.file_info(path, policy, opened.facts)?;
 
         let kind = if params.preview == Some(2) {
-            sniff_level_two(&prefix, path, &opened)
+            let kind = sniff_level_two(&prefix, path, &opened);
+            if matches!(
+                params.place,
+                Some(
+                    PaneFilePlace::Line { .. }
+                        | PaneFilePlace::FromByte { .. }
+                        | PaneFilePlace::BeforeByte { .. }
+                )
+            ) && matches!(
+                kind,
+                Sniffed::Raster(_)
+                    | Sniffed::Container(
+                        PaneFileKind::Audio | PaneFileKind::Video | PaneFileKind::Image,
+                        _
+                    )
+            ) {
+                return Err(Failure::BadTextPlace);
+            }
+            kind
         } else {
             sniff(&prefix, file.size)
         };
@@ -401,7 +422,7 @@ impl TextPreview {
         mut file: PaneFileInfo,
         opened: &mut OpenedFile,
         prefix: Vec<u8>,
-        place: Option<crate::api::schema::PaneFilePlace>,
+        place: Option<PaneFilePlace>,
         cache: &text::Cache,
     ) -> Result<Self, Failure> {
         if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
@@ -754,10 +775,16 @@ mod tests {
             facts,
             named_file::descriptor_facts(&named_file::open_read(&checked).unwrap()).unwrap()
         );
+        let judged = JudgedFile {
+            canonical: checked.clone(),
+            facts,
+        };
+        assert_eq!(open_judged(&judged).unwrap().facts, facts);
         std::fs::rename(&parent, dir.join("previous-parent")).unwrap();
         let missing = named_file::inspect(&checked);
         symlink(replacement, parent).unwrap();
         let inspected = named_file::inspect(&checked);
+        assert_eq!(open_judged(&judged).unwrap_err(), Failure::Refused);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert_eq!(

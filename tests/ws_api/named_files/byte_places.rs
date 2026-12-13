@@ -84,6 +84,67 @@ fn named_file_byte_places_require_exactly_one_object_selector() {
 }
 
 #[test]
+fn named_file_byte_places_follow_level_two_text_classification() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let source = "ID3 plain text\nsecond line\n";
+    fs::write(fixture.home.join("text.bin"), source).unwrap();
+    let marks = listed(&fixture, &pane, &["text.bin"]);
+    let mut client = Client::new(&fixture);
+    for (place, start, end) in [
+        (json!({"from_byte":4}), 4, source.len()),
+        (json!({"before_byte":7}), 0, 7),
+    ] {
+        let mut params =
+            json!({"pane_id":pane,"file_id":marks["text.bin"],"preview":1,"place":place});
+        let legacy = client.both("pane.file.open", params.clone());
+        params["preview"] = 2.into();
+        let current = client.both("pane.file.open", params);
+        assert_eq!(current, legacy);
+        assert_eq!(result(&current)["file"]["kind"], "text");
+        check_window(&result(&current)["text"], source, start, end, 1);
+    }
+}
+
+#[test]
+fn named_file_level_two_media_refuses_line_and_byte_selectors() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let png = images::png(1, 1, [50, 80, 130]);
+    let files: &[(&str, &[u8], &str)] = &[
+        ("track.bin", include_bytes!("fixtures/frame.mp3"), "audio"),
+        ("clip.bin", include_bytes!("fixtures/video.mp4"), "video"),
+        ("picture.bin", &png, "image"),
+    ];
+    for (name, bytes, _) in files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names: Vec<_> = files.iter().map(|(name, ..)| *name).collect();
+    let marks = listed(&fixture, &pane, &names);
+    let mut client = Client::new(&fixture);
+    for (name, _, kind) in files {
+        let mut params = json!({"pane_id":pane,"file_id":marks[*name],"preview":2,"place":"start"});
+        let preview = client.both("pane.file.open", params.clone());
+        assert_eq!(result(&preview)["file"]["kind"], *kind, "{name}");
+        assert!(result(&preview).get("text").is_none(), "{name}");
+        for place in [
+            json!({"line":1}),
+            json!({"from_byte":1}),
+            json!({"before_byte":1}),
+        ] {
+            params["place"] = place.clone();
+            let reply = client.both("pane.file.open", params.clone());
+            assert_eq!(
+                reply["error"]["code"], "invalid_params",
+                "{name} {place}: {reply}"
+            );
+        }
+    }
+}
+
+#[test]
 fn named_file_byte_places_walk_twenty_mib_in_each_direction() {
     let mut source = String::with_capacity(20 * 1024 * 1024);
     let payload = "x".repeat(249);

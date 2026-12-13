@@ -37,6 +37,139 @@ fn issued_for(fixture: &NamedFileServer, pane: &str, file_id: &str) -> Value {
     ticket(&issue(fixture, pane, file_id, &version)).clone()
 }
 
+#[test]
+fn named_file_stat_matches_the_refusals_of_ticket_issue_and_other_readers() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let control_pane = fixture.pane();
+    let parent = fixture.home.join("tracks");
+    let secret = fixture.home.join(".ssh");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&secret).unwrap();
+    for file in [
+        parent.join("track.bin"),
+        secret.join("track.bin"),
+        fixture.home.join("alias.bin"),
+        fixture.home.join("allowed.bin"),
+    ] {
+        fs::write(file, MP3).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &["tracks/track.bin", "alias.bin"]);
+    let id = &marks["tracks/track.bin"];
+    let alias = &marks["alias.bin"];
+    let track_version = file_version(&fixture, &pane, id);
+    let alias_version = file_version(&fixture, &pane, alias);
+    let allowed = listed(&fixture, &control_pane, &["allowed.bin"]);
+    let control = issued_for(&fixture, &control_pane, &allowed["allowed.bin"]);
+    ticket(&issue(&fixture, &pane, id, &track_version));
+    ticket(&issue(&fixture, &pane, alias, &alias_version));
+
+    let refuse = |file_id, version, code| {
+        let before = ticket_trace(&fixture).len();
+        let target = json!({"pane_id":pane,"file_id":file_id});
+        let probed = fixture.request("pane.file.stat", target.clone());
+        assert_eq!(probed["error"]["code"], code, "{probed}");
+        assert_eq!(issue(&fixture, &pane, file_id, version), probed);
+        assert_eq!(fixture.request("pane.file.open", target), probed);
+        assert_eq!(chunk(&fixture, &pane, file_id, version), probed);
+
+        let events = ticket_trace(&fixture);
+        let events = &events[before..];
+        assert_eq!(events.len(), 4);
+        let reason = |mut event: Value| {
+            let event_fields = event.as_object_mut().unwrap();
+            event_fields.remove("ts");
+            event_fields.remove("event");
+            event
+        };
+        for (event, kind) in events.iter().zip(["open", "ticket", "open", "export"]) {
+            assert_eq!(event["event"], kind);
+            assert_eq!(event["outcome"], code);
+            assert_eq!(reason(event.clone()), reason(events[0].clone()));
+        }
+        assert_eq!(http(&fixture, "GET", path(&control), "").body, MP3);
+    };
+
+    fs::rename(&parent, fixture.home.join("previous-tracks")).unwrap();
+    refuse(id, &track_version, "file_gone");
+    let files = fixture.request("pane.files", json!({"pane_id":pane}));
+    assert!(files["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| { file["id"] == *id && file["gone"] == true }));
+
+    std::os::unix::fs::symlink(&secret, &parent).unwrap();
+    refuse(id, &track_version, "file_refused");
+    let alias_path = fixture.home.join("alias.bin");
+    fs::remove_file(&alias_path).unwrap();
+    std::os::unix::fs::symlink(secret.join("track.bin"), &alias_path).unwrap();
+    refuse(alias, &alias_version, "file_refused");
+    let files = fixture.request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(files["result"]["files"], json!([]));
+
+    let closed = fixture.request("pane.close", json!({"pane_id":pane}));
+    assert_eq!(closed["result"]["type"], "ok");
+    refuse(id, &track_version, "file_unknown");
+}
+
+#[test]
+fn named_file_stat_open_and_tickets_share_versions_across_in_place_rewrites() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let file = fixture.home.join("track.bin");
+    fs::write(&file, MP3).unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let id = &marks["track.bin"];
+    let target = json!({"pane_id":pane,"file_id":id});
+    let probe_version = || {
+        let reply = fixture.request("pane.file.stat", target.clone());
+        assert_eq!(reply["result"]["type"], "pane_file_stat");
+        reply["result"]["version"].as_str().unwrap().to_owned()
+    };
+
+    let first = probe_version();
+    assert_eq!(first, file_version(&fixture, &pane, id));
+    let old = ticket(&issue(&fixture, &pane, id, &first)).clone();
+    assert_eq!(http(&fixture, "GET", path(&old), "").body, MP3);
+
+    let updated = [MP3, b"rewritten"].concat();
+    fs::write(&file, &updated).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    let second = probe_version();
+    assert_ne!(first, second);
+    assert_eq!(second, file_version(&fixture, &pane, id));
+    assert_eq!(
+        issue(&fixture, &pane, id, &first)["error"]["code"],
+        "file_changed"
+    );
+    let new = ticket(&issue(&fixture, &pane, id, &second)).clone();
+    let stale = http(&fixture, "GET", path(&old), "");
+    assert_eq!(stale.status, 404);
+    assert!(stale.body.is_empty());
+    assert_eq!(http(&fixture, "GET", path(&new), "").body, updated);
+
+    fs::write(&file, "old\nnew text\n").unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+    let third = probe_version();
+    assert_ne!(third, second);
+    let reply = fixture.request(
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":id,"preview":2,"place":{"from_byte":4}}),
+    );
+    assert_eq!(result(&reply)["file"]["version"], third);
+    assert_eq!(result(&reply)["text"]["content"], "new text\n");
+    assert_eq!(
+        renew(&fixture, &pane, id, &new)["error"]["code"],
+        "file_changed"
+    );
+}
+
 fn path(ticket: &Value) -> &str {
     ticket["path"].as_str().unwrap()
 }
