@@ -295,7 +295,10 @@ fn jpeg_pixels(bytes: &[u8]) -> Option<KittyPicturePixels<'static>> {
     // Account for padded MCUs even on very tall or very narrow files.
     let padded = size.map(|edge| edge.div_ceil(32) * 32);
     let surfaces = if info.sof.is_progressive() { 12 } else { 4 };
-    let working = pixels(padded) * surfaces + ENCODE_SCRATCH + 2 * bytes.len() as u64;
+    let decoding = pixels(padded) * surfaces + ENCODE_SCRATCH + 2 * bytes.len() as u64;
+    // Orient after releasing the decoder. That phase can hold two RGB buffers.
+    let orienting = pixels(size) * 6 + bytes.len() as u64;
+    let working = decoding.max(orienting);
     decode_checked(size, working, || {
         if !info.sof.is_progressive()
             && crate::prompt_trail::first_scan_components(bytes)? < info.components
@@ -303,7 +306,12 @@ fn jpeg_pixels(bytes: &[u8]) -> Option<KittyPicturePixels<'static>> {
             return None;
         }
         let data = decoder.decode().ok()?;
-        (data.len() as u64 == pixels(size) * 3).then(|| frame(size, 3, data))
+        if data.len() as u64 != pixels(size) * 3 {
+            return None;
+        }
+        drop(decoder);
+        let (size, data) = super::image::jpeg_orientation(bytes).apply(size, data, 3);
+        Some(frame(size, 3, data))
     })
 }
 

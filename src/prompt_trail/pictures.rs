@@ -5,7 +5,7 @@ use serde_json::Value;
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 
 use crate::api::schema::{PromptTrailAgent, TrailPicture, TrailPictureMediaType};
-use crate::picture_resize::area_average;
+use crate::picture_resize::{area_average, ExifOrientation};
 
 const MAX_PICTURES: usize = 2;
 const MAX_SOURCE_BYTES: usize = 20_000_000;
@@ -118,7 +118,7 @@ struct Pixels {
     size: [u32; 2],
     channels: usize,
     bytes: Vec<u8>,
-    orientation: u16,
+    orientation: ExifOrientation,
 }
 
 fn allowed_size([width, height]: [u32; 2]) -> bool {
@@ -152,7 +152,7 @@ fn decode_png(bytes: &[u8]) -> Option<Pixels> {
         size: [width, height],
         channels: frame.color_type.samples(),
         bytes,
-        orientation: 1,
+        orientation: ExifOrientation::default(),
     })
 }
 
@@ -174,8 +174,8 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Pixels> {
     }
     let orientation = decoder
         .exif()
-        .and_then(|data| exif_orientation(data))
-        .unwrap_or(1);
+        .and_then(|data| ExifOrientation::from_tiff(data))
+        .unwrap_or_default();
     #[cfg(test)]
     PIXEL_DECODES.with(|count| count.set(count.get() + 1));
     let channels = decoder.output_colorspace()?.num_components();
@@ -212,44 +212,6 @@ pub(crate) fn first_scan_components(bytes: &[u8]) -> Option<u8> {
         }
         remaining = rest;
     }
-}
-
-/// Orientation is a single SHORT stored inline in the first TIFF directory.
-fn exif_orientation(data: &[u8]) -> Option<u16> {
-    let little = match data.get(..4)? {
-        b"II\x2a\x00" => true,
-        b"MM\x00\x2a" => false,
-        _ => return None,
-    };
-    let short = if little {
-        u16::from_le_bytes
-    } else {
-        u16::from_be_bytes
-    };
-    let long = if little {
-        u32::from_le_bytes
-    } else {
-        u32::from_be_bytes
-    };
-    let offset = long(data.get(4..8)?.try_into().ok()?) as usize;
-    if offset < 8 {
-        return None;
-    }
-    let directory = data.get(offset..)?;
-    let count = short(directory.get(..2)?.try_into().ok()?) as usize;
-    let entries_end = 2 + count * 12;
-    directory.get(entries_end..entries_end + 4)?;
-    for entry in directory[2..entries_end].chunks_exact(12) {
-        if short(entry[..2].try_into().ok()?) != 0x0112 {
-            continue;
-        }
-        if short(entry[2..4].try_into().ok()?) != 3 || long(entry[4..8].try_into().ok()?) != 1 {
-            return None;
-        }
-        let value = short(entry[8..10].try_into().ok()?);
-        return (1..=8).contains(&value).then_some(value);
-    }
-    None
 }
 
 fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
@@ -294,7 +256,7 @@ fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
     } else {
         jpeg_encoder::ColorType::Rgb
     };
-    let ([width, height], data) = orient_copy(size, data, source.channels, source.orientation);
+    let ([width, height], data) = source.orientation.apply(size, data, source.channels);
     let mut encoded = Vec::new();
     for quality in JPEG_QUALITIES {
         encoded.clear();
@@ -311,41 +273,6 @@ fn make_copy(bytes: &[u8]) -> Option<TrailPicture> {
         }
     }
     None
-}
-
-fn orient_copy(
-    [width, height]: [u32; 2],
-    data: Vec<u8>,
-    channels: usize,
-    orientation: u16,
-) -> ([u32; 2], Vec<u8>) {
-    if orientation == 1 {
-        return ([width, height], data);
-    }
-    let size = if orientation >= 5 {
-        [height, width]
-    } else {
-        [width, height]
-    };
-    let [out_w, out_h] = size;
-    let mut oriented = Vec::with_capacity(data.len());
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let (src_x, src_y) = match orientation {
-                2 => (width - 1 - x, y),
-                3 => (width - 1 - x, height - 1 - y),
-                4 => (x, height - 1 - y),
-                5 => (y, x),
-                6 => (y, height - 1 - x),
-                7 => (width - 1 - y, height - 1 - x),
-                8 => (width - 1 - y, x),
-                _ => (x, y),
-            };
-            let start = (src_y * width + src_x) as usize * channels;
-            oriented.extend_from_slice(&data[start..start + channels]);
-        }
-    }
-    (size, oriented)
 }
 
 fn flatten_white(bytes: &[u8], channels: usize) -> Vec<u8> {

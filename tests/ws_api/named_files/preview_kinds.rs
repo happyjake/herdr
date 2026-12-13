@@ -13,6 +13,128 @@ fn preview(client: &mut Client<'_>, pane: &str, id: &str) -> Value {
 }
 
 #[test]
+fn named_file_preview_capabilities_include_the_probe_and_byte_places() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pong = fixture.request("ping", json!({}));
+    assert_eq!(
+        pong["result"]["capabilities"]["named_files"],
+        json!({
+            "chunk_bytes":783360,"max_bytes":67108864,"preview":2,"ticket_ttl_ms":600000,
+            "files":true,"stat":true,"byte_places":true
+        })
+    );
+}
+
+#[test]
+fn named_file_preview_ignores_places_on_non_text_kinds() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let files = [
+        (
+            "index.zip",
+            fixtures::zip(&[b"entry"], 0),
+            "archive",
+            "archive",
+        ),
+        ("still.png", images::png(8, 4, [0; 3]), "image", "original"),
+        ("moving.gif", images::gif(2), "image", "original"),
+        (
+            "binary.bin",
+            (0..=255).cycle().take(512).collect(),
+            "other",
+            "head_b64",
+        ),
+    ];
+    for (name, bytes, ..) in &files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &files.each_ref().map(|case| case.0));
+    let mut client = Client::new(&fixture);
+    for (name, _, kind, field) in files {
+        for level in [1, 2] {
+            let mut params = json!({"pane_id":pane,"file_id":marks[name],"preview":level});
+            let without = client.both("pane.file.open", params.clone());
+            let opened = result(&without);
+            assert!(opened.get("text").is_none(), "{name} at level {level}");
+            assert_eq!(
+                opened.get(field).is_some(),
+                level == 2,
+                "{name} at level {level}"
+            );
+            if level == 2 {
+                assert_eq!(opened["file"]["kind"], kind, "{name}");
+                if name == "moving.gif" {
+                    assert_eq!(opened["original"]["animated"], true);
+                }
+            }
+            for place in [
+                json!({"line":12}),
+                json!({"from_byte":5}),
+                json!({"before_byte":5}),
+            ] {
+                params["place"] = place;
+                assert_eq!(
+                    client.both("pane.file.open", params.clone()),
+                    without,
+                    "{name} at level {level}"
+                );
+            }
+            params["place"] = json!({"line":12,"from_byte":5});
+            assert_eq!(
+                client.both("pane.file.open", params)["error"]["code"],
+                "invalid_params",
+                "{name} at level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn named_file_preview_other_windows_keep_the_file_prefix() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let places = 20_000;
+    let mut late_nul = vec![b'a'; places];
+    late_nul.extend(b"different bytes\0after the NUL");
+    let mut invalid_boundary = vec![b'b'; places];
+    invalid_boundary.extend([0x80; 16]);
+    invalid_boundary.extend(b"valid tail");
+    let files = [
+        ("nul.txt", late_nul, places),
+        ("invalid.txt", invalid_boundary, places + 7),
+    ];
+    for (name, bytes, _) in &files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &files.each_ref().map(|case| case.0));
+    let mut client = Client::new(&fixture);
+    for (name, bytes, at) in files {
+        let places = if name == "nul.txt" {
+            vec![json!({"from_byte": at}), json!("start")]
+        } else {
+            vec![json!({"from_byte": at}), json!({"before_byte": at})]
+        };
+        for place in places {
+            let reply = client.both(
+                "pane.file.open",
+                json!({"pane_id":pane,"file_id":marks[name],"preview":2,"place":place}),
+            );
+            let opened = result(&reply);
+            assert_eq!(opened["file"]["kind"], "other", "{name} at {place}");
+            assert!(opened.get("text").is_none(), "{name} at {place}");
+            assert_eq!(
+                opened["head_b64"],
+                STANDARD.encode(&bytes[..256]),
+                "{name} at {place}"
+            );
+        }
+    }
+}
+
+#[test]
 fn named_file_preview_head_is_opt_in_and_limited_to_256_bytes() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

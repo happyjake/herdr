@@ -1,9 +1,10 @@
 mod avif;
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use crate::api::schema::{PaneFileInfo, PaneFileKind, PaneFileOriginal};
+use crate::picture_resize::ExifOrientation;
 
 use super::{encode_with, picture_budget, raster, Details, Failure};
 
@@ -77,7 +78,10 @@ impl Format {
                 let mut header = Header::new(source, size);
                 match format {
                     raster::Format::Png => png(&mut header),
-                    raster::Format::Jpeg => jpeg(&mut header).map(|px| (px, false)),
+                    raster::Format::Jpeg => {
+                        let (px, orientation) = jpeg(&mut header);
+                        px.map(|px| (orientation.dimensions(px), false))
+                    }
                     raster::Format::Gif => gif(&mut header),
                 }
             }
@@ -142,6 +146,15 @@ impl<R: Read + Seek> Header<R> {
         self.at = next;
         Some(())
     }
+
+    fn take_segment(&mut self, len: u16) -> Option<Vec<u8>> {
+        let at = self.at;
+        self.skip(u64::from(len))?;
+        let mut bytes = vec![0; usize::from(len)];
+        self.reader.seek(SeekFrom::Start(at)).ok()?;
+        self.reader.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
 }
 
 fn dimensions(w: u32, h: u32) -> Option<[u32; 2]> {
@@ -176,7 +189,23 @@ fn png_animation(header: &mut Header<impl Read + Seek>) -> Option<bool> {
     }
 }
 
-fn jpeg(header: &mut Header<impl Read + Seek>) -> Option<[u32; 2]> {
+pub(super) fn jpeg_orientation(bytes: &[u8]) -> ExifOrientation {
+    jpeg(&mut Header::new(Cursor::new(bytes), bytes.len() as u64)).1
+}
+
+fn jpeg(header: &mut Header<impl Read + Seek>) -> (Option<[u32; 2]>, ExifOrientation) {
+    let mut px = None;
+    let mut orientation = None;
+    // A missing or malformed later segment leaves any frame size already read.
+    let _ = jpeg_metadata(header, &mut px, &mut orientation);
+    (px, orientation.unwrap_or_default())
+}
+
+fn jpeg_metadata(
+    header: &mut Header<impl Read + Seek>,
+    px: &mut Option<[u32; 2]>,
+    orientation: &mut Option<ExifOrientation>,
+) -> Option<()> {
     header.skip(2)?;
     loop {
         if header.take::<1>()? != [0xff] {
@@ -193,7 +222,17 @@ fn jpeg(header: &mut Header<impl Read + Seek>) -> Option<[u32; 2]> {
             continue;
         }
         let payload = u16::from_be_bytes(header.take()?).checked_sub(2)?;
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+        if marker == 0xe1 && payload >= 6 && orientation.is_none() {
+            let signature = header.take::<6>()?;
+            if signature == *b"Exif\0\0" {
+                let data = header.take_segment(payload - 6)?;
+                *orientation = Some(ExifOrientation::from_tiff(&data).unwrap_or_default());
+            } else {
+                header.skip(u64::from(payload - 6))?;
+            }
+        } else if px.is_none()
+            && matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+        {
             if payload < 6 {
                 return None;
             }
@@ -202,12 +241,16 @@ fn jpeg(header: &mut Header<impl Read + Seek>) -> Option<[u32; 2]> {
                 return None;
             }
             header.skip(u64::from(payload - 6))?;
-            return dimensions(
+            *px = Some(dimensions(
                 u16::from_be_bytes([w1, w2]).into(),
                 u16::from_be_bytes([h1, h2]).into(),
-            );
+            )?);
+        } else {
+            header.skip(payload.into())?;
         }
-        header.skip(payload.into())?;
+        if px.is_some() && orientation.is_some() {
+            return Some(());
+        }
     }
 }
 
@@ -316,8 +359,6 @@ fn webp(bytes: &[u8], size: u64) -> Option<([u32; 2], bool)> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
 
     fn describe(bytes: &[u8], format: Format) -> (Option<[u32; 2]>, bool) {

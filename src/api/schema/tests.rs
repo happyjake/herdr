@@ -492,6 +492,17 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .collect();
     assert_eq!(operations, names);
 
+    let docs = include_str!("../../../docs/next/website/src/content/docs/socket-api.mdx");
+    let pane_methods = docs
+        .lines()
+        .find(|line| line.starts_with("| Pane | "))
+        .unwrap();
+    let documented: Vec<_> = pane_methods
+        .split('`')
+        .filter(is_named_file_method)
+        .collect();
+    assert_eq!(documented, names);
+
     let schema = protocol_schema_document();
     let schemas = schema["schemas"]["request"]["oneOf"].as_array().unwrap();
     let declared: Vec<_> = schemas
@@ -504,6 +515,42 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     let schema_replies = schema["schemas"]["success_response"]["$defs"]["ResponseResult"]["oneOf"]
         .as_array()
         .unwrap();
+    let reply_kinds = cases[..5]
+        .iter()
+        .map(|(_, _, result)| result["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let ordered_replies = schema_replies
+        .iter()
+        .filter_map(|entry| entry["properties"]["type"]["const"].as_str())
+        .filter(|kind| reply_kinds.contains(kind))
+        .collect::<Vec<_>>();
+    assert_eq!(ordered_replies, reply_kinds);
+
+    let file_reply = schema_replies
+        .iter()
+        .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
+        .unwrap();
+    let fields = file_reply["properties"].as_object().unwrap();
+    assert_eq!(fields.len(), 7);
+    for field in [
+        "type", "file", "text", "image", "original", "archive", "head_b64",
+    ] {
+        assert!(fields.contains_key(field), "missing {field}");
+    }
+    let named_file_docs = docs.split_once("**Named files.**").unwrap().1;
+    for field in [
+        "original",
+        "archive",
+        "head_b64",
+        "from_byte",
+        "before_byte",
+    ] {
+        assert!(
+            named_file_docs.contains(&format!("`{field}`")),
+            "undocumented {field}"
+        );
+    }
+    assert!(named_file_docs.contains("`type: \"pane_file_stat\"`"));
     for (method, params, result) in cases {
         let wire = json!({"id":"named-file","method":method,"params":params});
         let parsed: Request = serde_json::from_value(wire.clone()).unwrap();

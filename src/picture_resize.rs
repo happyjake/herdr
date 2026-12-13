@@ -1,3 +1,5 @@
+mod orientation;
+
 use std::{borrow::Cow, io};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -5,6 +7,8 @@ use tokio::sync::Semaphore;
 
 use crate::api::schema::PanePictureMediaType;
 use crate::ghostty::{KittyImageFormat, KittyPicturePixels};
+
+pub(crate) use orientation::ExifOrientation;
 
 pub(crate) const MAX_ENCODED_BYTES: usize = 768 * 1024;
 const MAX_EDGE_PX: u32 = 4096;

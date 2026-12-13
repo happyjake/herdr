@@ -7,6 +7,8 @@ mod byte_places;
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "jpeg_orientation.rs"]
+mod jpeg_orientation;
 #[path = "preview_kinds.rs"]
 mod preview_kinds;
 #[path = "stat.rs"]

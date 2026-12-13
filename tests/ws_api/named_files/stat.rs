@@ -13,38 +13,61 @@ fn named_file_stat_reads_no_content() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    let path = fixture.home.join("probe.txt");
-    fs::write(&path, "fixture\n").unwrap();
-    let marks = listed(&fixture, &pane, &["probe.txt"]);
-    let id = &marks["probe.txt"];
-    let file = fs::File::open(&path).unwrap();
-    let accessed = || file.metadata().unwrap().accessed().unwrap();
-    let reset = || {
-        let old = UNIX_EPOCH + Duration::from_secs(946_656_000);
-        file.set_times(fs::FileTimes::new().set_accessed(old))
-            .unwrap();
-    };
-    reset();
-    let before = accessed();
-    assert_eq!(fs::read(&path).unwrap(), b"fixture\n");
-    if accessed() == before {
-        eprintln!("skipping access-time check on a filesystem that leaves it unchanged on read");
-        return;
+    let files = [
+        ("probe.txt", b"fixture\n".to_vec(), "text"),
+        (
+            "index.zip",
+            b"PK\x05\x06".iter().copied().chain([0; 18]).collect(),
+            "archive",
+        ),
+        ("image.png", images::png(8, 4, [0; 3]), "image"),
+        ("bytes.bin", vec![0, 1, 2, 3], "other"),
+    ];
+    for (name, bytes, _) in &files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
     }
-
-    reset();
-    let before = accessed();
+    let marks = listed(&fixture, &pane, &files.each_ref().map(|case| case.0));
     let mut client = Client::new(&fixture);
-    assert_eq!(
-        stat(&mut client, &pane, id)["result"]["type"],
-        "pane_file_stat"
-    );
-    assert_eq!(accessed(), before);
-    assert_eq!(
-        result(&client.open(&pane, id, Value::Null))["text"]["content"],
-        "fixture\n"
-    );
-    assert_ne!(accessed(), before);
+    for (name, bytes, kind) in files {
+        let id = &marks[name];
+        let path = fixture.home.join(name);
+        let file = fs::File::open(&path).unwrap();
+        let accessed = || file.metadata().unwrap().accessed().unwrap();
+        let reset = || {
+            let old = UNIX_EPOCH + Duration::from_secs(946_656_000);
+            file.set_times(fs::FileTimes::new().set_accessed(old))
+                .unwrap();
+        };
+        reset();
+        let before = accessed();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let tracks_reads = accessed() != before;
+
+        reset();
+        let before = accessed();
+        let reply = stat(&mut client, &pane, id);
+        let probe = &reply["result"];
+        assert_eq!(probe["type"], "pane_file_stat", "{name}");
+        if tracks_reads {
+            assert_eq!(accessed(), before, "stat read {name}");
+        } else {
+            eprintln!("skipping access-time check for {name} on a filesystem that leaves it unchanged on read");
+        }
+        let reply = client.both(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2}),
+        );
+        let preview = &result(&reply)["file"];
+        assert_eq!(preview["kind"], kind, "{name}");
+        assert_eq!(
+            *probe,
+            json!({"type":"pane_file_stat","version":preview["version"],"size":preview["size"],"modified_ms":preview["modified_ms"]}),
+            "{name}"
+        );
+        if tracks_reads {
+            assert_ne!(accessed(), before, "open did not read {name}");
+        }
+    }
 }
 
 #[test]
