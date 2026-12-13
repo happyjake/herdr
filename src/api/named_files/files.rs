@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, OnceLock, PoisonError, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::api::{
@@ -9,9 +9,13 @@ use crate::api::{
     ApiRequestSender,
 };
 
-use super::{policy::Refusal, policy_cache::PolicySnapshot, IdEntry, PaneFiles, SharedNamedFiles};
+use super::{
+    policy::{Policy, Refusal},
+    IdEntry, PaneFiles, SharedNamedFiles,
+};
 
 const MAX_FILES: usize = 512;
+const JUDGMENT_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PaneFilesCapture(Arc<OnceLock<Weak<PaneFiles>>>);
@@ -65,24 +69,43 @@ pub(in crate::api) fn handle_files(
     if !listing.config.enabled {
         return disabled();
     }
-    let (entries, more) = capture
+    let (entries, table_len) = capture
         .0
         .get()
         .and_then(Weak::upgrade)
-        .map_or_else(|| (Vec::new(), false), |table| table.newest_files());
-    let files = match listing.policy.get() {
-        Some(policy) => entries
-            .into_iter()
-            .filter_map(|(id, entry)| describe(id, entry, &policy))
-            .collect(),
-        None => Vec::new(),
-    };
-    reply.result = ResponseResult::PaneFiles { files, more };
+        .map_or_else(|| (Vec::new(), 0), |table| table.newest_files());
+    let snapshot = listing.policy.get();
+    reply.result = describe_files(
+        entries,
+        table_len,
+        snapshot.as_ref().map(|snapshot| &snapshot.policy),
+        Instant::now,
+    );
     serde_json::to_string(&reply).unwrap_or(response)
 }
 
+fn describe_files(
+    entries: Vec<(String, IdEntry)>,
+    table_len: usize,
+    policy: Option<&Policy>,
+    mut now: impl FnMut() -> Instant,
+) -> ResponseResult {
+    let mut files = Vec::with_capacity(entries.len());
+    if let Some(policy) = policy {
+        let deadline = now() + JUDGMENT_BUDGET;
+        for (id, entry) in entries {
+            if now() >= deadline {
+                break;
+            }
+            files.extend(describe(id, entry, policy));
+        }
+    }
+    let more = table_len > files.len();
+    ResponseResult::PaneFiles { files, more }
+}
+
 impl PaneFiles {
-    fn newest_files(&self) -> (Vec<(String, IdEntry)>, bool) {
+    fn newest_files(&self) -> (Vec<(String, IdEntry)>, usize) {
         let table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Copy only the requested window, then release the table before disk work.
         let entries = table
@@ -92,27 +115,99 @@ impl PaneFiles {
             .take(MAX_FILES)
             .filter_map(|id| table.by_id.get(id).map(|entry| (id.clone(), entry.clone())))
             .collect();
-        (entries, table.by_id.len() > MAX_FILES)
+        (entries, table.by_id.len())
     }
 }
 
-fn describe(id: String, entry: IdEntry, snapshot: &PolicySnapshot) -> Option<PaneFilesEntry> {
-    let metadata = match snapshot.file_metadata(&entry.file.spelling) {
+fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntry> {
+    let metadata = match policy.judge_open(&entry.file.spelling) {
         Ok(metadata) => Some(metadata),
-        Err(Refusal::Gone) => None,
-        Err(Refusal::Refused) => return None,
+        // The lookup has already checked the spelling. A missing path still
+        // needs a policy check on the remembered canonical path we display.
+        Err(rejected)
+            if matches!(rejected.reason, Refusal::Gone)
+                && policy.allows_canonical(&entry.original.canonical) =>
+        {
+            None
+        }
+        Err(_) => return None,
     };
+    if entry.original.spelling != entry.file.spelling
+        && matches!(
+            policy.judge_open(&entry.original.spelling),
+            Err(rejected) if matches!(rejected.reason, Refusal::Refused)
+        )
+    {
+        return None;
+    }
     let canonical = metadata
         .as_ref()
-        .map_or(&entry.file.canonical, |metadata| &metadata.canonical);
+        .map_or(&entry.original.canonical, |metadata| &metadata.canonical);
     Some(PaneFilesEntry {
         id,
         name: canonical.file_name()?.to_string_lossy().into_owned(),
-        path: snapshot.policy.display_path(canonical),
+        path: policy.display_path(canonical),
         printed: entry.printed.to_string(),
-        size: metadata.as_ref().map(|metadata| metadata.size),
-        modified_ms: metadata.as_ref().map(|metadata| metadata.modified_ms),
+        size: metadata.as_ref().map(|metadata| metadata.facts.size),
+        modified_ms: metadata.as_ref().map(|metadata| metadata.facts.modified_ms),
         seq: entry.seq,
         gone: metadata.is_none(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::named_files::ListedFile, config::NamedFilesConfig};
+
+    #[test]
+    fn pane_files_budget_keeps_only_the_newest_completed_entries() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let policy = Policy::for_server(&NamedFilesConfig {
+            extra_roots: vec![root.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let missing = root.join(format!("pane-files-{:016x}", u64::from_ne_bytes(nonce)));
+        let entries: Vec<_> = (1..=3)
+            .rev()
+            .map(|seq| {
+                let printed = format!("file-{seq}.txt");
+                let spelling = missing.join(&printed);
+                let file = Arc::new(ListedFile {
+                    canonical: spelling.clone(),
+                    spelling,
+                });
+                (
+                    format!("f_{seq}"),
+                    IdEntry {
+                        original: file.clone(),
+                        file,
+                        printed: printed.into(),
+                        seq,
+                    },
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        let full = describe_files(entries.clone(), 3, Some(&policy), || start);
+        let ResponseResult::PaneFiles { files, more: false } = full else {
+            panic!("expected a complete list: {full:?}");
+        };
+        assert_eq!(files.len(), 3);
+
+        let mut elapsed = [0, 0, 1999, 2000].into_iter();
+        let partial = describe_files(entries, 3, Some(&policy), || {
+            start + Duration::from_millis(elapsed.next().unwrap())
+        });
+        let ResponseResult::PaneFiles { files, more } = partial else {
+            panic!("expected a file list: {partial:?}");
+        };
+        assert_eq!(
+            files.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            [3, 2]
+        );
+        assert!(more);
+    }
 }

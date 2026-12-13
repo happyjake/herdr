@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{
     mpsc::{self, SyncSender},
     Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak,
@@ -7,10 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::NamedFilesConfig;
 
-use super::{
-    policy::{FileMetadata, Policy, Refusal},
-    DiskAnswers, Listing, ReadCache,
-};
+use super::{policy::Policy, DiskAnswers, Listing};
 
 // Keep several refresh ticks short enough to exercise in unit tests.
 pub(super) const REFRESH_INTERVAL: Duration = if cfg!(test) {
@@ -24,29 +20,7 @@ const RELOAD_WAIT: Duration = Duration::from_millis(250);
 
 pub(super) struct PolicySnapshot {
     pub(super) policy: Policy,
-    pub(super) answers: ReadCache,
-    metadata: Mutex<DiskAnswers<PathBuf, MetadataAnswer>>,
-}
-
-type MetadataAnswer = Result<Arc<FileMetadata>, Refusal>;
-
-impl PolicySnapshot {
-    pub(super) fn file_metadata(&self, spelling: &PathBuf) -> MetadataAnswer {
-        let cached = self
-            .metadata
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(spelling);
-        if let Some(answer) = cached {
-            return answer;
-        }
-        let answer = self.policy.file_metadata(spelling).map(Arc::new);
-        self.metadata
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remember(spelling.clone(), answer.clone());
-        answer
-    }
+    pub(super) answers: Mutex<DiskAnswers>,
 }
 
 #[derive(Default)]
@@ -73,7 +47,6 @@ impl SnapshotCell {
             Arc::new(PolicySnapshot {
                 policy,
                 answers: Mutex::default(),
-                metadata: Mutex::default(),
             }),
         ));
         self.published.notify_all();

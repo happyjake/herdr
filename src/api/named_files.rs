@@ -7,7 +7,6 @@ mod policy_cache;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    hash::Hash,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak},
     time::{Duration, Instant},
@@ -506,10 +505,8 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
     chosen
 }
 
-type ReadCache = Mutex<DiskAnswers<CacheKey, Option<Arc<ListedFile>>>>;
-
 struct ReadAnswers<'a> {
-    cache: &'a ReadCache,
+    cache: &'a Mutex<DiskAnswers>,
     folders: Arc<Folders>,
     seen: HashMap<Box<str>, Option<Arc<ListedFile>>>,
     lookups_left: usize,
@@ -517,7 +514,7 @@ struct ReadAnswers<'a> {
 }
 
 impl<'a> ReadAnswers<'a> {
-    fn new(cache: &'a ReadCache, folders: Arc<Folders>) -> Self {
+    fn new(cache: &'a Mutex<DiskAnswers>, folders: Arc<Folders>) -> Self {
         Self {
             cache,
             folders,
@@ -572,27 +569,19 @@ struct CacheKey {
     folders: Arc<Folders>,
 }
 
-struct DiskAnswers<K, V> {
-    by_key: HashMap<K, V>,
-    oldest_first: VecDeque<(Instant, K)>,
+#[derive(Default)]
+struct DiskAnswers {
+    by_key: HashMap<CacheKey, Option<Arc<ListedFile>>>,
+    oldest_first: VecDeque<(Instant, CacheKey)>,
 }
 
-impl<K, V> Default for DiskAnswers<K, V> {
-    fn default() -> Self {
-        Self {
-            by_key: HashMap::new(),
-            oldest_first: VecDeque::new(),
-        }
-    }
-}
-
-impl<K: Clone + Eq + Hash, V: Clone> DiskAnswers<K, V> {
-    fn get(&mut self, key: &K) -> Option<V> {
+impl DiskAnswers {
+    fn get(&mut self, key: &CacheKey) -> Option<Option<Arc<ListedFile>>> {
         self.expire(Instant::now());
         self.by_key.get(key).cloned()
     }
 
-    fn remember(&mut self, key: K, answer: V) {
+    fn remember(&mut self, key: CacheKey, answer: Option<Arc<ListedFile>>) {
         let now = Instant::now();
         self.expire(now);
         if self.by_key.contains_key(&key) {
@@ -662,6 +651,7 @@ impl PaneFiles {
 #[derive(Debug, Clone)]
 struct IdEntry {
     file: Arc<ListedFile>,
+    original: Arc<ListedFile>,
     printed: Arc<str>,
     seq: u64,
 }
@@ -696,6 +686,7 @@ impl IdTable {
         self.by_id.insert(
             id.clone(),
             IdEntry {
+                original: file.clone(),
                 file,
                 printed,
                 seq: self.seq,

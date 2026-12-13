@@ -571,6 +571,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn named_file_inspection_refuses_a_replaced_parent() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, _) = fixture();
+        let parent = dir.join("parent");
+        let replacement = dir.join("replacement");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(parent.join("report.txt"), b"fixture").unwrap();
+        std::fs::write(replacement.join("report.txt"), b"different contents").unwrap();
+
+        let checked = parent.join("report.txt").canonicalize().unwrap();
+        let facts = named_file::inspect(&checked).unwrap();
+        assert_eq!(facts.size, 7);
+        assert_eq!(
+            facts,
+            named_file::descriptor_facts(&named_file::open_read(&checked).unwrap()).unwrap()
+        );
+        std::fs::rename(&parent, dir.join("previous-parent")).unwrap();
+        symlink(replacement, parent).unwrap();
+        let inspected = named_file::inspect(&checked);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(inspected.is_err(), "{inspected:?}");
+    }
+
     #[test]
     fn named_file_open_admits_only_four_simultaneous_reads() {
         let state = OpenState::default();

@@ -51,7 +51,7 @@ fn not_regular() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "not a regular file")
 }
 
-pub(crate) fn modified_ms(time: SystemTime) -> i64 {
+fn modified_ms(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_millis().min(i64::MAX as u128) as i64,
         Err(error) => -(error.duration().as_millis().min(i64::MAX as u128) as i64),
@@ -60,40 +60,51 @@ pub(crate) fn modified_ms(time: SystemTime) -> i64 {
 
 #[cfg(unix)]
 pub(crate) fn open_read(path: &Path) -> io::Result<File> {
+    let (parent, name) = checked_parent(path)?;
+    open_at(
+        &parent,
+        &name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+}
+
+#[cfg(unix)]
+fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
     use std::ffi::CString;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
     use std::path::Component;
 
-    let mut parts = path.components().peekable();
+    let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) {
         return Err(not_regular());
     }
+    let Some(Component::Normal(name)) = parts.next_back() else {
+        return Err(not_regular());
+    };
     // Resolve from directory descriptors so a parent replaced by a link
-    // after canonicalization cannot redirect the open.
+    // after canonicalization cannot redirect inspection or open.
     let mut dir = OpenOptions::new()
         .read(true)
         .custom_flags(DIR_FLAGS)
         .open("/")?;
-    while let Some(Component::Normal(name)) = parts.next() {
-        let name = CString::new(name.as_bytes())?;
-        let last = parts.peek().is_none();
-        let flags = if last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
-        } else {
-            DIR_FLAGS
+    for part in parts {
+        let Component::Normal(directory) = part else {
+            return Err(not_regular());
         };
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let next = unsafe { File::from_raw_fd(fd) };
-        if last {
-            return Ok(next);
-        }
-        dir = next;
+        dir = open_at(&dir, &CString::new(directory.as_bytes())?, DIR_FLAGS)?;
     }
-    Err(not_regular())
+    Ok((dir, CString::new(name.as_bytes())?))
+}
+
+#[cfg(unix)]
+fn open_at(dir: &File, name: &std::ffi::CStr, flags: libc::c_int) -> io::Result<File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(all(unix, target_os = "linux"))]
@@ -107,14 +118,20 @@ const DIR_FLAGS: libc::c_int =
 
 #[cfg(windows)]
 pub(crate) fn open_read(path: &Path) -> io::Result<File> {
-    use std::ffi::OsString;
-    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-
     let mut options = OpenOptions::new();
     options.read(true);
     no_follow(&mut options);
     let file = options.open(path)?;
+    verify_final_path(&file, path)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn verify_final_path(file: &File, path: &Path) -> io::Result<()> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
     let handle = file.as_raw_handle();
     let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
     if needed == 0 {
@@ -128,7 +145,7 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
     if Path::new(&OsString::from_wide(&resolved[..written as usize])) != path {
         return Err(not_regular());
     }
-    Ok(file)
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -170,7 +187,43 @@ fn no_follow(_options: &mut OpenOptions) {}
 
 #[cfg(unix)]
 pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
-    unix_facts(path.symlink_metadata()?)
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
+
+    let (parent, name) = checked_parent(path)?;
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // The parent descriptor and no-follow flag pin the lookup to the checked
+    // directory without opening the file for data access.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(not_regular());
+    }
+    #[cfg(target_os = "netbsd")]
+    let (ctime_nsec, mtime_nsec) = (stat.st_ctimensec, stat.st_mtimensec);
+    #[cfg(not(target_os = "netbsd"))]
+    let (ctime_nsec, mtime_nsec) = (stat.st_ctime_nsec, stat.st_mtime_nsec);
+    let modified_ns = i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(mtime_nsec);
+    let max_ms = i128::from(i64::MAX);
+    Ok(Facts {
+        identity: FileIdentity {
+            device: i128::from(stat.st_dev) as u64,
+            inode: i128::from(stat.st_ino) as u64,
+        },
+        size: stat.st_size as u64,
+        changed_ns: i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(ctime_nsec),
+        modified_ms: (modified_ns / 1_000_000).clamp(-max_ms, max_ms) as i64,
+    })
 }
 
 #[cfg(unix)]
@@ -209,7 +262,9 @@ pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
     let mut options = OpenOptions::new();
     no_follow(&mut options);
     options.access_mode(FILE_READ_ATTRIBUTES);
-    descriptor_facts(&options.open(path)?)
+    let file = options.open(path)?;
+    verify_final_path(&file, path)?;
+    descriptor_facts(&file)
 }
 
 #[cfg(windows)]

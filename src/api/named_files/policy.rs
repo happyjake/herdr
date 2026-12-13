@@ -15,16 +15,10 @@ pub(super) struct Folders {
     pub pane: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) enum Refusal {
     Gone,
     Refused,
-}
-
-pub(super) struct FileMetadata {
-    pub(super) canonical: PathBuf,
-    pub(super) size: u64,
-    pub(super) modified_ms: i64,
 }
 
 pub(super) struct JudgedFile {
@@ -188,35 +182,19 @@ impl Policy {
     }
 
     pub(crate) fn check_absolute(&self, spelling: &Path) -> Result<ListedFile, Refusal> {
-        self.resolve_metadata(spelling).map(|(file, _)| file)
-    }
-
-    pub(super) fn file_metadata(&self, spelling: &Path) -> Result<FileMetadata, Refusal> {
-        let (file, metadata) = self.resolve_metadata(spelling)?;
-        let modified = metadata.modified().map_err(refusal_for_io)?;
-        Ok(FileMetadata {
-            canonical: file.canonical,
-            size: metadata.len(),
-            modified_ms: crate::platform::named_file::modified_ms(modified),
-        })
-    }
-
-    fn resolve_metadata(
-        &self,
-        spelling: &Path,
-    ) -> Result<(ListedFile, std::fs::Metadata), Refusal> {
         let resolved = self
             .resolve_absolute(spelling)
             .map_err(|rejected| rejected.reason)?;
         // Reject a final link if it appeared after canonicalization.
-        let metadata = resolved
+        if !resolved
             .canonical
             .symlink_metadata()
-            .map_err(refusal_for_io)?;
-        if !metadata.is_file() {
+            .map_err(refusal_for_io)?
+            .is_file()
+        {
             return Err(Refusal::Refused);
         }
-        Ok((resolved, metadata))
+        Ok(resolved)
     }
 
     pub(super) fn judge_open(&self, spelling: &Path) -> Result<JudgedFile, RejectedPath> {
@@ -265,13 +243,7 @@ impl Policy {
             reason: refusal_for_io(error),
             canonical: None,
         })?;
-        if !self
-            .roots
-            .iter()
-            .filter_map(|root| root.canonical.as_ref())
-            .any(|root| canonical.starts_with(root))
-            || self.is_secret(&canonical)
-        {
+        if !self.allows_canonical(&canonical) {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: Some(canonical),
@@ -281,6 +253,14 @@ impl Policy {
             canonical,
             spelling: spelling.to_owned(),
         })
+    }
+
+    pub(super) fn allows_canonical(&self, canonical: &Path) -> bool {
+        self.roots
+            .iter()
+            .filter_map(|root| root.canonical.as_ref())
+            .any(|root| canonical.starts_with(root))
+            && !self.is_secret(canonical)
     }
 
     fn is_secret(&self, path: &Path) -> bool {

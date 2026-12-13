@@ -161,6 +161,13 @@ fn pane_files_rejudges_deleted_and_refused_paths_without_reading() {
         .collect();
     assert_eq!(names, ["gone.md", "redirect.md", "metadata.md"]);
 
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    let initial = list();
+    let files = entries(&initial);
+    assert_eq!(files.len(), 3);
+    assert_eq!(initial["result"]["more"], false);
+    assert!(files.iter().all(|file| file["gone"] == false));
+
     fs::remove_file(fixture.home.join("gone.md")).unwrap();
     let redirected = fixture.home.join("redirect.md");
     fs::remove_file(&redirected).unwrap();
@@ -168,10 +175,11 @@ fn pane_files_rejudges_deleted_and_refused_paths_without_reading() {
     let metadata_only = fixture.home.join("metadata.md");
     fs::set_permissions(&metadata_only, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let reply = fixture.request("pane.files", json!({"pane_id":pane}));
+    let reply = list();
     let files = entries(&reply);
     let ids: Vec<_> = files.iter().map(|file| &file["id"]).collect();
     assert_eq!(ids, [&marks[2]["id"], &marks[0]["id"]], "{reply}");
+    assert_eq!(reply["result"]["more"], true);
     assert_eq!(files[0]["gone"], false);
     assert_eq!(files[0]["size"], 7);
     assert!(files[0]["modified_ms"].is_i64());
@@ -195,19 +203,72 @@ fn pane_files_rejudges_deleted_and_refused_paths_without_reading() {
         assert_eq!(open(2)["error"]["code"], "file_refused");
     }
     let trace_before = fs::read(&trace).unwrap();
-    assert_eq!(
-        fixture.request("pane.files", json!({"pane_id":pane})),
-        reply
-    );
+    assert_eq!(list(), reply);
     assert_eq!(fs::read(trace).unwrap(), trace_before);
 
     fs::write(fixture.home.join("gone.md"), b"restored").unwrap();
-    thread::sleep(Duration::from_millis(2050));
-    let refreshed = fixture.request("pane.files", json!({"pane_id":pane}));
+    let refreshed = list();
     let restored = &entries(&refreshed)[1];
     assert_eq!(restored["id"], marks[0]["id"]);
     assert_eq!(restored["gone"], false);
     assert_eq!(restored["size"], 8);
+}
+
+#[test]
+fn pane_files_omits_a_gone_alias_to_a_now_refused_target() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("archive.md"), b"fixture").unwrap();
+    let alias = fixture.home.join("alias.md");
+    std::os::unix::fs::symlink("archive.md", &alias).unwrap();
+    let pane = fixture.pane();
+    fixture.print(&pane, "alias.md\nrows ready\n");
+    let read = fixture.request("pane.read", read_params(&pane, 10));
+    let id = &read["result"]["read"]["files"][0]["id"];
+    assert!(id.is_string());
+
+    fs::remove_file(alias).unwrap();
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    let before = list();
+    assert_eq!(entries(&before)[0]["id"], *id);
+    assert_eq!(entries(&before)[0]["gone"], true);
+    assert_eq!(entries(&before)[0]["path"], "~/archive.md");
+
+    fixture.reload("extra_secrets = ['archive.md']\n");
+    let after = list();
+    assert!(entries(&after).is_empty(), "{after}");
+}
+
+#[test]
+fn pane_files_omits_a_refused_first_spelling_even_when_open_accepts_the_latest() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    fs::write(fixture.home.join("report.md"), b"fixture").unwrap();
+    fs::write(fixture.home.join("credentials.json"), b"secret fixture").unwrap();
+    let alias = fixture.home.join("alias.md");
+    std::os::unix::fs::symlink("report.md", &alias).unwrap();
+    let pane = fixture.pane();
+    fixture.print(&pane, "alias.md\nreport.md\nrows ready\n");
+    let read = fixture.request("pane.read", read_params(&pane, 10));
+    let marks = read["result"]["read"]["files"].as_array().unwrap();
+    assert_eq!(marks.len(), 2, "{read}");
+    let id = &marks[0]["id"];
+    assert_eq!(*id, marks[1]["id"]);
+
+    let list = || fixture.request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(entries(&list())[0]["printed"], "alias.md");
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink("credentials.json", &alias).unwrap();
+    let redirected = list();
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink("report.md", &alias).unwrap();
+    fixture.reload("extra_secrets = ['alias.md']\n");
+
+    let refused = list();
+    assert!(entries(&refused).is_empty(), "{refused}");
+    assert!(entries(&redirected).is_empty(), "{redirected}");
+    let open = fixture.request("pane.file.open", json!({"pane_id":pane,"file_id":id}));
+    assert_eq!(open["result"]["file"]["path"], "~/report.md", "{open}");
 }
 
 #[test]
@@ -231,18 +292,14 @@ fn pane_files_limits_the_newest_entries_and_reports_more() {
 
     let params = json!({"pane_id":pane});
     let started = Instant::now();
-    let cold = unix_raw(&fixture, "pane.files", params.clone());
-    let cold_time = started.elapsed();
-    let started = Instant::now();
-    let warm = unix_raw(&fixture, "pane.files", params.clone());
-    let warm_time = started.elapsed();
-    assert_eq!(cold, warm);
-    let reply: Value = serde_json::from_str(&cold).unwrap();
+    let raw = unix_raw(&fixture, "pane.files", params.clone());
+    let elapsed = started.elapsed();
+    let reply: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(entries(&reply).len(), 512);
     assert_eq!(reply["result"]["more"], false);
     eprintln!(
-        "pane.files for 512 ids ({} reply bytes): cold {cold_time:?}, warm {warm_time:?}",
-        cold.len()
+        "pane.files for 512 ids ({} reply bytes): {elapsed:?}",
+        raw.len()
     );
 
     let mut older = read_params(&pane, 32);
@@ -275,13 +332,20 @@ fn pane_files_is_scoped_to_one_pane_and_follows_live_config() {
     assert!(entries(&files(&first)).is_empty());
     fixture.print(&first, "first.md\nrows ready\n");
     fixture.print(&second, "second.md\nrows ready\n");
-    fixture.request("pane.read", read_params(&first, 10));
-    fixture.request("pane.read", read_params(&second, 10));
-    for (pane, name) in [(&first, "first.md"), (&second, "second.md")] {
+    let first_read = fixture.request("pane.read", read_params(&first, 10));
+    let second_read = fixture.request("pane.read", read_params(&second, 10));
+    let first_id = &first_read["result"]["read"]["files"][0]["id"];
+    let second_id = &second_read["result"]["read"]["files"][0]["id"];
+    assert_ne!(first_id, second_id);
+    for (pane, name, id) in [
+        (&first, "first.md", first_id),
+        (&second, "second.md", second_id),
+    ] {
         let reply = files(pane);
         let entries = entries(&reply);
         assert_eq!(entries.len(), 1, "{reply}");
         assert_eq!(entries[0]["name"], name);
+        assert_eq!(entries[0]["id"], *id);
     }
 
     let unknown = "w9999:p9999".to_owned();

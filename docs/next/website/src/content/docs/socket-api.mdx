@@ -1668,7 +1668,8 @@ replies omit `files`.
 `capabilities.named_files.files: true`, call `pane.files` with `{pane_id}`.
 The result has `type: "pane_files"`, `files`, and `more`. The server
 checks up to 512 of the pane's remembered files, highest `seq` first.
-`more` is true when the pane remembers more than 512 files.
+`more` is true when the table holds more than was sent, or when the
+server stopped judging at its 2 s budget.
 
 Each entry has `id` for use as `file_id` in `pane.file.open`, the file's
 `name`, its resolved display `path`, and `printed`. The display path uses
@@ -1679,7 +1680,7 @@ increases each time the pane gets a new file id.
 For a file that still resolves, `gone` is false, `size` is in bytes, and
 `modified_ms` is in Unix milliseconds. A missing file has `gone: true`
 and omits `size` and `modified_ms`. The server omits any file the current
-policy refuses. The server can reuse disk answers for up to two seconds.
+policy refuses. The server checks each file afresh on every request.
 It sends no `kind`, reads no file contents, and writes no named-file trace
 line. The request returns `named_files_off` when the operator has disabled
 named files and `pane_not_found` for an unknown pane.
