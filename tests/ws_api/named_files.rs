@@ -1,4 +1,8 @@
 use serde_json::{json, Value};
+use std::io::BufRead;
+use std::os::fd::AsRawFd;
+
+use drain_result::{PeerDrain, PeerEnd};
 
 use super::*;
 
@@ -6,6 +10,153 @@ use super::*;
 mod files;
 #[path = "named_files/open.rs"]
 mod open;
+
+const PEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn set_receive_buffer(socket: &impl AsRawFd, bytes: libc::c_int) {
+    // SAFETY: The socket is open and the option points to an initialized integer.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const bytes).cast(),
+            std::mem::size_of_val(&bytes) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+mod drain_result {
+    use std::io;
+
+    pub(super) enum PeerEnd {
+        Eof,
+        Reset,
+        TimedOut,
+    }
+
+    #[must_use = "check how the peer ended the stream"]
+    pub(super) struct PeerDrain {
+        bytes: u64,
+        end: PeerEnd,
+    }
+
+    impl PeerDrain {
+        pub(super) fn new(bytes: u64, end: PeerEnd) -> Self {
+            Self { bytes, end }
+        }
+
+        pub(super) fn closed(self, message: &str) -> u64 {
+            assert!(
+                !matches!(self.end, PeerEnd::TimedOut),
+                "{message}: socket stayed open"
+            );
+            self.bytes
+        }
+
+        pub(super) fn closed_after_probe(
+            self,
+            message: &str,
+            probe_and_drain: impl FnOnce() -> io::Result<Self>,
+        ) -> u64 {
+            if !matches!(self.end, PeerEnd::TimedOut) {
+                return self.closed(message);
+            }
+            match probe_and_drain() {
+                Ok(after_probe) => self.bytes + after_probe.closed(message),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    self.bytes
+                }
+                Err(error) => panic!("{message}: close probe failed: {error}"),
+            }
+        }
+
+        pub(super) fn ended(self, message: &str) -> u64 {
+            assert!(
+                !matches!(self.end, PeerEnd::Reset),
+                "{message}: connection reset"
+            );
+            self.closed(message)
+        }
+    }
+}
+
+// Charge queued reads, socket waits and EINTR to one deadline.
+struct PeerReader<'a> {
+    peer: &'a mut std::io::BufReader<TcpStream>,
+    deadline: Instant,
+}
+
+impl<'a> PeerReader<'a> {
+    fn new(peer: &'a mut std::io::BufReader<TcpStream>, deadline: Instant) -> Self {
+        Self { peer, deadline }
+    }
+
+    fn set_read_timeout(&self) -> io::Result<()> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.peer.get_ref().set_read_timeout(Some(remaining))
+    }
+
+    fn drain(mut self, mut output: impl Write) -> PeerDrain {
+        let mut buffer = [0; 8192];
+        let mut bytes = 0;
+        let end = loop {
+            match self.read(&mut buffer) {
+                Ok(0) => break PeerEnd::Eof,
+                Ok(count) => {
+                    output
+                        .write_all(&buffer[..count])
+                        .expect("copying peer bytes");
+                    bytes += count as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    break PeerEnd::Reset
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => break PeerEnd::TimedOut,
+                Err(error) => panic!("reading from peer: {error}"),
+            }
+        };
+        PeerDrain::new(bytes, end)
+    }
+}
+
+impl Read for PeerReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.set_read_timeout()?;
+            match self.peer.read(buffer) {
+                Err(error) if retryable_socket_read(&error) => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl BufRead for PeerReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        loop {
+            self.set_read_timeout()?;
+            match self.peer.fill_buf() {
+                Ok(_) => return Ok(self.peer.buffer()),
+                Err(error) if retryable_socket_read(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.peer.consume(count);
+    }
+}
 
 // Keep every named-file fixture on the same server build while the shared
 // Cargo target directory is in use.

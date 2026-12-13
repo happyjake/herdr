@@ -13,7 +13,7 @@ pub mod support;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
@@ -340,7 +340,8 @@ impl JsonLineReader {
             match self.stream.read(&mut bytes) {
                 Ok(0) => panic!("stream closed while waiting for json line"),
                 Ok(n) => self.buf.extend_from_slice(&bytes[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => panic!("failed to read json line: {err}"),
@@ -367,8 +368,42 @@ fn open_unix_subscription(socket_path: &Path, json: &str) -> JsonLineReader {
 
 // ---- WebSocket client ----
 
+fn retryable_socket_read(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+struct ClientSocket {
+    stream: TcpStream,
+    handshaking: bool,
+}
+
+impl Read for ClientSocket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.stream.read(buffer) {
+            // Tungstenite retains the pending handshake only on WouldBlock.
+            Err(error) if self.handshaking && retryable_socket_read(&error) => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            result => result,
+        }
+    }
+}
+
+impl Write for ClientSocket {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 struct WsClient {
-    websocket: WebSocket<TcpStream>,
+    websocket: WebSocket<ClientSocket>,
 }
 
 impl WsClient {
@@ -394,20 +429,15 @@ impl WsClient {
     fn read_raw(&mut self, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for websocket json message"
+            );
             match self.websocket.read() {
                 Ok(Message::Text(text)) => return text.as_str().to_string(),
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
                 Ok(other) => panic!("unexpected websocket message: {other:?}"),
-                Err(tungstenite::Error::Io(err))
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        panic!("timed out waiting for websocket json message");
-                    }
-                }
+                Err(tungstenite::Error::Io(err)) if retryable_socket_read(&err) => continue,
                 Err(err) => panic!("failed to read websocket message: {err}"),
             }
         }
@@ -420,22 +450,16 @@ impl WsClient {
     fn try_read_json(&mut self, timeout: Duration) -> Option<serde_json::Value> {
         let deadline = Instant::now() + timeout;
         loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
             match self.websocket.read() {
                 Ok(Message::Text(text)) => {
                     return Some(serde_json::from_str(text.as_str()).unwrap());
                 }
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
                 Ok(other) => panic!("unexpected websocket message: {other:?}"),
-                Err(tungstenite::Error::Io(err))
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                }
+                Err(tungstenite::Error::Io(err)) if retryable_socket_read(&err) => continue,
                 Err(err) => panic!("failed to read websocket message: {err}"),
             }
         }
@@ -452,18 +476,23 @@ impl WsClient {
 fn complete_client_handshake(
     request: tungstenite::handshake::client::Request,
     stream: TcpStream,
-) -> WebSocket<TcpStream> {
+) -> WebSocket<ClientSocket> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut pending = match tungstenite::client::client(request, stream) {
-        Ok((websocket, _response)) => return websocket,
-        Err(tungstenite::HandshakeError::Interrupted(pending)) => pending,
-        Err(tungstenite::HandshakeError::Failure(err)) => panic!("ws handshake failed: {err}"),
+    let socket = ClientSocket {
+        stream,
+        handshaking: true,
     };
+    let mut result = tungstenite::client::client(request, socket);
     loop {
         assert!(Instant::now() < deadline, "ws handshake timed out");
-        match pending.handshake() {
-            Ok((websocket, _response)) => return websocket,
-            Err(tungstenite::HandshakeError::Interrupted(next)) => pending = next,
+        match result {
+            Ok((mut websocket, _response)) => {
+                websocket.get_mut().handshaking = false;
+                return websocket;
+            }
+            Err(tungstenite::HandshakeError::Interrupted(pending)) => {
+                result = pending.handshake();
+            }
             Err(tungstenite::HandshakeError::Failure(err)) => panic!("ws handshake failed: {err}"),
         }
     }
@@ -620,9 +649,13 @@ fn start_named_session_ws_test_server(session_name: &str) -> WsTestServer {
     }
 }
 
-fn wait_for_websocket_close(websocket: &mut WebSocket<TcpStream>, timeout: Duration) {
+fn wait_for_websocket_close(websocket: &mut WebSocket<ClientSocket>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for websocket close"
+        );
         match websocket.read() {
             Ok(Message::Close(_)) => return,
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
@@ -641,17 +674,7 @@ fn wait_for_websocket_close(websocket: &mut WebSocket<TcpStream>, timeout: Durat
             {
                 return;
             }
-            Err(tungstenite::Error::Io(err))
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for websocket close"
-                );
-            }
+            Err(tungstenite::Error::Io(err)) if retryable_socket_read(&err) => continue,
             Err(err) => panic!("failed while waiting for websocket close: {err}"),
         }
     }
@@ -1123,6 +1146,10 @@ fn websocket_idle_but_alive_client_survives_liveness_pings() {
     let mut ping_count = 0;
     let deadline = Instant::now() + Duration::from_secs(4);
     while ping_count < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for liveness pings"
+        );
         match ws.websocket.read() {
             Ok(Message::Ping(_)) => {
                 ping_count += 1;
@@ -1130,17 +1157,7 @@ fn websocket_idle_but_alive_client_survives_liveness_pings() {
             }
             Ok(Message::Pong(_)) => {}
             Ok(other) => panic!("idle client expected only protocol pings, got: {other:?}"),
-            Err(tungstenite::Error::Io(err))
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for liveness pings"
-                );
-            }
+            Err(tungstenite::Error::Io(err)) if retryable_socket_read(&err) => continue,
             Err(err) => panic!("idle-but-alive websocket closed unexpectedly: {err}"),
         }
     }
@@ -2244,19 +2261,25 @@ fn oversize_attachment_requests_die_at_the_unchanged_transport_cap() {
     // Unix socket: the server drops the connection without answering. The
     // write itself may fail once the server hangs up mid-payload.
     let mut stream = UnixStream::connect(&server.socket_path).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let written = stream
         .write_all(oversize_request.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush());
     if written.is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buffer = [0; 8192];
         let mut response = Vec::new();
-        match stream.read_to_end(&mut response) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-            Err(err) => panic!("unexpected unix read failure: {err}"),
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "Unix socket must close on oversize");
+            stream.set_read_timeout(Some(remaining)).unwrap();
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => response.extend_from_slice(&buffer[..count]),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => break,
+                Err(err) if retryable_socket_read(&err) => continue,
+                Err(err) => panic!("unexpected unix read failure: {err}"),
+            }
         }
         assert!(
             response.is_empty(),
@@ -2272,22 +2295,16 @@ fn oversize_attachment_requests_die_at_the_unchanged_transport_cap() {
         Ok(()) => {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "connection must close on oversize"
+                );
                 match ws.websocket.read() {
                     Ok(Message::Text(text)) => {
                         panic!("oversize request must not be answered: {text}")
                     }
                     Ok(_) => continue,
-                    Err(tungstenite::Error::Io(err))
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        assert!(
-                            Instant::now() < deadline,
-                            "connection must close on oversize"
-                        );
-                    }
+                    Err(tungstenite::Error::Io(err)) if retryable_socket_read(&err) => continue,
                     Err(_) => break,
                 }
             }

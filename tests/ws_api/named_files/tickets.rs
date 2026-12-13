@@ -187,17 +187,64 @@ fn drop_ticket(fixture: &NamedFileServer, ticket: &Value) {
 }
 
 fn connect_http(fixture: &NamedFileServer, request: &str) -> BufReader<TcpStream> {
-    let mut peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
+    let peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
+    send_http_request(peer, request)
+}
+
+fn send_http_request(mut peer: TcpStream, request: &str) -> BufReader<TcpStream> {
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.write_all(request.as_bytes()).unwrap();
     BufReader::new(peer)
 }
 
+fn connect_with_receive_buffer(addr: SocketAddr, bytes: libc::c_int) -> TcpStream {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let SocketAddr::V4(addr) = addr else {
+        panic!("the fixture must listen on IPv4");
+    };
+    // SAFETY: These constants select an IPv4 TCP socket. A successful call
+    // returns a new descriptor owned by this function.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: The successful socket call returned this owned descriptor.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: The descriptor is open and F_SETFD takes an integer flags argument.
+    let result = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    set_receive_buffer(&socket, bytes);
+
+    // SAFETY: The address consists of integer fields and permits zero padding.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let length = std::mem::size_of_val(&address) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        address.sin_len = length as u8;
+    }
+    address.sin_family = libc::AF_INET as libc::sa_family_t;
+    address.sin_port = addr.port().to_be();
+    address.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
+    // SAFETY: The open socket and the initialized address are both IPv4.
+    let result = unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    TcpStream::from(socket)
+}
+
 fn response_head(
     peer: &mut BufReader<TcpStream>,
 ) -> (u16, std::collections::BTreeMap<String, String>) {
+    let mut peer = PeerReader::new(peer, Instant::now() + PEER_DRAIN_TIMEOUT);
+    let mut read_line = |line: &mut String| {
+        line.clear();
+        peer.read_line(line)
+            .expect("waiting for HTTP response headers");
+        assert!(
+            line.ends_with("\r\n"),
+            "waiting for HTTP response headers: incomplete line"
+        );
+    };
     let mut line = String::new();
-    peer.read_line(&mut line).unwrap();
+    read_line(&mut line);
     let status = line
         .split_whitespace()
         .nth(1)
@@ -206,12 +253,7 @@ fn response_head(
         .unwrap();
     let mut headers = std::collections::BTreeMap::new();
     loop {
-        line.clear();
-        assert_ne!(
-            peer.read_line(&mut line).unwrap(),
-            0,
-            "incomplete HTTP headers"
-        );
+        read_line(&mut line);
         if line == "\r\n" {
             return (status, headers);
         }
@@ -235,7 +277,9 @@ fn http(fixture: &NamedFileServer, method: &str, path: &str, headers: &str) -> H
     );
     let (status, headers) = response_head(&mut peer);
     let mut body = Vec::new();
-    peer.read_to_end(&mut body).unwrap();
+    PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT)
+        .drain(&mut body)
+        .ended("HTTP response body");
     HttpReply {
         status,
         headers,
@@ -620,6 +664,7 @@ fn named_file_ticket_streams_files_over_the_chunk_export_ceiling() {
     let (status, headers) = response_head(&mut peer);
     assert_eq!(status, 200);
     assert_eq!(headers["content-length"], LARGE_BYTES.to_string());
+    let mut peer = PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT);
     let mut prefix = [0; MP3.len()];
     peer.read_exact(&mut prefix).unwrap();
     assert_eq!(prefix, MP3);
@@ -630,32 +675,75 @@ fn named_file_ticket_streams_files_over_the_chunk_export_ceiling() {
     .unwrap();
     assert_eq!(middle, LARGE_BYTES - MP3.len() as u64 - 4);
     let mut suffix = Vec::new();
-    peer.read_to_end(&mut suffix).unwrap();
+    peer.drain(&mut suffix).ended("large file response suffix");
     assert_eq!(suffix, b"last");
 }
 
 const STALL_BYTES: u64 = 16 * 1024 * 1024;
 
-fn park_eight_readers(fixture: &NamedFileServer, ticket: &Value) -> Vec<BufReader<TcpStream>> {
-    use std::os::fd::AsRawFd;
+#[test]
+fn named_file_ticket_keeps_streaming_to_a_slow_reader() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILE_WRITE_TIMEOUT_MS", "2000")],
+    );
+    let pane = fixture.pane();
+    let mut track = MP3.to_vec();
+    track.extend((MP3.len()..32 * 1024 * 1024).map(|index| ((index / 251) ^ index) as u8));
+    fs::write(fixture.home.join("track.bin"), &track).unwrap();
+    let start = 4096;
+    let end = track.len() - 1;
+    let expected = &track[start..=end];
+    let marks = listed(&fixture, &pane, &["track.bin"]);
+    let issued = issued_for(&fixture, &pane, &marks["track.bin"]);
+    // An ordinary loopback receive buffer can autotune to megabytes and reopen
+    // its window too rarely to distinguish a slow reader from a stopped one.
+    // Set the buffer before connecting so the window reopens in small steps.
+    let stream = connect_with_receive_buffer(fixture.server.as_ref().unwrap().ws_addr, 262_144);
+    let mut peer = send_http_request(
+        stream,
+        &format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={start}-{end}\r\n\r\n",
+            path(&issued)
+        ),
+    );
+    let (status, headers) = response_head(&mut peer);
+    assert_eq!(status, 206);
+    assert_eq!(
+        headers["content-range"],
+        format!("bytes {start}-{end}/{}", track.len())
+    );
+    assert_eq!(headers["content-length"], expected.len().to_string());
 
+    // Keep the writer under backpressure for five stall timeouts.
+    let mut peer = PeerReader::new(&mut peer, Instant::now() + Duration::from_secs(30));
+    let mut body = Vec::with_capacity(expected.len());
+    let mut sample = [0; 64 * 1024];
+    for _ in 0..200 {
+        thread::sleep(Duration::from_millis(50));
+        if let Err(error) = peer.read_exact(&mut sample) {
+            panic!(
+                "the stream closed after {} paced bytes: {error}",
+                body.len()
+            );
+        }
+        body.extend_from_slice(&sample);
+    }
+    peer.drain(&mut body).ended("slow reader's range response");
+    assert_eq!(body.len(), expected.len(), "the slow reader was cut off");
+    assert!(body == expected, "the stream did not preserve byte order");
+}
+
+fn park_eight_readers(fixture: &NamedFileServer, ticket: &Value) -> Vec<BufReader<TcpStream>> {
+    let addr = fixture.server.as_ref().unwrap().ws_addr;
     let mut peers = Vec::new();
     for _ in 0..8 {
-        let mut peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
+        // Negotiate the small receive window before connecting so the peer
+        // can drain at loopback speed when it starts reading again.
+        let mut peer = connect_with_receive_buffer(addr, 4096);
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let capacity: libc::c_int = 4096;
-        // The small receive buffer makes backpressure independent of TCP autotuning.
-        // SAFETY: the descriptor is open and the option points at a socket buffer size.
-        let result = unsafe {
-            libc::setsockopt(
-                peer.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&raw const capacity).cast(),
-                std::mem::size_of_val(&capacity) as libc::socklen_t,
-            )
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
         write!(
             peer,
             "GET {} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-{}\r\n\r\n",
@@ -717,21 +805,19 @@ fn named_file_ticket_disconnects_a_peer_that_stops_taking_bytes() {
             "the server kept every stalled stream"
         );
     }
-    let mut truncated = false;
-    for mut peer in peers {
-        let mut count = 0_u64;
-        let mut buf = [0; 8192];
-        loop {
-            match peer.read(&mut buf) {
-                Ok(0) => break,
-                Ok(read) => count += read as u64,
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
-                Err(error) => panic!("reading timed-out response: {error}"),
-            }
-        }
-        truncated |= count < STALL_BYTES;
-    }
-    assert!(truncated, "every response sent its full body");
+    let counts: Vec<_> = peers
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut peer)| {
+            PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT)
+                .drain(std::io::sink())
+                .closed(&format!("stalled HTTP peer {index}"))
+        })
+        .collect();
+    assert!(
+        counts.into_iter().any(|count| count < STALL_BYTES),
+        "every response sent its full body"
+    );
 }
 
 #[test]
@@ -868,9 +954,12 @@ fn named_file_ticket_listener_preserves_header_and_query_websocket_upgrades() {
         );
     }
     let mut plain = connect_http(&fixture, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    let mut bytes = Vec::new();
-    plain.read_to_end(&mut bytes).unwrap();
-    assert!(bytes.is_empty());
+    assert_eq!(
+        PeerReader::new(&mut plain, Instant::now() + PEER_DRAIN_TIMEOUT)
+            .drain(std::io::sink())
+            .ended("plain request without an upgrade"),
+        0
+    );
 }
 
 #[test]
@@ -1039,9 +1128,12 @@ fn named_file_ticket_reads_proxy_prefixes_and_absolute_targets() {
             &fixture,
             &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
         );
-        let mut response = Vec::new();
-        peer.read_to_end(&mut response).unwrap();
-        assert!(response.is_empty());
+        assert_eq!(
+            PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT)
+                .drain(std::io::sink())
+                .ended("request with an invalid target"),
+            0
+        );
     }
 }
 
@@ -1082,13 +1174,13 @@ fn named_file_router_and_handshake_share_one_deadline() {
         &[("HERDR_TEST_WS_HANDSHAKE_TIMEOUT_MS", "700")],
     );
     let mut peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
-    peer.set_read_timeout(Some(Duration::from_millis(1150)))
-        .unwrap();
     peer.write_all(b"GET /file/t_example HTTP/1.1\r\nHost: local")
         .unwrap();
+    let mut peer = BufReader::new(peer);
     assert_eq!(
-        peer.read(&mut [0; 1])
-            .expect("the router must consume at most one handshake budget"),
+        PeerReader::new(&mut peer, Instant::now() + Duration::from_millis(1150))
+            .drain(std::io::sink())
+            .ended("the router must close within one handshake budget"),
         0
     );
 }
@@ -1376,6 +1468,7 @@ fn named_file_request_drips_cannot_extend_the_handshake_deadline() {
                 scope.spawn(move || {
                     let mut peer = TcpStream::connect(addr).unwrap();
                     write!(peer, "GET {target} HTTP/1.1{ending}").unwrap();
+                    let mut peer = BufReader::new(peer);
                     let started = Instant::now();
                     let deadline = started + Duration::from_secs(11);
                     loop {
@@ -1384,35 +1477,27 @@ fn named_file_request_drips_cannot_extend_the_handshake_deadline() {
                             now < deadline,
                             "dripping peer outlived the handshake budget on {target}"
                         );
-                        peer.set_read_timeout(Some((deadline - now).min(Duration::from_secs(2))))
-                            .unwrap();
-                        match peer.read(&mut [0; 1]) {
+                        let mut reader =
+                            PeerReader::new(&mut peer, deadline.min(now + Duration::from_secs(2)));
+                        match reader.read(&mut [0; 1]) {
                             Ok(0) => break,
-                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
-                                break
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                                ) =>
-                            {
-                                assert!(
-                                    Instant::now() < deadline,
-                                    "dripping peer outlived the handshake budget"
-                                );
-                                if let Err(error) = peer.write_all(b"x") {
-                                    assert!(matches!(
-                                        error.kind(),
-                                        std::io::ErrorKind::BrokenPipe
-                                            | std::io::ErrorKind::ConnectionReset
-                                    ));
-                                    break;
-                                }
-                            }
+                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
+                            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
                             result => {
                                 panic!("unexpected response from incomplete request: {result:?}")
                             }
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "dripping peer outlived the handshake budget"
+                        );
+                        if let Err(error) = peer.get_mut().write_all(b"x") {
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionReset
+                            ));
+                            break;
                         }
                     }
                     assert!(
@@ -1442,7 +1527,12 @@ fn named_file_in_flight_range_ends_when_the_file_is_rewritten() {
     file.write_all(b"replacement").unwrap();
     file.set_len(LARGE_BYTES + 1).unwrap();
     drop(file);
-    let bytes = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    let bytes = PeerReader::new(
+        &mut peers.pop().unwrap(),
+        Instant::now() + PEER_DRAIN_TIMEOUT,
+    )
+    .drain(std::io::sink())
+    .ended("rewritten file stream");
     assert!(
         bytes < STALL_BYTES,
         "the changed file still sent its entire range"
@@ -1501,7 +1591,12 @@ fn named_file_dropping_a_ticket_cuts_an_in_flight_read() {
     let (pane, _, small, issued) = large_track(&fixture);
     let mut peers = park_eight_readers(&fixture, &issued);
     drop_ticket(&fixture, &issued);
-    let bytes = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    let bytes = PeerReader::new(
+        &mut peers.pop().unwrap(),
+        Instant::now() + PEER_DRAIN_TIMEOUT,
+    )
+    .drain(std::io::sink())
+    .ended("revoked stream");
     assert!(bytes < STALL_BYTES, "a revoked stream sent {bytes} bytes");
     drop(peers);
     let control = issued_for(&fixture, &pane, &small);
@@ -1527,10 +1622,20 @@ fn named_file_renewal_extends_in_flight_reads_until_the_new_deadline() {
     let renewed = renew(&fixture, &pane, &id, &issued);
     assert_eq!(ticket(&renewed)["ticket"], issued["ticket"]);
     fs::write(&clock, "1600000").unwrap();
-    let read = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    let read = PeerReader::new(
+        &mut peers.pop().unwrap(),
+        Instant::now() + PEER_DRAIN_TIMEOUT,
+    )
+    .drain(std::io::sink())
+    .ended("renewed response");
     assert_eq!(read, STALL_BYTES);
     fs::write(&clock, "2050000").unwrap();
-    let read = std::io::copy(&mut peers.pop().unwrap(), &mut std::io::sink()).unwrap();
+    let read = PeerReader::new(
+        &mut peers.pop().unwrap(),
+        Instant::now() + PEER_DRAIN_TIMEOUT,
+    )
+    .drain(std::io::sink())
+    .ended("expired stream");
     assert!(read < STALL_BYTES);
 }
 

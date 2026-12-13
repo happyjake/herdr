@@ -1,7 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest as _, Sha256};
 use std::io;
-use std::os::fd::AsRawFd;
 use tungstenite::protocol::Role;
 
 use super::*;
@@ -9,49 +8,33 @@ use super::*;
 const CHUNK_BYTES: usize = 783_360;
 const FIVE_MIB: usize = 5 * 1024 * 1024;
 const MOBILE_BYTES_PER_SECOND: u64 = 64 * 1024;
-const SOCKET_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+const SLOW_READER_TIMEOUT: Duration = Duration::from_secs(180);
 
-struct MobileReader {
-    stream: TcpStream,
+struct MobileReader<'a> {
+    reader: PeerReader<'a>,
     next_read: Instant,
 }
 
-impl Read for MobileReader {
+impl Read for MobileReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         thread::sleep(self.next_read.saturating_duration_since(Instant::now()));
         let started = Instant::now();
         let limit = buffer.len().min(8 * 1024);
-        let bytes = self.stream.read(&mut buffer[..limit])?;
+        let bytes = self.reader.read(&mut buffer[..limit])?;
         self.next_read =
             started + Duration::from_nanos(bytes as u64 * 1_000_000_000 / MOBILE_BYTES_PER_SECOND);
         Ok(bytes)
     }
 }
 
-impl Write for MobileReader {
+impl Write for MobileReader<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.write(buffer)
+        self.reader.peer.get_mut().write(buffer)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.reader.peer.get_mut().flush()
     }
-}
-
-fn constrain_receive_buffer(stream: &TcpStream) {
-    // Make the transport encounter backpressure on localhost as it would on
-    // a slow link. The socket otherwise buffers ahead of the reader.
-    let bytes: libc::c_int = 64 * 1024;
-    let result = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&raw const bytes).cast(),
-            std::mem::size_of_val(&bytes) as libc::socklen_t,
-        )
-    };
-    assert_eq!(result, 0, "{}", io::Error::last_os_error());
 }
 
 fn params(pane: &str, id: &str, version: &str, offset: usize) -> Value {
@@ -121,7 +104,8 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
             json!({"pane_id": pane, "file_id": id}),
         ));
         let version = result(&opened)["file"]["version"].as_str().unwrap();
-        constrain_receive_buffer(ws.websocket.get_ref());
+        // Make localhost encounter backpressure as it would on a slow link.
+        set_receive_buffer(&ws.websocket.get_ref().stream, 64 * 1024);
         for offset in (0..expected.len()).step_by(CHUNK_BYTES) {
             ws.send(&request_chunk(params(&pane, id, version, offset)));
         }
@@ -129,20 +113,18 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
 
     let mut stalled = Client::new(&fixture);
     pipeline(&mut stalled.ws);
-    let mut stalled_stream = stalled.ws.websocket.get_ref();
-    stalled_stream
-        .set_read_timeout(Some(SOCKET_TEST_TIMEOUT))
-        .unwrap();
+    let mut stalled_stream = BufReader::new(stalled.ws.websocket.into_inner().stream);
     let mut first = vec![0_u8; 100 * 1024];
-    stalled_stream.read_exact(&mut first).unwrap();
+    PeerReader::new(&mut stalled_stream, Instant::now() + PEER_DRAIN_TIMEOUT)
+        .read_exact(&mut first)
+        .unwrap();
 
     let mut slow = Client::new(&fixture);
     pipeline(&mut slow.ws);
-    let stream = slow.ws.websocket.into_inner();
-    stream.set_read_timeout(Some(SOCKET_TEST_TIMEOUT)).unwrap();
+    let mut stream = BufReader::new(slow.ws.websocket.into_inner().stream);
     let mut websocket = WebSocket::from_raw_socket(
         MobileReader {
-            stream,
+            reader: PeerReader::new(&mut stream, Instant::now() + SLOW_READER_TIMEOUT),
             next_read: Instant::now(),
         },
         Role::Client,
@@ -165,7 +147,10 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
     // Wait for the server's verdict before draining any more of this peer.
     // Reading sooner would relieve the backpressure under test.
     assert!(wait_for_write_timeout(&fixture));
-    assert!(first.len() + drain_disconnected_peer(stalled_stream) < expected.len() / 3 * 4);
+    assert!(
+        first.len() as u64 + drain_disconnected_peer(&mut stalled_stream)
+            < (expected.len() / 3 * 4) as u64
+    );
 }
 
 fn wait_for_write_timeout(fixture: &NamedFileServer) -> bool {
@@ -173,7 +158,7 @@ fn wait_for_write_timeout(fixture: &NamedFileServer) -> bool {
     let found = wait_for_log_contains(
         &log,
         "timed out writing websocket api message",
-        SOCKET_TEST_TIMEOUT,
+        Duration::from_secs(120),
     );
     if !found {
         let text = fs::read_to_string(&log).unwrap_or_default();
@@ -185,14 +170,17 @@ fn wait_for_write_timeout(fixture: &NamedFileServer) -> bool {
     found
 }
 
-fn drain_disconnected_peer(mut stream: &TcpStream) -> usize {
-    let mut buffered = Vec::new();
-    match stream.read_to_end(&mut buffered) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
-        Err(err) => panic!("expected a disconnected WebSocket peer: {err}"),
-    }
-    buffered.len()
+fn drain_disconnected_peer(stream: &mut BufReader<TcpStream>) -> u64 {
+    PeerReader::new(stream, Instant::now() + PEER_DRAIN_TIMEOUT)
+        .drain(io::sink())
+        .closed_after_probe("stalled WebSocket peer", || {
+            // A closed socket's FIN can wait behind unsent bytes on a backed-off
+            // retransmit timer. A Ping to a closed socket gets a reset at once.
+            let socket = stream.get_mut();
+            socket.set_write_timeout(Some(PEER_DRAIN_TIMEOUT))?;
+            socket.write_all(&[0x89, 0x80, 0x12, 0x34, 0x56, 0x78])?;
+            Ok(PeerReader::new(stream, Instant::now() + PEER_DRAIN_TIMEOUT).drain(io::sink()))
+        })
 }
 
 #[test]

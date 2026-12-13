@@ -342,11 +342,13 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
         );
         let path = issued["result"]["path"].as_str().expect("image ticket");
         let mut peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         peer.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
             .unwrap();
+        let mut peer = std::io::BufReader::new(peer);
         let mut response = Vec::new();
-        peer.read_to_end(&mut response).unwrap();
+        PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT)
+            .drain(&mut response)
+            .ended("original image response");
         let end = response
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
