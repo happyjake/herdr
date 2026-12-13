@@ -454,14 +454,38 @@ fn named_file_preview_and_ticket_share_the_kind_decision() {
         bytes.extend([0; 1024]);
         bytes
     };
-    let mut audio = [0; 512];
-    audio[..4].copy_from_slice(b"ID3\x04");
-    audio[257..262].copy_from_slice(b"ustar");
+    let mp3 = &include_bytes!("fixtures/frame.mp3")[..2 * 72];
+    let aac = include_bytes!("fixtures/audio.aac");
+
+    // Both tar headers also contain a pair of matching MPEG headers.
+    let mut id3_tar = tar(b"ID3\x04");
+    for offset in [0, 72] {
+        id3_tar[10 + offset..14 + offset].copy_from_slice(&mp3[offset..offset + 4]);
+    }
+    fixtures::tar_checksum(id3_tar.first_chunk_mut().unwrap());
+    let mut mpeg_tar = tar(b"\xff\xfb\x90\x64-notes.txt");
+    mpeg_tar[417..421].copy_from_slice(b"\xff\xfb\x90\x64");
+    fixtures::tar_checksum(mpeg_tar.first_chunk_mut().unwrap());
+    let mut weak_tar = mpeg_tar.clone();
+    weak_tar[153] = if weak_tar[153] == b'0' { b'1' } else { b'0' };
+
+    // The weak tar magic is inside an ID3 tag. Frame two starts past the sniff prefix.
+    let mut tagged_audio = vec![0; 8160];
+    tagged_audio[..10].copy_from_slice(b"ID3\x04\0\0\0\0\x3f\x56");
+    tagged_audio[257..262].copy_from_slice(b"ustar");
+    tagged_audio.extend(mp3);
     let incidental = format!("{}custard", " ".repeat(256));
     let cases = [
         (
-            "audio-name.tar",
-            tar(b"ID3\x04"),
+            "id3-name.tar",
+            id3_tar,
+            "archive",
+            "application/x-tar",
+            "ticket_refused",
+        ),
+        (
+            "mpeg-name.tar",
+            mpeg_tar,
             "archive",
             "application/x-tar",
             "ticket_refused",
@@ -488,10 +512,52 @@ fn named_file_preview_and_ticket_share_the_kind_decision() {
             "ticket_refused",
         ),
         (
-            "track.mp3",
-            audio.to_vec(),
+            "layer-two.bin",
+            b"\xff\xfd\x10\0".to_vec(),
+            "other",
+            "application/octet-stream",
+            "ticket_refused",
+        ),
+        (
+            "single-adts.bin",
+            b"\xff\xf9\xd0\x80\x01\x1f\xfc\0".to_vec(),
+            "other",
+            "application/octet-stream",
+            "ticket_refused",
+        ),
+        (
+            "utf16.txt",
+            b"\xff\xfeH\0e\0l\0l\0o\0\n\0".to_vec(),
+            "other",
+            "application/octet-stream",
+            "ticket_refused",
+        ),
+        (
+            "weak-mpeg.tar",
+            weak_tar,
             "audio",
             "audio/mpeg",
+            "pane_file_ticket",
+        ),
+        (
+            "tagged.mp3",
+            tagged_audio,
+            "audio",
+            "audio/mpeg",
+            "pane_file_ticket",
+        ),
+        (
+            "frames.mp3",
+            mp3.to_vec(),
+            "audio",
+            "audio/mpeg",
+            "pane_file_ticket",
+        ),
+        (
+            "frames.aac",
+            aac.to_vec(),
+            "audio",
+            "audio/aac",
             "pane_file_ticket",
         ),
     ];
