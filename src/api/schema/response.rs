@@ -291,6 +291,11 @@ pub enum ResponseResult {
         bytes_b64: String,
         eof: bool,
     },
+    PaneFileTicket {
+        ticket: String,
+        path: String,
+        expires_ms: u64,
+    },
     PaneSelection {
         pane_id: String,
         text: String,

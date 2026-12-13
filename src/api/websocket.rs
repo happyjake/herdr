@@ -1,9 +1,8 @@
 //! Optional WebSocket transport for the JSON API.
 //!
-//! This is a transport adapter, not a new API: it terminates WebSocket,
-//! requires a bearer token at the handshake, and feeds the exact request
-//! dispatch and event subscription paths the Unix socket uses — one JSON
-//! message per WS frame. No method gains transport-specific behavior.
+//! WebSocket connections require a bearer token at the handshake and use
+//! the same request dispatch and event subscription paths as the Unix
+//! socket. The listener also serves HTTP reads authorized by file tickets.
 //!
 //! The listener is off by default and binds only an explicitly configured
 //! address. It is never enabled implicitly. The transport is plain ws://;
@@ -19,7 +18,9 @@
 //!   the stream runs are served in place and the stream keeps going. Only a
 //!   second *streaming* request is refused, with `stream_busy`.
 
-use std::io::{self, Read, Write};
+mod file_http;
+
+use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -567,9 +568,20 @@ fn handle_ws_connection(
 ) -> io::Result<()> {
     configure_accepted_ws_stream(&stream)?;
     let peer = stream.peer_addr().ok();
+    // Accepted streams can inherit the listener's nonblocking mode.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
-    let stream = WsTcpStream::new(stream);
+    let mut stream = WsTcpStream::new(stream);
+    stream.begin_read_budget(HANDSHAKE_TIMEOUT);
+    match file_http::route(&mut stream) {
+        file_http::Route::File(request) => {
+            return file_http::serve(stream.stream, request, &live.named_files, peer);
+        }
+        file_http::Route::WebSocket(bytes) => stream.preface = Some(Cursor::new(bytes)),
+    }
+    stream.clear_deadlines();
+    stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT))?;
 
     let mut auth_error = None;
     let mut authenticated: Option<crate::api::credentials::HandshakeOutcome> = None;
@@ -680,6 +692,7 @@ fn configure_established_ws_stream(stream: &mut WsTcpStream) -> io::Result<()> {
 
 struct WsTcpStream {
     stream: TcpStream,
+    preface: Option<Cursor<Vec<u8>>>,
     read_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
 }
@@ -688,6 +701,7 @@ impl WsTcpStream {
     fn new(stream: TcpStream) -> Self {
         Self {
             stream,
+            preface: None,
             read_deadline: None,
             write_deadline: None,
         }
@@ -758,6 +772,15 @@ impl WsTcpStream {
 
 impl Read for WsTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(preface) = self.preface.as_mut() {
+            let replayed = preface.read(buf)?;
+            if preface.position() as usize == preface.get_ref().len() {
+                self.preface = None;
+            }
+            if replayed != 0 {
+                return Ok(replayed);
+            }
+        }
         if let Some(deadline) = self.read_deadline {
             self.stream
                 .set_read_timeout(Some(Self::timeout_until(deadline, "read")?))?;

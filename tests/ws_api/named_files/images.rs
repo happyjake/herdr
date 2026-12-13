@@ -5,7 +5,7 @@ use zune_jpeg::{zune_core::bytestream::ZCursor, JpegDecoder};
 
 use super::*;
 
-fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+pub(super) fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
     encoder.set_color(png::ColorType::Rgb);

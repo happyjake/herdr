@@ -1551,7 +1551,10 @@ impl App {
                     "pane files requires a socket request",
                 );
             }
-            Method::PaneFileOpen(_) | Method::PaneFileChunk(_) => {
+            Method::PaneFileOpen(_)
+            | Method::PaneFileChunk(_)
+            | Method::PaneFileTicket(_)
+            | Method::PaneFileTicketDrop(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

@@ -129,6 +129,8 @@ operations::define_operations! {
     PanePicture(PanePictureParams) => "pane.picture", false, false;
     PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
     PaneFileChunk(PaneFileChunkParams) => "pane.file.chunk", false, false;
+    PaneFileTicket(PaneFileTicketParams) => "pane.file.ticket", false, false;
+    PaneFileTicketDrop(PaneFileTicketDropParams) => "pane.file.ticket.drop", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;
@@ -182,7 +184,7 @@ operations::define_operations! {
         InternalNamedFile {
             pane_id: String,
             file_id: String,
-            found: std::sync::Arc<std::sync::OnceLock<crate::api::named_files::ListedFile>>,
+            found: std::sync::Arc<std::sync::OnceLock<crate::api::named_files::FileLookup>>,
         } => "internal.named_file";
     }
 }

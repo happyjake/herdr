@@ -1880,9 +1880,9 @@ impl App {
         &self,
         pane: &str,
         file: &str,
-    ) -> Option<crate::api::named_files::ListedFile> {
+    ) -> Option<crate::api::named_files::FileLookup> {
         let pane = self.unique_terminal_pane(pane)?;
-        self.named_file_panes.get(&pane)?.lookup(file)
+        self.named_file_panes.get(&pane)?.lookup_for_open(file)
     }
 
     /// Herdr's own integrations report the agent running in the pane, and

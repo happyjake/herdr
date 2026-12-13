@@ -24,7 +24,7 @@ pub(in crate::api) fn handle_chunk(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
         &mut facts,
-        |_, _, opened, _| state.chunk(&id, &params, opened),
+        |_, _, opened, _, _| state.chunk(&id, &params, opened),
     );
     if params.offset == 0 || response.is_err() {
         let outcome = response

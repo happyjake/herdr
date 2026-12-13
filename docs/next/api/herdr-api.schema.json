@@ -3169,6 +3169,15 @@
                 }
               ]
             },
+            "preview": {
+              "description": "Request the advertised preview level for additional file kinds.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "width_px": {
               "format": "uint32",
               "minimum": 0,
@@ -3203,6 +3212,46 @@
               "type": "object"
             }
           ]
+        },
+        "PaneFileTicketDropParams": {
+          "properties": {
+            "ticket": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ticket"
+          ],
+          "type": "object"
+        },
+        "PaneFileTicketParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "ticket": {
+              "description": "The existing ticket when renewing it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "description": "The version from an open when issuing a ticket.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id"
+          ],
+          "type": "object"
         },
         "PaneFocusDirectionParams": {
           "properties": {
@@ -6932,6 +6981,38 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.ticket",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileTicketParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.file.ticket.drop",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileTicketDropParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.report_agent",
               "type": "string"
             },
@@ -10221,6 +10302,24 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "preview": {
+              "description": "Highest preview level supported by `pane.file.open`.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "ticket_ttl_ms": {
+              "description": "Lifetime of a file ticket from issue or renewal.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -10373,7 +10472,10 @@
             "text",
             "image",
             "svg",
-            "other"
+            "other",
+            "audio",
+            "video",
+            "pdf"
           ],
           "type": "string"
         },
@@ -13628,6 +13730,32 @@
                 "offset",
                 "bytes_b64",
                 "eof"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "expires_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "ticket": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pane_file_ticket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "ticket",
+                "path",
+                "expires_ms"
               ],
               "type": "object"
             },

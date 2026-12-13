@@ -1659,7 +1659,9 @@ and the symlink target against the secret list. A relative path is tried
 in the foreground process's folder first, then the pane's folder.
 
 The capability reports `chunk_bytes: 783360` and `max_bytes: 67108864`,
-the decoded chunk and total file limits in bytes. Setting
+the decoded chunk and total export limits in bytes. `preview: 2` is
+the highest preview level the server supports. `ticket_ttl_ms: 600000`
+advertises file tickets and their lifetime from issue or renewal. Setting
 `[named_files].enabled` to false and reloading removes both the capability
 and the listing field. Reads without the flag and all `agent.read`
 replies omit `files`.
@@ -1733,6 +1735,12 @@ for the last window or `{"line": 42}` for a window containing that
 one-based line. A line beyond the end gives the last window. Image
 previews use `width_px`, which defaults to 1,024 pixels.
 
+Pass `preview: 2` when the pong advertises that level. The server then
+identifies audio, video, and PDF by their bytes and returns `kind: "audio"`,
+`"video"`, or `"pdf"` with the container's `media_type`. These replies
+carry file metadata only. Use a ticket for audio or video and
+`pane.file.chunk` for PDF. Omitting `preview` gives the level 1 reply.
+
 A successful reply has `type: "pane_file"` and a `file` object with
 `name`, `path`, `size`, `modified_ms`, `version`, `kind`,
 `media_type`, and `exportable`. The server returns its resolved display
@@ -1768,7 +1776,7 @@ within the export size limit. WebP files return `kind: "other"` with
 
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
-use ordinary text windows. PDF carries `application/pdf` with
+use ordinary text windows. At preview level 1, PDF carries `application/pdf` with
 `kind: "other"`. Other binary files use `application/octet-stream` and
 text files use the media type for their Markdown or HTML extension,
 or `text/plain`.
@@ -1812,6 +1820,61 @@ A matching version for a file over the ceiling returns `file_too_large`.
 An export is a best-effort copy of a file at rest. A file rewritten in
 place with the same size within the filesystem clock's resolution can
 have the same version.
+
+## Streaming a named file
+
+When the pong advertises `capabilities.named_files.ticket_ttl_ms`, call
+`pane.file.ticket` with the `pane_id`, `file_id`, and `version` from
+an open. Audio, video, and raster images can get tickets. A different
+kind returns `ticket_refused`. A stale version returns `file_changed`.
+The open refusals also apply.
+
+The reply has `type: "pane_file_ticket"`, an opaque `ticket`,
+`path` (always `/file/` followed by the ticket), and `expires_ms` in
+Unix milliseconds. Each ticket lives for ten minutes and is bound to
+the pane, file id, and version. The server keeps at most 64 live tickets,
+evicting the oldest first. Tickets expire when the pane or server closes.
+
+To renew, send the same `pane_id` and `file_id` with `ticket` in place
+of `version`. The server checks the file again and returns the same
+`ticket` and `path` with a later `expires_ms`. Renew when less than a
+third of the lifetime remains. An expired or unknown ticket returns
+`ticket_unknown`. Call `pane.file.ticket.drop` with just `ticket` to
+release it. The reply is `ok`, including when the ticket is already gone.
+
+Use the WebSocket endpoint's host, port, and path prefix, changing
+`ws` to `http` or `wss` to `https`, then append `path`. The address
+has no query or WebSocket credential. The ticket itself grants access.
+
+A `GET` without a range returns the whole file with status 200.
+A single `Range: bytes=a-b`, `bytes=a-`, or `bytes=-n` returns 206
+with `Content-Range`. A range starting at or past the file size
+returns 416 with `Content-Range: bytes */size`. Multiple ranges give
+the whole file. `HEAD` returns the same headers without a body.
+Other methods, including `OPTIONS`, return 405.
+
+Both 200 and 206 carry an exact `Content-Length`, `Accept-Ranges: bytes`,
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: sandbox; default-src 'none'`,
+`Cross-Origin-Resource-Policy: cross-origin`, and `Connection: close`.
+`Content-Type` is the source type for audio, video, PNG, JPEG, GIF,
+WebP, and AVIF. Other types use `application/octet-stream`. The listener
+omits `Access-Control-Allow-Origin`.
+
+Every read rechecks the file policy, identity, and version. A ticket that
+no longer holds returns an empty 404. Open the file again over the socket
+to learn why. The export ceiling does not apply to streaming. The server
+allows eight concurrent reads and returns 503 with `Retry-After: 1` when
+they are occupied. Body slices are no larger than `chunk_bytes`. A peer
+that stops taking bytes for 30 seconds is disconnected and can resume
+with a new range.
+
+The named-files trace records ticket issues and refusals with
+`event: "ticket"`. Refused HTTP reads use `event: "read"` and carry
+the issuing credential's trace fields when the ticket is known.
+Unknown tickets are logged with the peer address at most once per
+second. Renewals, drops, and successful HTTP reads leave
+no trace line.
 
 ## Waiting for state
 

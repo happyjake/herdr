@@ -30,6 +30,9 @@ enum Actor<'a> {
         credential_id: &'a str,
         label: Option<&'a str>,
     },
+    Peer {
+        peer: String,
+    },
 }
 
 #[derive(Default)]
@@ -46,7 +49,8 @@ struct Line<'a> {
     outcome: &'static str,
     #[serde(flatten)]
     actor: Actor<'a>,
-    pane_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +102,29 @@ impl Trace {
             },
             None => Actor::Local { local: true },
         };
+        self.record_line(event, outcome, actor, Some((pane_id, file_id)), facts);
+    }
+
+    pub(super) fn unknown_ticket(&self, peer: Option<std::net::SocketAddr>) {
+        self.record_line(
+            "read",
+            "ticket_unknown",
+            Actor::Peer {
+                peer: peer.map_or_else(|| "unknown".into(), |peer| peer.to_string()),
+            },
+            None,
+            OpenFacts::default(),
+        );
+    }
+
+    fn record_line(
+        &self,
+        event: &'static str,
+        outcome: &'static str,
+        actor: Actor<'_>,
+        ids: Option<(&str, &str)>,
+        facts: OpenFacts,
+    ) {
         let line = Line {
             ts: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
@@ -105,8 +132,10 @@ impl Trace {
             event,
             outcome,
             actor,
-            pane_id,
-            file_id: (outcome == "file_unknown").then_some(file_id),
+            pane_id: ids.map(|(pane_id, _)| pane_id),
+            file_id: ids
+                .filter(|_| outcome == "file_unknown")
+                .map(|(_, file_id)| file_id),
             path: facts.path.map(|path| path.to_string_lossy().into_owned()),
             size: facts.size,
             kind: facts.kind,

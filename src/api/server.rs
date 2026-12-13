@@ -1001,6 +1001,16 @@ fn handle_request(
             &live.named_files,
             credentials,
         ),
+        Method::PaneFileTicket(params) => super::named_files::handle_ticket(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
+        Method::PaneFileTicketDrop(params) => {
+            super::named_files::handle_ticket_drop(request.id, params, &live.named_files)
+        }
         Method::ServerReloadConfig(params) => {
             let response = dispatch_to_app(
                 Request {

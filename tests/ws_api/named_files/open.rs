@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader};
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "tickets.rs"]
+mod tickets;
 #[path = "wrapped.rs"]
 mod wrapped;
 

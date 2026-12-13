@@ -1,12 +1,17 @@
 //! Connection-thread access to files already listed by the server.
 
 mod chunk;
+mod media;
 mod raster;
 mod svg;
 mod text;
+mod ticket;
 mod trace;
 
 pub(in crate::api) use chunk::handle_chunk;
+pub(in crate::api) use ticket::{
+    handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,
+};
 
 use std::fs::File;
 use std::path::Path;
@@ -29,11 +34,11 @@ use crate::api::ApiRequestSender;
 use crate::platform::named_file::{self, Facts};
 
 use super::policy::{JudgedFile, Policy, Refusal};
-use super::{ListedFile, SharedNamedFiles};
+use super::{FileLookup, SharedNamedFiles};
 use trace::{OpenFacts, Trace};
 
 pub(super) const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
-pub(super) const CHUNK_BYTES: usize = crate::api::attachment::MAX_ATTACHMENT_BYTES;
+pub(in crate::api) const CHUNK_BYTES: usize = crate::api::attachment::MAX_ATTACHMENT_BYTES;
 const FILE_READS: usize = 4;
 const SNIFF_BYTES: usize = 8192;
 
@@ -42,6 +47,7 @@ pub(super) struct OpenState {
     readers: Semaphore,
     version_key: OnceLock<Option<[u8; 32]>>,
     trace: OnceLock<Trace>,
+    tickets: ticket::Tickets,
 }
 
 impl Default for OpenState {
@@ -59,6 +65,7 @@ impl Default for OpenState {
             readers: Semaphore::new(FILE_READS),
             version_key: OnceLock::new(),
             trace: OnceLock::new(),
+            tickets: ticket::Tickets::default(),
         }
     }
 }
@@ -73,6 +80,9 @@ enum Failure {
     Changed,
     TooLarge,
     BadOffset,
+    BadTicketParams,
+    TicketRefused,
+    TicketUnknown,
 }
 
 impl Failure {
@@ -86,6 +96,9 @@ impl Failure {
             Self::Changed => "file_changed",
             Self::TooLarge => "file_too_large",
             Self::BadOffset => "invalid_params",
+            Self::BadTicketParams => "invalid_params",
+            Self::TicketRefused => "ticket_refused",
+            Self::TicketUnknown => "ticket_unknown",
         }
     }
 
@@ -99,6 +112,9 @@ impl Failure {
             Self::Changed => "the file version has changed",
             Self::TooLarge => "the file exceeds the export ceiling",
             Self::BadOffset => "offset must be a chunk boundary or the end of the file",
+            Self::BadTicketParams => "provide exactly one of version and ticket",
+            Self::TicketRefused => "the file kind does not support tickets",
+            Self::TicketUnknown => "the file ticket is unknown or expired",
         }
     }
 }
@@ -140,7 +156,7 @@ fn lookup(
     api_tx: &ApiRequestSender,
     pane_id: &str,
     file_id: &str,
-) -> Result<Option<ListedFile>, Failure> {
+) -> Result<Option<FileLookup>, Failure> {
     let found = Arc::new(OnceLock::new());
     let response = dispatch_to_app_with_timeout(
         Request {
@@ -174,10 +190,10 @@ impl OpenState {
         id: &str,
         params: &PaneFileOpenParams,
         shared: &SharedNamedFiles,
-        lookup: impl FnOnce() -> Result<Option<ListedFile>, Failure>,
+        lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
-        self.with_file(shared, lookup, trace, |path, policy, opened, trace| {
+        self.with_file(shared, lookup, trace, |path, policy, opened, trace, _| {
             self.preview(id, params, path, policy, opened, trace)
         })
     }
@@ -185,9 +201,20 @@ impl OpenState {
     fn with_file<T>(
         &self,
         shared: &SharedNamedFiles,
-        lookup: impl FnOnce() -> Result<Option<ListedFile>, Failure>,
+        lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         trace: &mut OpenFacts,
-        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts) -> Result<T, Failure>,
+        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.with_admitted_file(shared, lookup, || self.admit(), trace, read)
+    }
+
+    fn with_admitted_file<'a, T>(
+        &'a self,
+        shared: &SharedNamedFiles,
+        lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
+        admit: impl FnOnce() -> Result<SemaphorePermit<'a>, Failure>,
+        trace: &mut OpenFacts,
+        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         if !shared.enabled() {
             return Err(Failure::Off);
@@ -197,10 +224,10 @@ impl OpenState {
         if !current.config.enabled {
             return Err(Failure::Off);
         }
-        let _permit = self.admit()?;
+        let _permit = admit()?;
         let policy = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &policy.policy;
-        let judged = match policy.judge_open(&listed.spelling) {
+        let judged = match policy.judge_open(&listed.file.spelling) {
             Ok(judged) => judged,
             Err(rejected) => {
                 trace.path = rejected.canonical;
@@ -214,7 +241,7 @@ impl OpenState {
         trace.size = Some(judged.facts.size);
         let opened = open_judged(&judged)?;
         trace.size = Some(opened.facts.size);
-        read(&judged.canonical, policy, opened, trace)
+        read(&judged.canonical, policy, opened, trace, listed)
     }
 
     fn preview(
@@ -226,13 +253,7 @@ impl OpenState {
         mut opened: OpenedFile,
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
-        let prefix = text::read_at(
-            &mut opened.file,
-            0,
-            opened.facts.size.min(SNIFF_BYTES as u64) as usize,
-        )
-        .map_err(|_| Failure::Refused)?;
-        let kind = sniff(&prefix, opened.facts.size);
+        let prefix = opened.sniff_prefix()?;
         let mut file = PaneFileInfo {
             name: path
                 .file_name()
@@ -248,7 +269,18 @@ impl OpenState {
             exportable: opened.facts.size <= self.max_bytes,
         };
 
-        let window = match kind {
+        if let Some((kind, media_type)) = params
+            .preview
+            .filter(|&level| level == 2)
+            .and_then(|_| media::preview(&prefix, path))
+        {
+            file.kind = kind;
+            file.media_type = media_type.into();
+            trace.kind = Some(kind);
+            return encode(id, file, None, None);
+        }
+
+        let window = match sniff(&prefix, opened.facts.size) {
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
                 if let Some(budget) = picture_budget(id, &file) {
@@ -318,6 +350,17 @@ fn version_for(key: &[u8; 32], facts: Facts) -> String {
 struct OpenedFile {
     file: File,
     facts: Facts,
+}
+
+impl OpenedFile {
+    fn sniff_prefix(&mut self) -> Result<Vec<u8>, Failure> {
+        text::read_at(
+            &mut self.file,
+            0,
+            self.facts.size.min(SNIFF_BYTES as u64) as usize,
+        )
+        .map_err(|_| Failure::Refused)
+    }
 }
 
 fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
@@ -482,6 +525,7 @@ mod tests {
                         file_id: "f_pending".into(),
                         place: None,
                         width_px: None,
+                        preview: None,
                     },
                     &api_tx,
                     &shared,
@@ -611,12 +655,15 @@ mod tests {
             state
                 .with_file::<()>(
                     &SharedNamedFiles::default(),
-                    || Ok(Some(ListedFile {
-                        canonical: "placeholder".into(),
-                        spelling: "placeholder".into()
+                    || Ok(Some(FileLookup {
+                        file: super::super::ListedFile {
+                            canonical: "placeholder".into(),
+                            spelling: "placeholder".into(),
+                        },
+                        pane: std::sync::Weak::new(),
                     })),
                     &mut OpenFacts::default(),
-                    |_, _, _, _| panic!("a fifth reader reached the file"),
+                    |_, _, _, _, _| panic!("a fifth reader reached the file"),
                 )
                 .unwrap_err(),
             Failure::Busy

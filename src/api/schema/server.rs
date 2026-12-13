@@ -379,4 +379,10 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.files`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
+    /// Highest preview level supported by `pane.file.open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<u32>,
+    /// Lifetime of a file ticket from issue or renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_ttl_ms: Option<u64>,
 }

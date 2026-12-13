@@ -22,7 +22,11 @@ use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessPr
 
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
+pub(super) use open::CHUNK_BYTES;
 pub(super) use open::{handle_chunk, handle_open};
+pub(super) use open::{
+    handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError,
+};
 use policy::Folders;
 pub(crate) use policy::ListedFile;
 use policy_cache::{PolicyWorker, SnapshotCell};
@@ -39,6 +43,8 @@ pub(crate) fn capability() -> NamedFilesCapability {
         chunk_bytes: open::CHUNK_BYTES as u64,
         max_bytes: open::MAX_BYTES,
         files: true,
+        preview: Some(2),
+        ticket_ttl_ms: Some(open::TICKET_TTL_MS),
     }
 }
 
@@ -614,6 +620,18 @@ impl DiskAnswers {
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles(Mutex<IdTable>);
 
+#[derive(Debug, Clone)]
+pub(crate) struct FileLookup {
+    file: ListedFile,
+    pane: Weak<PaneFiles>,
+}
+
+impl PartialEq for FileLookup {
+    fn eq(&self, other: &Self) -> bool {
+        self.file == other.file && Weak::ptr_eq(&self.pane, &other.pane)
+    }
+}
+
 impl PaneFiles {
     fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -645,6 +663,13 @@ impl PaneFiles {
             .by_id
             .get(file_id)
             .map(|entry| (*entry.file).clone())
+    }
+
+    pub(crate) fn lookup_for_open(self: &Arc<Self>, file_id: &str) -> Option<FileLookup> {
+        Some(FileLookup {
+            file: self.lookup(file_id)?,
+            pane: Arc::downgrade(self),
+        })
     }
 }
 

@@ -1266,6 +1266,9 @@ pub struct PaneFileOpenParams {
     pub place: Option<PaneFilePlace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_px: Option<u32>,
+    /// Request the advertised preview level for additional file kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1274,6 +1277,23 @@ pub struct PaneFileChunkParams {
     pub file_id: String,
     pub version: String,
     pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileTicketParams {
+    pub pane_id: String,
+    pub file_id: String,
+    /// The version from an open when issuing a ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The existing ticket when renewing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileTicketDropParams {
+    pub ticket: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1309,6 +1329,9 @@ pub enum PaneFileKind {
     Image,
     Svg,
     Other,
+    Audio,
+    Video,
+    Pdf,
     /// A future kind received by a client.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -1323,7 +1346,7 @@ impl schemars::JsonSchema for PaneFileKind {
         schemars::json_schema!({
             "type": "string",
             "description": "The file kind. Clients accept future kind strings.",
-            "examples": ["text", "image", "svg", "other"]
+            "examples": ["text", "image", "svg", "other", "audio", "video", "pdf"]
         })
     }
 }
