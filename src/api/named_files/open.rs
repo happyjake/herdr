@@ -475,6 +475,7 @@ impl TextPreview {
     }
 }
 
+// A same-size rewrite in place within one filesystem clock tick keeps its version.
 fn version_for(key: &[u8; 32], facts: Facts) -> String {
     let mut hash = Sha256::new();
     hash.update(key);

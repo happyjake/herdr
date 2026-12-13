@@ -108,21 +108,28 @@ fn named_file_stat_refuses_an_unreadable_file_like_open() {
 
 #[test]
 fn named_file_stat_matches_open_across_append_rewrite_and_replace() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let path = fixture.home.join("report.txt");
     fs::write(&path, "first\n").unwrap();
+    let change_time = || {
+        let metadata = fs::metadata(&path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
     let marks = listed(&fixture, &pane, &["report.txt"]);
     let id = &marks["report.txt"];
     let mut client = Client::new(&fixture);
     let mut last = Value::Null;
-    for content in [
+    let contents = [
         "first\n",
         "first\nsecond\n",
         "third\nfourth\n",
         "fifth\nsixth!\n",
-    ] {
+    ];
+    for (index, content) in contents.into_iter().enumerate() {
         let trace_before = fs::read(trace_file(&fixture)).ok();
         let reply = stat(&mut client, &pane, id);
         assert_eq!(fs::read(trace_file(&fixture)).ok(), trace_before);
@@ -151,6 +158,10 @@ fn named_file_stat_matches_open_across_append_rewrite_and_replace() {
         );
         // The successful open is the positive control for the trace check.
         assert_ne!(fs::read(trace_file(&fixture)).ok(), trace_before);
+        let Some(&next) = contents.get(index + 1) else {
+            break;
+        };
+        let before = change_time();
         match content {
             "first\n" => fs::OpenOptions::new()
                 .append(true)
@@ -158,13 +169,22 @@ fn named_file_stat_matches_open_across_append_rewrite_and_replace() {
                 .unwrap()
                 .write_all(b"second\n")
                 .unwrap(),
-            "first\nsecond\n" => fs::write(&path, "third\nfourth\n").unwrap(),
+            "first\nsecond\n" => fs::write(&path, next).unwrap(),
             "third\nfourth\n" => {
                 let replacement = fixture.home.join("replacement.txt");
-                fs::write(&replacement, "fifth\nsixth!\n").unwrap();
+                fs::write(&replacement, next).unwrap();
                 fs::rename(replacement, &path).unwrap();
             }
-            _ => {}
+            _ => unreachable!(),
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while change_time() == before {
+            assert!(
+                Instant::now() < deadline,
+                "filesystem change-time clock did not advance after writing {next:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+            fs::write(&path, next).unwrap();
         }
     }
 }
