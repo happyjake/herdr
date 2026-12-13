@@ -637,7 +637,6 @@ fn picture_budget(
         px: [u32::MAX; 2],
         source_px: [u32::MAX; 2],
         data_b64: String::new(),
-        animated: original.map(|_| false),
     };
     let overhead = encode_with(
         id,

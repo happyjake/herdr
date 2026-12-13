@@ -122,7 +122,6 @@ pub(super) fn preview(
             px: picture.px,
             source_px,
             data_b64: picture.data_b64,
-            animated: None,
         })
     })
     .map_err(|_| Failure::Refused)?;

@@ -10536,12 +10536,6 @@
         },
         "PaneFileImage": {
           "properties": {
-            "animated": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "data_b64": {
               "type": "string"
             },

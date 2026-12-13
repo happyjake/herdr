@@ -94,18 +94,16 @@ fn named_file_preview_images_report_original_dimensions_and_animation() {
         let reply = preview(&mut client, &pane, id);
         let opened = result(&reply);
         assert_eq!(opened["file"], result(&legacy)["file"], "{name}");
-        assert_eq!(
-            opened["original"],
-            json!({"media_type":ty,"size":bytes.len(),"px":px})
-        );
-        assert_eq!(opened["image"]["animated"], animated, "{name}");
-        let mut image = opened["image"].clone();
-        image.as_object_mut().unwrap().remove("animated");
-        assert_eq!(image, result(&legacy)["image"]);
+        let mut original = json!({"media_type":ty,"size":bytes.len(),"px":px});
+        if animated {
+            original["animated"] = true.into();
+        }
+        assert_eq!(opened["original"], original, "{name}");
+        assert_eq!(opened["image"], result(&legacy)["image"], "{name}");
     }
 }
 
-fn webp() -> Vec<u8> {
+fn webp(animated: bool) -> Vec<u8> {
     fn chunk(name: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
         out.extend(name);
         out.extend((data.len() as u32).to_le_bytes());
@@ -116,14 +114,19 @@ fn webp() -> Vec<u8> {
     }
 
     let mut body = b"WEBP".to_vec();
-    chunk(b"VP8X", &[2, 0, 0, 0, 6, 0, 0, 4, 0, 0], &mut body);
-    chunk(b"ANIM", &[0; 6], &mut body);
-    let mut frame = vec![0; 16];
-    frame[6] = 6;
-    frame[9] = 4;
-    chunk(b"VP8L", &[0x2f, 6, 0, 1, 0], &mut frame);
-    chunk(b"ANMF", &frame, &mut body);
-    chunk(b"ANMF", &frame, &mut body);
+    let lossless = [0x2f, 6, 0, 1, 0];
+    if animated {
+        chunk(b"VP8X", &[2, 0, 0, 0, 6, 0, 0, 4, 0, 0], &mut body);
+        chunk(b"ANIM", &[0; 6], &mut body);
+        let mut frame = vec![0; 16];
+        frame[6] = 6;
+        frame[9] = 4;
+        chunk(b"VP8L", &lossless, &mut frame);
+        chunk(b"ANMF", &frame, &mut body);
+        chunk(b"ANMF", &frame, &mut body);
+    } else {
+        chunk(b"VP8L", &lossless, &mut body);
+    }
     let mut bytes = b"RIFF".to_vec();
     bytes.extend((body.len() as u32).to_le_bytes());
     bytes.extend(body);
@@ -155,10 +158,20 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
         .position(|bytes| bytes == [0xff, 0xc0])
         .unwrap();
     huge[sof + 5..sof + 9].copy_from_slice(&[0xea, 0x60, 0xea, 0x60]);
+    let mut huge_gif = images::gif(2);
+    huge_gif[6..10].copy_from_slice(&[0x60, 0xea, 0x60, 0xea]);
     let cases = [
-        ("moving.webp", webp(), "image/webp", [7, 5]),
-        ("original.avif", avif(), "image/avif", [23, 19]),
-        ("oversized.jpg", huge, "image/jpeg", [60_000, 60_000]),
+        ("moving.webp", webp(true), "image/webp", [7, 5], true),
+        ("still.webp", webp(false), "image/webp", [7, 5], false),
+        ("original.avif", avif(), "image/avif", [23, 19], false),
+        ("oversized.jpg", huge, "image/jpeg", [60_000, 60_000], false),
+        (
+            "oversized.gif",
+            huge_gif,
+            "image/gif",
+            [60_000, 60_000],
+            true,
+        ),
     ];
     for (name, bytes, ..) in &cases {
         fs::write(fixture.home.join(name), bytes).unwrap();
@@ -166,7 +179,7 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
     let names = cases.iter().map(|case| case.0).collect::<Vec<_>>();
     let marks = listed(&fixture, &pane, &names);
     let mut client = Client::new(&fixture);
-    for (name, bytes, ty, px) in cases {
+    for (name, bytes, ty, px, animated) in cases {
         let id = &marks[name];
         let legacy = client.open(&pane, id, Value::Null);
         assert_eq!(result(&legacy)["file"]["kind"], "other", "{name}");
@@ -177,7 +190,7 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
         assert_eq!(opened["file"]["media_type"], ty);
         assert!(opened.get("image").is_none(), "{name}");
         let mut original = json!({"media_type":ty,"size":bytes.len(),"px":px});
-        if ty == "image/webp" {
+        if animated {
             original["animated"] = true.into();
         }
         assert_eq!(opened["original"], original, "{name}");

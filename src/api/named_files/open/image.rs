@@ -19,7 +19,7 @@ pub(super) fn preview(
 ) -> Result<String, Failure> {
     file.kind = PaneFileKind::Image;
     file.media_type = format.media_type().into();
-    let (mut original, animated) = format.describe(&mut source, prefix, file.size);
+    let mut original = format.describe(&mut source, prefix, file.size);
     let mut image = None;
     if let Format::Raster(format) = format {
         if original
@@ -38,9 +38,8 @@ pub(super) fn preview(
             }
         }
     }
-    if let Some(image) = &mut image {
+    if let Some(image) = &image {
         original.px = Some(image.source_px);
-        image.animated = Some(animated);
     }
     encode_with(
         id,
@@ -70,12 +69,7 @@ impl Format {
         }
     }
 
-    pub(super) fn describe(
-        self,
-        source: impl Read + Seek,
-        prefix: &[u8],
-        size: u64,
-    ) -> (PaneFileOriginal, bool) {
+    fn describe(self, source: impl Read + Seek, prefix: &[u8], size: u64) -> PaneFileOriginal {
         let (px, animated) = match self {
             Self::Raster(format) => {
                 let mut header = Header::new(source, size);
@@ -89,15 +83,12 @@ impl Format {
             Self::Avif => avif(prefix).map(|px| (px, false)),
         }
         .map_or((None, false), |(px, animated)| (Some(px), animated));
-        (
-            PaneFileOriginal {
-                media_type: self.media_type().into(),
-                size,
-                px,
-                animated: matches!(self, Self::Webp).then_some(animated),
-            },
-            animated,
-        )
+        PaneFileOriginal {
+            media_type: self.media_type().into(),
+            size,
+            px,
+            animated: animated.then_some(true),
+        }
     }
 }
 
@@ -377,8 +368,9 @@ mod tests {
     use super::*;
 
     fn describe(bytes: &[u8], format: Format) -> (Option<[u32; 2]>, bool) {
-        let (original, animated) = format.describe(Cursor::new(bytes), bytes, bytes.len() as u64);
-        (original.px, animated)
+        let original = format.describe(Cursor::new(bytes), bytes, bytes.len() as u64);
+        assert_ne!(original.animated, Some(false));
+        (original.px, original.animated == Some(true))
     }
 
     #[test]

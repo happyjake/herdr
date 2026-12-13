@@ -1798,13 +1798,12 @@ with `image/webp` and can still be exported.
 
 At level 2, `kind: "image"` carries `original` with the source
 `media_type`, `size` in bytes, and `px` when the header gives the
-dimensions as `[width, height]`. A scaled `image` includes `animated`,
-which is true for a GIF or PNG with multiple frames. WebP, AVIF, and
-source images outside the server's decode limits carry `original`
-without a scaled `image`. WebP gives its animation flag in
-`original.animated`. Fetch an original through a file ticket when the
-client supports the media type, the file is at most 64 MiB, and any
-reported dimensions are at most 64 megapixels.
+dimensions as `[width, height]`. Animated GIF, PNG, and WebP files
+carry `original.animated: true`. Still images omit that field. WebP,
+AVIF, and source images outside the server's decode limits carry
+`original` without a scaled `image`. Fetch an original through a file
+ticket when the client supports the media type, the file is at most
+64 MiB, and any reported dimensions are at most 64 megapixels.
 
 At level 2 a ZIP, tar, or gzipped tar can return `kind: "archive"`.
 The `archive` object has `format` (`zip`, `tar`, or `tar.gz`), `entries`
