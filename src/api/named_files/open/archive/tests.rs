@@ -107,6 +107,27 @@ fn named_archive_zip64_rejects_unbounded_counts_and_accepts_real_records() {
 }
 
 #[test]
+fn named_archive_zip64_uses_authoritative_disk_numbers() {
+    let mut zip = zip64(1);
+    let end = zip.len() - 22;
+    zip[end + 4..end + 8].fill(0xff);
+    let archive = read_index(&zip, Format::Zip).0.unwrap();
+    assert_eq!(archive.entries[0].name, "large");
+    assert!(!archive.more);
+
+    let zip64_end = end - 20 - 56;
+    for disk in [16, 20] {
+        let mut split = zip.clone();
+        split[zip64_end + disk] = 1;
+        assert!(read_index(&split, Format::Zip).0.is_none());
+    }
+    let mut classic = fixtures::zip(&[b"file"], 0);
+    let end = classic.len() - 22;
+    classic[end + 4..end + 8].fill(0xff);
+    assert!(read_index(&classic, Format::Zip).0.is_none());
+}
+
+#[test]
 fn named_archive_zip_prefers_the_directory_outside_a_comment() {
     let mut zip = fixtures::zip(&[b"file"], 0);
     let comment_len = zip.len() - 2;

@@ -18,11 +18,8 @@ fn named_file_preview_head_is_opt_in_and_limited_to_256_bytes() {
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let bytes: Vec<u8> = (0..=255).cycle().take(400).collect();
-    let cases: &[(&str, &[u8], usize)] = &[
-        ("long.bin", &bytes, 256),
-        ("short.bin", b"\xf0\0\x01", 3),
-        ("empty.bin", b"", 0),
-    ];
+    let cases: &[(&str, &[u8], usize)] =
+        &[("long.bin", &bytes, 256), ("short.bin", b"\xf0\0\x01", 3)];
     let names = cases.iter().map(|case| case.0).collect::<Vec<_>>();
     for (name, bytes, _) in cases {
         fs::write(fixture.home.join(name), bytes).unwrap();
@@ -133,7 +130,7 @@ fn webp(animated: bool) -> Vec<u8> {
     bytes
 }
 
-fn avif() -> Vec<u8> {
+fn avif_with_profile(profile_len: usize, free_len: usize) -> Vec<u8> {
     fn iso_box(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut bytes = ((data.len() + 8) as u32).to_be_bytes().to_vec();
         bytes.extend(name);
@@ -141,9 +138,26 @@ fn avif() -> Vec<u8> {
         bytes
     }
     let mut bytes = iso_box(b"ftyp", b"avif\0\0\0\0avif");
+    if free_len != 0 {
+        bytes.extend(iso_box(b"free", &vec![0; free_len]));
+    }
+    let mut colour = b"prof".to_vec();
+    colour.extend((profile_len as u32).to_be_bytes());
+    colour.resize(profile_len + 4, 0);
+    colour[40..44].copy_from_slice(b"acsp");
+    let mut properties = iso_box(b"colr", &colour);
+    properties.extend(iso_box(b"ispe", b"\0\0\0\0\0\0\0\x07\0\0\0\x05"));
     let ispe = iso_box(b"ispe", b"\0\0\0\0\0\0\0\x17\0\0\0\x13");
-    let properties = iso_box(b"iprp", &iso_box(b"ipco", &ispe));
-    bytes.extend(iso_box(b"meta", &[&[0; 4][..], &properties].concat()));
+    properties.extend(ispe);
+    let mut iprp = iso_box(b"ipco", &properties);
+    iprp.extend(iso_box(
+        b"ipma",
+        b"\0\0\0\0\0\0\0\x02\0\x01\x01\x02\0\x04\x02\x01\x83",
+    ));
+    let mut meta = vec![0; 4];
+    meta.extend(iso_box(b"pitm", b"\0\0\0\0\0\x04"));
+    meta.extend(iso_box(b"iprp", &iprp));
+    bytes.extend(iso_box(b"meta", &meta));
     bytes
 }
 
@@ -163,7 +177,13 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
     let cases = [
         ("moving.webp", webp(true), "image/webp", [7, 5], true),
         ("still.webp", webp(false), "image/webp", [7, 5], false),
-        ("original.avif", avif(), "image/avif", [23, 19], false),
+        (
+            "lossy.webp",
+            b"RIFF\x16\0\0\0WEBPVP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a\x07\0\x05\0".to_vec(),
+            "image/webp",
+            [7, 5],
+            false,
+        ),
         ("oversized.jpg", huge, "image/jpeg", [60_000, 60_000], false),
         (
             "oversized.gif",
@@ -218,6 +238,66 @@ fn named_file_preview_original_only_images_stream_the_exact_bytes() {
             .any(|line| line == format!("content-type: {ty}")));
         assert_eq!(&response[end + 4..], bytes);
     }
+}
+
+#[test]
+fn named_file_preview_avif_reports_the_primary_canvas() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let cases = [
+        (
+            "tiled.avif",
+            include_bytes!("fixtures/tiled.avif").to_vec(),
+            Some([1024, 768]),
+        ),
+        (
+            "large-canvas.avif",
+            include_bytes!("fixtures/large-canvas.avif").to_vec(),
+            Some([9000, 9000]),
+        ),
+        (
+            "profile.avif",
+            avif_with_profile(9 * 1024, 0),
+            Some([23, 19]),
+        ),
+        (
+            "late-meta.avif",
+            avif_with_profile(128, 9 * 1024),
+            Some([23, 19]),
+        ),
+        (
+            "oversized-meta.avif",
+            avif_with_profile(1024 * 1024, 0),
+            None,
+        ),
+    ];
+    for (name, bytes, _) in &cases {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &cases.each_ref().map(|case| case.0));
+    let mut client = Client::new(&fixture);
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (name, bytes, px) in cases {
+        let id = &marks[name];
+        let reply = preview(&mut client, &pane, id);
+        let opened = result(&reply);
+        assert_eq!(opened["file"]["kind"], "image", "{name}");
+        assert!(opened.get("image").is_none(), "{name}");
+        observed.push((name, opened["original"].clone()));
+        let mut original = json!({"media_type":"image/avif","size":bytes.len()});
+        if let Some(px) = px {
+            original["px"] = json!(px);
+        }
+        expected.push((name, original));
+        let issued = fixture.request(
+            "pane.file.ticket",
+            json!({"pane_id":pane,"file_id":id,"version":opened["file"]["version"]}),
+        );
+        assert_eq!(issued["result"]["type"], "pane_file_ticket", "{name}");
+    }
+    assert_eq!(observed, expected);
 }
 
 #[test]
@@ -364,28 +444,95 @@ fn named_file_preview_packages_and_damaged_archives_are_other() {
 }
 
 #[test]
-fn named_file_preview_tar_checksum_disambiguates_an_overlapping_media_signature() {
+fn named_file_preview_and_ticket_share_the_kind_decision() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    let mut tar = Vec::new();
-    fixtures::tar_entry(&mut tar, b"ID3-notes.txt", b'0', b"abc");
-    tar.extend([0; 1024]);
-    fs::write(fixture.home.join("notes.tar"), &tar).unwrap();
+    let tar = |name: &[u8]| {
+        let mut bytes = Vec::new();
+        fixtures::tar_entry(&mut bytes, name, b'0', b"abc");
+        bytes.extend([0; 1024]);
+        bytes
+    };
     let mut audio = [0; 512];
-    audio[..3].copy_from_slice(b"ID3");
+    audio[..4].copy_from_slice(b"ID3\x04");
     audio[257..262].copy_from_slice(b"ustar");
-    fs::write(fixture.home.join("track.mp3"), audio).unwrap();
-    let marks = listed(&fixture, &pane, &["notes.tar", "track.mp3"]);
+    let incidental = format!("{}custard", " ".repeat(256));
+    let cases = [
+        (
+            "audio-name.tar",
+            tar(b"ID3\x04"),
+            "archive",
+            "application/x-tar",
+            "ticket_refused",
+        ),
+        (
+            "image-name.tar",
+            tar(b"GIF89a-notes.txt"),
+            "archive",
+            "application/x-tar",
+            "ticket_refused",
+        ),
+        (
+            "words.txt",
+            incidental.as_bytes().to_vec(),
+            "text",
+            "text/plain",
+            "ticket_refused",
+        ),
+        (
+            "empty.md",
+            Vec::new(),
+            "text",
+            "text/markdown",
+            "ticket_refused",
+        ),
+        (
+            "track.mp3",
+            audio.to_vec(),
+            "audio",
+            "audio/mpeg",
+            "pane_file_ticket",
+        ),
+    ];
+    for (name, bytes, ..) in &cases {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &cases.each_ref().map(|case| case.0));
     let mut client = Client::new(&fixture);
-    let tar = preview(&mut client, &pane, &marks["notes.tar"]);
-    assert_eq!(
-        result(&tar)["archive"]["entries"][0]["name"],
-        "ID3-notes.txt"
-    );
-    let audio = preview(&mut client, &pane, &marks["track.mp3"]);
-    assert_eq!(result(&audio)["file"]["kind"], "audio");
-    assert_eq!(result(&audio)["file"]["media_type"], "audio/mpeg");
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (name, _, kind, media_type, ticket) in &cases {
+        let id = &marks[*name];
+        let reply = preview(&mut client, &pane, id);
+        let opened = result(&reply);
+        let issued = fixture.request(
+            "pane.file.ticket",
+            json!({"pane_id":pane,"file_id":id,"version":opened["file"]["version"]}),
+        );
+        let answer = issued["error"]
+            .get("code")
+            .unwrap_or(&issued["result"]["type"]);
+        observed.push(json!([
+            name,
+            opened["file"]["kind"],
+            opened["file"]["media_type"],
+            answer
+        ]));
+        expected.push(json!([name, kind, media_type, ticket]));
+    }
+    assert_eq!(observed, expected);
+
+    let words = preview(&mut client, &pane, &marks["words.txt"]);
+    assert_eq!(result(&words)["text"]["content"], incidental);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let empty = json!({"pane_id":pane,"file_id":marks["empty.md"]});
+    let legacy = raw_reply(&mut ws, "pane.file.open", empty.clone());
+    let mut level_two = empty;
+    level_two["preview"] = 2.into();
+    assert_eq!(legacy, raw_reply(&mut ws, "pane.file.open", level_two));
+    let legacy: Value = serde_json::from_str(&legacy).unwrap();
+    assert_eq!(result(&legacy)["text"]["content"], "");
 }
 
 #[test]

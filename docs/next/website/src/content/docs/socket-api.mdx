@@ -1803,7 +1803,9 @@ carry `original.animated: true`. Still images omit that field. WebP,
 AVIF, and source images outside the server's decode limits carry
 `original` without a scaled `image`. Fetch an original through a file
 ticket when the client supports the media type, the file is at most
-64 MiB, and any reported dimensions are at most 64 megapixels.
+64 MiB, and `px` is present and gives at most 64 megapixels. AVIF
+dimensions refer to the primary item. The server checks up to 128
+top-level box headers and reads at most 1 MiB for the AVIF metadata box.
 
 At level 2 a ZIP, tar, or gzipped tar can return `kind: "archive"`.
 The `archive` object has `format` (`zip`, `tar`, or `tar.gz`), `entries`
@@ -1823,13 +1825,12 @@ reached a read limit. A tar or gzipped tar interrupted during a member's
 data returns the entries whose headers were read and `more: true`.
 Supported sparse tar members report their logical sizes. An unsupported
 sparse layout ends the index at that member with `more: true`.
-Tar uses the `ustar` signature or, for gzip, a `.tgz` or `.tar.gz`
-suffix. Damaged archives and ZIP packages with `.docx`, `.xlsx`,
+Tar uses a checksum-valid `ustar` header or, for gzip, a `.tgz` or
+`.tar.gz` suffix. Damaged archives and ZIP packages with `.docx`, `.xlsx`,
 `.pptx`, `.jar`, `.apk`, `.ipa`, or `.epub` suffixes are `other`.
 
 At level 2 a reply with `kind: "other"` carries `head_b64`, the first
-256 bytes encoded in base64. A shorter file gives all its bytes and
-an empty file gives an empty string.
+256 bytes encoded in base64. A shorter file gives all its bytes.
 
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs

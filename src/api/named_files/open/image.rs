@@ -1,3 +1,5 @@
+mod avif;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -80,7 +82,7 @@ impl Format {
                 }
             }
             Self::Webp => webp(prefix, size),
-            Self::Avif => avif(prefix).map(|px| (px, false)),
+            Self::Avif => avif::dimensions(source, prefix, size).map(|px| (px, false)),
         }
         .map_or((None, false), |(px, animated)| (Some(px), animated));
         PaneFileOriginal {
@@ -312,56 +314,6 @@ fn webp(bytes: &[u8], size: u64) -> Option<([u32; 2], bool)> {
     None
 }
 
-fn iso_box<'a>(bytes: &mut &'a [u8]) -> Option<([u8; 4], &'a [u8])> {
-    let kind = bytes.get(4..8)?.try_into().ok()?;
-    let size = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-    let (size, head) = match size {
-        0 => (bytes.len(), 8),
-        1 => (
-            usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
-            16,
-        ),
-        size => (size as usize, 8),
-    };
-    let data = bytes.get(head..size)?;
-    *bytes = bytes.get(size..)?;
-    Some((kind, data))
-}
-
-fn find_box<'a>(mut bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    loop {
-        let (name, data) = iso_box(&mut bytes)?;
-        if &name == kind {
-            return Some(data);
-        }
-    }
-}
-
-fn avif(bytes: &[u8]) -> Option<[u32; 2]> {
-    let meta = find_box(bytes, b"meta")?.get(4..)?;
-    let iprp = find_box(meta, b"iprp")?;
-    let mut ipco = find_box(iprp, b"ipco")?;
-    let mut px = None;
-    while !ipco.is_empty() {
-        let (kind, data) = iso_box(&mut ipco)?;
-        if &kind == b"ispe" {
-            let [0, _, _, _, w1, w2, w3, w4, h1, h2, h3, h4] = *data else {
-                return None;
-            };
-            let size = dimensions(
-                u32::from_be_bytes([w1, w2, w3, w4]),
-                u32::from_be_bytes([h1, h2, h3, h4]),
-            )?;
-            // An auxiliary image or thumbnail can also have an ispe.
-            if px.is_some_and(|previous| previous != size) {
-                return None;
-            }
-            px = Some(size);
-        }
-    }
-    px
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -497,7 +449,7 @@ mod tests {
 
     #[test]
     fn named_image_avif_checks_box_sizes_and_keeps_dimensions_optional() {
-        let mut bytes = b"\0\0\0\x14ftypavif\0\0\0\0avif\0\0\0\x30meta\0\0\0\0\0\0\0\x24iprp\0\0\0\x1cipco\0\0\0\x14ispe\0\0\0\0\0\0\0\x17\0\0\0\x13".to_vec();
+        let mut bytes = avif_fixture(Some(7), Some(&[1]), &[[23, 19]]);
         assert_eq!(describe(&bytes, Format::Avif), (Some([23, 19]), false));
         for len in 0..bytes.len() {
             assert_eq!(
@@ -506,18 +458,86 @@ mod tests {
                 "cut at {len}"
             );
         }
-        bytes[32..36].copy_from_slice(&u32::MAX.to_be_bytes());
+        bytes[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(describe(&bytes, Format::Avif), (None, false));
     }
 
     #[test]
     fn named_image_avif_keeps_agreeing_dimensions() {
-        let mut bytes = b"\0\0\0\x14ftypavif\0\0\0\0avif\0\0\0\x44meta\0\0\0\0\0\0\0\x38iprp\0\0\0\x30ipco\0\0\0\x14ispe\0\0\0\0\0\0\x27\x10\0\0\x27\x10\0\0\0\x14ispe\0\0\0\0\0\0\x27\x10\0\0\x27\x10".to_vec();
+        let bytes = avif_fixture(
+            Some(7),
+            Some(&[1, 2]),
+            &[[10_000, 10_000], [10_000, 10_000]],
+        );
         assert_eq!(
             describe(&bytes, Format::Avif),
             (Some([10_000, 10_000]), false)
         );
-        *bytes.last_mut().unwrap() = 0x0f;
+        let bytes = avif_fixture(Some(7), Some(&[1, 2]), &[[10_000, 10_000], [10_000, 9_999]]);
         assert_eq!(describe(&bytes, Format::Avif), (None, false));
+    }
+
+    #[test]
+    fn named_image_avif_requires_a_primary_item_and_valid_associations() {
+        let properties = [[8, 6], [640, 480]];
+        for (primary, associations) in [
+            (None, Some(&[2][..])),
+            (Some(9), Some(&[2][..])),
+            (Some(7), None),
+            (Some(7), Some(&[2, 3][..])),
+        ] {
+            let bytes = avif_fixture(primary, associations, &properties);
+            assert_eq!(describe(&bytes, Format::Avif), (None, false));
+        }
+        let bytes = avif_fixture(Some(7), Some(&[0, 0x82]), &properties);
+        assert_eq!(describe(&bytes, Format::Avif), (Some([640, 480]), false));
+    }
+
+    #[test]
+    fn named_image_avif_reads_wide_primary_ids_and_property_indices() {
+        let bytes = [
+            b"\0\0\0\x14ftypavif\0\0\0\0avif".as_slice(),
+            b"\0\0\0\x57meta\0\0\0\0",
+            b"\0\0\0\x10pitm\x01\0\0\0\0\x01\0\x01",
+            b"\0\0\0\x3biprp\0\0\0\x1cipco\0\0\0\x14ispe\0\0\0\0\0\0\0\x17\0\0\0\x13",
+            b"\0\0\0\x17ipma\x01\0\0\x01\0\0\0\x01\0\x01\0\x01\x01\x80\x01",
+        ]
+        .concat();
+        assert_eq!(describe(&bytes, Format::Avif), (Some([23, 19]), false));
+    }
+
+    fn avif_fixture(
+        primary: Option<u16>,
+        associations: Option<&[u8]>,
+        properties: &[[u32; 2]],
+    ) -> Vec<u8> {
+        fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&((8 + body.len()) as u32).to_be_bytes()[..], kind, body].concat()
+        }
+        let mut bytes = iso_box(b"ftyp", b"avif\0\0\0\0avif");
+        let mut ipco = Vec::new();
+        for &[width, height] in properties {
+            ipco.extend(iso_box(
+                b"ispe",
+                &[&[0; 4][..], &width.to_be_bytes(), &height.to_be_bytes()].concat(),
+            ));
+        }
+        let mut iprp = iso_box(b"ipco", &ipco);
+        if let Some(associations) = associations {
+            let mut ipma = b"\0\0\0\0\0\0\0\x01\0\x07".to_vec();
+            ipma.push(associations.len() as u8);
+            ipma.extend(associations);
+            iprp.extend(iso_box(b"ipma", &ipma));
+        }
+        let mut meta = vec![0; 4];
+        if let Some(primary) = primary {
+            meta.extend(iso_box(
+                b"pitm",
+                &[&[0; 4][..], &primary.to_be_bytes()].concat(),
+            ));
+        }
+        meta.extend(iso_box(b"iprp", &iprp));
+        bytes.extend(iso_box(b"meta", &meta));
+        bytes
     }
 }

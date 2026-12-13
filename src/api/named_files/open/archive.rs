@@ -1,9 +1,10 @@
 mod tar;
 mod zip;
 
+pub(super) use tar::valid_header_prefix as valid_tar_header;
+
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
 
 use crate::api::schema::{
     PaneFileArchive, PaneFileArchiveEntry, PaneFileArchiveFormat, PaneFileInfo, PaneFileKind,
@@ -21,34 +22,8 @@ const RAW_NAME_BYTES: usize = NAME_BYTES + 4;
 
 type Format = PaneFileArchiveFormat;
 
-pub(super) fn sniff(prefix: &[u8], path: &Path) -> Option<Format> {
-    if prefix.starts_with(b"PK\x03\x04") || prefix.starts_with(b"PK\x05\x06") {
-        Some(Format::Zip)
-    } else if prefix.get(257..262) == Some(b"ustar") {
-        Some(Format::Tar)
-    } else if prefix.starts_with(b"\x1f\x8b")
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                let name = name.to_ascii_lowercase();
-                name.ends_with(".tar.gz") || name.ends_with(".tgz")
-            })
-    {
-        Some(Format::TarGz)
-    } else {
-        None
-    }
-}
-
-pub(super) fn strong_signature(format: Format, prefix: &[u8]) -> bool {
-    // A tar starts with the first entry name, which can resemble a media
-    // signature. Conversely, media payloads can contain the tar magic.
-    format != Format::Tar || tar::valid_header_prefix(prefix)
-}
-
 impl Format {
-    fn media_type(self) -> &'static str {
+    pub(super) fn media_type(self) -> &'static str {
         match self {
             Self::Zip => "application/zip",
             Self::Tar => "application/x-tar",
@@ -58,56 +33,45 @@ impl Format {
     }
 }
 
-fn package(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ["docx", "xlsx", "pptx", "jar", "apk", "ipa", "epub"]
-            .iter()
-            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-    })
-}
-
 pub(super) fn preview(
     id: &str,
     mut file: PaneFileInfo,
     source: File,
     prefix: &[u8],
-    path: &Path,
     format: Format,
 ) -> Result<(String, PaneFileKind), Failure> {
-    if format != Format::Zip || !package(path) {
-        let mut archive_file = file.clone();
-        archive_file.kind = PaneFileKind::Archive;
-        archive_file.media_type = format.media_type().into();
-        let empty = PaneFileArchive {
-            format,
-            entries: Vec::new(),
-            more: false,
-        };
-        let overhead = encode_with(
+    let mut archive_file = file.clone();
+    archive_file.kind = PaneFileKind::Archive;
+    archive_file.media_type = format.media_type().into();
+    let empty = PaneFileArchive {
+        format,
+        entries: Vec::new(),
+        more: false,
+    };
+    let overhead = encode_with(
+        id,
+        archive_file.clone(),
+        None,
+        None,
+        Details {
+            archive: Some(empty),
+            ..Details::default()
+        },
+    )?
+    .len();
+    let budget = ENTRY_JSON_BYTES.min(MAX_INITIAL_REQUEST_BYTES.saturating_sub(overhead + 2));
+    if let Some(archive) = index(source, prefix, file.size, format, budget) {
+        let reply = encode_with(
             id,
-            archive_file.clone(),
+            archive_file,
             None,
             None,
             Details {
-                archive: Some(empty),
+                archive: Some(archive),
                 ..Details::default()
             },
-        )?
-        .len();
-        let budget = ENTRY_JSON_BYTES.min(MAX_INITIAL_REQUEST_BYTES.saturating_sub(overhead + 2));
-        if let Some(archive) = index(source, prefix, file.size, format, budget) {
-            let reply = encode_with(
-                id,
-                archive_file,
-                None,
-                None,
-                Details {
-                    archive: Some(archive),
-                    ..Details::default()
-                },
-            )?;
-            return Ok((reply, PaneFileKind::Archive));
-        }
+        )?;
+        return Ok((reply, PaneFileKind::Archive));
     }
     file.kind = PaneFileKind::Other;
     let reply = encode_with(

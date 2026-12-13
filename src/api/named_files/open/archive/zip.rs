@@ -201,13 +201,18 @@ fn end_record(
     at: u64,
     record: &[u8],
 ) -> Parsed<Directory> {
-    if le16(record, 4) != 0 || le16(record, 6) != 0 || le16(record, 8) != le16(record, 10) {
+    let zip64_disks = match (le16(record, 4), le16(record, 6)) {
+        (0, 0) => false,
+        (u16::MAX, u16::MAX) => true,
+        _ => return Err(Stop::Invalid),
+    };
+    if le16(record, 8) != le16(record, 10) {
         return Err(Stop::Invalid);
     }
     let count = u64::from(le16(record, 10));
     let bytes = u64::from(le32(record, 12));
     let start = u64::from(le32(record, 16));
-    let (start, bytes, count, end) = if start.checked_add(bytes) == Some(at) {
+    let (start, bytes, count, end) = if !zip64_disks && start.checked_add(bytes) == Some(at) {
         (start, bytes, count, at)
     } else {
         // ZIP64 writers can leave the classic fields populated when they fit.

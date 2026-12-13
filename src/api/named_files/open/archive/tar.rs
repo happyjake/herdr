@@ -238,7 +238,7 @@ fn padded(size: u64) -> Parsed<u64> {
     blocks.checked_mul(BLOCK).ok_or(Stop::Invalid)
 }
 
-pub(super) fn valid_header_prefix(prefix: &[u8]) -> bool {
+pub(in crate::api::named_files::open) fn valid_header_prefix(prefix: &[u8]) -> bool {
     prefix
         .first_chunk::<{ BLOCK as usize }>()
         .is_some_and(|header| check_header(header).is_ok())

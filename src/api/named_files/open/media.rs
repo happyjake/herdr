@@ -2,9 +2,57 @@ mod audio;
 
 use std::path::Path;
 
-use crate::api::schema::PaneFileKind;
+use crate::api::schema::{PaneFileArchiveFormat, PaneFileKind};
 
-use super::OpenedFile;
+use super::{accepts_text, archive, image, raster, text_media_type, OpenedFile, Sniffed};
+
+pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
+    const OTHER: Sniffed = Sniffed::Other("application/octet-stream");
+
+    let size = opened.facts.size;
+    if accepts_text(bytes, size) {
+        return Sniffed::Text;
+    }
+    // The first bytes of a tar are a member name. Validate the header before
+    // looking for an image or media signature that could occur in that name.
+    if bytes.get(257..262) == Some(b"ustar") && archive::valid_tar_header(bytes) {
+        return Sniffed::Archive(PaneFileArchiveFormat::Tar);
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        let package = path.extension().is_some_and(|ext| {
+            ["docx", "xlsx", "pptx", "jar", "apk", "ipa", "epub"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        });
+        return if package {
+            OTHER
+        } else {
+            Sniffed::Archive(PaneFileArchiveFormat::Zip)
+        };
+    }
+    if bytes.starts_with(b"\x1f\x8b")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name.ends_with(".tar.gz") || name.ends_with(".tgz")
+            })
+    {
+        return Sniffed::Archive(PaneFileArchiveFormat::TarGz);
+    }
+    if let Some(format) =
+        raster::Format::sniff(bytes).filter(|format| format.has_header(bytes, size))
+    {
+        return Sniffed::Image(image::Format::Raster(format));
+    }
+    match container(bytes, path, opened) {
+        Some((PaneFileKind::Image, "image/webp")) => Sniffed::Image(image::Format::Webp),
+        Some((PaneFileKind::Image, "image/avif")) => Sniffed::Image(image::Format::Avif),
+        Some((kind, media_type)) => Sniffed::Container(kind, media_type),
+        None => OTHER,
+    }
+}
 
 pub(super) fn container(
     bytes: &[u8],
@@ -172,11 +220,13 @@ pub(super) fn ticket_kind(
 ) -> (PaneFileKind, &'static str) {
     use PaneFileKind::{Image, Other, Text};
 
-    match super::sniff_level_two(bytes, path, opened) {
-        super::Sniffed::Raster(format) => (Image, format.media_type()),
-        super::Sniffed::Other(media_type) => (Other, media_type),
-        super::Sniffed::Text => (Text, super::text_media_type(path)),
-        super::Sniffed::Container(kind, media_type) => (kind, media_type),
+    match sniff_level_two(bytes, path, opened) {
+        Sniffed::Raster(format) => (Image, format.media_type()),
+        Sniffed::Image(format) => (Image, format.media_type()),
+        Sniffed::Archive(format) => (PaneFileKind::Archive, format.media_type()),
+        Sniffed::Other(media_type) => (Other, media_type),
+        Sniffed::Text => (Text, text_media_type(path)),
+        Sniffed::Container(kind, media_type) => (kind, media_type),
     }
 }
 

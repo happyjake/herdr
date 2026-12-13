@@ -27,9 +27,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    Method, PaneFileArchive, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams,
-    PaneFileOriginal, PaneFilePlace, PaneFileStatParams, PaneFileText, PanePictureMediaType,
-    Request, ResponseResult, SuccessResponse,
+    Method, PaneFileArchive, PaneFileArchiveFormat, PaneFileImage, PaneFileInfo, PaneFileKind,
+    PaneFileOpenParams, PaneFileOriginal, PaneFilePlace, PaneFileStatParams, PaneFileText,
+    PanePictureMediaType, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -309,18 +309,12 @@ impl OpenState {
 
         let level_two = params.preview == Some(2);
         let kind = if level_two {
-            sniff_level_two(&prefix, path, &opened)
+            media::sniff_level_two(&prefix, path, &opened)
         } else {
             sniff(&prefix, file.size)
         };
-        if level_two {
-            let image_format = match kind {
-                Sniffed::Raster(format) => Some(image::Format::Raster(format)),
-                Sniffed::Container(PaneFileKind::Image, "image/webp") => Some(image::Format::Webp),
-                Sniffed::Container(PaneFileKind::Image, "image/avif") => Some(image::Format::Avif),
-                _ => None,
-            };
-            if let Some(format) = image_format {
+        match kind {
+            Sniffed::Image(format) => {
                 trace.kind = Some(PaneFileKind::Image);
                 return image::preview(
                     id,
@@ -332,17 +326,11 @@ impl OpenState {
                     self.max_bytes,
                 );
             }
-            if let Some(format) = archive::sniff(&prefix, path).filter(|&format| {
-                !matches!(kind, Sniffed::Container(..))
-                    || archive::strong_signature(format, &prefix)
-            }) {
-                let (reply, kind) = archive::preview(id, file, opened.file, &prefix, path, format)?;
+            Sniffed::Archive(format) => {
+                let (reply, kind) = archive::preview(id, file, opened.file, &prefix, format)?;
                 trace.kind = Some(kind);
                 return Ok(reply);
             }
-        }
-
-        match kind {
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
                 if let Some(budget) = picture_budget(id, &file, None) {
@@ -365,8 +353,8 @@ impl OpenState {
                 file.kind = kind;
                 file.media_type = media_type.into();
             }
-            Sniffed::Text if level_two && file.size == 0 => {}
             Sniffed::Text => {
+                let head_b64 = level_two.then(|| head::encode(&prefix));
                 let preview = TextPreview::read(
                     id,
                     path,
@@ -377,7 +365,7 @@ impl OpenState {
                     &self.text_windows,
                 )?;
                 trace.kind = Some(preview.kind());
-                return preview.encode(id);
+                return preview.encode(id, head_b64);
             }
         }
         trace.kind = Some(file.kind);
@@ -467,10 +455,22 @@ impl TextPreview {
         }
     }
 
-    fn encode(self, id: &str) -> Result<String, Failure> {
+    fn encode(self, id: &str, head_b64: Option<String>) -> Result<String, Failure> {
         match self {
             Self::Svg(reply) => Ok(reply),
-            Self::Window(file, window) => encode(id, file, window, None),
+            Self::Window(file, window) => {
+                let head_b64 = head_b64.filter(|_| file.kind == PaneFileKind::Other);
+                encode_with(
+                    id,
+                    file,
+                    window,
+                    None,
+                    Details {
+                        head_b64,
+                        ..Details::default()
+                    },
+                )
+            }
         }
     }
 }
@@ -514,28 +514,14 @@ fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
 enum Sniffed {
     Text,
     Raster(raster::Format),
+    Image(image::Format),
+    Archive(PaneFileArchiveFormat),
     Other(&'static str),
     Container(PaneFileKind, &'static str),
 }
 
 fn accepts_text(bytes: &[u8], size: u64) -> bool {
     text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some()
-}
-
-fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
-    let size = opened.facts.size;
-    if accepts_text(bytes, size) {
-        return Sniffed::Text;
-    }
-    if let Some(format) =
-        raster::Format::sniff(bytes).filter(|format| format.has_header(bytes, size))
-    {
-        return Sniffed::Raster(format);
-    }
-    match media::container(bytes, path, opened) {
-        Some((kind, media_type)) => Sniffed::Container(kind, media_type),
-        None => Sniffed::Other("application/octet-stream"),
-    }
 }
 
 fn sniff(bytes: &[u8], size: u64) -> Sniffed {
