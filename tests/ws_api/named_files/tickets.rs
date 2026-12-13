@@ -989,7 +989,7 @@ fn named_file_preview_two_names_media_from_bytes() {
         let mut requested = base;
         requested["preview"] = 2.into();
         let level_two = raw_reply(&mut ws, "pane.file.open", requested);
-        if old_kind == kind {
+        if old_kind == kind && *kind != "image" {
             assert_eq!(legacy, level_two, "{name}");
         }
         let reply: Value = serde_json::from_str(&level_two).unwrap();

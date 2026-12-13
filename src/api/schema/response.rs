@@ -7,7 +7,6 @@ use super::events::EventEnvelope;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
 };
-use super::panes::PaneFilesEntry;
 use super::panes::{
     LayoutDescription, PaneEdgesResult, PaneFileImage, PaneFileInfo, PaneFileText,
     PaneFocusDirectionResult, PaneInfo, PaneLayoutSnapshot, PaneMouseRouting, PaneMoveResult,
@@ -15,6 +14,7 @@ use super::panes::{
     PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult, Preface, PrefaceReason,
     PromptTrail, PromptTrailReason, TurnIndex,
 };
+use super::panes::{PaneFileArchive, PaneFileOriginal, PaneFilesEntry};
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
     PluginPaneInfo,
@@ -285,6 +285,12 @@ pub enum ResponseResult {
         text: Option<PaneFileText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<PaneFileImage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original: Option<PaneFileOriginal>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<PaneFileArchive>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_b64: Option<String>,
     },
     PaneFileStat {
         version: String,

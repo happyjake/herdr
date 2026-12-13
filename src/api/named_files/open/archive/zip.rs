@@ -1,0 +1,237 @@
+use std::io::{Read, Seek};
+
+use super::{Index, Parsed, Source, Stop};
+
+const END: usize = 22;
+const LOCAL: u64 = 30;
+const CENTRAL: u64 = 46;
+
+struct Directory {
+    start: u64,
+    end: u64,
+    count: u64,
+}
+
+pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) -> Parsed<bool> {
+    let directory = directory(&mut source)?;
+    let mut at = directory.start;
+    for _ in 0..directory.count {
+        if index.entries.len() == super::ENTRY_COUNT {
+            return Ok(true);
+        }
+        let meta = at
+            .checked_add(CENTRAL)
+            .filter(|&end| end <= directory.end)
+            .ok_or(Stop::Invalid)?;
+        let mut header = [0; CENTRAL as usize];
+        source.read_at(at, &mut header)?;
+        if header[..4] != *b"PK\x01\x02" {
+            return Err(Stop::Invalid);
+        }
+        let name_len = usize::from(le16(&header, 28));
+        let extra_len = usize::from(le16(&header, 30));
+        let meta_len = name_len + extra_len + usize::from(le16(&header, 32));
+        at = meta
+            .checked_add(meta_len as u64)
+            .filter(|&end| end <= directory.end)
+            .ok_or(Stop::Invalid)?;
+        if name_len == 0 {
+            return Err(Stop::Invalid);
+        }
+        let mut fields = vec![0; meta_len];
+        source.read_at(meta, &mut fields)?;
+        let name = &fields[..name_len];
+        let mut size = u64::from(le32(&header, 24));
+        let mut compressed = u64::from(le32(&header, 20));
+        let mut local = u64::from(le32(&header, 42));
+        let mut disk = u32::from(le16(&header, 34));
+        let mut modified_ms = None;
+        let mut zip64 = false;
+        let mut extra = &fields[name_len..name_len + extra_len];
+        while !extra.is_empty() {
+            let head = extra.get(..4).ok_or(Stop::Invalid)?;
+            let end = 4 + usize::from(le16(head, 2));
+            let data = extra.get(4..end).ok_or(Stop::Invalid)?;
+            extra = &extra[end..];
+            match le16(head, 0) {
+                0x0001 if !zip64 => {
+                    let mut data = data;
+                    for field in [&mut size, &mut compressed, &mut local] {
+                        if *field == u64::from(u32::MAX) {
+                            *field = le64(data.get(..8).ok_or(Stop::Invalid)?, 0);
+                            data = &data[8..];
+                        }
+                    }
+                    if disk == u32::from(u16::MAX) {
+                        disk = le32(data.get(..4).ok_or(Stop::Invalid)?, 0);
+                    }
+                    zip64 = true;
+                }
+                0x5455 if data.len() >= 5 && data[0] & 1 != 0 => {
+                    modified_ms = Some(i64::from(le32(data, 1) as i32) * 1000);
+                }
+                _ => {}
+            }
+        }
+        if disk != 0 || (!zip64 && [size, compressed, local].contains(&u64::from(u32::MAX))) {
+            return Err(Stop::Invalid);
+        }
+        validate_local(&mut source, local, compressed, directory.start)?;
+        let modified_ms = modified_ms.or_else(|| dos_date(le16(&header, 14), le16(&header, 12)));
+        let attributes = le32(&header, 38);
+        let dir =
+            name.ends_with(b"/") || attributes & 0x10 != 0 || attributes >> 16 & 0xf000 == 0x4000;
+        if !index.push(
+            &name[..name.len().min(super::RAW_NAME_BYTES)],
+            name.len() > super::RAW_NAME_BYTES,
+            size,
+            modified_ms,
+            dir,
+        )? {
+            return Ok(true);
+        }
+    }
+    if at != directory.end {
+        // A central-directory digital signature can follow the entries.
+        let remaining = directory.end - at;
+        if remaining < 6 {
+            return Err(Stop::Invalid);
+        }
+        let mut signature = [0; 6];
+        source.read_at(at, &mut signature)?;
+        if signature[..4] != *b"PK\x05\x05" || remaining != 6 + u64::from(le16(&signature, 4)) {
+            return Err(Stop::Invalid);
+        }
+    }
+    Ok(false)
+}
+
+fn validate_local(
+    source: &mut Source<'_, impl Read + Seek>,
+    at: u64,
+    compressed: u64,
+    directory: u64,
+) -> Parsed<()> {
+    let header_end = at
+        .checked_add(LOCAL)
+        .filter(|&end| end <= directory)
+        .ok_or(Stop::Invalid)?;
+    let mut header = [0; LOCAL as usize];
+    source.read_at(at, &mut header)?;
+    let data = header_end.checked_add(u64::from(le16(&header, 26)) + u64::from(le16(&header, 28)));
+    if header[..4] != *b"PK\x03\x04"
+        || data
+            .and_then(|start| start.checked_add(compressed))
+            .is_none_or(|end| end > directory)
+    {
+        return Err(Stop::Invalid);
+    }
+    Ok(())
+}
+
+fn directory(source: &mut Source<'_, impl Read + Seek>) -> Parsed<Directory> {
+    let len = source.size.min(END as u64 + u64::from(u16::MAX)) as usize;
+    let start = source.size - len as u64;
+    let mut tail = vec![0; len];
+    source.read_at(start, &mut tail)?;
+    // Prefer the outer record when a comment contains an EOCD of its own.
+    for (offset, record) in tail.windows(END).enumerate() {
+        if record[..4] == *b"PK\x05\x06"
+            && offset + END + usize::from(le16(record, 20)) == tail.len()
+        {
+            match end_record(source, start + offset as u64, record) {
+                Ok(directory) => return Ok(directory),
+                Err(Stop::Invalid) => continue,
+                Err(Stop::Limit) => return Err(Stop::Limit),
+            }
+        }
+    }
+    Err(Stop::Invalid)
+}
+
+fn end_record(
+    source: &mut Source<'_, impl Read + Seek>,
+    at: u64,
+    record: &[u8],
+) -> Parsed<Directory> {
+    if le16(record, 4) != 0 || le16(record, 6) != 0 || le16(record, 8) != le16(record, 10) {
+        return Err(Stop::Invalid);
+    }
+    let count = u64::from(le16(record, 10));
+    let bytes = u64::from(le32(record, 12));
+    let start = u64::from(le32(record, 16));
+    let (start, bytes, count, end) = if start.checked_add(bytes) == Some(at) {
+        (start, bytes, count, at)
+    } else {
+        // ZIP64 writers can leave the classic fields populated when they fit.
+        let (start64, bytes64, count64, end) = zip64_end(source, at)?;
+        if (start != u64::from(u32::MAX) && start != start64)
+            || (bytes != u64::from(u32::MAX) && bytes != bytes64)
+            || (count != u64::from(u16::MAX) && count != count64)
+        {
+            return Err(Stop::Invalid);
+        }
+        (start64, bytes64, count64, end)
+    };
+    if start.checked_add(bytes) != Some(end) || count > bytes / CENTRAL {
+        return Err(Stop::Invalid);
+    }
+    Ok(Directory { start, end, count })
+}
+
+fn zip64_end(source: &mut Source<'_, impl Read + Seek>, at: u64) -> Parsed<(u64, u64, u64, u64)> {
+    let locator_at = at.checked_sub(20).ok_or(Stop::Invalid)?;
+    let mut locator = [0; 20];
+    source.read_at(locator_at, &mut locator)?;
+    if locator[..4] != *b"PK\x06\x07" || le32(&locator, 4) != 0 || le32(&locator, 16) != 1 {
+        return Err(Stop::Invalid);
+    }
+    let at = le64(&locator, 8);
+    if at.checked_add(56).is_none_or(|end| end > locator_at) {
+        return Err(Stop::Invalid);
+    }
+    let mut record = [0; 56];
+    source.read_at(at, &mut record)?;
+    let record_size = le64(&record, 4);
+    let count = le64(&record, 32);
+    if record[..4] != *b"PK\x06\x06"
+        || record_size < 44
+        || at
+            .checked_add(12)
+            .and_then(|head| head.checked_add(record_size))
+            != Some(locator_at)
+        || le32(&record, 16) != 0
+        || le32(&record, 20) != 0
+        || le64(&record, 24) != count
+    {
+        return Err(Stop::Invalid);
+    }
+    Ok((le64(&record, 48), le64(&record, 40), count, at))
+}
+
+fn dos_date(date: u16, clock: u16) -> Option<i64> {
+    let year = 1980 + i32::from(date >> 9);
+    let month = time::Month::try_from(((date >> 5) & 15) as u8).ok()?;
+    let date = time::Date::from_calendar_date(year, month, (date & 31) as u8).ok()?;
+    let stamp = date
+        .with_hms(
+            (clock >> 11) as u8,
+            ((clock >> 5) & 63) as u8,
+            ((clock & 31) * 2) as u8,
+        )
+        .ok()?;
+    Some(stamp.assume_utc().unix_timestamp() * 1000)
+}
+
+// Callers supply the fixed record above or a slice checked to contain the field.
+fn le16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {
+    u32::from(le16(bytes, at)) | u32::from(le16(bytes, at + 2)) << 16
+}
+
+fn le64(bytes: &[u8], at: usize) -> u64 {
+    u64::from(le32(bytes, at)) | u64::from(le32(bytes, at + 4)) << 32
+}

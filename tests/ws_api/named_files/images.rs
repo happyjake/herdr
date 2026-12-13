@@ -22,7 +22,7 @@ pub(super) fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
     out
 }
 
-fn jpeg(width: u16, height: u16) -> Vec<u8> {
+pub(super) fn jpeg(width: u16, height: u16) -> Vec<u8> {
     let mut data = Vec::new();
     jpeg_encoder::Encoder::new(&mut data, 85)
         .encode(
@@ -35,7 +35,7 @@ fn jpeg(width: u16, height: u16) -> Vec<u8> {
     data
 }
 
-fn gif(frames: usize) -> Vec<u8> {
+pub(super) fn gif(frames: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
         let mut encoder = gif::Encoder::new(&mut bytes, 8, 8, &[255, 0, 0, 0, 0, 255]).unwrap();

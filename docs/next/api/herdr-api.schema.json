@@ -10476,8 +10476,72 @@
           ],
           "type": "object"
         },
+        "PaneFileArchive": {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PaneFileArchiveEntry"
+              },
+              "type": "array"
+            },
+            "format": {
+              "$ref": "#/schemas/success_response/$defs/PaneFileArchiveFormat"
+            },
+            "more": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "format",
+            "entries",
+            "more"
+          ],
+          "type": "object"
+        },
+        "PaneFileArchiveEntry": {
+          "properties": {
+            "dir": {
+              "type": "boolean"
+            },
+            "modified_ms": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "size",
+            "dir"
+          ],
+          "type": "object"
+        },
+        "PaneFileArchiveFormat": {
+          "enum": [
+            "zip",
+            "tar",
+            "tar.gz"
+          ],
+          "type": "string"
+        },
         "PaneFileImage": {
           "properties": {
+            "animated": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "data_b64": {
               "type": "string"
             },
@@ -10564,9 +10628,46 @@
             "other",
             "audio",
             "video",
-            "pdf"
+            "pdf",
+            "archive"
           ],
           "type": "string"
+        },
+        "PaneFileOriginal": {
+          "properties": {
+            "animated": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "px": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "media_type",
+            "size"
+          ],
+          "type": "object"
         },
         "PaneFileText": {
           "properties": {
@@ -13762,13 +13863,39 @@
             },
             {
               "properties": {
+                "archive": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PaneFileArchive"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "file": {
                   "$ref": "#/schemas/success_response/$defs/PaneFileInfo"
+                },
+                "head_b64": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "image": {
                   "anyOf": [
                     {
                       "$ref": "#/schemas/success_response/$defs/PaneFileImage"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "original": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PaneFileOriginal"
                     },
                     {
                       "type": "null"

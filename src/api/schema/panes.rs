@@ -1416,6 +1416,7 @@ pub enum PaneFileKind {
     Audio,
     Video,
     Pdf,
+    Archive,
     /// A future kind received by a client.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -1430,7 +1431,7 @@ impl schemars::JsonSchema for PaneFileKind {
         schemars::json_schema!({
             "type": "string",
             "description": "The file kind. Clients accept future kind strings.",
-            "examples": ["text", "image", "svg", "other", "audio", "video", "pdf"]
+            "examples": ["text", "image", "svg", "other", "audio", "video", "pdf", "archive"]
         })
     }
 }
@@ -1441,6 +1442,44 @@ pub struct PaneFileImage {
     pub px: [u32; 2],
     pub source_px: [u32; 2],
     pub data_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animated: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileOriginal {
+    pub media_type: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub px: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animated: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum PaneFileArchiveFormat {
+    #[serde(rename = "zip")]
+    Zip,
+    #[serde(rename = "tar")]
+    Tar,
+    #[serde(rename = "tar.gz")]
+    TarGz,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileArchive {
+    pub format: PaneFileArchiveFormat,
+    pub entries: Vec<PaneFileArchiveEntry>,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileArchiveEntry {
+    pub name: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<i64>,
+    pub dir: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

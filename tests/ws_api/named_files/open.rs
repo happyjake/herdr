@@ -7,6 +7,8 @@ mod byte_places;
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "preview_kinds.rs"]
+mod preview_kinds;
 #[path = "stat.rs"]
 mod stat;
 #[path = "tickets.rs"]

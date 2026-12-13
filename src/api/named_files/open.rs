@@ -1,6 +1,9 @@
 //! Connection-thread access to files already listed by the server.
 
+mod archive;
 mod chunk;
+mod head;
+mod image;
 mod media;
 mod raster;
 mod svg;
@@ -24,9 +27,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    Method, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams, PaneFilePlace,
-    PaneFileStatParams, PaneFileText, PanePictureMediaType, Request, ResponseResult,
-    SuccessResponse,
+    Method, PaneFileArchive, PaneFileImage, PaneFileInfo, PaneFileKind, PaneFileOpenParams,
+    PaneFileOriginal, PaneFilePlace, PaneFileStatParams, PaneFileText, PanePictureMediaType,
+    Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -304,15 +307,45 @@ impl OpenState {
         let prefix = opened.sniff_prefix()?;
         let mut file = self.file_info(path, policy, opened.facts)?;
 
-        let kind = if params.preview == Some(2) {
+        let level_two = params.preview == Some(2);
+        let kind = if level_two {
             sniff_level_two(&prefix, path, &opened)
         } else {
             sniff(&prefix, file.size)
         };
+        if level_two {
+            let image_format = match kind {
+                Sniffed::Raster(format) => Some(image::Format::Raster(format)),
+                Sniffed::Container(PaneFileKind::Image, "image/webp") => Some(image::Format::Webp),
+                Sniffed::Container(PaneFileKind::Image, "image/avif") => Some(image::Format::Avif),
+                _ => None,
+            };
+            if let Some(format) = image_format {
+                trace.kind = Some(PaneFileKind::Image);
+                return image::preview(
+                    id,
+                    file,
+                    opened.file,
+                    &prefix,
+                    format,
+                    params.width_px,
+                    self.max_bytes,
+                );
+            }
+            if let Some(format) = archive::sniff(&prefix, path).filter(|&format| {
+                !matches!(kind, Sniffed::Container(..))
+                    || archive::strong_signature(format, &prefix)
+            }) {
+                let (reply, kind) = archive::preview(id, file, opened.file, &prefix, path, format)?;
+                trace.kind = Some(kind);
+                return Ok(reply);
+            }
+        }
+
         match kind {
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
-                if let Some(budget) = picture_budget(id, &file) {
+                if let Some(budget) = picture_budget(id, &file, None) {
                     if let Some(image) = raster::preview(
                         opened.file,
                         file.size,
@@ -328,14 +361,11 @@ impl OpenState {
                 }
             }
             Sniffed::Other(media_type) => file.media_type = media_type.into(),
-            Sniffed::Container(PaneFileKind::Image, "image/avif") => {}
-            Sniffed::Container(PaneFileKind::Image, media_type) => {
-                file.media_type = media_type.into()
-            }
             Sniffed::Container(kind, media_type) => {
                 file.kind = kind;
                 file.media_type = media_type.into();
             }
+            Sniffed::Text if level_two && file.size == 0 => {}
             Sniffed::Text => {
                 let preview = TextPreview::read(
                     id,
@@ -351,7 +381,18 @@ impl OpenState {
             }
         }
         trace.kind = Some(file.kind);
-        encode(id, file, None, None)
+        let head_b64 =
+            (level_two && file.kind == PaneFileKind::Other).then(|| head::encode(&prefix));
+        encode_with(
+            id,
+            file,
+            None,
+            None,
+            Details {
+                head_b64,
+                ..Details::default()
+            },
+        )
     }
 
     fn file_info(
@@ -583,7 +624,11 @@ fn whole_svg(
     .ok())
 }
 
-fn picture_budget(id: &str, file: &PaneFileInfo) -> Option<usize> {
+fn picture_budget(
+    id: &str,
+    file: &PaneFileInfo,
+    original: Option<&PaneFileOriginal>,
+) -> Option<usize> {
     let mut file = file.clone();
     file.kind = PaneFileKind::Image;
     file.media_type = "image/jpeg".into();
@@ -592,8 +637,23 @@ fn picture_budget(id: &str, file: &PaneFileInfo) -> Option<usize> {
         px: [u32::MAX; 2],
         source_px: [u32::MAX; 2],
         data_b64: String::new(),
+        animated: original.map(|_| false),
     };
-    let overhead = encode(id, file, None, Some(empty)).ok()?.len();
+    let overhead = encode_with(
+        id,
+        file,
+        None,
+        Some(empty),
+        Details {
+            original: original.cloned().map(|mut original| {
+                original.px = Some([u32::MAX; 2]);
+                original
+            }),
+            ..Details::default()
+        },
+    )
+    .ok()?
+    .len();
     let raw = MAX_INITIAL_REQUEST_BYTES.checked_sub(overhead + 2)? / 4 * 3;
     Some(raw.min(crate::picture_resize::MAX_ENCODED_BYTES))
 }
@@ -604,7 +664,38 @@ fn encode(
     text: Option<PaneFileText>,
     image: Option<PaneFileImage>,
 ) -> Result<String, Failure> {
-    encode_result(id, ResponseResult::PaneFile { file, text, image })
+    encode_with(id, file, text, image, Details::default())
+}
+
+#[derive(Default)]
+struct Details {
+    original: Option<PaneFileOriginal>,
+    archive: Option<PaneFileArchive>,
+    head_b64: Option<String>,
+}
+
+fn encode_with(
+    id: &str,
+    file: PaneFileInfo,
+    text: Option<PaneFileText>,
+    image: Option<PaneFileImage>,
+    Details {
+        original,
+        archive,
+        head_b64,
+    }: Details,
+) -> Result<String, Failure> {
+    encode_result(
+        id,
+        ResponseResult::PaneFile {
+            file,
+            text,
+            image,
+            original,
+            archive,
+            head_b64,
+        },
+    )
 }
 
 fn encode_result(id: &str, result: ResponseResult) -> Result<String, Failure> {

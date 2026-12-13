@@ -416,7 +416,7 @@ fn pane_file_typed_client_accepts_an_unfamiliar_kind() {
     assert!(kind.get("enum").is_none());
     assert_eq!(
         kind["examples"],
-        serde_json::json!(["text", "image", "svg", "other", "audio", "video", "pdf"])
+        serde_json::json!(["text", "image", "svg", "other", "audio", "video", "pdf", "archive"])
     );
 }
 

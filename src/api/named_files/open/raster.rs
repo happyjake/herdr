@@ -11,7 +11,7 @@ use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options:
 
 use super::{text, Failure};
 
-const MAX_PIXELS: u64 = 64_000_000;
+pub(super) const MAX_PIXELS: u64 = 64_000_000;
 const MAX_WORKING_BYTES: u64 = 512 * 1024 * 1024;
 const PNG_SCRATCH: u64 = 64 * 1024 * 1024;
 const ENCODE_SCRATCH: u64 = 64 * 1024 * 1024;
@@ -122,6 +122,7 @@ pub(super) fn preview(
             px: picture.px,
             source_px,
             data_b64: picture.data_b64,
+            animated: None,
         })
     })
     .map_err(|_| Failure::Refused)?;
