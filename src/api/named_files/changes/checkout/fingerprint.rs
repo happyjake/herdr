@@ -57,7 +57,9 @@ pub(super) fn change_hash(target: &Target, parts: &[&[u8]]) -> String {
         kind,
         target.path.as_os_str().as_encoded_bytes(),
         from.as_os_str().as_encoded_bytes(),
-        &[u8::from(target.untracked)],
+        // Preserve the framing of tracked changes without making an
+        // addition's identity depend on how it entered the comparison.
+        &[0],
     ]
     .into_iter()
     .chain(parts.iter().copied())

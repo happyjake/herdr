@@ -284,3 +284,51 @@ fn change_review_tap_uses_new_base_before_the_list_refreshes() {
     let next = list_when(&fixture, &pane, |list| file(list, "base.txt")["added"] == 1);
     assert_eq!(file(&next, "base.txt")["hash"], marks["hash"]);
 }
+
+#[test]
+fn change_review_addition_hash_survives_staging_and_committing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    git(&root, &["switch", "-qc", "topic"]);
+    let path = root.join("addition.txt");
+    fs::write(&path, "same contents\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let initial = listed(&fixture, &pane);
+    let hash = file(&initial, "addition.txt")["hash"].clone();
+    assert!(hash.is_string(), "{initial}");
+    let id = &file(&initial, "addition.txt")["id"];
+    assert_eq!(hunks(&fixture, &pane, id)["hash"], hash);
+    assert_eq!(open(&fixture, &pane, id)["result"]["hash"], hash);
+
+    git(&root, &["add", "--", "addition.txt"]);
+    let staged = list_when(&fixture, &pane, |reply| {
+        file(reply, "addition.txt")["untracked"] != true
+    });
+    assert_eq!(file(&staged, "addition.txt")["hash"], hash, "{staged}");
+    git(&root, &["commit", "-qm", "add file on branch"]);
+    let committed = list_when(&fixture, &pane, |reply| {
+        file(reply, "addition.txt")["uncommitted"] == false
+    });
+    assert_eq!(
+        file(&committed, "addition.txt")["hash"],
+        hash,
+        "{committed}"
+    );
+
+    fs::write(&path, "different contents\n").unwrap();
+    let edit = list_when(&fixture, &pane, |reply| {
+        let new_hash = &file(reply, "addition.txt")["hash"];
+        new_hash.is_string() && *new_hash != hash
+    });
+    let edit_hash = &file(&edit, "addition.txt")["hash"];
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mode = list_when(&fixture, &pane, |reply| {
+        let new_hash = &file(reply, "addition.txt")["hash"];
+        new_hash.is_string() && new_hash != edit_hash
+    });
+    assert_ne!(file(&mode, "addition.txt")["hash"], hash);
+}

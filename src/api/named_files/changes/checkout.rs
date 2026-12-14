@@ -519,6 +519,38 @@ fn hash_tracked_rows(
         {
             continue;
         }
+        if row.target.kind == ChangeKind::New {
+            let stamp = WorkingStamp::read(root, &row.target.path);
+            row.hash = stamp.as_ref().and_then(|stamp| {
+                previous?
+                    .rows
+                    .iter()
+                    .find(|old| {
+                        old.target.kind == ChangeKind::New
+                            && old.target.path == row.target.path
+                            && old.working.as_ref() == Some(stamp)
+                            && old
+                                .delta
+                                .as_ref()
+                                .is_some_and(|old| old.new_mode == delta.new_mode)
+                    })?
+                    .hash
+                    .clone()
+            });
+            if row.hash.is_none() {
+                match patch::added_file_hash(git, root, &row.target, &delta.new_mode) {
+                    Ok(hash) => row.hash = Some(hash),
+                    Err(_) => git.check()?,
+                }
+            }
+            if row.hash.is_some()
+                && stamp.is_some()
+                && WorkingStamp::read(root, &row.target.path) == stamp
+            {
+                row.working = stamp;
+            }
+            continue;
+        }
         if delta.needs_content_id() {
             let stamp = WorkingStamp::read(root, &row.target.path);
             if let Some(id) = stamp.as_ref().and_then(|stamp| {

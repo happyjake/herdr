@@ -64,6 +64,8 @@ pub(super) fn tracked(
     }
     let hash = if let Some(digest) = digest {
         change_hash(target, &[&digest])
+    } else if target.kind == ChangeKind::New {
+        added_file_hash(git, root, target, &delta.new_mode)?
     } else if delta.needs_content_id() {
         let ids = working_ids(git, root, base, [target.path.as_path()])?;
         delta.hash(target, ids.get(&target.path).map(String::as_str))
@@ -130,10 +132,7 @@ pub(super) fn untracked_summary(
     Ok((
         binary,
         (!binary).then(|| (lines.total(), 0)),
-        Some(change_hash(
-            target,
-            &[input.mode.as_bytes(), &content.finalize()],
-        )),
+        Some(addition_hash(target, input.mode, &content.finalize())),
     ))
 }
 
@@ -168,7 +167,7 @@ pub(super) fn untracked_open(
     let old = quoted("a/", &target.path);
     let new = quoted("b/", &target.path);
     let header = format!("diff --git {old} {new}\nnew file mode {mode}\n");
-    let hash = change_hash(target, &[mode.as_bytes(), &content.finalize()]);
+    let hash = addition_hash(target, mode, &content.finalize());
     if render_patch && !binary {
         patch.push(header.as_bytes());
         let lines = addition.lines.total();
@@ -202,6 +201,31 @@ pub(super) fn untracked_open(
             to_commit: None,
         },
     ))
+}
+
+pub(super) fn added_file_hash(
+    git: &Git<'_>,
+    root: &Path,
+    target: &Target,
+    mode: &str,
+) -> io::Result<String> {
+    let mut input = Input::open(&root.join(&target.path))?;
+    let mut content = Sha256::new();
+    let mut chunk = [0; CHUNK];
+    loop {
+        git.check()?;
+        let size = input.read(&mut chunk)?;
+        if size == 0 {
+            break;
+        }
+        content.update(&chunk[..size]);
+    }
+    input.verify()?;
+    Ok(addition_hash(target, mode, &content.finalize()))
+}
+
+fn addition_hash(target: &Target, mode: &str, content: &[u8]) -> String {
+    change_hash(target, &[mode.as_bytes(), content])
 }
 
 struct Input {

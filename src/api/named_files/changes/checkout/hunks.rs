@@ -35,11 +35,15 @@ pub(super) fn tracked(
     if prove && !ids.is_some_and(|ids| delta.proves(ids)) {
         return Ok(None);
     }
-    let hash = delta.hash(
-        target,
-        ids.map(|(_, new, _)| new)
-            .filter(|id| id.bytes().any(|byte| byte != b'0')),
-    );
+    let hash = if target.kind == ChangeKind::New {
+        super::patch::added_file_hash(git, root, target, &delta.new_mode)?
+    } else {
+        delta.hash(
+            target,
+            ids.map(|(_, new, _)| new)
+                .filter(|id| id.bytes().any(|byte| byte != b'0')),
+        )
+    };
     let mut result = empty(target, hash, output.binary);
     if let Some(hunks) = result.hunks.as_mut() {
         *hunks = output.hunks;
