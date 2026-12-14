@@ -106,7 +106,8 @@ if [ "${cwd##*/}" = checkout ]; then
     esac
     if [ -e "$cwd/.git/fail" ]; then exit 75; fi
     case " $* " in
-        *' version '*) if [ -e "$cwd/.git/legacy" ]; then printf 'git version 2.39.0\n'; exit 0; fi;;
+        *' --untracked-files=all '*|*' --others '*)
+            if [ -e "$cwd/.git/delay" ]; then sleep "$(cat "$cwd/.git/delay")"; fi;;
     esac
     if [ -e "$cwd/.git/stall" ]; then
         while [ -e "$cwd/.git/stall" ]; do sleep .04; done
@@ -183,18 +184,20 @@ fn change_review_hold_returns_partial_and_keeps_the_answer() {
 }
 
 #[test]
-fn change_review_stuck_git_is_reaped_after_the_reply_budget() {
+fn change_review_stuck_git_is_reaped_after_its_last_waiter_expires() {
     let _lock = test_lock();
     let stand_in = StandIn::start();
     let (root, pane) = stand_in.checkout("one");
-    fs::write(root.join(".git/stall"), "").unwrap();
+    let stall = root.join(".git/stall");
+    fs::write(&stall, "").unwrap();
     let start = Instant::now();
     assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
     assert!(start.elapsed() < Duration::from_secs(2));
     let child = stand_in.child(0);
     until(|| (!alive(child)).then_some(()));
-    let failed = changes(&stand_in.fixture, &pane);
-    assert_eq!(failed["reason"], "git_failed", "{failed}");
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    fs::remove_file(stall).unwrap();
+    assert_eq!(listed(&stand_in.fixture, &pane)["total"], 1);
 }
 
 #[test]
@@ -279,7 +282,9 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
     let _lock = test_lock();
     let stand_in = StandIn::start();
     let (root, pane) = stand_in.checkout("one");
-    for n in 1..600 {
+    fs::write(root.join("001.txt"), "original\n").unwrap();
+    commit(&root);
+    for n in 2..601 {
         fs::write(root.join(format!("{n:03}.txt")), "new\n").unwrap();
     }
     let flood = "repeated line from the working file\n".repeat(90_000);
@@ -289,20 +294,18 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
         .args([
             "--no-pager",
             "diff",
-            "--no-index",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            "--abbrev=7",
+            "HEAD",
             "--",
-            "/dev/null",
             "001.txt",
         ])
         .output()
         .unwrap();
-    assert_eq!(expected.status.code(), Some(1));
+    assert!(expected.status.success());
     assert!(expected.stdout.len() > 3 * 1024 * 1024);
     let list = listed(&stand_in.fixture, &pane);
     assert_eq!(list["total"], 600);
@@ -376,22 +379,42 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
 }
 
 #[test]
-fn change_review_older_git_can_open_an_edit_without_pipe_support() {
+fn change_review_retry_uses_the_completed_scan_before_refreshing() {
     let _lock = test_lock();
     let stand_in = StandIn::start();
     let (root, pane) = stand_in.checkout("one");
-    fs::write(root.join(".git/legacy"), "").unwrap();
-    let list = listed(&stand_in.fixture, &pane);
-    let row = file(&list, "base.txt");
-    assert_eq!(row["added"], 1);
-    assert_eq!(row["removed"], 1);
-    let result = open(&stand_in.fixture, &pane, &row["id"]);
-    let patch = result["result"]["patch"].as_str().unwrap();
-    assert!(
-        patch.ends_with("@@ -1 +1 @@\n-original\n+edited\n"),
-        "{patch}"
-    );
-    assert!(!stand_in.calls().contains("--no-index"));
+    fs::write(root.join(".git/delay"), ".3").unwrap();
+    assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
+    for _ in 0..2 {
+        thread::sleep(Duration::from_millis(500));
+        let result = changes(&stand_in.fixture, &pane);
+        if result["partial"] == false {
+            assert_eq!(result["total"], 1, "{result}");
+            assert!(result["age_ms"].as_u64().unwrap() > 0);
+            return;
+        }
+    }
+    panic!("polling missed a completed scan");
+}
+
+#[test]
+fn change_review_renewed_waiter_gets_a_scan_longer_than_the_reply_budget() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    fs::write(root.join(".git/delay"), "2.5").unwrap();
+    let started = Instant::now();
+    for _ in 0..10 {
+        let result = changes(&stand_in.fixture, &pane);
+        assert!(result.get("reason").is_none(), "{result}");
+        if result["partial"] == false {
+            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert_eq!(result["total"], 1);
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("a healthy Git scan never finished");
 }
 
 #[test]
@@ -775,7 +798,7 @@ fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
 }
 
 #[test]
-fn change_review_ignores_repository_program_hooks_and_filters() {
+fn change_review_ignores_repository_hooks_and_diff_programs() {
     let _lock = test_lock();
     // The ordinary pane checkout indicator can also run Git. Neutralize its
     // inherited config while the change lane exercises its own settings.
@@ -794,11 +817,7 @@ fn change_review_ignores_repository_program_hooks_and_filters() {
     );
     let root = fixture.home.join("checkout");
     repo(&root, "main");
-    fs::write(
-        root.join(".gitattributes"),
-        "*.txt diff=probe filter=probe\n",
-    )
-    .unwrap();
+    fs::write(root.join(".gitattributes"), "*.txt diff=probe\n").unwrap();
     commit(&root);
     let marker = root.join(".git/ran-hook");
     let script = root.join(".git/probe");
@@ -814,8 +833,6 @@ fn change_review_ignores_repository_program_hooks_and_filters() {
         "diff.external",
         "diff.probe.command",
         "diff.probe.textconv",
-        "filter.probe.clean",
-        "filter.probe.process",
     ] {
         git(&root, &["config", key, script.to_str().unwrap()]);
     }
@@ -828,4 +845,176 @@ fn change_review_ignores_repository_program_hooks_and_filters() {
         .unwrap()
         .contains("+working contents\n"));
     assert!(!marker.exists());
+}
+
+#[test]
+fn change_review_matches_git_for_worktree_states_and_tracked_patches() {
+    use std::collections::BTreeMap;
+
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(base.join("home")).unwrap();
+    fs::write(base.join("home/ignores"), "*.localbuild\n").unwrap();
+    fs::write(
+        base.join("home/.gitconfig"),
+        "[core]\n\texcludesFile = ~/ignores\n",
+    )
+    .unwrap();
+    let fixture = NamedFileServer::start_with(base, "", &[]);
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("vanishes.txt"), "index content\n").unwrap();
+    fs::write(root.join(".env"), "unchanged\n").unwrap();
+    fs::write(root.join(".gitattributes"), "*.bat text eol=crlf\n").unwrap();
+    fs::write(root.join("script.bat"), "same\nold\n").unwrap();
+    fs::write(root.join("literal[1].txt"), "old literal\n").unwrap();
+    fs::write(root.join("raw.txt"), "old raw\n").unwrap();
+    let rename: String = (0..100)
+        .map(|n| format!("stable line number {n:02}\n"))
+        .collect();
+    fs::write(root.join("rename-before.txt"), &rename).unwrap();
+    fs::write(root.join("removed-name.txt"), "an unrelated original\n").unwrap();
+    commit(&root);
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("base.txt"), "branch content\n").unwrap();
+    commit(&root);
+    fs::write(root.join("base.txt"), "original\n").unwrap();
+    git(&root, &["rm", "--cached", "vanishes.txt"]);
+    fs::write(root.join(".gitignore"), "vanishes.txt\n").unwrap();
+    fs::write(root.join("vanishes.txt"), "ignored working copy\n").unwrap();
+    fs::write(root.join(".env"), "unchanged\n").unwrap();
+    fs::write(root.join("script.bat"), "same\r\nnew\r\n").unwrap();
+    fs::write(root.join("literal[1].txt"), "new literal\n").unwrap();
+    // The replacement-decoded text can exceed the cap even though the Git bytes fit.
+    let mut invalid = vec![0xff; 360_000];
+    invalid.push(b'\n');
+    fs::write(root.join("raw.txt"), invalid).unwrap();
+    git(&root, &["mv", "rename-before.txt", "rename-after.txt"]);
+    fs::write(
+        root.join("rename-after.txt"),
+        rename.replace("number 50", "edited 50"),
+    )
+    .unwrap();
+    git(&root, &["mv", "removed-name.txt", "rewritten.txt"]);
+    fs::write(root.join("rewritten.txt"), "completely new bytes\n").unwrap();
+    fs::write(root.join("artifact.localbuild"), "global ignore\n").unwrap();
+    fs::File::create(root.join("large.bin"))
+        .unwrap()
+        .set_len(129 * 1024 * 1024)
+        .unwrap();
+    fs::write(root.join("new.txt"), "line one\nline two\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["hidden"], 0, "{report}");
+    assert!(!report.to_string().contains("artifact.localbuild"));
+    let listed_paths: BTreeMap<_, _> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["untracked"] != true)
+        .map(|row| (row["path"].as_str().unwrap(), row))
+        .collect();
+    let statuses = git(
+        &root,
+        &[
+            "diff",
+            "--name-status",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "-z",
+            "main",
+            "--",
+        ],
+    );
+    let mut records = statuses.split_terminator('\0');
+    let mut seen = 0;
+    while let Some(status) = records.next() {
+        let first = records.next().unwrap();
+        let (kind, from, path) = match &status[..1] {
+            "R" => ("renamed", Some(first), records.next().unwrap()),
+            "A" => ("new", None, first),
+            "D" => ("deleted", None, first),
+            "M" => ("edited", None, first),
+            _ => panic!("unexpected git status {status}"),
+        };
+        let row = listed_paths
+            .get(path)
+            .unwrap_or_else(|| panic!("missing {path}: {report}"));
+        assert_eq!(row["kind"], kind, "{path}");
+        assert_eq!(row["from"].as_str(), from, "{path}");
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+            "main",
+            "--",
+        ];
+        args.extend(from);
+        args.push(path);
+        let expected = git_command(&root).args(&args).output().unwrap();
+        assert!(expected.status.success());
+        let reply = open(&fixture, &pane, &row["id"]);
+        let result = &reply["result"];
+        assert_eq!(result["bytes"], expected.stdout.len(), "{path}");
+        assert_eq!(result["truncated"], false, "{path}");
+        assert!(
+            result["patch"].as_str().unwrap() == String::from_utf8_lossy(&expected.stdout),
+            "patch mismatch for {path}"
+        );
+        let mut numstat = vec![
+            "diff",
+            "--numstat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "main",
+            "--",
+        ];
+        numstat.extend(from);
+        numstat.push(path);
+        let stats = git(&root, &numstat);
+        let mut fields = stats.splitn(3, '\t');
+        assert_eq!(
+            row["added"],
+            fields.next().unwrap().parse::<u64>().unwrap(),
+            "{path}"
+        );
+        assert_eq!(
+            row["removed"],
+            fields.next().unwrap().parse::<u64>().unwrap(),
+            "{path}"
+        );
+        seen += 1;
+    }
+    assert_eq!(listed_paths.len(), seen);
+    assert_eq!(report["total"], seen + 3);
+    assert_eq!(file(&report, "large.bin")["binary"], true);
+    assert!(file(&report, "large.bin").get("added").is_none());
+    assert_eq!(file(&report, "new.txt")["added"], 2);
+}
+
+#[test]
+fn change_review_a_save_during_a_scan_does_not_fail_the_checkout() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    fs::write(root.join(".git/delay"), ".45").unwrap();
+    assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
+    fs::write(root.join("base.txt"), "second save\nwith two lines\n").unwrap();
+    let result = until(|| {
+        let result = changes(&stand_in.fixture, &pane);
+        assert!(result.get("reason").is_none(), "{result}");
+        result["files"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["path"] == "base.txt" && row["added"] == 2)
+            })
+            .then_some(result)
+    });
+    assert_eq!(result["total"], 1);
 }
