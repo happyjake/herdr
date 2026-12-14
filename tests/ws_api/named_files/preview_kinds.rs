@@ -21,7 +21,7 @@ fn named_file_preview_capabilities_include_the_probe_and_byte_places() {
         pong["result"]["capabilities"]["named_files"],
         json!({
             "chunk_bytes":783360,"max_bytes":67108864,"preview":2,"ticket_ttl_ms":600000,
-            "files":true,"changes":true,"stat":true,"byte_places":true
+            "files":true,"changes":true,"change_marks":true,"stat":true,"byte_places":true
         })
     );
 }
