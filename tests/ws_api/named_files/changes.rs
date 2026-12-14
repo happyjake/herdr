@@ -2,14 +2,22 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-fn git(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+fn git_command(cwd: &Path) -> Command {
+    let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(args)
-        .output()
-        .unwrap();
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    command
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = git_command(cwd).args(args).output().unwrap();
     assert!(output.status.success(), "{args:?}: {:?}", output);
     String::from_utf8(output.stdout).unwrap()
 }
@@ -267,6 +275,7 @@ fn change_review_saturated_lane_answers_busy_without_queueing() {
 
 #[test]
 fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
+    const PATCH_LIMIT: usize = 1_048_576;
     let _lock = test_lock();
     let stand_in = StandIn::start();
     let (root, pane) = stand_in.checkout("one");
@@ -275,9 +284,22 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
     }
     let flood = "repeated line from the working file\n".repeat(90_000);
     fs::write(root.join("001.txt"), &flood).unwrap();
-    let expected = Command::new("git")
-        .current_dir(&root)
-        .args(["diff", "--no-index", "--", "/dev/null", "001.txt"])
+    git(&root, &["config", "diff.external", "false"]);
+    let expected = git_command(&root)
+        .args([
+            "--no-pager",
+            "diff",
+            "--no-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--abbrev=7",
+            "--",
+            "/dev/null",
+            "001.txt",
+        ])
         .output()
         .unwrap();
     assert_eq!(expected.status.code(), Some(1));
@@ -296,13 +318,16 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
         (reply["result"]["pending"] != true).then_some(reply)
     });
     let result = &reply["result"];
-    assert_eq!(result["bytes"], expected.stdout.len(), "{reply}");
+    assert_eq!(result["bytes"], expected.stdout.len(), "full patch size");
     assert_eq!(result["truncated"], true);
     let patch = result["patch"].as_str().unwrap();
-    assert!(patch.len() <= 1_048_576);
-    assert!(patch.ends_with('\n'));
+    let line_end = expected.stdout[..PATCH_LIMIT]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .unwrap()
+        + 1;
+    assert_eq!(patch.len(), line_end, "longest complete-line prefix");
     assert!(expected.stdout.starts_with(patch.as_bytes()));
-    assert!(patch.len() > 1_048_000);
 }
 
 #[test]
