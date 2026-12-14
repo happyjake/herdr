@@ -25,11 +25,13 @@ fn complete(stand_in: &StandIn, method: &str, params: Value, label: &str) -> Val
             return reply["result"].clone();
         }
         if !partial {
+            // The time is taken when the complete reply arrives; the pause
+            // only lets the lane's git processes settle before they are counted.
+            let took = start.elapsed().as_millis();
             thread::sleep(Duration::from_millis(400));
             let git = lane_calls(stand_in).len() - calls;
             eprintln!(
-                "MEASURE {label}: complete after {} ms, replies [{}], lane git processes {git}",
-                start.elapsed().as_millis(),
+                "MEASURE {label}: complete after {took} ms, replies [{}], lane git processes {git}",
                 replies.join(", ")
             );
             return reply["result"].clone();
