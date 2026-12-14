@@ -1203,13 +1203,18 @@ fn change_review_keeps_the_pinned_id_in_a_list_that_exceeds_the_id_table() {
             )
             .unwrap();
         }
-        let first = format!("{dir}/000.txt");
+        let prefix = format!("{dir}/");
         newest = list_when(&fixture, &pane, |report| {
-            report["files"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["path"] == first))
+            report["total"] == 500
+                && report["files"].as_array().is_some_and(|rows| {
+                    rows.len() == 500
+                        && rows.iter().all(|row| {
+                            row["path"]
+                                .as_str()
+                                .is_some_and(|path| path == "base.txt" || path.starts_with(&prefix))
+                        })
+                })
         });
-        assert_eq!(newest["total"], 500);
     }
     let freshest = &file(&newest, "base.txt")["id"];
     assert_eq!(freshest, pinned);
