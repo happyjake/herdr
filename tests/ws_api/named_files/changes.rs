@@ -256,12 +256,24 @@ fn change_review_newer_open_cancels_and_reaps_the_previous_git() {
     assert_eq!(first["result"]["pending"], true, "{first}");
     assert_eq!(first["result"]["retry_ms"], 500);
     let child = stand_in.child(after);
+    assert!(
+        alive(child),
+        "the first Git process should still be stalled"
+    );
     let second = &file(&list, "second.txt")["id"];
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
     let replacement = stand_in
         .fixture
         .request("pane.change.open", json!({"pane_id":pane,"id":second}));
     assert_eq!(replacement["result"]["pending"], true, "{replacement}");
-    assert!(!alive(child));
+    // The pending response can arrive before the cancelled worker is scheduled.
+    while alive(child) {
+        assert!(
+            Instant::now() < reap_deadline,
+            "replaced Git process was not reaped"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     fs::remove_file(root.join(".git/stall")).unwrap();
     assert_eq!(
         open(&stand_in.fixture, &pane, second)["result"]["path"],
@@ -1223,4 +1235,76 @@ fn change_review_hides_a_rename_from_a_secret_shaped_name() {
     assert_eq!(report["hidden"], 1);
     assert_eq!(report["total"], 0);
     assert_eq!(report["files"], json!([]));
+}
+
+#[test]
+fn change_review_old_id_is_gone_after_committing_on_the_default_branch() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "working edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+
+    commit(&root);
+    assert!(git(&root, &["diff", "HEAD", "--", "base.txt"]).is_empty());
+    list_when(&fixture, &pane, |report| report["total"] == 0);
+    let opened = open(&fixture, &pane, id);
+    assert_eq!(opened["error"]["code"], "change_gone", "{opened}");
+}
+
+#[test]
+fn change_review_old_id_is_gone_after_the_merge_base_advances() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    git(&root, &["switch", "-qc", "topic"]);
+    let original_base = git(&root, &["merge-base", "HEAD", "main"]);
+    fs::write(root.join("base.txt"), "topic edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    assert_eq!(list["checkout"]["on_default"], false);
+    let id = &file(&list, "base.txt")["id"];
+
+    commit(&root);
+    git(&root, &["branch", "-f", "main", "HEAD"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "continue topic"]);
+    let base = git(&root, &["merge-base", "HEAD", "main"]);
+    assert_ne!(base, original_base);
+    assert_ne!(base, git(&root, &["rev-parse", "HEAD"]));
+    assert!(git(&root, &["diff", base.trim(), "--", "base.txt"]).is_empty());
+    list_when(&fixture, &pane, |report| report["total"] == 0);
+    let opened = open(&fixture, &pane, id);
+    assert_eq!(opened["error"]["code"], "change_gone", "{opened}");
+}
+
+#[test]
+fn change_review_large_untracked_text_leaves_a_complete_list_without_line_counts() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "working edit\n").unwrap();
+    fs::write(
+        root.join("build-output.txt"),
+        "untracked build output\n".repeat(390_000),
+    )
+    .unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = until(|| {
+        let report = changes(&fixture, &pane);
+        (report["total"] == 2).then_some(report)
+    });
+    assert_eq!(report["partial"], false, "{report}");
+    if report["age_ms"] == 0 {
+        assert!(report.get("retry_ms").is_none(), "{report}");
+    }
+    assert_eq!(file(&report, "base.txt")["added"], 1);
+    let build = file(&report, "build-output.txt");
+    assert_eq!(build["untracked"], true);
+    assert!(build.get("added").is_none());
+    assert!(build.get("removed").is_none());
 }
