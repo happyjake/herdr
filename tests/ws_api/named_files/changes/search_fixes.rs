@@ -547,3 +547,132 @@ fn file_search_related_failed_history_ends_the_wait_and_is_kept() {
     assert_eq!(again["result"]["together"], json!([]));
     assert_eq!(settled_calls(&stand_in, offset), Vec::<String>::new());
 }
+
+/// The first complete reply, asking at most twice with the reply's retry
+/// pause between, and how many replies it took.
+fn complete_within_one_retry(ask: impl Fn() -> Value) -> (Value, usize) {
+    let first = ask();
+    if first["result"]["partial"] == false {
+        return (first["result"].clone(), 1);
+    }
+    assert_eq!(first["result"]["retry_ms"], 500, "{first}");
+    thread::sleep(Duration::from_millis(500));
+    let second = ask();
+    assert_eq!(
+        second["result"]["partial"], false,
+        "still partial after one retry: {first} then {second}"
+    );
+    (second["result"].clone(), 2)
+}
+
+fn count(fixture: &NamedFileServer, pane: &str) -> Value {
+    until(|| {
+        let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+        (reply["result"]["partial"] == false).then(|| reply["result"].clone())
+    })
+}
+
+/// A checkout move that leaves the index as it is, after a search and a
+/// count are kept: the kept count must not stand in for the facts it moved.
+fn move_after_a_kept_count(stand_in: &StandIn, root: &Path, pane: &str, args: &[&str]) {
+    let fixture = &stand_in.fixture;
+    assert_eq!(search(fixture, pane, "base")["checkout"]["branch"], "main");
+    assert_eq!(count(fixture, pane)["checkout"]["branch"], "main");
+    let index = fs::read(root.join(".git/index")).unwrap();
+    git(root, args);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+}
+
+fn one_comparison(calls: &[String]) {
+    let commands = data_commands(calls);
+    assert_eq!(
+        commands.iter().filter(|word| **word == "status").count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(!commands.contains(&"ls-files"), "{calls:?}");
+}
+
+#[test]
+fn file_search_checkout_follows_a_branch_rename_after_a_kept_count() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    move_after_a_kept_count(&stand_in, &root, &pane, &["branch", "-m", "renamed"]);
+
+    let offset = lane_calls(&stand_in).len();
+    let (renamed, replies) =
+        complete_within_one_retry(|| search_reply(&stand_in.fixture, &pane, "base"));
+    assert_eq!(renamed["checkout"]["branch"], "renamed", "{renamed}");
+    assert_eq!(paths(&renamed["files"]), ["base.txt"]);
+    let calls = settled_calls(&stand_in, offset);
+    one_comparison(&calls);
+    eprintln!("rename: {replies} replies, {} git processes", calls.len());
+}
+
+#[test]
+fn file_search_related_checkout_follows_a_branch_rename_after_a_kept_count() {
+    let _lock = test_lock();
+    let (stand_in, root, pane, id) = related_history_fixture();
+    let fixture = &stand_in.fixture;
+    assert_eq!(related(fixture, &pane, &id)["checkout"]["branch"], "main");
+    move_after_a_kept_count(&stand_in, &root, &pane, &["branch", "-m", "renamed"]);
+
+    let offset = lane_calls(&stand_in).len();
+    let (renamed, replies) = complete_within_one_retry(|| related_reply(fixture, &pane, &id));
+    assert_eq!(renamed["checkout"]["branch"], "renamed", "{renamed}");
+    assert_eq!(paths(&renamed["together"]), ["src/peer.rs"]);
+    let calls = settled_calls(&stand_in, offset);
+    assert_eq!(
+        data_commands(&calls)
+            .iter()
+            .filter(|word| **word == "status")
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    eprintln!(
+        "related rename: {replies} replies, {} git processes",
+        calls.len()
+    );
+}
+
+#[test]
+fn file_search_checkout_follows_a_switch_to_a_new_branch_on_the_same_tree() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    move_after_a_kept_count(&stand_in, &root, &pane, &["switch", "-q", "-c", "other"]);
+
+    let offset = lane_calls(&stand_in).len();
+    let (switched, replies) =
+        complete_within_one_retry(|| search_reply(&stand_in.fixture, &pane, "base"));
+    assert_eq!(switched["checkout"]["branch"], "other", "{switched}");
+    let calls = settled_calls(&stand_in, offset);
+    one_comparison(&calls);
+    eprintln!("switch: {replies} replies, {} git processes", calls.len());
+}
+
+#[test]
+fn file_search_after_a_rename_shares_the_comparison_of_a_running_count() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    move_after_a_kept_count(&stand_in, &root, &pane, &["branch", "-m", "renamed"]);
+
+    let stall = root.join(".git/stall");
+    fs::write(&stall, "").unwrap();
+    let offset = lane_calls(&stand_in).len();
+    // The count answers from its kept report and starts the refresh, which
+    // stalls; the search asked at the same moment joins it.
+    fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    let joined = search_reply(fixture, &pane, "base");
+    assert_eq!(joined["result"]["partial"], true, "{joined}");
+    fs::remove_file(stall).unwrap();
+    assert_eq!(
+        search(fixture, &pane, "base")["checkout"]["branch"],
+        "renamed"
+    );
+    one_comparison(&settled_calls(&stand_in, offset));
+}

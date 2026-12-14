@@ -273,7 +273,11 @@ impl Lane {
                 .iter()
                 .rev()
                 .find(|item| {
+                    // The checkout's facts are kept apart, with the inputs
+                    // they were read from: a kept report never stands in for
+                    // facts that failed that check. A running one does.
                     read_kept
+                        && work.query != Query::Identify
                         && item.repo == work.repo
                         && (work.query.is_catalog() || Arc::ptr_eq(&item.listing, &work.listing))
                         && item.query.covers(&work.query)
