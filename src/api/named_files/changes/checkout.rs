@@ -182,6 +182,9 @@ impl Work {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Answer::RepositoryRefused
             }
+            Err(_) if matches!(self.query, Query::Hunks(_)) && before != version() => {
+                Answer::Superseded
+            }
             Err(_) => Answer::GitFailed(ms(start.elapsed())),
         }
     }
