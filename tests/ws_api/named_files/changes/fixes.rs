@@ -20,11 +20,16 @@ fn touch(path: &Path, seconds: u64) {
 
 fn count(fixture: &NamedFileServer, pane: &str) -> Value {
     until(|| {
-        let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
-        let result = &reply["result"];
-        assert_eq!(result["type"], "pane_changes", "{reply}");
-        (result["partial"] == false).then(|| result.clone())
+        let result = count_once(fixture, pane);
+        (result["partial"] == false).then_some(result)
     })
+}
+
+fn count_once(fixture: &NamedFileServer, pane: &str) -> Value {
+    let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_changes", "{reply}");
+    result.clone()
 }
 
 fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
@@ -433,4 +438,66 @@ fn change_review_first_retry_after_a_save_gets_fresh_hunks() {
     assert_eq!(result["type"], "pane_change_hunks", "{ready}");
     assert!(result.get("pending").is_none(), "{ready}");
     assert_eq!(result["hunks"][0]["new_lines"], 2, "{ready}");
+}
+
+#[test]
+fn change_review_one_count_finishes_when_git_takes_seven_seconds() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("slow-count");
+    fs::write(root.join(".git/delay"), "7").unwrap();
+    let first = count_once(&stand_in.fixture, &pane);
+    assert_eq!(first["partial"], true, "{first}");
+
+    thread::sleep(Duration::from_secs(8));
+    let next = count_once(&stand_in.fixture, &pane);
+    assert_eq!(next["partial"], false, "{next}");
+    assert_eq!(next["total"], 1, "{next}");
+    assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
+    assert_eq!(next["retry_ms"], 500, "{next}");
+}
+
+#[test]
+fn change_review_slow_count_finishes_after_the_requesting_pane_closes() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let (root, pane) = stand_in.checkout("closing-pane");
+    let next_pane = fixture.pane_at(&root);
+    fs::write(root.join(".git/delay"), "7").unwrap();
+    assert_eq!(count_once(fixture, &pane)["partial"], true);
+    let closed = fixture.request("pane.close", json!({"pane_id":pane}));
+    assert_eq!(closed["result"]["type"], "ok", "{closed}");
+
+    thread::sleep(Duration::from_secs(8));
+    let next = count_once(fixture, &next_pane);
+    assert_eq!(next["partial"], false, "{next}");
+    assert_eq!(next["total"], 1, "{next}");
+    assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
+    assert_eq!(next["retry_ms"], 500, "{next}");
+}
+
+#[test]
+fn change_review_slow_count_refresh_is_kept_between_fifteen_second_polls() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("slow-refresh");
+    let original = count(&stand_in.fixture, &pane);
+    assert_eq!(original["total"], 1);
+    // On a slow host the initial answer may have been read on a retry
+    // that started a second scan. Settle fixture setup before measuring.
+    thread::sleep(Duration::from_millis(500));
+    fs::write(root.join("added.txt"), "second change\n").unwrap();
+    fs::write(root.join(".git/delay"), "7").unwrap();
+    let old = count_once(&stand_in.fixture, &pane);
+    assert_eq!(old["partial"], false, "{old}");
+    assert_eq!(old["total"], 1, "{old}");
+    assert_eq!(old["retry_ms"], 500, "{old}");
+
+    thread::sleep(Duration::from_secs(15));
+    let next = count_once(&stand_in.fixture, &pane);
+    assert_eq!(next["partial"], false, "{next}");
+    assert_eq!(next["total"], 2, "{next}");
+    assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
+    assert_eq!(next["retry_ms"], 500, "{next}");
 }

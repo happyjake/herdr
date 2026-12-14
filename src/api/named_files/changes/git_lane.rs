@@ -18,7 +18,8 @@ use super::repository::Repository;
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
 const JOB_LIMIT: Duration = Duration::from_secs(30);
-const WAITER_LEASE: Duration = Duration::from_secs(5);
+// The count polls every 15 seconds. Allow three seconds for scheduling.
+const WAITER_LEASE: Duration = Duration::from_secs(18);
 const POLL: Duration = Duration::from_millis(2);
 const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -115,14 +116,14 @@ impl Flight {
         if self.cancelled.load(Ordering::Acquire) {
             return false;
         }
+        // Interest lasts for the whole lease, including brief gaps after
+        // a connection closes or a pane is retired.
         let now = Instant::now();
         self.waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|(owner, until)| {
-                *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
-            })
+            .any(|(_, until)| *until > now)
     }
 
     pub(super) fn wait(&self, remaining: Duration) -> Option<Ready> {

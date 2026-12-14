@@ -1744,8 +1744,8 @@ and `to_commit`. An open that takes longer than 250 ms returns `pending: true`
 and `retry_ms: 500`. Repeat the same request to retrieve the patch. A held
 patch includes `age_ms` and includes `retry_ms` while a refresh runs. The
 250 ms hold applies before the server starts writing. Use a separate
-connection to keep reads flowing during a large reply. A job runs for up to
-30 seconds while requests renew its five-second lease.
+connection to keep reads flowing during a large reply. Each request renews
+the job's 18-second lease. A Git job runs for at most 30 seconds.
 
 The change calls return `named_files_off` when the operator disables the feature,
 `pane_not_found` for an unknown pane, and `changes_busy` when all four Git

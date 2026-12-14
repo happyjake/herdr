@@ -240,8 +240,15 @@ fn change_review_stuck_git_is_reaped_after_its_last_waiter_expires() {
     assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
     assert!(start.elapsed() < Duration::from_secs(2));
     let child = stand_in.child(0);
-    until(|| (!alive(child)).then_some(()));
-    assert!(start.elapsed() >= Duration::from_secs(4));
+    let reap_deadline = start + Duration::from_secs(25);
+    while alive(child) {
+        assert!(
+            Instant::now() < reap_deadline,
+            "expired Git process was not reaped"
+        );
+        thread::sleep(Duration::from_millis(35));
+    }
+    assert!(start.elapsed() >= Duration::from_secs(15));
     fs::remove_file(stall).unwrap();
     list_when(&stand_in.fixture, &pane, |report| report["total"] == 1);
 }
