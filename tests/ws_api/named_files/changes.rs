@@ -129,6 +129,17 @@ if [ "${cwd##*/}" = checkout ]; then
     case " $* " in
         *' status '*' -- base.txt '*|*' status '*' -- second.txt '*)
             while [ -e "$cwd/.git/stall-opens" ]; do sleep .04; done;;
+        *' -U0 '*)
+            if [ -e "$cwd/.git/stall-hunks" ]; then
+                if [ ! -e "$cwd/.git/hunks-printed" ]; then
+                    exit_code=0
+                    /usr/bin/git "$@" || exit_code=$?
+                    : > "$cwd/.git/hunks-printed"
+                    while [ -e "$cwd/.git/stall-hunks" ]; do sleep .04; done
+                    exit "$exit_code"
+                fi
+            fi
+            while [ -e "$cwd/.git/stall-hunks-retry" ]; do sleep .04; done;;
     esac
     if [ -e "$cwd/.git/stall" ]; then
         while [ -e "$cwd/.git/stall" ]; do sleep .04; done

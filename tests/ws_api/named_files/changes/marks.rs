@@ -374,3 +374,42 @@ fn change_review_hunk_caps_keep_true_counts_and_whole_ranges() {
         TEXT_LIMIT
     );
 }
+
+#[test]
+fn change_review_save_after_git_prints_hunks_requires_a_retry() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let list = listed(fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+    let stall = root.join(".git/stall-hunks");
+    let retry_stall = root.join(".git/stall-hunks-retry");
+    let printed = root.join(".git/hunks-printed");
+    fs::write(&stall, "").unwrap();
+    fs::write(&retry_stall, "").unwrap();
+
+    let offset = stand_in.calls().lines().count();
+    let pending = json!({"type":"pane_change_hunks","id":id,"pending":true,"retry_ms":500});
+    assert_eq!(hunks_reply(fixture, &pane, id)["result"], pending);
+    let child = stand_in.child_matching(offset, |line| line.contains(" -U0 "));
+    until(|| printed.exists().then_some(()));
+    assert!(alive(child));
+    fs::write(
+        root.join("base.txt"),
+        "first saved line\nsecond saved line\n",
+    )
+    .unwrap();
+    fs::remove_file(stall).unwrap();
+    until(|| (!alive(child)).then_some(()));
+    assert_eq!(hunks_reply(fixture, &pane, id)["result"], pending);
+
+    fs::remove_file(retry_stall).unwrap();
+    let result = hunks(fixture, &pane, id);
+    let (expected, _) = oracle(&root, "HEAD", &["base.txt"]);
+    assert_eq!(result["hunks"], json!(expected));
+    assert_eq!(result["hunks"][0]["new_lines"], 2);
+    let stat = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}));
+    assert!(stat["result"]["file"]["version"].is_string(), "{stat}");
+    assert_eq!(result["version"], stat["result"]["file"]["version"]);
+}
