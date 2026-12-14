@@ -2,6 +2,7 @@ pub(super) mod history;
 pub(super) mod index;
 mod ranking;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -21,10 +22,14 @@ use crate::api::{
     ApiRequestSender,
 };
 
+use crate::platform::named_file;
+
 use super::super::{
-    policy::Refusal, policy_cache::PolicySnapshot, Listing, PaneFiles, SharedNamedFiles,
+    policy::{Policy, Refusal},
+    policy_cache::PolicySnapshot,
+    Listing, PaneFiles, SharedNamedFiles,
 };
-use super::checkout::{ms, Answer, Query, Work};
+use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
 use super::{
     checkout_id, lookup_pane, remaining, reply, ChangedPath, DiscoveryError, PrepareError,
@@ -33,6 +38,65 @@ use super::{
 
 const POLL: Duration = Duration::from_millis(5);
 const HISTORY_LIMIT: usize = 10;
+
+/// The judgment a row of `pane.changes` passes, made at answer time for every
+/// path that is listed: the name, and what the path is on disk now. A kept
+/// name verdict only filters the candidates; it never permits a listing.
+struct OnDisk<'a> {
+    policy: &'a Policy,
+    root: &'a Path,
+    judged: Cell<usize>,
+}
+
+impl<'a> OnDisk<'a> {
+    fn new(policy: &'a Policy, root: &'a Path) -> Self {
+        Self {
+            policy,
+            root,
+            judged: Cell::new(0),
+        }
+    }
+
+    /// The first `limit` items whose paths pass, judging at most
+    /// `limit + SURPLUS` of them in order.
+    fn keep<T>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        path: impl Fn(&T) -> &Path,
+        limit: usize,
+    ) -> Vec<T> {
+        items
+            .into_iter()
+            .take(limit + ranking::SURPLUS)
+            .filter(|item| {
+                self.judged.set(self.judged.get() + 1);
+                checkout::allowed(self.policy, &self.root.join(path(item)), false)
+            })
+            .take(limit)
+            .collect()
+    }
+
+    fn finish(&self) {
+        test_log(&format!("disk {}", self.judged.get()));
+    }
+}
+
+/// Appends one line to the test-only judgment log, when a test names one.
+fn test_log(line: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HERDR_TEST_SEARCH_PASS_LOG") {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = line;
+}
 
 #[derive(Default)]
 pub(super) struct Searches(Mutex<HashMap<String, Weak<AtomicBool>>>);
@@ -283,9 +347,12 @@ fn handle(
             else {
                 return pending(id, &request, Some(checkout));
             };
+            let disk = OnDisk::new(&policy.policy, &prepared.repo.root);
+            let matches = disk.keep(matches, |found| found.path, ranking::SEARCH_LIMIT);
             if check().is_err() || !prepared.is_current(shared, &listing, &policy) {
                 return pending(id, &request, Some(checkout));
             }
+            disk.finish();
             let paths = matches.iter().map(|found| found.path);
             let published = Publisher::new(&prepared, &policy.policy, paths);
             let files = matches
@@ -379,17 +446,25 @@ fn prepare(
         PrepareError::Pending
     })?;
     let policy = &policy.policy;
+    let changed_id = file.as_ref().is_some_and(|id| id.starts_with("g_"));
     let source = source
-        .map(|source| match policy.judge_open(&source.spelling) {
-            Ok(judged) => {
-                if file.as_ref().is_some_and(|id| id.starts_with("g_")) {
-                    Ok(source.spelling)
-                } else {
-                    Ok(judged.canonical)
-                }
+        .map(|source| {
+            // A found file is judged as a row of the change list is. A missing
+            // file is accepted only when no link lies on its path.
+            if changed_id && !checkout::allowed(policy, &source.spelling, false) {
+                return Err(PrepareError::Error("file_refused"));
             }
-            Err(rejected) if matches!(rejected.reason, Refusal::Gone) => Ok(source.spelling),
-            Err(_) => Err(PrepareError::Error("file_refused")),
+            match policy.judge_open(&source.spelling) {
+                Ok(_) if changed_id => Ok(source.spelling),
+                Ok(judged) => Ok(judged.canonical),
+                Err(rejected)
+                    if matches!(rejected.reason, Refusal::Gone)
+                        && named_file::is_missing_without_links(&source.spelling) =>
+                {
+                    Ok(source.spelling)
+                }
+                Err(_) => Err(PrepareError::Error("file_refused")),
+            }
         })
         .transpose()?;
     let cwd = context
@@ -511,24 +586,28 @@ impl RelatedRequest<'_> {
                     })?
                     .kept
             });
+        let disk = OnDisk::new(&policy.policy, &prepared.repo.root);
         let together = match (head, history.as_ref().map(|ready| ready.answer.as_ref())) {
             (Some(history::Head::Unborn), _) => Some(Vec::new()),
-            (_, Some(Answer::History(history))) => Some(
-                history
-                    .paths
-                    .iter()
-                    .filter_map(|(path, count)| {
-                        let position = index.locate(path)?;
-                        allowed[position].then_some((path.as_path(), *count))
-                    })
-                    .take(HISTORY_LIMIT)
-                    .collect::<Vec<_>>(),
-            ),
+            (_, Some(Answer::History(history))) => Some(disk.keep(
+                history.paths.iter().filter_map(|(path, count)| {
+                    let position = index.locate(path)?;
+                    allowed[position].then_some((path.as_path(), *count))
+                }),
+                |(path, _)| path,
+                HISTORY_LIMIT,
+            )),
             _ => None,
+        };
+        let nearby = ranking::Neighbours {
+            pair: disk.keep(nearby.pair, |path| path, ranking::PAIR_LIMIT),
+            folder: disk.keep(nearby.folder, |path| path, ranking::FOLDER_LIMIT),
+            folder_total: nearby.folder_total,
         };
         if check().is_err() || !prepared.is_current(shared, listing, policy) {
             return Err(PrepareError::Pending);
         }
+        disk.finish();
         let paths = nearby
             .pair
             .iter()
@@ -576,14 +655,14 @@ impl RelatedRequest<'_> {
 
 struct Publisher<'a> {
     prepared: &'a Prepared,
-    policy: &'a super::super::policy::Policy,
+    policy: &'a Policy,
     ids: HashMap<&'a Path, String>,
 }
 
 impl<'a> Publisher<'a> {
     fn new(
         prepared: &'a Prepared,
-        policy: &'a super::super::policy::Policy,
+        policy: &'a Policy,
         paths: impl Iterator<Item = &'a Path>,
     ) -> Self {
         let mut table = prepared

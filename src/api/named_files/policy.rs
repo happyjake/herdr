@@ -69,6 +69,11 @@ impl Policy {
         let temp_roots = std::iter::once(std::env::temp_dir());
         #[cfg(unix)]
         let temp_roots = temp_roots.chain(["/tmp", "/private/tmp", "/var/tmp"].map(PathBuf::from));
+        // Lets a test place a folder outside the allowed area inside its own
+        // temporary tree, with its home folder as the only allowed root.
+        #[cfg(debug_assertions)]
+        let temp_roots = temp_roots
+            .filter(|_| std::env::var_os("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS").is_none());
         let home = crate::worktree::home_dir();
         let agent_dirs = [
             (

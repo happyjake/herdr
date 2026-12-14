@@ -683,3 +683,6 @@ fn file_search_wire_artifacts_and_trace_keep_paths_private() {
         );
     }
 }
+
+#[path = "search_fixes.rs"]
+mod fixes;

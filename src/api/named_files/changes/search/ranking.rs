@@ -5,9 +5,12 @@ use std::path::Path;
 
 use super::index::{Entry, Index};
 
-const SEARCH_LIMIT: usize = 50;
-const PAIR_LIMIT: usize = 8;
-const FOLDER_LIMIT: usize = 30;
+pub(super) const SEARCH_LIMIT: usize = 50;
+pub(super) const PAIR_LIMIT: usize = 8;
+pub(super) const FOLDER_LIMIT: usize = 30;
+/// Candidates kept beyond each list's limit, so a path that the on-disk
+/// judgment refuses at answer time leaves room for the next one in order.
+pub(super) const SURPLUS: usize = 16;
 
 pub(super) struct Match<'a> {
     pub(super) path: &'a Path,
@@ -51,7 +54,7 @@ pub(super) fn search<'a>(
     changed: &HashSet<&Path>,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(Vec<Match<'a>>, usize)> {
-    let mut best = BinaryHeap::with_capacity(SEARCH_LIMIT);
+    let mut best = BinaryHeap::with_capacity(SEARCH_LIMIT + SURPLUS);
     let mut total = 0;
     for (position, (entry, &allowed)) in index.entries.iter().zip(allowed).enumerate() {
         if position % 128 == 0 {
@@ -69,7 +72,7 @@ pub(super) fn search<'a>(
             changed: changed.contains(entry.path.as_ref()),
             rank,
         };
-        keep_best(&mut best, SEARCH_LIMIT, found);
+        keep_best(&mut best, SEARCH_LIMIT + SURPLUS, found);
     }
     Ok((best.into_sorted_vec(), total))
 }
@@ -164,7 +167,7 @@ pub(super) fn neighbours<'a>(
     let source_name = source.file_name().unwrap_or_default().to_string_lossy();
     let (word, source_test) = pair_word(&source_name);
     let word = word.to_lowercase();
-    let mut pairs = BinaryHeap::with_capacity(PAIR_LIMIT);
+    let mut pairs = BinaryHeap::with_capacity(PAIR_LIMIT + SURPLUS);
     let mut folder = Vec::new();
     let mut folder_total = 0;
     for (position, (entry, &allowed)) in index.entries.iter().zip(allowed).enumerate() {
@@ -177,7 +180,7 @@ pub(super) fn neighbours<'a>(
         }
         if path.parent() == source.parent() {
             folder_total += 1;
-            if folder.len() < FOLDER_LIMIT {
+            if folder.len() < FOLDER_LIMIT + SURPLUS {
                 folder.push(path);
             }
         }
@@ -200,7 +203,7 @@ pub(super) fn neighbours<'a>(
                 });
             keep_best(
                 &mut pairs,
-                PAIR_LIMIT,
+                PAIR_LIMIT + SURPLUS,
                 (test == source_test, std::cmp::Reverse(shared), path),
             );
         }

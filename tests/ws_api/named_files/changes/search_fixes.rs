@@ -1,0 +1,226 @@
+use super::*;
+
+/// A server whose only allowed root is its home folder, so the test can place
+/// folders outside the allowed area inside its own temporary tree.
+fn home_only_server(extra_env: &[(&str, &str)]) -> NamedFileServer {
+    let mut env = vec![("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")];
+    env.extend_from_slice(extra_env);
+    NamedFileServer::start_with(unique_test_dir(), "", &env)
+}
+
+fn replace_with_link(root: &Path, folder: &str, target: &Path) {
+    fs::remove_dir_all(root.join(folder)).unwrap();
+    std::os::unix::fs::symlink(target, root.join(folder)).unwrap();
+}
+
+fn mentions(value: &Value, path: &str) -> bool {
+    value.to_string().contains(&format!("\"{path}\""))
+}
+
+fn listed_paths(report: &Value) -> Vec<String> {
+    paths(&report["files"])
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+const ESCAPED: [&str; 7] = [
+    "escape_out/hosts",
+    "escape_out/widget.test.ts",
+    "escape_out/missing_probe",
+    "escape_out/needle",
+    "escape_secret/known_probe",
+    "escape_secret/missing_probe",
+    "escape_secret/widget_test.ts",
+];
+
+struct Escapes {
+    fixture: NamedFileServer,
+    root: PathBuf,
+    pane: String,
+    ids: std::collections::HashMap<&'static str, Value>,
+}
+
+/// Tracked folders that are replaced on disk by links to a place outside the
+/// allowed area and to a folder the Secret list names, both inside the
+/// test's own temporary tree, plus a tracked file that is itself a link
+/// leading out.
+fn escapes(extra_env: &[(&str, &str)]) -> Escapes {
+    let fixture = home_only_server(extra_env);
+    let base = fixture.home.parent().unwrap().to_path_buf();
+    let outside = base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    for name in ["hosts", "widget.test.ts", "needle"] {
+        fs::write(outside.join(name), "outside the area\n").unwrap();
+    }
+    let secret = fixture.home.join(".ssh");
+    fs::create_dir_all(&secret).unwrap();
+    for name in ["known_probe", "widget_test.ts"] {
+        fs::write(secret.join(name), "inside a secret folder\n").unwrap();
+    }
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for path in ["src/widget.ts", "src/sibling.ts", "src/gone.ts"]
+        .into_iter()
+        .chain(ESCAPED)
+    {
+        write(&root, path, "tracked\n");
+    }
+    std::os::unix::fs::symlink("sibling.ts", root.join("src/zz_link.ts")).unwrap();
+    commit(&root);
+    for n in 0..50 {
+        write(&root, &format!("many/needle-{n:02}.go"), "tracked\n");
+    }
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    // Ids minted while the folders are still ordinary folders.
+    let mut ids = std::collections::HashMap::new();
+    for path in [
+        "escape_out/hosts",
+        "escape_out/missing_probe",
+        "escape_secret/known_probe",
+        "escape_secret/missing_probe",
+        "src/gone.ts",
+    ] {
+        let found = search(&fixture, &pane, path);
+        ids.insert(path, file(&found, path)["id"].clone());
+    }
+    replace_with_link(&root, "escape_out", &outside);
+    replace_with_link(&root, "escape_secret", &secret);
+    fs::remove_file(root.join("src/zz_link.ts")).unwrap();
+    std::os::unix::fs::symlink(outside.join("hosts"), root.join("src/zz_link.ts")).unwrap();
+    fs::remove_file(root.join("src/gone.ts")).unwrap();
+    Escapes {
+        fixture,
+        root,
+        pane,
+        ids,
+    }
+}
+
+#[test]
+fn file_search_lists_no_path_reached_through_a_link_that_leads_elsewhere() {
+    let _lock = test_lock();
+    let Escapes {
+        fixture,
+        root,
+        pane,
+        ..
+    } = escapes(&[]);
+    assert!(root.join("escape_out/hosts").exists());
+    assert!(root.join("escape_secret/known_probe").exists());
+
+    let changes = listed(&fixture, &pane);
+    let changed = listed_paths(&changes);
+    for query in ["escape", "widget", "hosts", "probe", "needle", "zz_link"] {
+        let found = search(&fixture, &pane, query);
+        for path in ESCAPED {
+            assert!(!mentions(&found, path), "{query}: {path} listed: {found}");
+            assert!(!changed.iter().any(|row| row == path), "{path}: {changes}");
+        }
+        // A file that is itself a link is judged as pane.changes judges it.
+        assert_eq!(
+            mentions(&found, "src/zz_link.ts"),
+            query == "zz_link" && changed.iter().any(|row| row == "src/zz_link.ts"),
+            "{query}: {found} against {changes}"
+        );
+    }
+    let escaped = search(&fixture, &pane, "escape");
+    assert_eq!(escaped["files"], json!([]), "{escaped}");
+    // The kept names still count paths that the disk now refuses.
+    assert_eq!(escaped["total"], ESCAPED.len(), "{escaped}");
+
+    let widget = search(&fixture, &pane, "src/widget.ts");
+    let related = related(&fixture, &pane, &file(&widget, "src/widget.ts")["id"]);
+    for list in ["pair", "together", "folder"] {
+        for path in ESCAPED {
+            assert!(!mentions(&related[list], path), "{list}: {related}");
+        }
+    }
+    assert_eq!(related["pair"], json!([]), "{related}");
+    assert!(paths(&related["together"]).contains(&"src/sibling.ts"));
+    assert!(paths(&related["folder"]).contains(&"src/sibling.ts"));
+    assert_eq!(
+        paths(&related["folder"]).contains(&"src/zz_link.ts"),
+        changed.iter().any(|row| row == "src/zz_link.ts"),
+        "{related} against {changes}"
+    );
+}
+
+#[test]
+fn file_search_refused_first_match_leaves_room_for_fifty_allowed_ones() {
+    let _lock = test_lock();
+    let Escapes { fixture, pane, .. } = escapes(&[]);
+    let found = search(&fixture, &pane, "needle");
+    let listed = paths(&found["files"]);
+    assert_eq!(listed.len(), 50, "{found}");
+    assert!(listed.iter().all(|path| path.starts_with("many/needle-")));
+    assert_eq!(found["total"], 51);
+}
+
+#[test]
+fn file_search_related_refuses_an_open_file_behind_a_link_whether_or_not_it_exists() {
+    let _lock = test_lock();
+    let Escapes {
+        fixture,
+        root,
+        pane,
+        ids,
+    } = escapes(&[]);
+    for (path, exists) in [
+        ("escape_out/hosts", true),
+        ("escape_out/missing_probe", false),
+        ("escape_secret/known_probe", true),
+        ("escape_secret/missing_probe", false),
+    ] {
+        assert_eq!(root.join(path).exists(), exists, "{path}");
+        let reply = related_reply(&fixture, &pane, &ids[path]);
+        assert_eq!(reply["error"]["code"], "file_refused", "{path}: {reply}");
+        assert_eq!(
+            reply["error"]["message"], "the file is not available for hand-over",
+            "{path}"
+        );
+    }
+
+    // An ordinary tracked file deleted from disk, with no link on its path.
+    let gone = related(&fixture, &pane, &ids["src/gone.ts"]);
+    assert!(gone["checkout"].is_object(), "{gone}");
+    assert!(paths(&gone["folder"]).contains(&"src/sibling.ts"), "{gone}");
+    assert!(
+        paths(&gone["together"]).contains(&"src/widget.ts"),
+        "{gone}"
+    );
+    assert!(gone["pair"].is_array());
+}
+
+#[test]
+fn file_search_disk_judgments_are_bounded_by_what_is_listed() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let log = base.join("judged.log");
+    let fixture = NamedFileServer::start_with(
+        base.clone(),
+        "",
+        &[("HERDR_TEST_SEARCH_PASS_LOG", log.to_str().unwrap())],
+    );
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for n in 0..300 {
+        write(&root, &format!("many/match-{n:03}.txt"), "tracked\n");
+    }
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let warm = search(&fixture, &pane, "match");
+    assert_eq!(warm["total"], 300);
+    let before = fs::read_to_string(&log).unwrap_or_default();
+    let found = search(&fixture, &pane, "match");
+    assert_eq!(found["files"].as_array().unwrap().len(), 50);
+    let after = fs::read_to_string(&log).unwrap();
+    let disk: Vec<usize> = after[before.len()..]
+        .lines()
+        .filter_map(|line| line.strip_prefix("disk ")?.parse().ok())
+        .collect();
+    assert_eq!(disk.len(), 1, "{after}");
+    assert!(disk[0] >= 50 && disk[0] <= 66, "{disk:?}");
+}
