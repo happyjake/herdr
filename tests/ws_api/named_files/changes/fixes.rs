@@ -332,3 +332,29 @@ fn change_review_addition_hash_survives_staging_and_committing() {
     });
     assert_ne!(file(&mode, "addition.txt")["hash"], hash);
 }
+
+#[test]
+fn change_review_first_retry_after_a_save_gets_fresh_hunks() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let list = listed(fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+    let stall = root.join(".git/stall-hunks");
+    fs::write(&stall, "").unwrap();
+    let params = json!({"pane_id":pane,"id":id});
+    let first = fixture.request("pane.change.hunks", params.clone());
+    assert_eq!(first["result"]["pending"], true, "{first}");
+    assert_eq!(first["result"]["retry_ms"], 500, "{first}");
+    until(|| root.join(".git/hunks-printed").exists().then_some(()));
+    fs::write(root.join("base.txt"), "saved\nwith another line\n").unwrap();
+    fs::remove_file(stall).unwrap();
+    thread::sleep(Duration::from_millis(500));
+
+    let ready = fixture.request("pane.change.hunks", params);
+    let result = &ready["result"];
+    assert_eq!(result["type"], "pane_change_hunks", "{ready}");
+    assert!(result.get("pending").is_none(), "{ready}");
+    assert_eq!(result["hunks"][0]["new_lines"], 2, "{ready}");
+}

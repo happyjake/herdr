@@ -335,12 +335,14 @@ impl CheckoutSlot {
                         && !(flight.work.query.is_file()
                             && item.query.same_kind(&flight.work.query))
                 });
-                entry.kept.push_back(Kept {
-                    repo: flight.work.repo.clone(),
-                    query: flight.work.query.clone(),
-                    listing: flight.work.listing.clone(),
-                    ready: ready.clone(),
-                });
+                if !matches!(ready.answer.as_ref(), Answer::Superseded) {
+                    entry.kept.push_back(Kept {
+                        repo: flight.work.repo.clone(),
+                        query: flight.work.query.clone(),
+                        listing: flight.work.listing.clone(),
+                        ready: ready.clone(),
+                    });
+                }
                 flight.finish(ready);
             }
             entry.running = entry.waiting.pop_front();

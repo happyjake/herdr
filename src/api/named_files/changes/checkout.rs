@@ -166,16 +166,6 @@ impl Work {
         };
         let policy = &policy.policy;
         let root = &self.repo.root;
-        let version = || {
-            let path = self.query.path()?;
-            self.access.working_version(policy, &root.join(path))
-        };
-        let before = version();
-        let before_comparison = self
-            .query
-            .is_file()
-            .then(|| ComparisonStamp::read(&self.repo))
-            .flatten();
         let result = match &self.query {
             Query::List { count_only } => {
                 self.describe(git, root, policy, *count_only)
@@ -184,50 +174,78 @@ impl Work {
                         Answer::Listed(Box::new(report))
                     })
             }
-            Query::Open(path) => {
-                self.open(git, root, policy, path, false, before_comparison.as_ref())
-            }
-            Query::Hunks(path) => {
-                self.open(git, root, policy, path, true, before_comparison.as_ref())
+            Query::Open(path) | Query::Hunks(path) => {
+                return self.read_change(git, root, policy, path, start);
             }
         };
-        match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
-            Ok(Answer::Marked {
-                mut result, target, ..
-            }) => {
-                let after = version();
-                if before != after {
-                    return Answer::Superseded;
-                }
-                if target.kind != ChangeKind::Deleted {
-                    result.version = after.clone();
-                }
+        self.checked_answer(result, policy, start)
+    }
+
+    fn read_change(
+        &self,
+        git: &Git<'_>,
+        root: &Path,
+        policy: &Policy,
+        path: &Path,
+        start: Instant,
+    ) -> Answer {
+        let working = root.join(path);
+        let version = || self.access.working_version(policy, &working);
+        let marks = matches!(self.query, Query::Hunks(_));
+        // A save invalidates the diff, not the active job or its lease.
+        for _ in 0..3 {
+            if git.check().is_err() {
+                break;
+            }
+            let before = version();
+            let comparison = ComparisonStamp::read(&self.repo);
+            let result = self.open(git, root, policy, path, marks, comparison.as_ref());
+            let answer = self.checked_answer(result, policy, start);
+            if matches!(answer, Answer::Refused | Answer::RepositoryRefused) {
+                return answer;
+            }
+            let after = version();
+            if before != after
+                || (comparison.is_some() && ComparisonStamp::read(&self.repo) != comparison)
+            {
+                continue;
+            }
+            return match answer {
                 Answer::Marked {
+                    mut result, target, ..
+                } => {
+                    if target.kind != ChangeKind::Deleted {
+                        result.version = after.clone();
+                    }
+                    Answer::Marked {
+                        result,
+                        target,
+                        observed_version: after,
+                        comparison,
+                    }
+                }
+                Answer::Opened { result, target, .. } => Answer::Opened {
                     result,
                     target,
                     observed_version: after,
-                    comparison: before_comparison,
-                }
-            }
-            Ok(Answer::Opened { result, target, .. }) => {
-                let after = version();
-                if before != after {
-                    return Answer::Superseded;
-                }
-                Answer::Opened {
-                    result,
-                    target,
-                    observed_version: after,
-                    comparison: before_comparison,
-                }
-            }
-            Ok(Answer::Gone) if before != version() => Answer::Superseded,
+                    comparison,
+                },
+                other => other,
+            };
+        }
+        Answer::Superseded
+    }
+
+    fn checked_answer(
+        &self,
+        result: io::Result<Answer>,
+        policy: &Policy,
+        start: Instant,
+    ) -> Answer {
+        match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Answer::RepositoryRefused
-            }
-            Err(_) if matches!(self.query, Query::Hunks(_)) && before != version() => {
-                Answer::Superseded
             }
             Err(_) => Answer::GitFailed(ms(start.elapsed())),
         }
@@ -447,6 +465,7 @@ impl Work {
             || delta.needs_content_id()
             || delta.old_id == delta.new_id
             || delta.old_mode != delta.new_mode
+            || (row.working.is_some() && WorkingStamp::read(root, &target.path) != row.working)
         {
             return Ok(None);
         }
