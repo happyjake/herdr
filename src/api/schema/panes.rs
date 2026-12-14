@@ -1360,6 +1360,10 @@ pub enum ChangeOpenResult {
         from_commit: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         to_commit: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        age_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
     },
 }
 

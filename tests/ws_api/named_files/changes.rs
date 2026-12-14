@@ -54,15 +54,29 @@ fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
 }
 
 fn listed(fixture: &NamedFileServer, pane: &str) -> Value {
+    list_when(fixture, pane, |_| true)
+}
+
+fn list_when(fixture: &NamedFileServer, pane: &str, ready: impl Fn(&Value) -> bool) -> Value {
     until(|| {
         let result = changes(fixture, pane);
-        (result["partial"] == false).then_some(result)
+        (result["partial"] == false && ready(&result)).then_some(result)
     })
 }
 
 fn open(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
     until(|| {
         let reply = fixture.request("pane.change.open", json!({"pane_id":pane,"id":id}));
+        (reply["result"]["pending"] != true).then_some(reply)
+    })
+}
+
+fn open_ws(ws: &mut WsClient, pane: &str, id: &Value) -> Value {
+    until(|| {
+        let reply = ws.request(&request(
+            "pane.change.open",
+            json!({"pane_id":pane,"id":id}),
+        ));
         (reply["result"]["pending"] != true).then_some(reply)
     })
 }
@@ -313,13 +327,7 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
     let id = &file(&list, "001.txt")["id"];
     let server = stand_in.fixture.server.as_ref().unwrap();
     let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
-    let reply = until(|| {
-        let reply = ws.request(&request(
-            "pane.change.open",
-            json!({"pane_id":pane,"id":id}),
-        ));
-        (reply["result"]["pending"] != true).then_some(reply)
-    });
+    let reply = open_ws(&mut ws, &pane, id);
     let result = &reply["result"];
     assert_eq!(result["bytes"], expected.stdout.len(), "full patch size");
     assert_eq!(result["truncated"], true);
@@ -375,7 +383,9 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
     assert!(git_calls > 1, "{calls}");
     fs::write(root.join(".git/fail"), "").unwrap();
     fs::write(root.join("base.txt"), "changed again and longer\n").unwrap();
-    assert_eq!(listed(&stand_in.fixture, &pane)["reason"], "git_failed");
+    list_when(&stand_in.fixture, &pane, |report| {
+        report["reason"] == "git_failed"
+    });
 }
 
 #[test]
@@ -579,34 +589,39 @@ fn change_review_default_uses_only_existing_local_branches_in_order() {
     assert_eq!(first["checkout"]["default_branch"], "preferred");
     assert_eq!(first["total"], 1);
     git(&root, &["config", "land.default", "missing"]);
-    assert_eq!(
-        listed(&fixture, &pane)["checkout"]["default_branch"],
-        "origin-default"
-    );
+    list_when(&fixture, &pane, |report| {
+        report["checkout"]["default_branch"] == "origin-default"
+    });
     git(&root, &["branch", "-D", "origin-default"]);
-    assert_eq!(
-        listed(&fixture, &pane)["checkout"]["default_branch"],
-        "main"
-    );
+    list_when(&fixture, &pane, |report| {
+        report["checkout"]["default_branch"] == "main"
+    });
     git(&root, &["branch", "-D", "main"]);
-    assert_eq!(
-        listed(&fixture, &pane)["checkout"]["default_branch"],
-        "master"
-    );
+    list_when(&fixture, &pane, |report| {
+        report["checkout"]["default_branch"] == "master"
+    });
     git(&root, &["branch", "-D", "master"]);
     fs::write(root.join("uncommitted.txt"), "working\n").unwrap();
-    let no_default = listed(&fixture, &pane);
+    let no_default = list_when(&fixture, &pane, |report| {
+        report["checkout"].is_object()
+            && report["checkout"]["default_branch"].is_null()
+            && report["total"] == 1
+    });
     assert!(no_default["checkout"]["default_branch"].is_null());
     assert_eq!(no_default["total"], 1);
     assert_eq!(no_default["files"][0]["path"], "uncommitted.txt");
     git(&root, &["branch", "main", "preferred"]);
     git(&root, &["checkout", "--detach", "-q", "topic"]);
-    let detached = listed(&fixture, &pane);
+    let detached = list_when(&fixture, &pane, |report| {
+        report["checkout"]["default_branch"] == "main" && report["checkout"]["branch"].is_null()
+    });
     assert!(detached["checkout"]["branch"].is_null());
     assert_eq!(detached["checkout"]["default_branch"], "main");
     assert_eq!(detached["total"], 2);
     git(&root, &["switch", "-q", "main"]);
-    let on_default = listed(&fixture, &pane);
+    let on_default = list_when(&fixture, &pane, |report| {
+        report["checkout"]["on_default"] == true
+    });
     assert_eq!(on_default["checkout"]["on_default"], true);
     assert_eq!(on_default["total"], 1);
     assert_eq!(on_default["checkout"]["id"], first["checkout"]["id"]);
@@ -693,7 +708,7 @@ fn change_review_ids_are_pane_local_and_open_rechecks_the_hand_over_rule() {
     fixture.reload("extra_secrets = []");
     assert_eq!(open(&fixture, &pane, id)["result"]["hash"], hash);
     fs::write(root.join("base.txt"), "original\n").unwrap();
-    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_gone");
+    until(|| (open(&fixture, &pane, id)["error"]["code"] == "change_gone").then_some(()));
 
     let protected = fixture
         .server
@@ -806,13 +821,9 @@ fn change_review_ignores_repository_hooks_and_diff_programs() {
         unique_test_dir(),
         "",
         &[
-            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_COUNT", "1"),
             ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
             ("GIT_CONFIG_VALUE_0", "false"),
-            ("GIT_CONFIG_KEY_1", "filter.probe.clean"),
-            ("GIT_CONFIG_VALUE_1", ""),
-            ("GIT_CONFIG_KEY_2", "filter.probe.process"),
-            ("GIT_CONFIG_VALUE_2", ""),
         ],
     );
     let root = fixture.home.join("checkout");
@@ -905,6 +916,7 @@ fn change_review_matches_git_for_worktree_states_and_tracked_patches() {
     fs::write(root.join("new.txt"), "line one\nline two\n").unwrap();
     let pane = fixture.pane_at(&root);
     let report = listed(&fixture, &pane);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
     assert_eq!(report["hidden"], 0, "{report}");
     assert!(!report.to_string().contains("artifact.localbuild"));
     let listed_paths: BTreeMap<_, _> = report["files"]
@@ -957,7 +969,7 @@ fn change_review_matches_git_for_worktree_states_and_tracked_patches() {
         args.push(path);
         let expected = git_command(&root).args(&args).output().unwrap();
         assert!(expected.status.success());
-        let reply = open(&fixture, &pane, &row["id"]);
+        let reply = open_ws(&mut ws, &pane, &row["id"]);
         let result = &reply["result"];
         assert_eq!(result["bytes"], expected.stdout.len(), "{path}");
         assert_eq!(result["truncated"], false, "{path}");
@@ -991,7 +1003,24 @@ fn change_review_matches_git_for_worktree_states_and_tracked_patches() {
         seen += 1;
     }
     assert_eq!(listed_paths.len(), seen);
-    assert_eq!(report["total"], seen + 3);
+    let expected_untracked = git_command(&root)
+        .env("HOME", &fixture.home)
+        .env("GIT_CONFIG_GLOBAL", fixture.home.join(".gitconfig"))
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .output()
+        .unwrap();
+    assert!(expected_untracked.status.success());
+    let expected_untracked = String::from_utf8(expected_untracked.stdout).unwrap();
+    let expected_untracked: Vec<_> = expected_untracked.split_terminator('\0').collect();
+    let listed_untracked: Vec<_> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["untracked"] == true)
+        .map(|row| row["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_untracked, expected_untracked);
+    assert_eq!(report["total"], seen + expected_untracked.len());
     assert_eq!(file(&report, "large.bin")["binary"], true);
     assert!(file(&report, "large.bin").get("added").is_none());
     assert_eq!(file(&report, "new.txt")["added"], 2);

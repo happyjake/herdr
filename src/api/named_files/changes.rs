@@ -14,18 +14,17 @@ use crate::api::{
         ChangeListReason, ChangeOpenResult, ChangedFile, Method, PaneChange, PaneChangeList,
         PaneChangeOpenParams, PaneChangesParams, Request, ResponseResult, SuccessResponse,
     },
-    server::{dispatch_to_app_with_timeout, error_response_json},
-    ApiRequestSender,
+    server::error_response_json,
+    ApiRequestMessage, ApiRequestSender,
 };
 use crate::pane::PaneProcessProbe;
 use crate::workspace::git_worktree_info;
 
 use super::{Listing, PaneFiles, SharedNamedFiles};
-use checkout::{ms, Answer, Query, Work};
+use checkout::{ms, Answer, Query, Target, Work};
 pub(super) use git_lane::Lane;
 
 const HOLD: Duration = Duration::from_millis(250);
-const REPLY_RESERVE: Duration = Duration::from_millis(20);
 const RETRY_MS: u64 = 500;
 
 #[derive(Clone, Debug, Default)]
@@ -61,23 +60,25 @@ impl PaneChangesCapture {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 struct ChangedPath {
     checkout: PathBuf,
-    path: PathBuf,
+    target: Target,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct IdTable {
     ids: HashMap<String, ChangedPath>,
-    paths: HashMap<ChangedPath, String>,
+    paths: HashMap<(PathBuf, PathBuf), String>,
     oldest: VecDeque<String>,
 }
 
 impl IdTable {
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
-        if let Some(id) = self.paths.get(&path) {
-            return Some(id.clone());
+        let key = (path.checkout.clone(), path.target.path.clone());
+        if let Some(id) = self.paths.get(&key).cloned() {
+            self.ids.insert(id.clone(), path);
+            return Some(id);
         }
         let id = loop {
             let mut bytes = [0; 16];
@@ -87,13 +88,13 @@ impl IdTable {
                 break id;
             }
         };
-        self.ids.insert(id.clone(), path.clone());
-        self.paths.insert(path, id.clone());
+        self.ids.insert(id.clone(), path);
+        self.paths.insert(key, id.clone());
         self.oldest.push_back(id.clone());
         if self.oldest.len() > super::MAX_PANE_FILES {
             if let Some(oldest) = self.oldest.pop_front() {
                 if let Some(path) = self.ids.remove(&oldest) {
-                    self.paths.remove(&path);
+                    self.paths.remove(&(path.checkout, path.target.path));
                 }
             }
         }
@@ -132,6 +133,7 @@ pub(in crate::api) fn handle_change_open(
     )
 }
 
+#[derive(Clone)]
 enum QueryParams {
     List { count_only: bool },
     Open(String),
@@ -139,14 +141,16 @@ enum QueryParams {
 
 enum PrepareError {
     NoCheckout(ChangeListReason),
-    Gone,
-    Busy,
+    Api(String),
+    Error(&'static str),
+    Pending,
 }
 
 struct Prepared {
     root: PathBuf,
     cwd: PathBuf,
-    flight: Arc<git_lane::Flight>,
+    table: Arc<PaneFiles>,
+    submission: git_lane::Submission,
 }
 
 fn handle(
@@ -156,70 +160,39 @@ fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    // Serialization and the socket write also use time on the connection.
-    let deadline = Instant::now() + (HOLD - REPLY_RESERVE);
+    let deadline = Instant::now() + HOLD;
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
-    let capture = PaneChangesCapture::default();
-    let response = dispatch_to_app_with_timeout(
-        Request {
-            id: id.clone(),
-            method: Method::InternalPaneChanges {
-                pane_id,
-                capture: capture.clone(),
-            },
-        },
-        api_tx,
-        Some(remaining(deadline)),
-    );
-    let Some(context) = capture.0.get() else {
-        return response;
-    };
-    let Some(table) = context.table.upgrade().filter(|table| !table.is_retired()) else {
-        return failure(id, "pane_not_found");
-    };
-    let listed = if let QueryParams::Open(change_id) = &params {
-        let table = table
-            .changed_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(path) = table.ids.get(change_id) else {
-            return failure(id, "change_unknown");
-        };
-        Some(path.clone())
-    } else {
-        None
-    };
-    let query = match &params {
-        QueryParams::List { count_only } => Query::List {
-            count_only: *count_only,
-        },
-        QueryParams::Open(_) => {
-            let Some(listed) = &listed else {
-                return failure(id, "change_unknown");
-            };
-            Query::Open(listed.path.clone())
-        }
-    };
     let lane = shared.changes.clone();
-    let context = context.clone();
     let policy = listing.clone();
-    let Some(receiver) = shared
-        .changes
-        .resolve(move || prepare(lane, context, query, listed, policy))
-    else {
+    let request_id = id.clone();
+    let request_params = params.clone();
+    let api_tx = api_tx.clone();
+    let Some(receiver) = shared.changes.resolve(move || {
+        let context = lookup_pane(request_id, pane_id, &api_tx)?;
+        prepare(lane, context, request_params, policy)
+    }) else {
         return failure(id, "changes_busy");
     };
-    let Prepared { root, cwd, flight } = match receiver.recv_timeout(remaining(deadline)) {
+    let Prepared {
+        root,
+        cwd,
+        table,
+        submission,
+    } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => return no_checkout(id, &params, reason),
-        Ok(Err(PrepareError::Gone)) => return failure(id, "change_gone"),
-        Ok(Err(PrepareError::Busy)) => return failure(id, "changes_busy"),
-        Err(_) => return pending(id, params),
+        Ok(Err(PrepareError::Api(response))) => return response,
+        Ok(Err(PrepareError::Error(code))) => return failure(id, code),
+        Ok(Err(PrepareError::Pending)) | Err(_) => return pending(id, params),
     };
-    let answer = flight.wait(remaining(deadline));
+    let cached = submission.kept.is_some();
+    let refreshing = cached && submission.flight.is_some();
+    let answer = submission
+        .kept
+        .or_else(|| submission.flight?.wait(remaining(deadline)));
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
@@ -230,39 +203,45 @@ fn handle(
     if !Arc::ptr_eq(&current, &listing) {
         return pending(id, params);
     }
-    let partial = flight.partial();
-    let list_reply = |report: &checkout::Report, count_only: bool, cached: bool, partial: bool| {
-        ResponseResult::PaneChanges(PaneChangeList {
-            checkout: Some(report.checkout.clone()),
-            files: (!count_only).then(|| file_rows(report, &root, &cwd, &table, &listing)),
-            total: report.total,
-            hidden: report.hidden,
-            partial,
-            age_ms: if cached {
-                ms(report.finished.elapsed())
-            } else {
-                0
-            },
-            took_ms: report.took_ms,
-            retry_ms: partial.then_some(RETRY_MS),
-            reason: None,
-        })
-    };
-    match (answer.as_deref(), params) {
-        (Some(Answer::Listed(report, cached)), QueryParams::List { count_only }) => {
-            reply(id, list_reply(report, count_only, *cached, false))
+    let age = answer
+        .as_ref()
+        .filter(|_| cached)
+        .map(|ready| ms(ready.finished.elapsed()));
+    match (answer.as_ref().map(|ready| &*ready.answer), params) {
+        (Some(Answer::Listed(report)), QueryParams::List { count_only }) => {
+            let partial = report.partial && !count_only;
+            reply(
+                id,
+                ResponseResult::PaneChanges(PaneChangeList {
+                    checkout: Some(report.checkout.clone()),
+                    files: (!count_only).then(|| file_rows(report, &root, &cwd, &table, &listing)),
+                    total: report.total,
+                    hidden: report.hidden,
+                    partial,
+                    age_ms: age.unwrap_or_default(),
+                    took_ms: report.took_ms,
+                    retry_ms: (partial || refreshing).then_some(RETRY_MS),
+                    reason: None,
+                }),
+            )
         }
-        (None, QueryParams::List { count_only }) if partial.is_some() => match partial {
-            Some(report) => reply(id, list_reply(&report, count_only, false, true)),
-            None => pending(id, QueryParams::List { count_only }),
-        },
-        (Some(Answer::Opened(result)), QueryParams::Open(change_id)) => reply(
-            id,
-            ResponseResult::PaneChange(PaneChange {
-                id: change_id,
-                result: (**result).clone(),
-            }),
-        ),
+        (Some(Answer::Opened(result)), QueryParams::Open(change_id)) => {
+            let mut result = (**result).clone();
+            if let ChangeOpenResult::Ready {
+                age_ms, retry_ms, ..
+            } = &mut result
+            {
+                *age_ms = age;
+                *retry_ms = refreshing.then_some(RETRY_MS);
+            }
+            reply(
+                id,
+                ResponseResult::PaneChange(PaneChange {
+                    id: change_id,
+                    result,
+                }),
+            )
+        }
         (Some(Answer::GitFailed(took)), QueryParams::List { count_only }) => {
             let mut list = empty(count_only);
             list.took_ms = *took;
@@ -271,18 +250,66 @@ fn handle(
         }
         (Some(Answer::Refused), QueryParams::Open(_)) => failure(id, "change_refused"),
         (Some(Answer::Gone), QueryParams::Open(_)) => failure(id, "change_gone"),
-        (Some(Answer::GitFailed(_)), QueryParams::Open(_)) => failure(id, "change_refused"),
+        (Some(Answer::GitFailed(_)), QueryParams::Open(_)) => failure(id, "git_failed"),
         (_, params) => pending(id, params),
     }
+}
+
+fn lookup_pane(
+    id: String,
+    pane_id: String,
+    api_tx: &ApiRequestSender,
+) -> Result<Context, PrepareError> {
+    let capture = PaneChangesCapture::default();
+    let (respond_to, receive) = std::sync::mpsc::channel();
+    api_tx
+        .send(ApiRequestMessage {
+            request: Request {
+                id,
+                method: Method::InternalPaneChanges {
+                    pane_id,
+                    capture: capture.clone(),
+                },
+            },
+            respond_to,
+            response_write_complete: None,
+        })
+        .map_err(|_| PrepareError::Error("server_unavailable"))?;
+    let response = receive
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => PrepareError::Pending,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                PrepareError::Error("server_unavailable")
+            }
+        })?;
+    capture.0.get().cloned().ok_or(PrepareError::Api(response))
 }
 
 fn prepare(
     lane: Lane,
     context: Context,
-    query: Query,
-    listed: Option<ChangedPath>,
+    params: QueryParams,
     listing: Arc<Listing>,
 ) -> Result<Prepared, PrepareError> {
+    let table = context
+        .table
+        .upgrade()
+        .filter(|table| !table.is_retired())
+        .ok_or(PrepareError::Error("pane_not_found"))?;
+    let listed = match &params {
+        QueryParams::List { .. } => None,
+        QueryParams::Open(id) => Some(
+            table
+                .changed_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ids
+                .get(id)
+                .cloned()
+                .ok_or(PrepareError::Error("change_unknown"))?,
+        ),
+    };
     let cwd = context
         .probe
         .as_ref()
@@ -303,8 +330,22 @@ fn prepare(
         return Err(PrepareError::NoCheckout(reason));
     };
     let root = repo.repo_root.clone();
-    if listed.is_some_and(|path| path.checkout != root) {
-        return Err(PrepareError::Gone);
+    if listed.as_ref().is_some_and(|path| path.checkout != root) {
+        return Err(PrepareError::Error("change_gone"));
+    }
+    let query = match (params, listed) {
+        (QueryParams::List { count_only }, _) => Query::List { count_only },
+        (QueryParams::Open(_), Some(listed)) => Query::Open(listed.target),
+        (QueryParams::Open(_), None) => return Err(PrepareError::Error("change_unknown")),
+    };
+    if let Query::Open(target) = &query {
+        if !listing
+            .policy
+            .get()
+            .is_some_and(|policy| target.allowed(&root, &policy.policy))
+        {
+            return Err(PrepareError::Error("change_refused"));
+        }
     }
     let work = Work {
         checkout_id: checkout_id(&root),
@@ -313,8 +354,15 @@ fn prepare(
         listing,
         owner: context.table,
     };
-    let flight = lane.submit(work).ok_or(PrepareError::Busy)?;
-    Ok(Prepared { root, cwd, flight })
+    let submission = lane
+        .submit(work)
+        .ok_or(PrepareError::Error("changes_busy"))?;
+    Ok(Prepared {
+        root,
+        cwd,
+        table,
+        submission,
+    })
 }
 
 fn remaining(deadline: Instant) -> Duration {
@@ -350,29 +398,30 @@ fn file_rows(
         .rows
         .iter()
         .filter_map(|row| {
-            let path = row.path.to_string_lossy().into_owned();
-            let full = root.join(&row.path);
+            let target = &row.target;
+            let path = target.path.to_string_lossy().into_owned();
+            let full = root.join(&target.path);
             let printed = match full.strip_prefix(cwd) {
                 Ok(relative) => relative.to_string_lossy().into_owned(),
                 Err(_) => policy.as_ref()?.policy.display_path(&full),
             };
             let id = table.remember(ChangedPath {
                 checkout: root.to_path_buf(),
-                path: row.path.clone(),
+                target: target.clone(),
             })?;
             Some(ChangedFile {
                 id,
                 path,
                 printed,
-                kind: row.kind,
-                from: row
+                kind: target.kind,
+                from: target
                     .from
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
                 added: row.counts.map(|counts| counts.0),
                 removed: row.counts.map(|counts| counts.1),
                 binary: row.binary,
-                untracked: row.untracked,
+                untracked: target.untracked,
                 uncommitted: row.uncommitted,
             })
         })
@@ -436,7 +485,41 @@ fn failure(id: String, code: &str) -> String {
         "change_unknown" => "unknown changed file",
         "change_gone" => "file no longer differs",
         "changes_busy" => "change review is busy",
+        "git_failed" => "git could not compute the change",
+        "server_unavailable" => "pane lookup is unavailable",
         _ => "changed file could not be handed over",
     };
     error_response_json(id, code, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_changes_can_answer_pending_while_the_app_is_still_looking_up_the_pane() {
+        let (api, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let shared = SharedNamedFiles::default();
+        let response = handle_changes(
+            "test".into(),
+            PaneChangesParams {
+                pane_id: "pane".into(),
+                count_only: true,
+            },
+            &api,
+            &shared,
+        );
+        let reply: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneChanges(list) = reply.result else {
+            panic!("{response}")
+        };
+        assert!(list.partial);
+        assert_eq!(list.retry_ms, Some(RETRY_MS));
+        assert!(inbox
+            .try_recv()
+            .unwrap()
+            .respond_to
+            .send(String::new())
+            .is_ok());
+    }
 }

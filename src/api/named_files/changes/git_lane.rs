@@ -1,24 +1,23 @@
-//! Admission, cancellation and the complete allowlist of Git invocations.
+//! Checkout admission, Git invocation and child lifetime.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
+    Arc, Condvar, Mutex, PoisonError, Weak,
 };
 use std::time::{Duration, Instant};
 
-use super::super::PaneFiles;
-use super::checkout::{Answer, Cache, Query, Report, Work};
+use super::super::{Listing, PaneFiles};
+use super::checkout::{Answer, Query, Work};
 
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
-const BUDGET: Duration = Duration::from_secs(2);
 const JOB_LIMIT: Duration = Duration::from_secs(30);
+const WAITER_LEASE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
-const WAITER_LEASE: Duration = Duration::from_secs(3);
 const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Default)]
@@ -37,16 +36,31 @@ struct State {
 struct Checkout {
     running: Option<Arc<Flight>>,
     waiting: VecDeque<Arc<Flight>>,
-    cache: Cache,
-    recent_failure: Option<(Query, Instant, Arc<Answer>)>,
+    kept: VecDeque<Kept>,
     used: Option<Instant>,
+}
+
+struct Kept {
+    query: Query,
+    listing: Arc<Listing>,
+    ready: Ready,
+}
+
+#[derive(Clone)]
+pub(super) struct Ready {
+    pub(super) answer: Arc<Answer>,
+    pub(super) finished: Instant,
+}
+
+pub(super) struct Submission {
+    pub(super) kept: Option<Ready>,
+    pub(super) flight: Option<Arc<Flight>>,
 }
 
 pub(super) struct Flight {
     work: Work,
     cancelled: AtomicBool,
-    result: Mutex<Option<Arc<Answer>>>,
-    partial: Mutex<Option<Arc<Report>>>,
+    result: Mutex<Option<Ready>>,
     waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
     ready: Condvar,
 }
@@ -58,15 +72,21 @@ impl Flight {
             work,
             cancelled: AtomicBool::new(false),
             result: Mutex::default(),
-            partial: Mutex::default(),
             waiters,
             ready: Condvar::new(),
         }
     }
 
-    fn finish(&self, answer: Arc<Answer>) {
-        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+    fn finish(&self, ready: Ready) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(ready);
         self.ready.notify_all();
+    }
+
+    fn abandon(&self) {
+        self.finish(Ready {
+            answer: Arc::new(Answer::Superseded),
+            finished: Instant::now(),
+        });
     }
 
     fn renew(&self, owner: &Weak<PaneFiles>) {
@@ -76,7 +96,10 @@ impl Flight {
         waiters.push((owner.clone(), now + WAITER_LEASE));
     }
 
-    fn has_waiter(&self) -> bool {
+    fn wanted(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         let now = Instant::now();
         self.waiters
             .lock()
@@ -87,7 +110,7 @@ impl Flight {
             })
     }
 
-    pub(super) fn wait(&self, remaining: Duration) -> Option<Arc<Answer>> {
+    pub(super) fn wait(&self, remaining: Duration) -> Option<Ready> {
         let result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
         self.ready
             .wait_timeout_while(result, remaining, |result| result.is_none())
@@ -95,12 +118,13 @@ impl Flight {
             .0
             .clone()
     }
+}
 
-    pub(super) fn partial(&self) -> Option<Arc<Report>> {
-        self.partial
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+struct ResolverSlot(Arc<AtomicUsize>);
+
+impl Drop for ResolverSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -114,25 +138,32 @@ impl Lane {
                 (active < JOBS).then_some(active + 1)
             })
             .ok()?;
+        let slot = ResolverSlot(self.resolving.clone());
         let (send, receive) = std::sync::mpsc::channel();
-        let resolving = self.resolving.clone();
-        let spawned = crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
+        crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = prepare();
-            resolving.fetch_sub(1, Ordering::Release);
+            drop(slot);
             let _ = send.send(result);
-        });
-        if spawned.is_err() {
-            self.resolving.fetch_sub(1, Ordering::Release);
-            return None;
-        }
+        })
+        .ok()?;
         Some(receive)
     }
 
-    pub(super) fn submit(&self, work: Work) -> Option<Arc<Flight>> {
+    pub(super) fn submit(&self, work: Work) -> Option<Submission> {
         let root = work.repo.repo_root.clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running >= JOBS;
+        let mut kept = None;
         if let Some(entry) = state.checkouts.get_mut(&root) {
+            entry.used = Some(Instant::now());
+            kept = entry
+                .kept
+                .iter()
+                .rev()
+                .find(|item| {
+                    Arc::ptr_eq(&item.listing, &work.listing) && item.query.covers(&work.query)
+                })
+                .map(|item| item.ready.clone());
             if let Some(existing) = entry
                 .running
                 .iter()
@@ -140,36 +171,41 @@ impl Lane {
                 .find(|job| !job.cancelled.load(Ordering::Acquire) && job.work.covers(&work))
             {
                 existing.renew(&work.owner);
-                return Some(existing.clone());
-            }
-            if let Some((query, until, result)) = &entry.recent_failure {
-                if Instant::now() < *until && *query == work.query {
-                    let flight = Arc::new(Flight::new(work));
-                    flight.finish(result.clone());
-                    return Some(flight);
-                }
+                return Some(Submission {
+                    kept,
+                    flight: Some(existing.clone()),
+                });
             }
             if let Some(running) = &entry.running {
                 if full && !running.work.query.same_kind(&work.query) {
-                    return None;
+                    return kept.map(|ready| Submission {
+                        kept: Some(ready),
+                        flight: None,
+                    });
                 }
                 if running.work.query.same_kind(&work.query) {
                     running.cancelled.store(true, Ordering::Release);
                 }
                 entry.waiting.retain(|waiting| {
                     if waiting.work.query.same_kind(&work.query) {
-                        waiting.finish(Arc::new(Answer::Superseded));
+                        waiting.abandon();
                         return false;
                     }
                     true
                 });
                 let flight = Arc::new(Flight::new(work));
                 entry.waiting.push_back(flight.clone());
-                return Some(flight);
+                return Some(Submission {
+                    kept,
+                    flight: Some(flight),
+                });
             }
         }
-        if state.running >= JOBS {
-            return None;
+        if full {
+            return kept.map(|ready| Submission {
+                kept: Some(ready),
+                flight: None,
+            });
         }
         if state.checkouts.len() >= CHECKOUTS && !state.checkouts.contains_key(&root) {
             let oldest = state
@@ -185,96 +221,144 @@ impl Lane {
         let flight = Arc::new(Flight::new(work));
         state.checkouts.entry(root.clone()).or_default().running = Some(flight.clone());
         state.running += 1;
-        let lane = self.clone();
-        let key = root.clone();
-        if crate::thread_spawn::spawn_named("herdr-git-changes", move || lane.run(&key)).is_err() {
-            state.running -= 1;
-            state.checkouts.remove(&root);
-            return None;
+        drop(state);
+        let slot = CheckoutSlot {
+            lane: self.clone(),
+            root,
+            armed: true,
+        };
+        let spawn = crate::thread_spawn::spawn_named("herdr-git-changes", move || slot.run());
+        if spawn.is_err() {
+            return kept.map(|ready| Submission {
+                kept: Some(ready),
+                flight: None,
+            });
         }
-        Some(flight)
+        Some(Submission {
+            kept,
+            flight: Some(flight),
+        })
     }
+}
 
-    fn run(&self, root: &Path) {
+struct CheckoutSlot {
+    lane: Lane,
+    root: PathBuf,
+    armed: bool,
+}
+
+impl CheckoutSlot {
+    fn run(mut self) {
         loop {
-            let (flight, mut cache) = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(entry) = state.checkouts.get_mut(root) else {
-                    return;
-                };
-                let Some(flight) = entry.running.clone() else {
-                    return;
-                };
-                (flight, std::mem::take(&mut entry.cache))
+            let flight = {
+                let state = self
+                    .lane
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state
+                    .checkouts
+                    .get(&self.root)
+                    .and_then(|entry| entry.running.clone())
             };
-            let job = Git {
+            let Some(flight) = flight else { return };
+            let git = Git {
                 flight: &flight,
                 deadline: Instant::now() + JOB_LIMIT,
-                command_timed_out: AtomicBool::new(false),
             };
-            let mut answer = flight.work.run(&job, &mut cache, |report| {
-                *flight
-                    .partial
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(report);
-            });
-            if flight.cancelled.load(Ordering::Acquire) {
-                answer = Answer::Superseded;
-            }
-            let answer = Arc::new(answer);
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = state.checkouts.get_mut(root) else {
+            let answer = if flight.wanted() {
+                flight.work.run(&git)
+            } else {
+                Answer::Superseded
+            };
+            let mut state = self
+                .lane
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = state.checkouts.get_mut(&self.root) else {
                 return;
             };
-            entry.cache = cache;
-            entry.used = Some(Instant::now());
-            if job.command_timed_out.load(Ordering::Relaxed)
-                && matches!(&*answer, Answer::GitFailed(_))
-            {
-                entry.recent_failure = Some((
-                    flight.work.query.clone(),
-                    Instant::now() + Duration::from_millis(500),
-                    answer.clone(),
-                ));
+            if !flight.wanted() {
+                flight.abandon();
+            } else {
+                let finished = Instant::now();
+                let ready = Ready {
+                    answer: Arc::new(answer),
+                    finished,
+                };
+                entry.used = Some(finished);
+                entry.kept.retain(|item| {
+                    item.query != flight.work.query
+                        && !(matches!(item.query, Query::Open(_))
+                            && matches!(flight.work.query, Query::Open(_)))
+                });
+                entry.kept.push_back(Kept {
+                    query: flight.work.query.clone(),
+                    listing: flight.work.listing.clone(),
+                    ready: ready.clone(),
+                });
+                flight.finish(ready);
             }
             entry.running = entry.waiting.pop_front();
-            let done = entry.running.is_none();
-            if done {
+            if entry.running.is_none() {
                 state.running -= 1;
-            }
-            flight.finish(answer);
-            if done {
+                self.armed = false;
                 return;
             }
         }
+    }
+}
+
+impl Drop for CheckoutSlot {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .lane
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.checkouts.get_mut(&self.root) {
+            for flight in entry
+                .running
+                .take()
+                .into_iter()
+                .chain(entry.waiting.drain(..))
+            {
+                flight.abandon();
+            }
+        }
+        state.running -= 1;
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
-    Version,
-    Verify,
-    Head,
+    Status,
     Refs,
     OriginHead,
     Default,
+    Excludes,
     MergeBase,
-    Index,
-    Untracked,
-    Tree,
-    Renames,
-    Attribute,
-    Blob,
-    Hash,
-    Diff,
+    ObjectFormat,
+    Raw { counts: bool },
+    Patch,
 }
 
 impl Command {
     fn args(self) -> &'static [&'static str] {
         match self {
-            Self::Version => &["version"],
-            Self::Verify => &["rev-parse", "--is-inside-work-tree"],
-            Self::Head => &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            Self::Status => &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "--renames",
+            ],
             Self::Refs => &[
                 "for-each-ref",
                 "--format=%(refname)%00%(objectname)%00%(symref)",
@@ -293,33 +377,46 @@ impl Command {
                 "--get",
                 "land.default",
             ],
+            // The only invocation that loads global configuration asks for a path value.
+            Self::Excludes => &[
+                "config",
+                "--includes",
+                "--null",
+                "--path",
+                "--get",
+                "core.excludesFile",
+            ],
             Self::MergeBase => &["merge-base"],
-            Self::Index => &["ls-files", "--cached", "--stage", "--debug", "-z"],
-            Self::Untracked => &["ls-files", "--others", "--exclude-standard", "-z"],
-            Self::Tree => &["ls-tree", "-r", "-z"],
-            Self::Renames => &[
-                "diff-index",
-                "--cached",
-                "--name-status",
+            Self::ObjectFormat => &["rev-parse", "--show-object-format"],
+            Self::Raw { counts: false } => &[
+                "diff",
+                "--raw",
                 "-z",
                 "--find-renames",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--ignore-submodules=none",
             ],
-            Self::Attribute => &["check-attr", "-z", "--stdin", "diff"],
-            Self::Blob => &["cat-file", "blob"],
-            Self::Hash => &["hash-object", "--stdin", "--no-filters"],
-            Self::Diff => &[
+            Self::Raw { counts: true } => &[
                 "diff",
-                "--no-index",
+                "--raw",
+                "--numstat",
+                "-z",
+                "--find-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+            ],
+            Self::Patch => &[
+                "diff",
+                "--patch",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
-                "--text",
-                "--indent-heuristic",
-                "--diff-algorithm=myers",
+                "--find-renames",
+                "--ignore-submodules=none",
+                "--submodule=short",
                 "-U3",
-                "--",
             ],
         }
     }
@@ -328,62 +425,24 @@ impl Command {
 pub(super) struct Git<'a> {
     flight: &'a Flight,
     deadline: Instant,
-    command_timed_out: AtomicBool,
 }
 
 impl Git<'_> {
-    fn timed_out(&self) -> bool {
-        Instant::now() >= self.deadline
-    }
-
     pub(super) fn check(&self) -> io::Result<()> {
-        if self.flight.cancelled.load(Ordering::Acquire)
-            || self.timed_out()
-            || !self.flight.has_waiter()
-        {
+        if Instant::now() >= self.deadline || !self.flight.wanted() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     }
 
-    pub(super) fn supports_piped_diff(&self, root: &Path) -> io::Result<bool> {
-        if !cfg!(unix) {
-            return Ok(false);
-        }
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        if let Some(supported) = SUPPORTED.get() {
-            return Ok(*supported);
-        }
-        let output = self
-            .output(root, Command::Version, &[], None)?
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let text = String::from_utf8_lossy(&output);
-        let mut version = text
-            .split_whitespace()
-            .nth(2)
-            .unwrap_or_default()
-            .split('.');
-        let major: u32 = version
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or_default();
-        let minor: u32 = version
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or_default();
-        let supported = (major, minor) >= (2, 42);
-        let _ = SUPPORTED.set(supported);
-        Ok(supported)
-    }
-
     pub(super) fn output(
         &self,
         root: &Path,
-        command: Command,
-        args: &[&str],
-        input: Option<&[u8]>,
+        operation: Command,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.run(root, command, args, input, None, |stdout| {
+        self.run(root, operation, args, excludes, |stdout| {
             let mut output = Vec::new();
             stdout.take(METADATA_LIMIT + 1).read_to_end(&mut output)?;
             if output.len() as u64 > METADATA_LIMIT {
@@ -397,16 +456,14 @@ impl Git<'_> {
         &self,
         root: &Path,
         operation: Command,
-        args: &[&str],
-        input: Option<&[u8]>,
-        second: Option<&[u8]>,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
         read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
     ) -> io::Result<Option<T>> {
         self.check()?;
-        let deadline = Instant::now() + BUDGET;
         let mut command = crate::noninteractive_process::command("git");
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("GIT_") {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
                 command.env_remove(key);
             }
         }
@@ -426,9 +483,15 @@ impl Git<'_> {
                 "core.fsmonitor=false",
                 "-c",
                 "core.untrackedCache=false",
+                "-c",
             ])
-            .arg("-c")
-            .arg(format!("core.hooksPath={null}"))
+            .arg(format!("core.hooksPath={null}"));
+        if let Some(excludes) = excludes {
+            let mut setting = OsString::from("core.excludesFile=");
+            setting.push(excludes);
+            command.arg("-c").arg(setting);
+        }
+        command
             .arg("-C")
             .arg(root)
             .args(operation.args())
@@ -439,89 +502,73 @@ impl Git<'_> {
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", null)
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("LC_ALL", "C")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        if matches!(operation, Command::Diff) {
-            // Both sides come from server-owned pipes. In particular, Git
-            // cannot apply a checkout's filters to a worktree path.
-            command.env("GIT_DIR", null);
+            .stderr(Stdio::null());
+        if matches!(operation, Command::Excludes) {
+            if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+                command.env("GIT_CONFIG_GLOBAL", global);
+            }
+        } else {
+            command.env("GIT_CONFIG_GLOBAL", null);
         }
-        let second_pipe = second.map(|_| io::pipe()).transpose()?;
-        crate::platform::git_job::configure(
-            &mut command,
-            second_pipe.as_ref().map(|(read, _)| read),
-        );
-        let mut child = command.spawn()?;
-        let stdout = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        let stdin = child.stdin.take();
+        crate::platform::git_job::configure(&mut command);
+        let process = GitChild {
+            child: command.spawn()?,
+            reaped: false,
+        };
         std::thread::scope(|scope| {
-            let reader = scope.spawn(move || read(stdout));
-            let stdin_writer = stdin.zip(input).map(|(mut stdin, bytes)| {
-                scope.spawn(move || {
-                    let _ = stdin.write_all(bytes);
-                })
-            });
-            let second_writer = second_pipe.zip(second).map(|((read, mut write), bytes)| {
-                drop(read);
-                scope.spawn(move || {
-                    let _ = write.write_all(bytes);
-                })
-            });
+            // Drop the guard in the scope body, before scope waits for the pipe reader.
+            let mut process = process;
+            let stdout = process
+                .child
+                .stdout
+                .take()
+                .ok_or(io::ErrorKind::BrokenPipe)?;
+            let reader = std::thread::Builder::new()
+                .name("herdr-git-output".into())
+                .spawn_scoped(scope, move || read(stdout))?;
             let status = loop {
-                if Instant::now() >= deadline {
-                    self.command_timed_out.store(true, Ordering::Relaxed);
-                }
-                if self.command_timed_out.load(Ordering::Relaxed) || self.check().is_err() {
-                    crate::platform::git_job::kill(&mut child);
-                    let _ = child.wait();
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                // Keep the group leader unreaped until its pipes close. A
-                // descendant holding one open stays subject to cancellation.
-                if !reader.is_finished()
-                    || stdin_writer
-                        .as_ref()
-                        .is_some_and(|writer| !writer.is_finished())
-                    || second_writer
-                        .as_ref()
-                        .is_some_and(|writer| !writer.is_finished())
-                {
-                    std::thread::sleep(POLL);
-                    continue;
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) => std::thread::sleep(POLL),
-                    Err(error) => {
-                        crate::platform::git_job::kill(&mut child);
-                        let _ = child.wait();
-                        return Err(error);
+                self.check()?;
+                // A descendant holding stdout open must remain in the killable group.
+                if reader.is_finished() {
+                    if let Some(status) = process.child.try_wait()? {
+                        process.reaped = true;
+                        break status;
                     }
                 }
+                std::thread::sleep(POLL);
             };
             let output = reader.join().map_err(|_| io::ErrorKind::Other)??;
-            let code = status.code();
-            if status.success() || (matches!(operation, Command::Diff) && code == Some(1)) {
+            if status.success() {
                 return Ok(Some(output));
             }
-            if code == Some(1)
+            if status.code() == Some(1)
                 && matches!(
                     operation,
-                    Command::Head | Command::OriginHead | Command::Default | Command::MergeBase
+                    Command::OriginHead | Command::Default | Command::Excludes | Command::MergeBase
                 )
             {
                 return Ok(None);
             }
             Err(io::ErrorKind::InvalidData.into())
         })
+    }
+}
+
+struct GitChild {
+    child: Child,
+    reaped: bool,
+}
+
+impl Drop for GitChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            crate::platform::git_job::kill(&mut self.child);
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -536,7 +583,7 @@ pub(super) fn path_from_git(bytes: &[u8]) -> Option<PathBuf> {
     if bytes.is_empty()
         || path
             .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
     {
         return None;
     }

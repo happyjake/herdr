@@ -383,14 +383,10 @@ pub(crate) mod git_job;
 
 #[cfg(not(unix))]
 pub(crate) mod git_job {
-    pub(crate) fn configure(_: &mut std::process::Command, _: Option<&std::io::PipeReader>) {}
+    pub(crate) fn configure(_: &mut std::process::Command) {}
 
     pub(crate) fn kill(child: &mut std::process::Child) {
         let _ = child.kill();
-    }
-
-    pub(crate) fn index_stat(_: &std::fs::Metadata) -> [u32; 6] {
-        [0; 6]
     }
 
     pub(crate) fn executable(_: &std::fs::Metadata) -> bool {

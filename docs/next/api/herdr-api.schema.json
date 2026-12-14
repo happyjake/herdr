@@ -10617,6 +10617,14 @@
             },
             {
               "properties": {
+                "age_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "binary": {
                   "type": "boolean"
                 },
@@ -10645,6 +10653,14 @@
                 },
                 "path": {
                   "type": "string"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "to_commit": {
                   "type": [

@@ -1697,10 +1697,12 @@ null `branch`. The server selects the first existing local branch named by
 `land.default`, the local symbolic ref `refs/remotes/origin/HEAD`, `main`,
 or `master`.
 
-On the default branch, or without one, the list compares HEAD with the
-working files. On another branch it compares the merge base with the local
-default branch against the working files. Untracked, non-ignored files are
-included. Each file appears once, in path byte order. Each entry has an
+On the default branch, or without one, Git compares HEAD with the working
+files. On another branch it compares the merge base with the local default
+branch against the working files. Git decides which paths changed and how
+to pair renames. Untracked files are included according to Git's ignore
+rules, including the server operator's global ignore file. Each file
+appears once, in path byte order. Each entry has an
 `id`, a checkout-relative `path`, and a `printed` path relative to the pane's
 folder when possible. Other `printed` paths are absolute with `~` for the
 server's home. `kind` is `edited`, `new`, `deleted`, `renamed`, or `submodule`.
@@ -1713,26 +1715,37 @@ outside the index.
 changes refused by the file policy. For renames, the policy checks both
 names. Hidden changes have no entry or id. Pass `count_only: true` to omit
 `files`. `age_ms` reports how long the server has held the answer and
-`took_ms` reports the time spent computing it. An incomplete list has
-`partial: true` and `retry_ms: 500`. Repeat the request after that delay.
+`took_ms` reports the time spent computing it. The server can send a held
+answer while refreshing it and includes `retry_ms: 500` in that reply.
+An incomplete list has `partial: true` and `retry_ms: 500`. Repeat the
+request after that delay. An untracked file can have no line counts when
+it is too large to count within the scan.
 If the folder has no checkout or Git fails, `checkout` is null and `reason`
 is `no_checkout` or `git_failed`.
 
 **Open a change.** Call `pane.change.open` with `{pane_id, id}` using the
 id from `pane.changes` for that pane. The `pane_change` result has `id`,
 `path`, `kind`, a UTF-8 unified `patch` with three lines of context, `bytes`,
-`truncated`, and a content `hash` stable across server runs. `bytes` is the
-full patch size. The returned patch stops at a line end within 1,048,576
-bytes. Binary changes have `binary: true` and omit `patch`. Submodule
+`truncated`, and a content `hash` stable across server runs. For tracked
+files the patch comes from Git using the list's base. For untracked files
+the server builds an addition without following links. `bytes` is the full
+patch size before replacing invalid UTF-8. The returned patch stops at a line
+end within 1,048,576 bytes, measured before that replacement. Binary changes
+have `binary: true` and omit `patch`. Submodule
 changes also omit `patch` and report the available sides as `from_commit`
 and `to_commit`. An open that takes longer than 250 ms returns `pending: true`
-and `retry_ms: 500`. Repeat the same request to retrieve the patch.
+and `retry_ms: 500`. Repeat the same request to retrieve the patch. A held
+patch includes `age_ms` and includes `retry_ms` while a refresh runs. The
+250 ms hold applies before the server starts writing. Use a separate
+connection to keep reads flowing during a large reply. A job runs for up to
+30 seconds while requests renew its five-second lease.
 
 Both calls return `named_files_off` when the operator disables the feature,
 `pane_not_found` for an unknown pane, and `changes_busy` when all four Git
 jobs are occupied. An open returns `change_unknown` for an invalid id,
 `change_refused` if the current file policy refuses it, or `change_gone`
-if the file no longer differs. The server keeps up to 4,096 change ids per
+if the file no longer differs. A Git error during an open returns `git_failed`.
+The server keeps up to 4,096 change ids per
 pane and checks the file policy again on open.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
