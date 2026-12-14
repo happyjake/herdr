@@ -315,3 +315,62 @@ fn change_review_hashes_agree_move_and_survive_restart() {
     assert_eq!(restarted["checkout"]["id"], original_list["checkout"]["id"]);
     assert_eq!(hashes(&fixture, &pane, &restarted), second);
 }
+
+#[test]
+fn change_review_hunk_caps_keep_true_counts_and_whole_ranges() {
+    const HUNK_LIMIT: usize = 2_000;
+    const TEXT_LIMIT: usize = 1_048_576;
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+
+    let mut before = Vec::new();
+    let mut after = String::new();
+    for n in 0..HUNK_LIMIT + 3 {
+        match n {
+            0 => before.extend(vec![0xff; 400_000]),
+            1 => before.extend(vec![b'x'; 700_000]),
+            _ => before.extend(format!("old value {n}").as_bytes()),
+        }
+        before.extend(format!("\nunchanged separator {n}\n").as_bytes());
+        after.push_str(&format!("new value {n}\nunchanged separator {n}\n"));
+    }
+    fs::write(root.join("many.txt"), before).unwrap();
+    fs::write(root.join("exact.txt"), "x".repeat(TEXT_LIMIT)).unwrap();
+    commit(&root);
+    fs::write(root.join("many.txt"), after).unwrap();
+    fs::write(root.join("exact.txt"), "new value\n").unwrap();
+
+    let pane = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    let (expected, bytes) = oracle(&root, "HEAD", &["many.txt"]);
+    assert_eq!(expected.len(), HUNK_LIMIT + 3);
+    assert!(bytes > TEXT_LIMIT);
+    let result = hunks(&fixture, &pane, &file(&list, "many.txt")["id"]);
+    assert_eq!(result["total"], expected.len());
+    assert_eq!(result["removed_bytes"], bytes);
+    assert_eq!(result["truncated"], true);
+    let kept = result["hunks"].as_array().unwrap();
+    assert_eq!(kept.len(), HUNK_LIMIT);
+    assert!(kept[0]["removed"].as_str().unwrap().len() > TEXT_LIMIT);
+    assert!(kept[0]["removed"] == expected[0]["removed"]);
+    for (index, (actual, git)) in kept.iter().zip(&expected).enumerate() {
+        for range in ["old_start", "old_lines", "new_start", "new_lines"] {
+            assert_eq!(actual[range], git[range], "hunk {index}");
+        }
+        if index > 0 {
+            assert_eq!(actual["removed_cut"], true, "hunk {index}");
+            assert!(actual.get("removed").is_none(), "hunk {index}");
+        }
+    }
+    let exact = hunks(&fixture, &pane, &file(&list, "exact.txt")["id"]);
+    assert_eq!(exact["total"], 1);
+    assert_eq!(exact["removed_bytes"], TEXT_LIMIT);
+    assert_eq!(exact["truncated"], false);
+    assert_eq!(exact["hunks"][0]["old_no_newline"], true);
+    assert_eq!(
+        exact["hunks"][0]["removed"].as_str().unwrap().len(),
+        TEXT_LIMIT
+    );
+}
