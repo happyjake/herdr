@@ -236,17 +236,25 @@ impl Policy {
         }
     }
 
-    fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
+    pub(super) fn allows_spelling(&self, spelling: &Path) -> bool {
         let path = PathSpelling::new(spelling);
-        if !spelling.is_absolute()
-            || !path.lexical.is_absolute()
-            || !self
+        self.allows_lexical(spelling, &path.lexical)
+    }
+
+    fn allows_lexical(&self, spelling: &Path, lexical: &Path) -> bool {
+        spelling.is_absolute()
+            && lexical.is_absolute()
+            && self
                 .roots
                 .iter()
                 .flat_map(Root::forms)
-                .any(|root| ascii_prefix(&path.lexical, root))
-            || self.is_secret(spelling)
-        {
+                .any(|root| ascii_prefix(lexical, root))
+            && !self.is_secret(spelling)
+    }
+
+    fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
+        let path = PathSpelling::new(spelling);
+        if !self.allows_lexical(spelling, &path.lexical) {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: None,

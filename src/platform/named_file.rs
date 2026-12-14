@@ -69,6 +69,36 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
+pub(crate) fn read_link(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::fd::AsRawFd as _;
+
+    let (parent, name) = checked_parent(path)?;
+    let mut bytes = vec![0; 4096];
+    // SAFETY: The parent descriptor is live. Both buffers are valid for the call.
+    let len = unsafe {
+        libc::readlinkat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize >= bytes.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    bytes.truncate(len as usize);
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_link(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(path.read_link()?.to_string_lossy().as_bytes().to_vec())
+}
+
+#[cfg(unix)]
 fn checked_parent(path: &Path) -> io::Result<(File, std::ffi::CString)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;

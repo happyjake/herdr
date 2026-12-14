@@ -1,3 +1,4 @@
+mod changes;
 mod files;
 mod finder;
 mod open;
@@ -23,6 +24,8 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
+pub(crate) use changes::PaneChangesCapture;
+pub(super) use changes::{handle_change_open, handle_changes};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
@@ -46,6 +49,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         chunk_bytes: open::CHUNK_BYTES as u64,
         max_bytes: open::MAX_BYTES,
         files: true,
+        changes: true,
         preview: Some(2),
         ticket_ttl_ms: None,
         stat: true,
@@ -59,6 +63,7 @@ pub(crate) struct SharedNamedFiles {
     access: Arc<open::OpenState>,
     policy_worker: PolicyWorker,
     ticket_listener: Arc<RwLock<Weak<AtomicBool>>>,
+    changes: changes::Lane,
 }
 
 impl SharedNamedFiles {
@@ -644,6 +649,7 @@ impl DiskAnswers {
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
     ids: Mutex<IdTable>,
+    changed_ids: Mutex<changes::IdTable>,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }

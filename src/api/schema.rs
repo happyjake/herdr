@@ -126,6 +126,8 @@ operations::define_operations! {
     PaneSendInput(PaneSendInputParams) => "pane.send_input", false, false;
     PaneRead(PaneReadParams) => "pane.read", false, false;
     PaneFiles(PaneTarget) => "pane.files", false, false;
+    PaneChanges(PaneChangesParams) => "pane.changes", false, false;
+    PaneChangeOpen(PaneChangeOpenParams) => "pane.change.open", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;
     PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
     PaneFileStat(PaneFileStatParams) => "pane.file.stat", false, false;
@@ -182,6 +184,10 @@ operations::define_operations! {
             pane_id: String,
             capture: crate::api::named_files::PaneFilesCapture,
         } => "internal.pane_files";
+        InternalPaneChanges {
+            pane_id: String,
+            capture: crate::api::named_files::PaneChangesCapture,
+        } => "internal.pane_changes";
         InternalNamedFile {
             pane_id: String,
             file_id: String,

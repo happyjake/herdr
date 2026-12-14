@@ -6,7 +6,9 @@ mod status;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(crate) use self::discovery::{automatic_workspace_label, git_project_dir};
+pub(crate) use self::discovery::{
+    automatic_workspace_label, git_project_dir, git_worktree_info, GitWorktreeInfo,
+};
 
 pub use self::{
     discovery::{

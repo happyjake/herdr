@@ -1885,6 +1885,28 @@ impl App {
         self.named_file_panes.get(&pane)?.lookup_for_open(file)
     }
 
+    pub(super) fn handle_pane_changes_lookup(
+        &mut self,
+        id: String,
+        pane: &str,
+        capture: &crate::api::named_files::PaneChangesCapture,
+    ) -> String {
+        let Some(target) = self.resolve_terminal_target(pane).ok() else {
+            return pane_not_found(id, pane);
+        };
+        let ws = &self.state.workspaces[target.ws_idx];
+        let terminal = ws.terminal_id(target.pane_id);
+        let cwd = terminal
+            .and_then(|terminal| self.state.terminals.get(terminal))
+            .map(|terminal| terminal.cwd.clone());
+        let probe = terminal
+            .and_then(|terminal| self.terminal_runtimes.get(terminal))
+            .map(|runtime| runtime.folder_probe());
+        let table = self.named_file_panes.entry(target.pane_id).or_default();
+        capture.record(probe, cwd, table);
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     /// Herdr's own integrations report the agent running in the pane, and
     /// every process that agent starts inherits the pane id. An agent started
     /// from inside it in another terminal (a detached multiplexer session,

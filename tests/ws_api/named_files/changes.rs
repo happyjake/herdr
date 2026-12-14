@@ -97,6 +97,9 @@ if [ "${cwd##*/}" = checkout ]; then
         *) exec /usr/bin/git "$@";;
     esac
     if [ -e "$cwd/.git/fail" ]; then exit 75; fi
+    case " $* " in
+        *' version '*) if [ -e "$cwd/.git/legacy" ]; then printf 'git version 2.39.0\n'; exit 0; fi;;
+    esac
     if [ -e "$cwd/.git/stall" ]; then
         while [ -e "$cwd/.git/stall" ]; do sleep .04; done
     fi
@@ -107,12 +110,13 @@ exec /usr/bin/git "$@"
         .unwrap();
         fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
+        let canonical = base.canonicalize().unwrap();
         let fixture = NamedFileServer::start_with(
             base.clone(),
             "",
             &[
                 ("PATH", &path),
-                ("CHANGE_TEST_ROOT", base.to_str().unwrap()),
+                ("CHANGE_TEST_ROOT", canonical.to_str().unwrap()),
                 ("CHANGE_TEST_LOG", log.to_str().unwrap()),
             ],
         );
@@ -195,7 +199,10 @@ fn change_review_same_connection_keeps_delivering_pane_reads() {
     fs::write(root.join(".git/stall"), "").unwrap();
     let start = Instant::now();
     ws.send(&request("pane.changes", json!({"pane_id":pane})));
-    ws.send(&request("pane.read", json!({"pane_id":pane,"lines":2})));
+    ws.send(&request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":2}),
+    ));
     assert_eq!(
         ws.read_json(Duration::from_secs(3))["result"]["partial"],
         true
@@ -253,7 +260,9 @@ fn change_review_saturated_lane_answers_busy_without_queueing() {
         .request("pane.changes", json!({"pane_id":pane}));
     assert_eq!(reply["error"]["code"], "changes_busy", "{reply}");
     assert!(start.elapsed() < Duration::from_millis(200));
-    assert!(!stand_in.calls().contains(root.to_str().unwrap()));
+    assert!(!stand_in
+        .calls()
+        .contains(root.canonicalize().unwrap().to_str().unwrap()));
 }
 
 #[test]
@@ -277,7 +286,15 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
     assert_eq!(list["total"], 600);
     assert_eq!(list["files"].as_array().unwrap().len(), 500);
     let id = &file(&list, "001.txt")["id"];
-    let reply = open(&stand_in.fixture, &pane, id);
+    let server = stand_in.fixture.server.as_ref().unwrap();
+    let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+    let reply = until(|| {
+        let reply = ws.request(&request(
+            "pane.change.open",
+            json!({"pane_id":pane,"id":id}),
+        ));
+        (reply["result"]["pending"] != true).then_some(reply)
+    });
     let result = &reply["result"];
     assert_eq!(result["bytes"], expected.stdout.len(), "{reply}");
     assert_eq!(result["truncated"], true);
@@ -331,6 +348,25 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
     fs::write(root.join(".git/fail"), "").unwrap();
     fs::write(root.join("base.txt"), "changed again and longer\n").unwrap();
     assert_eq!(listed(&stand_in.fixture, &pane)["reason"], "git_failed");
+}
+
+#[test]
+fn change_review_older_git_can_open_an_edit_without_pipe_support() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    fs::write(root.join(".git/legacy"), "").unwrap();
+    let list = listed(&stand_in.fixture, &pane);
+    let row = file(&list, "base.txt");
+    assert_eq!(row["added"], 1);
+    assert_eq!(row["removed"], 1);
+    let result = open(&stand_in.fixture, &pane, &row["id"]);
+    let patch = result["result"]["patch"].as_str().unwrap();
+    assert!(
+        patch.ends_with("@@ -1 +1 @@\n-original\n+edited\n"),
+        "{patch}"
+    );
+    assert!(!stand_in.calls().contains("--no-index"));
 }
 
 #[test]
@@ -616,6 +652,7 @@ fn change_review_ids_are_pane_local_and_open_rechecks_the_hand_over_rule() {
         .as_ref()
         .unwrap()
         .config_home
+        .join("herdr-dev")
         .join("protected");
     repo(&protected, "main");
     fs::write(protected.join("base.txt"), "protected fixture\n").unwrap();
@@ -674,4 +711,85 @@ fn change_review_feature_off_and_named_file_wire_bytes_are_preserved() {
         open(&fixture, &pane, id)["error"]["code"],
         "named_files_off"
     );
+}
+
+#[test]
+fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
+    let _lock = test_lock();
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    if ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|root| {
+        Path::new(root)
+            .canonicalize()
+            .is_ok_and(|root| checkout.starts_with(root))
+    }) {
+        return;
+    }
+    let unique = unique_test_dir();
+    let outside = ExternalDir(checkout.join(format!(
+        ".{}",
+        unique.file_name().unwrap().to_str().unwrap()
+    )));
+    repo(&outside.0, "main");
+    fs::write(outside.0.join("base.txt"), "outside edit\n").unwrap();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane_at(&outside.0);
+    let refused = listed(&fixture, &pane);
+    assert_eq!(refused["hidden"], 1, "{refused}");
+    assert_eq!(refused["total"], 0);
+    assert!(!refused.to_string().contains("base.txt"));
+
+    let root = serde_json::to_string(&outside.0).unwrap();
+    fixture.reload(&format!("extra_roots = [{root}]"));
+    let listed = listed(&fixture, &pane);
+    let id = &file(&listed, "base.txt")["id"];
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+    fixture.reload("extra_roots = []");
+    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_refused");
+}
+
+#[test]
+fn change_review_ignores_repository_program_hooks_and_filters() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(
+        root.join(".gitattributes"),
+        "*.txt diff=probe filter=probe\n",
+    )
+    .unwrap();
+    commit(&root);
+    let marker = root.join(".git/ran-hook");
+    let script = root.join(".git/probe");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    for key in [
+        "core.fsmonitor",
+        "core.pager",
+        "diff.external",
+        "diff.probe.command",
+        "diff.probe.textconv",
+        "filter.probe.clean",
+        "filter.probe.process",
+    ] {
+        git(&root, &["config", key, script.to_str().unwrap()]);
+    }
+    fs::write(root.join("base.txt"), "working contents\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    // The pane's ordinary checkout indicator may use Git before the change
+    // requests start. Clear its marker before measuring the change lane.
+    let _ = fs::remove_file(&marker);
+    let list = listed(&fixture, &pane);
+    let opened = open(&fixture, &pane, &file(&list, "base.txt")["id"]);
+    assert!(opened["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+working contents\n"));
+    assert!(!marker.exists());
 }

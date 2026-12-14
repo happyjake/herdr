@@ -1614,6 +1614,12 @@ impl std::fmt::Debug for PaneProcessProbe {
 }
 
 impl PaneProcessProbe {
+    pub(crate) fn working_folder(&self) -> Option<std::path::PathBuf> {
+        resolve_pane_cwd(&self.reported_cwd, self.pid, || {
+            crate::platform::foreground_process_group_id(self.pid)
+        })
+    }
+
     /// Probe the pane and foreground folders from a worker or connection thread.
     pub(crate) fn read_folders(&self) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
         #[cfg(unix)]

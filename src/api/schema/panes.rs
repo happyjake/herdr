@@ -1259,6 +1259,111 @@ pub struct PaneFilesEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneChangesParams {
+    pub pane_id: String,
+    #[serde(default)]
+    pub count_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneChangeOpenParams {
+    pub pane_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangeCheckout {
+    pub id: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    pub on_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Edited,
+    New,
+    Deleted,
+    Renamed,
+    Submodule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangedFile {
+    pub id: String,
+    pub path: String,
+    pub printed: String,
+    pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untracked: bool,
+    pub uncommitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeListReason {
+    NoCheckout,
+    GitFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneChangeList {
+    pub checkout: Option<ChangeCheckout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<ChangedFile>>,
+    pub total: usize,
+    pub hidden: usize,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneChange {
+    pub id: String,
+    #[serde(flatten)]
+    pub result: ChangeOpenResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ChangeOpenResult {
+    Pending {
+        pending: bool,
+        retry_ms: u64,
+    },
+    Ready {
+        path: String,
+        kind: ChangeKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        patch: Option<String>,
+        bytes: u64,
+        truncated: bool,
+        hash: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        from_commit: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        to_commit: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileOpenParams {
     pub pane_id: String,
     pub file_id: String,

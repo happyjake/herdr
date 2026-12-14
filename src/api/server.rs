@@ -988,6 +988,12 @@ fn handle_request(
         Method::PaneFiles(params) => {
             super::named_files::handle_files(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneChanges(params) => {
+            super::named_files::handle_changes(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneChangeOpen(params) => {
+            super::named_files::handle_change_open(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
             params,

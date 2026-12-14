@@ -14,7 +14,7 @@ use super::panes::{
     PaneSwapResult, PaneTextPoint, PaneTextRange, PaneZoomResult, Preface, PrefaceReason,
     PromptTrail, PromptTrailReason, TurnIndex,
 };
-use super::panes::{PaneFileArchive, PaneFileOriginal, PaneFilesEntry};
+use super::panes::{PaneChange, PaneChangeList, PaneFileArchive, PaneFileOriginal, PaneFilesEntry};
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
     PluginPaneInfo,
@@ -273,6 +273,8 @@ pub enum ResponseResult {
         files: Vec<PaneFilesEntry>,
         more: bool,
     },
+    PaneChanges(PaneChangeList),
+    PaneChange(PaneChange),
     PanePicture {
         fingerprint: String,
         media_type: PanePictureMediaType,

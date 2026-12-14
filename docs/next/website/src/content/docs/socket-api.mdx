@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1687,6 +1687,53 @@ each file afresh on every request.
 It sends no `kind`, reads no file contents, and writes no named-file trace
 line. The request returns `named_files_off` when the operator has disabled
 named files and `pane_not_found` for an unknown pane.
+
+**Changes in a pane's checkout.** When the pong includes
+`capabilities.named_files.changes: true`, call `pane.changes` with
+`{pane_id}`. The `pane_changes` result describes the checkout containing
+the pane's working folder. `checkout` has an opaque `id`, the root folder's
+`name`, `branch`, `default_branch`, and `on_default`. A detached HEAD has a
+null `branch`. The server selects the first existing local branch named by
+`land.default`, the local symbolic ref `refs/remotes/origin/HEAD`, `main`,
+or `master`.
+
+On the default branch, or without one, the list compares HEAD with the
+working files. On another branch it compares the merge base with the local
+default branch against the working files. Untracked, non-ignored files are
+included. Each file appears once, in path byte order. Each entry has an
+`id`, a checkout-relative `path`, and a `printed` path relative to the pane's
+folder when possible. Other `printed` paths are absolute with `~` for the
+server's home. `kind` is `edited`, `new`, `deleted`, `renamed`, or `submodule`.
+Renames include `from`. `added` and `removed` count changed lines for text
+files. `binary: true` identifies a binary file. `uncommitted` identifies
+changes in the index or working tree, and `untracked: true` identifies files
+outside the index.
+
+`total` counts allowed changes before the 500-entry limit. `hidden` counts
+changes refused by the file policy. For renames, the policy checks both
+names. Hidden changes have no entry or id. Pass `count_only: true` to omit
+`files`. `age_ms` reports how long the server has held the answer and
+`took_ms` reports the time spent computing it. An incomplete list has
+`partial: true` and `retry_ms: 500`. Repeat the request after that delay.
+If the folder has no checkout or Git fails, `checkout` is null and `reason`
+is `no_checkout` or `git_failed`.
+
+**Open a change.** Call `pane.change.open` with `{pane_id, id}` using the
+id from `pane.changes` for that pane. The `pane_change` result has `id`,
+`path`, `kind`, a UTF-8 unified `patch` with three lines of context, `bytes`,
+`truncated`, and a content `hash` stable across server runs. `bytes` is the
+full patch size. The returned patch stops at a line end within 1,048,576
+bytes. Binary changes have `binary: true` and omit `patch`. Submodule
+changes also omit `patch` and report the available sides as `from_commit`
+and `to_commit`. An open that takes longer than 250 ms returns `pending: true`
+and `retry_ms: 500`. Repeat the same request to retrieve the patch.
+
+Both calls return `named_files_off` when the operator disables the feature,
+`pane_not_found` for an unknown pane, and `changes_busy` when all four Git
+jobs are occupied. An open returns `change_unknown` for an invalid id,
+`change_refused` if the current file policy refuses it, or `change_gone`
+if the file no longer differs. The server keeps up to 4,096 change ids per
+pane and checks the file policy again on open.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On

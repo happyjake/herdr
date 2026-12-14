@@ -1534,6 +1534,9 @@ impl App {
             Method::InternalPaneFiles { pane_id, capture } => {
                 return self.handle_pane_files_lookup(request.id, &pane_id, &capture);
             }
+            Method::InternalPaneChanges { pane_id, capture } => {
+                return self.handle_pane_changes_lookup(request.id, &pane_id, &capture);
+            }
             Method::InternalNamedFile {
                 pane_id,
                 file_id,
@@ -1544,7 +1547,7 @@ impl App {
                 }
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
-            Method::PaneFiles(_) => {
+            Method::PaneFiles(_) | Method::PaneChanges(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",
@@ -1552,6 +1555,7 @@ impl App {
                 );
             }
             Method::PaneFileOpen(_)
+            | Method::PaneChangeOpen(_)
             | Method::PaneFileStat(_)
             | Method::PaneFileChunk(_)
             | Method::PaneFileTicket(_)
