@@ -150,13 +150,26 @@ fn read_ids(git: &Git<'_>, root: &Path, args: &[&OsStr]) -> io::Result<Paths<Str
 }
 
 pub(super) fn index_new_id(line: &[u8]) -> Option<&str> {
-    let index = line
-        .strip_prefix(b"index ")?
-        .split(|&byte| byte == b' ' || byte == b'\n')
-        .next()?;
-    let start = index.iter().position(|&byte| byte == b'.')?;
-    let id = index.get(start + 2..)?;
-    oid(id).ok().filter(|id| !zero(id.as_bytes()))
+    let (_, new, _) = index_fields(line)?;
+    (!zero(new.as_bytes())).then_some(new)
+}
+
+pub(super) fn index_fields(line: &[u8]) -> Option<(&str, &str, Option<&str>)> {
+    let line = std::str::from_utf8(line.strip_prefix(b"index ")?).ok()?;
+    let mut fields = line.split_ascii_whitespace();
+    let (old, new) = fields.next()?.split_once("..")?;
+    Some((
+        oid(old.as_bytes()).ok()?,
+        oid(new.as_bytes()).ok()?,
+        fields.next(),
+    ))
+}
+
+impl Delta {
+    pub(super) fn proves(&self, index: (&str, &str, Option<&str>)) -> bool {
+        let (old, new, mode) = index;
+        old == self.old_id && new == self.new_id && mode == Some(self.new_mode.as_str())
+    }
 }
 
 fn zero(bytes: &[u8]) -> bool {

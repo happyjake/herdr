@@ -429,7 +429,7 @@ fn prepare(
     }
     let work = Work {
         checkout_id: checkout_id(&root),
-        repo,
+        repo: repo.clone(),
         query,
         listing,
         owner: context.table,
@@ -449,16 +449,21 @@ fn prepare(
         Answer::Marked {
             target,
             observed_version,
+            comparison,
             ..
         }
         | Answer::Opened {
             target,
             observed_version,
+            comparison,
             ..
         },
     ) = submission.kept.as_ref().map(|ready| &*ready.answer)
     {
-        if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version {
+        if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version
+            || (comparison.is_some()
+                && checkout::snapshot::ComparisonStamp::read(&repo) != *comparison)
+        {
             submission.kept = None;
         }
     }

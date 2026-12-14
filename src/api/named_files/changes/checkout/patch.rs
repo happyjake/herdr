@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{git_job, named_file};
 
-use super::fingerprint::{change_hash, working_ids, Delta, WORKING_SIZE_LIMIT};
+use super::fingerprint::{change_hash, index_fields, working_ids, Delta, WORKING_SIZE_LIMIT};
 use super::{ChangeKind, ChangeOpenResult, Command, Git, Target};
 
 const PATCH_LIMIT: usize = 1_048_576;
@@ -21,12 +21,17 @@ pub(super) fn tracked(
     target: &Target,
     base: &str,
     delta: &Delta,
+    prove: bool,
 ) -> io::Result<Option<ChangeOpenResult>> {
     let submodule = target.kind == ChangeKind::Submodule;
     let (output, digest) = git
         .run(
             root,
-            Command::Patch,
+            if prove {
+                Command::CheckedPatch
+            } else {
+                Command::Patch
+            },
             &target.diff_args(base),
             None,
             |mut stdout| {
@@ -47,6 +52,14 @@ pub(super) fn tracked(
         )?
         .ok_or(io::ErrorKind::InvalidData)?;
     if output.bytes == 0 {
+        return Ok(None);
+    }
+    if prove
+        && !output
+            .prefix
+            .split(|&byte| byte == b'\n')
+            .any(|line| index_fields(line).is_some_and(|ids| delta.proves(ids)))
+    {
         return Ok(None);
     }
     let hash = if let Some(digest) = digest {

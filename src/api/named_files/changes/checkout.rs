@@ -15,8 +15,10 @@ use super::repository::Repository;
 mod fingerprint;
 mod hunks;
 mod patch;
+pub(super) mod snapshot;
 
 use fingerprint::{working_ids, Delta, WORKING_SIZE_LIMIT};
+use snapshot::{ComparisonStamp, ConversionStamp, WorkingStamp};
 
 const FILE_LIMIT: usize = 500;
 const SUBMODULE: &[u8] = b"160000";
@@ -101,11 +103,13 @@ pub(super) enum Answer {
         result: Box<ChangeOpenResult>,
         target: Target,
         observed_version: Option<String>,
+        comparison: Option<ComparisonStamp>,
     },
     Marked {
         result: Box<ChangeHunks>,
         target: Target,
         observed_version: Option<String>,
+        comparison: Option<ComparisonStamp>,
     },
     GitFailed(u64),
     Refused,
@@ -133,6 +137,9 @@ pub(super) struct Report {
     pub(super) total: usize,
     pub(super) hidden: usize,
     pub(super) took_ms: u64,
+    base: String,
+    comparison: Option<ComparisonStamp>,
+    conversion: Option<ConversionStamp>,
 }
 
 pub(super) struct Row {
@@ -142,6 +149,7 @@ pub(super) struct Row {
     pub(super) uncommitted: bool,
     pub(super) hash: Option<String>,
     delta: Option<Delta>,
+    working: Option<WorkingStamp>,
 }
 
 impl Work {
@@ -163,6 +171,11 @@ impl Work {
             self.access.working_version(policy, &root.join(path))
         };
         let before = version();
+        let before_comparison = self
+            .query
+            .is_file()
+            .then(|| ComparisonStamp::read(&self.repo))
+            .flatten();
         let result = match &self.query {
             Query::List { count_only } => {
                 self.describe(git, root, policy, *count_only)
@@ -171,8 +184,12 @@ impl Work {
                         Answer::Listed(Box::new(report))
                     })
             }
-            Query::Open(path) => self.open(git, root, policy, path, false),
-            Query::Hunks(path) => self.open(git, root, policy, path, true),
+            Query::Open(path) => {
+                self.open(git, root, policy, path, false, before_comparison.as_ref())
+            }
+            Query::Hunks(path) => {
+                self.open(git, root, policy, path, true, before_comparison.as_ref())
+            }
         };
         match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
             Ok(Answer::Marked {
@@ -189,6 +206,7 @@ impl Work {
                     result,
                     target,
                     observed_version: after,
+                    comparison: before_comparison,
                 }
             }
             Ok(Answer::Opened { result, target, .. }) => {
@@ -200,6 +218,7 @@ impl Work {
                     result,
                     target,
                     observed_version: after,
+                    comparison: before_comparison,
                 }
             }
             Ok(Answer::Gone) if before != version() => Answer::Superseded,
@@ -221,6 +240,12 @@ impl Work {
         policy: &Policy,
         count_only: bool,
     ) -> io::Result<Report> {
+        let before_comparison = (!count_only)
+            .then(|| ComparisonStamp::read(&self.repo))
+            .flatten();
+        let conversion = (!count_only)
+            .then(|| ConversionStamp::read(&self.repo))
+            .flatten();
         let Comparison {
             status,
             default_branch,
@@ -243,6 +268,9 @@ impl Work {
             total: 0,
             hidden: 0,
             took_ms: 0,
+            base: base.clone(),
+            comparison: None,
+            conversion,
         };
         let mut rows = raw(
             git,
@@ -266,6 +294,7 @@ impl Work {
                 uncommitted: true,
                 hash: None,
                 delta: None,
+                working: None,
             });
         }
         let mut rows: Vec<_> = rows.into_values().collect();
@@ -304,7 +333,18 @@ impl Work {
             report.rows.push(row);
         }
         if !count_only {
-            hash_tracked_rows(git, root, policy, &base, &mut report.rows)?;
+            let previous = git
+                .full_list()
+                .filter(|list| report.conversion.is_some() && list.conversion == report.conversion);
+            hash_tracked_rows(git, root, policy, &base, &mut report.rows, previous)?;
+            if report.conversion.is_some() && ConversionStamp::read(&self.repo) != report.conversion
+            {
+                report.conversion = None;
+            }
+            if before_comparison.is_some() && ComparisonStamp::read(&self.repo) == before_comparison
+            {
+                report.comparison = before_comparison;
+            }
         }
         Ok(report)
     }
@@ -316,9 +356,22 @@ impl Work {
         policy: &Policy,
         path: &Path,
         marks: bool,
+        snapshot: Option<&ComparisonStamp>,
     ) -> io::Result<Answer> {
         if !allowed(policy, &root.join(path), true) {
             return Ok(Answer::Refused);
+        }
+        if let Some(snapshot) = snapshot {
+            if let Some(list) = git
+                .full_list()
+                .filter(|list| list.comparison.as_ref() == Some(snapshot))
+            {
+                if let Some(row) = list.rows.iter().find(|row| row.target.path == path) {
+                    if let Some(answer) = self.tap_listed(git, root, policy, list, row, marks)? {
+                        return Ok(answer);
+                    }
+                }
+            }
         }
         let comparison = comparison(git, root, &[OsStr::new("--"), path.as_os_str()])?;
         // Git needs both sides in its input to recognize a rename and name its source.
@@ -342,10 +395,10 @@ impl Work {
             }
             let delta = row.delta.as_ref().ok_or_else(invalid)?;
             let answer = if marks && target.kind != ChangeKind::Submodule {
-                hunks::tracked(git, root, &target, &comparison.base, delta)?
+                hunks::tracked(git, root, &target, &comparison.base, delta, false)?
                     .map_or(Answer::Gone, |result| marked(target.clone(), result))
             } else {
-                patch::tracked(git, root, &target, &comparison.base, delta)?
+                patch::tracked(git, root, &target, &comparison.base, delta, false)?
                     .map_or(Answer::Gone, |result| {
                         rendered(target.clone(), result, marks)
                     })
@@ -376,6 +429,45 @@ impl Work {
             Err(_) => Ok(Answer::Superseded),
         }
     }
+
+    fn tap_listed(
+        &self,
+        git: &Git<'_>,
+        root: &Path,
+        policy: &Policy,
+        list: &Report,
+        row: &Row,
+        marks: bool,
+    ) -> io::Result<Option<Answer>> {
+        let target = &row.target;
+        let Some(delta) = row.delta.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(target.kind, ChangeKind::Edited | ChangeKind::Renamed)
+            || delta.needs_content_id()
+            || delta.old_id == delta.new_id
+            || delta.old_mode != delta.new_mode
+        {
+            return Ok(None);
+        }
+        if !target.allowed(root, policy) {
+            return Ok(Some(Answer::Refused));
+        }
+        let result = if marks {
+            hunks::tracked(git, root, target, &list.base, delta, true)?
+                .map(|result| marked(target.clone(), result))
+        } else {
+            patch::tracked(git, root, target, &list.base, delta, true)?
+                .map(|result| rendered(target.clone(), result, false))
+        };
+        if !target.allowed(root, policy) {
+            return Ok(Some(Answer::Refused));
+        }
+        if result.is_some() && ComparisonStamp::read(&self.repo) != list.comparison {
+            return Ok(None);
+        }
+        Ok(result)
+    }
 }
 
 fn marked(target: Target, result: ChangeHunks) -> Answer {
@@ -383,6 +475,7 @@ fn marked(target: Target, result: ChangeHunks) -> Answer {
         result: Box::new(result),
         target,
         observed_version: None,
+        comparison: None,
     }
 }
 
@@ -394,6 +487,7 @@ fn rendered(target: Target, result: ChangeOpenResult, marks: bool) -> Answer {
             result: Box::new(result),
             target,
             observed_version: None,
+            comparison: None,
         }
     }
 }
@@ -404,13 +498,16 @@ fn hash_tracked_rows(
     policy: &Policy,
     base: &str,
     rows: &mut [Row],
+    previous: Option<&Report>,
 ) -> io::Result<()> {
     // Raw records already contain the index object id for staged or
     // committed contents. A zero worktree id needs a diff with full index
     // headers, which is batched over the allowed paths in the reply.
     let mut working = Vec::new();
     for row in rows.iter_mut() {
-        let Some(delta) = &row.delta else { continue };
+        let Some(delta) = &mut row.delta else {
+            continue;
+        };
         if row.target.kind == ChangeKind::Submodule {
             continue;
         }
@@ -423,6 +520,24 @@ fn hash_tracked_rows(
             continue;
         }
         if delta.needs_content_id() {
+            let stamp = WorkingStamp::read(root, &row.target.path);
+            if let Some(id) = stamp.as_ref().and_then(|stamp| {
+                previous?
+                    .rows
+                    .iter()
+                    .find(|old| {
+                        old.target.path == row.target.path && old.working.as_ref() == Some(stamp)
+                    })?
+                    .delta
+                    .as_ref()
+                    .map(|delta| &delta.new_id)
+            }) {
+                delta.new_id.clone_from(id);
+                row.hash = Some(delta.hash(&row.target, None));
+                row.working = stamp;
+                continue;
+            }
+            row.working = stamp;
             working.push(row);
         } else {
             row.hash = Some(delta.hash(&row.target, None));
@@ -435,9 +550,15 @@ fn hash_tracked_rows(
         working.iter().map(|row| row.target.path.as_path()),
     )?;
     for row in working {
-        if let (Some(delta), Some(id)) = (&row.delta, ids.get(&row.target.path)) {
+        if let (Some(delta), Some(id)) = (&mut row.delta, ids.get(&row.target.path)) {
             if row.target.allowed(root, policy) {
-                row.hash = Some(delta.hash(&row.target, Some(id)));
+                delta.new_id.clone_from(id);
+                row.hash = Some(delta.hash(&row.target, None));
+                if row.working.is_some()
+                    && WorkingStamp::read(root, &row.target.path) != row.working
+                {
+                    row.working = None;
+                }
             }
         }
     }
@@ -609,6 +730,7 @@ fn raw(git: &Git<'_>, root: &Path, base: &str, command: Command) -> io::Result<P
                         old_id: old_id.to_owned(),
                         new_id: new_id.to_owned(),
                     }),
+                    working: None,
                 },
             );
         } else {

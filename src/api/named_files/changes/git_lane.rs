@@ -289,22 +289,24 @@ struct CheckoutSlot {
 impl CheckoutSlot {
     fn run(mut self) {
         loop {
-            let flight = {
+            let work = {
                 let state = self
                     .lane
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                state
-                    .checkouts
-                    .get(&self.root)
-                    .and_then(|entry| entry.running.clone())
+                state.checkouts.get(&self.root).and_then(|entry| {
+                    let flight = entry.running.clone()?;
+                    let list = entry.full_list(&flight.work).cloned();
+                    Some((flight, list))
+                })
             };
-            let Some(flight) = flight else { return };
+            let Some((flight, list)) = work else { return };
             let git = Git {
                 flight: &flight,
                 deadline: Instant::now() + JOB_LIMIT,
                 layout_checked: Cell::new(false),
+                list,
             };
             let answer = if flight.wanted() {
                 flight.work.run(&git)
@@ -388,6 +390,7 @@ pub(super) enum Command {
     Raw { counts: bool },
     CachedRaw,
     Patch,
+    CheckedPatch,
     Hunks,
     ContentIds,
 }
@@ -472,7 +475,7 @@ impl Command {
                 "--no-textconv",
                 "--ignore-submodules=none",
             ],
-            Self::Patch => &[
+            Self::Patch | Self::CheckedPatch => &[
                 "diff",
                 "--patch",
                 "--no-ext-diff",
@@ -528,9 +531,17 @@ pub(super) struct Git<'a> {
     flight: &'a Flight,
     deadline: Instant,
     layout_checked: Cell<bool>,
+    list: Option<Ready>,
 }
 
 impl Git<'_> {
+    pub(super) fn full_list(&self) -> Option<&super::checkout::Report> {
+        match self.list.as_ref()?.answer.as_ref() {
+            Answer::Listed(report) => Some(report),
+            _ => None,
+        }
+    }
+
     pub(super) fn check(&self) -> io::Result<()> {
         if Instant::now() >= self.deadline || !self.flight.wanted() {
             return Err(io::ErrorKind::TimedOut.into());
@@ -632,7 +643,11 @@ impl Git<'_> {
             .arg(&repo.root)
             .arg(git_dir)
             .arg(work_tree)
-            .args(operation.args())
+            .args(operation.args());
+        if matches!(operation, Command::CheckedPatch) {
+            command.arg("--full-index");
+        }
+        command
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")

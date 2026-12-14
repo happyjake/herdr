@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::api::schema::{ChangeHunk, ChangeHunks, ChangeKind, ChangeOpenResult};
 
-use super::fingerprint::{index_new_id, read_record, Delta};
+use super::fingerprint::{index_fields, read_record, Delta};
 use super::{invalid, number, Command, Git, Target};
 
 const HUNK_LIMIT: usize = 2_000;
@@ -16,6 +16,7 @@ pub(super) fn tracked(
     target: &Target,
     base: &str,
     delta: &Delta,
+    prove: bool,
 ) -> io::Result<Option<ChangeHunks>> {
     let whole = matches!(target.kind, ChangeKind::New | ChangeKind::Deleted);
     let output = git
@@ -30,7 +31,15 @@ pub(super) fn tracked(
     if !output.changed {
         return Ok(None);
     }
-    let hash = delta.hash(target, output.new_id.as_deref());
+    let ids = output.index.as_ref().and_then(|line| index_fields(line));
+    if prove && !ids.is_some_and(|ids| delta.proves(ids)) {
+        return Ok(None);
+    }
+    let hash = delta.hash(
+        target,
+        ids.map(|(_, new, _)| new)
+            .filter(|id| id.bytes().any(|byte| byte != b'0')),
+    );
     let mut result = empty(target, hash, output.binary);
     if let Some(hunks) = result.hunks.as_mut() {
         *hunks = output.hunks;
@@ -84,7 +93,7 @@ fn empty(target: &Target, hash: String, binary: bool) -> ChangeHunks {
 struct Output {
     changed: bool,
     binary: bool,
-    new_id: Option<String>,
+    index: Option<Vec<u8>>,
     hunks: Vec<ChangeHunk>,
     total: u64,
     removed_bytes: u64,
@@ -208,8 +217,8 @@ fn parse(reader: impl Read, whole: bool) -> io::Result<Output> {
             }
         } else if let Some(hunk) = &mut current {
             hunk.line(&line, len, if retain { budget } else { 0 });
-        } else if let Some(id) = index_new_id(&line) {
-            output.new_id = Some(id.to_owned());
+        } else if index_fields(&line).is_some() {
+            output.index = Some(line.clone());
         } else if line.starts_with(b"Binary files ") {
             output.binary = true;
         }

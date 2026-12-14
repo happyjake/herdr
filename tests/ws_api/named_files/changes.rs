@@ -135,7 +135,7 @@ if [ "${cwd##*/}" = checkout ]; then
             if [ -e "$cwd/.git/delay" ]; then sleep "$(cat "$cwd/.git/delay")"; fi;;
     esac
     case " $* " in
-        *' status '*' -- base.txt '*|*' status '*' -- second.txt '*)
+        *' status '*' -- base.txt '*|*' status '*' -- second.txt '*|*' diff '*' -U3 '*' -- base.txt '*)
             while [ -e "$cwd/.git/stall-opens" ]; do sleep .04; done;;
         *' -U0 '*)
             if [ -e "$cwd/.git/stall-hunks" ]; then
@@ -289,7 +289,7 @@ fn change_review_newer_open_cancels_and_reaps_the_previous_git() {
     assert_eq!(first["result"]["pending"], true, "{first}");
     assert_eq!(first["result"]["retry_ms"], 500);
     let child = stand_in.child_matching(after, |line| {
-        line.contains(" status ") && line.ends_with(" -- base.txt")
+        (line.contains(" status ") || line.contains(" -U3 ")) && line.ends_with(" -- base.txt")
     });
     assert!(
         alive(child),
@@ -360,6 +360,7 @@ fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            "--full-index",
             "HEAD",
             "--",
             "001.txt",
@@ -1050,14 +1051,22 @@ fn change_review_matches_git_for_worktree_states_and_tracked_patches() {
         ];
         args.extend(from);
         args.push(path);
-        let expected = git_command(&root).args(&args).output().unwrap();
-        assert!(expected.status.success());
         let reply = open_ws(&mut ws, &pane, &row["id"]);
         let result = &reply["result"];
+        let patch = result["patch"].as_str().unwrap();
+        if patch.lines().any(|line| {
+            line.strip_prefix("index ")
+                .and_then(|ids| ids.split("..").next())
+                .is_some_and(|old| matches!(old.len(), 40 | 64))
+        }) {
+            args.insert(1, "--full-index");
+        }
+        let expected = git_command(&root).args(&args).output().unwrap();
+        assert!(expected.status.success());
         assert_eq!(result["bytes"], expected.stdout.len(), "{path}");
         assert_eq!(result["truncated"], false, "{path}");
         assert!(
-            result["patch"].as_str().unwrap() == String::from_utf8_lossy(&expected.stdout),
+            patch == String::from_utf8_lossy(&expected.stdout),
             "patch mismatch for {path}"
         );
         let mut numstat = vec![

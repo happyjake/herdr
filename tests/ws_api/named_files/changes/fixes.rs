@@ -171,3 +171,116 @@ fn change_review_kept_file_answers_follow_the_newest_change_list() {
         }
     }
 }
+
+fn commands(stand_in: &StandIn) -> Vec<String> {
+    stand_in
+        .calls()
+        .lines()
+        .filter(|line| line.contains("--no-optional-locks"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn job_commands(calls: &[String]) -> &[String] {
+    let second = calls
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| line.contains("--git-common-dir --git-path objects"))
+        .map_or(calls.len(), |(i, _)| i);
+    &calls[..second]
+}
+
+#[test]
+fn change_review_kept_list_limits_taps_and_reuses_working_ids() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let (root, pane) = stand_in.checkout("one");
+    fs::write(root.join("second.txt"), "original second\n").unwrap();
+    commit(&root);
+    fs::write(root.join("base.txt"), "working change\n").unwrap();
+    fs::write(root.join("second.txt"), "second working change\n").unwrap();
+    let report = listed(fixture, &pane);
+    assert_eq!(report["total"], 2);
+    assert!(file(&report, "base.txt")["hash"].is_string());
+    // A retry that read a kept list may have queued a refresh behind it.
+    // Give that refresh a chance to finish before recording the calls.
+    thread::sleep(Duration::from_millis(350));
+
+    for (method, path, flag) in [
+        ("pane.change.hunks", "base.txt", "-U0"),
+        ("pane.change.open", "second.txt", "-U3"),
+    ] {
+        let before = commands(&stand_in).len();
+        let id = &file(&report, path)["id"];
+        let result = until(|| {
+            let reply = fixture.request(method, json!({"pane_id":pane,"id":id}));
+            assert!(reply["result"].is_object(), "{reply}");
+            (reply["result"]["pending"] != true).then(|| reply["result"].clone())
+        });
+        assert_eq!(result["hash"], file(&report, path)["hash"]);
+        let calls = commands(&stand_in);
+        let job = job_commands(&calls[before..]);
+        assert_eq!(job.len(), 2, "{method}: {job:#?}");
+        assert!(
+            job[0].contains("--git-common-dir --git-path objects"),
+            "{job:#?}"
+        );
+        assert!(job[1].contains(&format!(" {flag} ")), "{job:#?}");
+        thread::sleep(Duration::from_millis(350));
+    }
+
+    let before = commands(&stand_in).len();
+    let ordinal = stand_in.calls().lines().count();
+    assert_eq!(changes(fixture, &pane)["total"], 2);
+    let refresh = stand_in.child_matching(ordinal, |line| line.contains(" --numstat "));
+    until(|| (!alive(refresh)).then_some(()));
+    // Queue a file job behind the refresh. Its layout probe marks the end
+    // of the refresh, even on a host that pauses between Git commands.
+    let _ = hunks(fixture, &pane, &file(&report, "second.txt")["id"]);
+    until(|| {
+        let calls = commands(&stand_in);
+        (calls[before..]
+            .iter()
+            .filter(|line| line.contains("--git-common-dir --git-path objects"))
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    let calls = commands(&stand_in);
+    let refresh = job_commands(&calls[before..]);
+    assert!(
+        refresh.iter().any(|line| line.contains(" --numstat ")),
+        "{refresh:#?}"
+    );
+    assert!(
+        !refresh.iter().any(|line| line.contains(" --patch ")),
+        "{refresh:#?}"
+    );
+}
+
+#[test]
+fn change_review_tap_uses_new_base_before_the_list_refreshes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    edit_twice(&root);
+    let pane = fixture.pane_at(&root);
+    let previous = listed(&fixture, &pane);
+    let id = &file(&previous, "base.txt")["id"];
+    git(&root, &["commit", "-qm", "advance comparison base"]);
+
+    let marks = hunks(&fixture, &pane, id);
+    let patch = open(&fixture, &pane, id);
+    assert_eq!(marks["hunks"].as_array().unwrap().len(), 1, "{marks}");
+    assert_eq!(marks["hunks"][0]["new_start"], 5);
+    assert!(!patch["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+first edited\n"));
+    assert_eq!(marks["hash"], patch["result"]["hash"]);
+    let next = list_when(&fixture, &pane, |list| file(list, "base.txt")["added"] == 1);
+    assert_eq!(file(&next, "base.txt")["hash"], marks["hash"]);
+}
