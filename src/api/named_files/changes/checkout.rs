@@ -12,6 +12,7 @@ use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
 use super::search::{history, index};
+use super::{checkouts, commits};
 
 mod fingerprint;
 mod hunks;
@@ -42,17 +43,40 @@ pub(super) enum Query {
     },
     /// Learns the checkout's facts when none are held that are still valid.
     Identify,
+    /// The worktrees of the checkout's repository with their branches, the
+    /// default branch and how far each is ahead of it; kept while the files
+    /// they were read from hold.
+    Worktrees(Option<checkouts::Stamp>),
+    /// The newest commits of the default branch, kept while its tip holds.
+    Landed {
+        branch: String,
+        tip: history::Head,
+    },
+    /// What a commit card still needs.
+    Card(Box<commits::CardQuery>),
 }
 
 impl Query {
     pub(super) fn replaces_kind(&self) -> bool {
-        matches!(self, Self::Open(_) | Self::Hunks(_) | Self::Index(_))
+        matches!(
+            self,
+            Self::Open(_)
+                | Self::Hunks(_)
+                | Self::Index(_)
+                | Self::Worktrees(_)
+                | Self::Landed { .. }
+        )
     }
 
     pub(super) fn is_catalog(&self) -> bool {
         matches!(
             self,
-            Self::Index(_) | Self::Together { .. } | Self::Identify
+            Self::Index(_)
+                | Self::Together { .. }
+                | Self::Identify
+                | Self::Worktrees(_)
+                | Self::Landed { .. }
+                | Self::Card(_)
         )
     }
 
@@ -133,6 +157,10 @@ pub(super) enum Answer {
     Indexed(Box<index::Index>),
     History(Box<history::History>),
     Identified(Box<ChangeCheckout>),
+    Worktrees(Box<checkouts::Worktrees>),
+    Landed(Box<commits::Landed>),
+    Card(Box<commits::CardParts>),
+    CommitGone,
     GitFailed(u64),
     Refused,
     RepositoryRefused,
@@ -209,6 +237,10 @@ impl Work {
                 .identify(git)
                 .map(|checkout| Answer::Identified(Box::new(checkout))),
             Query::Together { path, head } => history::read(git, &self.repo, path, head),
+            Query::Worktrees(_) => checkouts::read(git, &self.repo)
+                .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
+            Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
+            Query::Card(card) => commits::card(git, &self.repo, card),
         };
         self.checked_answer(result, policy, start)
     }
@@ -977,6 +1009,21 @@ fn resolve_stat_mismatches(
     Ok(())
 }
 
+/// The default branch, by the rule in order: the branch `land.default`
+/// names, the branch `refs/remotes/origin/HEAD` points at, `main`, `master`;
+/// each only when a local branch has that name.
+pub(super) fn default_rule<'a, T>(
+    configured: Option<&'a str>,
+    origin: Option<&'a str>,
+    locals: &'a HashMap<&'a str, T>,
+) -> Option<(&'a str, &'a T)> {
+    let configured = configured.map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
+    [configured, origin, Some("main"), Some("master")]
+        .into_iter()
+        .flatten()
+        .find_map(|branch| locals.get_key_value(branch).map(|(name, tip)| (*name, tip)))
+}
+
 fn local_default(git: &Git<'_>, root: &Path) -> io::Result<Option<(String, String)>> {
     let refs = required(git, root, Command::Refs, &[], None)?;
     let locals: HashMap<_, _> = refs
@@ -992,9 +1039,10 @@ fn local_default(git: &Git<'_>, root: &Path) -> io::Result<Option<(String, Strin
     let configured = configured
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(trim(bytes)).ok());
-    if let Some(branch) = configured {
-        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-        if let Some(tip) = locals.get(branch) {
+    if let Some((branch, tip)) = default_rule(configured, None, &locals) {
+        if configured.is_some_and(|configured| {
+            configured.strip_prefix("refs/heads/").unwrap_or(configured) == branch
+        }) {
             return Ok(Some((branch.to_owned(), (*tip).to_owned())));
         }
     }
@@ -1002,15 +1050,8 @@ fn local_default(git: &Git<'_>, root: &Path) -> io::Result<Option<(String, Strin
     let origin = origin.as_deref().and_then(|bytes| {
         std::str::from_utf8(trim(bytes).strip_prefix(b"refs/remotes/origin/")?).ok()
     });
-    let selected = [origin, Some("main"), Some("master")]
-        .into_iter()
-        .flatten()
-        .find_map(|branch| {
-            locals
-                .get(branch)
-                .map(|tip| (branch.to_owned(), (*tip).to_owned()))
-        });
-    Ok(selected)
+    Ok(default_rule(configured, origin, &locals)
+        .map(|(branch, tip)| (branch.to_owned(), (*tip).to_owned())))
 }
 
 fn excludes(git: &Git<'_>, root: &Path) -> io::Result<Option<OsString>> {
@@ -1056,7 +1097,7 @@ pub(super) fn allowed(policy: &Policy, path: &Path, submodule: bool) -> bool {
     }
 }
 
-fn nul_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn nul_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|&byte| byte == 0)
         .take_while(|record| !record.is_empty())
@@ -1069,7 +1110,7 @@ fn number(bytes: &[u8]) -> io::Result<u64> {
         .ok_or_else(invalid)
 }
 
-fn oid(bytes: &[u8]) -> io::Result<&str> {
+pub(super) fn oid(bytes: &[u8]) -> io::Result<&str> {
     let bytes = trim(bytes);
     if !matches!(bytes.len(), 40 | 64) || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(invalid());
@@ -1077,11 +1118,11 @@ fn oid(bytes: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| invalid())
 }
 
-fn trim(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
-fn required(
+pub(super) fn required(
     git: &Git<'_>,
     root: &Path,
     command: Command,
@@ -1092,7 +1133,7 @@ fn required(
         .ok_or_else(invalid)
 }
 
-fn invalid() -> io::Error {
+pub(super) fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 

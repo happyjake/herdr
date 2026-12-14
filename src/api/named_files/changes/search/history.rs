@@ -22,7 +22,21 @@ pub(in crate::api::named_files::changes) enum Head {
 
 impl Head {
     pub(super) fn read(repo: &Repository) -> io::Result<Self> {
-        let mut value = read_ref(&repo.git_dir.join("HEAD"))?.ok_or(io::ErrorKind::NotFound)?;
+        let value = read_ref(&repo.git_dir.join("HEAD"))?.ok_or(io::ErrorKind::NotFound)?;
+        Self::follow(repo, value)
+    }
+
+    /// The tip of a local branch as the ref store on disk holds it: the
+    /// loose ref, else the packed one, else the reftable's list of tables.
+    /// `Unborn` when the branch does not exist.
+    pub(in crate::api::named_files::changes) fn branch(
+        repo: &Repository,
+        branch: &str,
+    ) -> io::Result<Self> {
+        Self::follow(repo, format!("ref: refs/heads/{branch}"))
+    }
+
+    fn follow(repo: &Repository, mut value: String) -> io::Result<Self> {
         for _ in 0..5 {
             if let Some(id) = object_id(&value) {
                 return Ok(Self::Object(id.to_owned()));
@@ -64,7 +78,7 @@ impl Head {
     }
 }
 
-fn read_ref(path: &Path) -> io::Result<Option<String>> {
+pub(in crate::api::named_files::changes) fn read_ref(path: &Path) -> io::Result<Option<String>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

@@ -1263,6 +1263,10 @@ pub struct PaneChangesParams {
     pub pane_id: String,
     #[serde(default)]
     pub count_only: bool,
+    /// A checkout id this pane was given by `pane.checkouts`; the pane's own
+    /// checkout when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1474,6 +1478,10 @@ pub struct PaneFileTicketDropParams {
 pub struct PaneFileSearchParams {
     pub pane_id: String,
     pub query: String,
+    /// A checkout id this pane was given by `pane.checkouts`; the pane's own
+    /// checkout when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1518,6 +1526,123 @@ pub struct PaneFileSearch {
     pub reason: Option<ChangeListReason>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCheckoutsParams {
+    pub pane_id: String,
+}
+
+/// One checkout a pane reaches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CheckoutEntry {
+    pub id: String,
+    /// The folder name of the repository's main checkout.
+    pub repo: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    pub on_default: bool,
+    /// Sent as true for the checkout that holds the pane's working folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// Sent as true for a repository's main checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
+    /// Commits on HEAD that the local default branch does not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    /// As `pane.changes` with `count_only`; left out until counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCheckouts {
+    /// Left out, with `more`, until the list itself is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkouts: Option<Vec<CheckoutEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<usize>,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommitsParams {
+    pub pane_id: String,
+    /// A checkout id this pane was given by `pane.checkouts`; the pane's own
+    /// checkout when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LandedCommit {
+    pub id: String,
+    pub short: String,
+    pub subject: String,
+    /// The committer's time, in seconds since 1970 UTC.
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommits {
+    pub checkout: Option<ChangeCheckout>,
+    /// Left out, with `more`, while the commits are not known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<Vec<LandedCommit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommitCardParams {
+    pub pane_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommit {
+    pub id: String,
+    #[serde(flatten)]
+    pub result: CommitCardResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum CommitCardResult {
+    Pending { pending: bool, retry_ms: u64 },
+    Ready(Box<CommitCard>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitCard {
+    pub short: String,
+    pub subject: String,
+    /// The whole message, subject included, cut at a line end within
+    /// 65,536 bytes.
+    pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub at: i64,
+    /// True when the local default branch holds the commit.
+    pub landed: bool,
+    /// `https://github.com/OWNER/NAME/issues/` for a github.com origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

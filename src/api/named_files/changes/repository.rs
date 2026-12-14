@@ -39,6 +39,11 @@ impl Repository {
         Err(DiscoveryError::Missing)
     }
 
+    /// The checkout whose root is `root`, judged as discovery judges one.
+    pub(super) fn at(root: &Path, policy: &Policy) -> Result<Self, DiscoveryError> {
+        Self::resolve(root, policy)
+    }
+
     pub(super) fn recheck(&self, policy: &Policy) -> io::Result<()> {
         match Self::resolve(&self.root, policy) {
             Ok(current) if current == *self => Ok(()),

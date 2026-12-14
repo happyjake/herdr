@@ -638,9 +638,9 @@ fn file_search_wire_artifacts_and_trace_keep_paths_private() {
     )
     .unwrap();
     let request = &schema["schemas"]["request"];
-    for (method, selector) in [
-        ("pane.file.search", "query"),
-        ("pane.file.related", "file_id"),
+    for (method, selector, count) in [
+        ("pane.file.search", "query", 3),
+        ("pane.file.related", "file_id", 2),
     ] {
         let method = request["oneOf"]
             .as_array()
@@ -651,7 +651,7 @@ fn file_search_wire_artifacts_and_trace_keep_paths_private() {
         let target = method["properties"]["params"]["$ref"].as_str().unwrap();
         let params = schema.pointer(target.strip_prefix('#').unwrap()).unwrap();
         let fields = params["properties"].as_object().unwrap();
-        assert_eq!(fields.len(), 2);
+        assert_eq!(fields.len(), count);
         assert_eq!(fields[selector]["type"], "string");
         assert_eq!(fields["pane_id"]["type"], "string");
     }

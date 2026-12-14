@@ -23,7 +23,7 @@ impl Stamp {
     }
 }
 
-pub(super) fn facts(path: &Path) -> io::Result<Option<Facts>> {
+pub(in crate::api::named_files::changes) fn facts(path: &Path) -> io::Result<Option<Facts>> {
     let facts = path
         .canonicalize()
         .and_then(|path| named_file::inspect(&path));

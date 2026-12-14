@@ -997,6 +997,15 @@ fn handle_request(
         Method::PaneChangeHunks(params) => {
             super::named_files::handle_change_hunks(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneCheckouts(params) => {
+            super::named_files::handle_checkouts(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneCommits(params) => {
+            super::named_files::handle_commits(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneCommitCard(params) => {
+            super::named_files::handle_commit_card(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
             params,

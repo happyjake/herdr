@@ -26,6 +26,7 @@ use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessPr
 
 pub(crate) use changes::PaneChangesCapture;
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
+pub(super) use changes::{handle_checkouts, handle_commit_card, handle_commits};
 pub(super) use changes::{handle_related, handle_search};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
@@ -54,6 +55,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         changes: cfg!(unix),
         change_marks: cfg!(unix),
         file_search: cfg!(unix),
+        checkouts: cfg!(unix),
         preview: Some(2),
         ticket_ttl_ms: None,
         stat: true,
@@ -654,6 +656,9 @@ impl DiskAnswers {
 pub(crate) struct PaneFiles {
     ids: Mutex<IdTable>,
     changed_ids: Mutex<changes::IdTable>,
+    // The checkout ids this pane was given, and its commit ids.
+    checkouts: Mutex<changes::Grants>,
+    commits: Mutex<changes::CommitTable>,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }
@@ -673,6 +678,14 @@ impl PartialEq for FileLookup {
 impl PaneFiles {
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+        // What the pane was given goes with it, even while a reply still
+        // holds the table.
+        *self
+            .checkouts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = changes::Grants::default();
+        *self.commits.lock().unwrap_or_else(PoisonError::into_inner) =
+            changes::CommitTable::default();
     }
 
     fn is_retired(&self) -> bool {
@@ -700,6 +713,17 @@ impl PaneFiles {
             .collect();
         table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
         marks
+    }
+
+    /// The canonical paths of the files this pane named, newest first.
+    fn named_paths(&self) -> Vec<PathBuf> {
+        let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        table
+            .oldest_first
+            .iter()
+            .rev()
+            .filter_map(|id| Some(table.by_id.get(id)?.file.canonical.clone()))
+            .collect()
     }
 
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {

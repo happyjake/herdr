@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::super::{Listing, PaneFiles};
 use super::checkout::{Answer, CheckoutFactsStamp, Query, Work};
+use super::commits::Cards;
 use super::repository::Repository;
 use super::search::Searches;
 use crate::api::schema::ChangeCheckout;
@@ -21,6 +22,9 @@ const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
 const INDEX_CHECKOUTS: usize = 8;
 const HISTORIES_PER_CHECKOUT: usize = 16;
+// A list of worktrees read where the ref store has no witness on disk is
+// used for this long.
+const UNSTAMPED_KEPT: Duration = Duration::from_secs(2);
 const JOB_LIMIT: Duration = Duration::from_secs(30);
 // A failed history read is a file's answer for this long, so a retry does
 // not start the same failing read again at once.
@@ -36,6 +40,7 @@ pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
     resolving: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
+    pub(super) cards: Arc<Cards>,
 }
 
 #[derive(Default)]
@@ -223,6 +228,24 @@ impl Lane {
             })
     }
 
+    /// The kept answer of the last count or list of this checkout, without
+    /// starting a refresh.
+    pub(super) fn kept_count(&self, repo: &Repository, listing: &Arc<Listing>) -> Option<Ready> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)?
+            .kept
+            .iter()
+            .rev()
+            .find_map(|item| {
+                (item.repo == *repo
+                    && Arc::ptr_eq(listing, &item.listing)
+                    && matches!(item.query, Query::List { .. }))
+                .then(|| item.ready.clone())
+            })
+    }
+
     /// The checkout's kept facts, when the inputs they were read from have
     /// not changed since.
     pub(super) fn known_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
@@ -254,17 +277,23 @@ impl Lane {
     }
 
     pub(super) fn submit(&self, work: Work) -> Option<Submission> {
-        self.submit_with_cache(work, true)
+        self.submit_with_cache(work, true, 0)
     }
 
     pub(super) fn submit_uncached(&self, work: Work) -> Option<Submission> {
-        self.submit_with_cache(work, false)
+        self.submit_with_cache(work, false, 0)
     }
 
-    fn submit_with_cache(&self, work: Work, read_kept: bool) -> Option<Submission> {
+    /// Joins a job that covers `work`, or starts one only while `reserve` of
+    /// the lane's slots stay free for other requests.
+    pub(super) fn submit_spare(&self, work: Work, reserve: usize) -> Option<Submission> {
+        self.submit_with_cache(work, true, reserve)
+    }
+
+    fn submit_with_cache(&self, work: Work, read_kept: bool, reserve: usize) -> Option<Submission> {
         let root = work.repo.root.clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = state.running >= JOBS;
+        let full = state.running + reserve >= JOBS;
         let mut kept = None;
         if let Some(entry) = state.checkouts.get_mut(&root) {
             entry.used = Some(Instant::now());
@@ -284,6 +313,8 @@ impl Lane {
                         && (!item.query.is_catalog()
                             || !matches!(item.ready.answer.as_ref(), Answer::GitFailed(_))
                             || item.ready.finished.elapsed() < FAILED_HISTORY_KEPT)
+                        && (item.query != Query::Worktrees(None)
+                            || item.ready.finished.elapsed() < UNSTAMPED_KEPT)
                 })
                 .map(|item| item.ready.clone());
             if let (Some(path), Some(ready), Some(list)) =
@@ -462,8 +493,13 @@ impl CheckoutSlot {
                 let keep = if catalog {
                     matches!(
                         (&flight.work.query, ready.answer.as_ref()),
-                        (_, Answer::Indexed(_) | Answer::History(_))
-                            | (Query::Together { .. }, Answer::GitFailed(_))
+                        (
+                            _,
+                            Answer::Indexed(_)
+                                | Answer::History(_)
+                                | Answer::Worktrees(_)
+                                | Answer::Landed(_)
+                        ) | (Query::Together { .. }, Answer::GitFailed(_))
                     )
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)
@@ -478,6 +514,8 @@ impl CheckoutSlot {
                 if keep {
                     if let Query::Together { head, .. } = &flight.work.query {
                         entry.kept.retain(|item| !matches!(&item.query, Query::Together { head: old, .. } if old != head));
+                    }
+                    if matches!(flight.work.query, Query::Together { .. }) {
                         let mut history = entry
                             .kept
                             .iter()
@@ -570,6 +608,12 @@ pub(super) enum Command {
     ContentIds,
     Index,
     History,
+    Worktrees,
+    Tips,
+    Landed,
+    Message,
+    IsAncestor,
+    OriginUrl,
 }
 
 impl Command {
@@ -701,6 +745,31 @@ impl Command {
                 "--unified=0",
             ],
             Self::Index => &["ls-files", "--cached", "--deduplicate", "-z"],
+            Self::Worktrees => &["worktree", "list", "--porcelain", "-z"],
+            // The format, built from object ids, and the ref patterns follow.
+            Self::Tips => &["for-each-ref"],
+            Self::Landed => &[
+                "log",
+                "--first-parent",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-color",
+                // Raw bytes: what is not UTF-8 is replaced, never re-encoded.
+                "--encoding=none",
+                "-z",
+                "--format=%H%x1f%h%x1f%ct%x1f%s",
+                "-n",
+                "31",
+            ],
+            Self::Message => &["cat-file", "commit"],
+            Self::IsAncestor => &["merge-base", "--is-ancestor"],
+            Self::OriginUrl => &[
+                "config",
+                "--local",
+                "--no-includes",
+                "--get",
+                "remote.origin.url",
+            ],
             Self::History => &[
                 "log",
                 "--full-history",
@@ -918,7 +987,12 @@ impl Git<'_> {
             if status.code() == Some(1)
                 && matches!(
                     operation,
-                    Command::OriginHead | Command::Default | Command::Excludes | Command::MergeBase
+                    Command::OriginHead
+                        | Command::Default
+                        | Command::Excludes
+                        | Command::MergeBase
+                        | Command::IsAncestor
+                        | Command::OriginUrl
                 )
             {
                 return Ok(None);

@@ -32,7 +32,7 @@ use super::super::{
 use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
 use super::{
-    checkout_id, lookup_pane, remaining, reply, ChangedPath, DiscoveryError, PrepareError,
+    checkout_id, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, PrepareError,
     Repository, HOLD, RETRY_MS,
 };
 
@@ -204,7 +204,14 @@ pub(in crate::api) fn handle_search(
         .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>();
-    handle(id, params.pane_id, Request::Search(terms), api_tx, shared)
+    handle(
+        id,
+        params.pane_id,
+        Request::Search(terms),
+        params.checkout_id,
+        api_tx,
+        shared,
+    )
 }
 
 pub(in crate::api) fn handle_related(
@@ -217,6 +224,7 @@ pub(in crate::api) fn handle_related(
         id,
         params.pane_id,
         Request::Related(params.file_id),
+        None,
         api_tx,
         shared,
     )
@@ -260,6 +268,7 @@ fn handle(
     id: String,
     pane: String,
     request: Request,
+    checkout: Option<String>,
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
@@ -294,6 +303,7 @@ fn handle(
                 id,
                 pane,
                 kind,
+                checkout,
                 &api_tx,
                 &shared,
                 listing,
@@ -498,6 +508,7 @@ fn prepare(
     id: String,
     pane: String,
     file: Option<String>,
+    checkout: Option<String>,
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
     listing: Arc<Listing>,
@@ -545,18 +556,29 @@ fn prepare(
             }
         })
         .transpose()?;
-    let cwd = context
-        .probe
-        .as_ref()
-        .and_then(|probe| probe.working_folder())
-        .or(context.cwd)
-        .and_then(|cwd| cwd.canonicalize().ok())
-        .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
-    let repo = Repository::discover(&cwd, policy).map_err(|error| match error {
-        DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
-        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
-        DiscoveryError::Refused => PrepareError::RepositoryRefused,
-    })?;
+    // A changed file's id names its own checkout.
+    let changed_checkout = file
+        .as_deref()
+        .filter(|_| changed_id)
+        .and_then(|id| {
+            table
+                .changed_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lookup(id)
+        })
+        .map(|changed| changed.checkout);
+    let (repo, cwd) = match changed_checkout {
+        Some(root) => {
+            let repo =
+                Repository::at(&root, policy).map_err(|_| PrepareError::Error("file_refused"))?;
+            let cwd = context
+                .working_folder()
+                .unwrap_or_else(|| repo.root.clone());
+            (repo, cwd)
+        }
+        None => chosen_checkout(&context, &table, checkout.as_deref(), policy)?,
+    };
     let source = source
         .map(|source| {
             source

@@ -592,6 +592,126 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
 }
 
 #[test]
+fn change_review_methods_and_replies_round_trip_in_advertised_order() {
+    use serde_json::json;
+
+    let checkout = json!({
+        "id":"c_test","name":"work","branch":"feature","default_branch":"main","on_default":false
+    });
+    let cases = [
+        (
+            "pane.changes",
+            json!({"pane_id":"w1:p1","count_only":true,"checkout_id":"c_test"}),
+            json!({
+                "type":"pane_changes","checkout":checkout,"total":2,"hidden":0,
+                "partial":false,"age_ms":0,"took_ms":3
+            }),
+        ),
+        (
+            "pane.change.open",
+            json!({"pane_id":"w1:p1","id":"g_test"}),
+            json!({"type":"pane_change","id":"g_test","pending":true,"retry_ms":500}),
+        ),
+        (
+            "pane.change.hunks",
+            json!({"pane_id":"w1:p1","id":"g_test"}),
+            json!({"type":"pane_change_hunks","id":"g_test","pending":true,"retry_ms":500}),
+        ),
+        (
+            "pane.checkouts",
+            json!({"pane_id":"w1:p1"}),
+            json!({
+                "type":"pane_checkouts","checkouts":[
+                    {"id":"c_test","repo":"repo","name":"work","branch":"feature",
+                     "default_branch":"main","on_default":false,"own":true,"ahead":1,
+                     "total":2,"hidden":0},
+                    {"id":"c_main","repo":"repo","name":"repo","branch":null,
+                     "default_branch":null,"on_default":false,"main":true}
+                ],
+                "more":0,"partial":true,"age_ms":0,"took_ms":4,"retry_ms":500
+            }),
+        ),
+        (
+            "pane.commits",
+            json!({"pane_id":"w1:p1","checkout_id":"c_test"}),
+            json!({
+                "type":"pane_commits","checkout":checkout,"landed":[
+                    {"id":"k_1","short":"abc1234","subject":"first","at":1700000000}
+                ],
+                "more":false,"partial":false,"age_ms":0,"took_ms":5
+            }),
+        ),
+        (
+            "pane.commit.card",
+            json!({"pane_id":"w1:p1","id":"k_1"}),
+            json!({
+                "type":"pane_commit","id":"k_1","short":"abc1234","subject":"first",
+                "message":"first\n\nbody\n","truncated":true,"at":1700000000,"landed":true,
+                "issue_base":"https://github.com/o/n/issues/"
+            }),
+        ),
+    ];
+    let names = cases.each_ref().map(|(name, ..)| *name);
+    let is_change_review_method = |name: &&str| {
+        matches!(*name, "pane.changes" | "pane.checkouts" | "pane.commits")
+            || name.starts_with("pane.change.")
+            || name.starts_with("pane.commit.")
+    };
+    let operations: Vec<_> = Method::OPERATIONS
+        .iter()
+        .map(|op| op.name)
+        .filter(is_change_review_method)
+        .collect();
+    assert_eq!(operations, names);
+
+    let docs = include_str!("../../../docs/next/website/src/content/docs/socket-api.mdx");
+    let pane_methods = docs
+        .lines()
+        .find(|line| line.starts_with("| Pane | "))
+        .unwrap();
+    let documented: Vec<_> = pane_methods
+        .split('`')
+        .filter(is_change_review_method)
+        .collect();
+    assert_eq!(documented, names);
+
+    let schema = protocol_schema_document();
+    let schemas = schema["schemas"]["request"]["oneOf"].as_array().unwrap();
+    let declared: Vec<_> = schemas
+        .iter()
+        .filter_map(|entry| entry["properties"]["method"]["const"].as_str())
+        .filter(is_change_review_method)
+        .collect();
+    assert_eq!(declared, names);
+
+    let schema_replies = schema["schemas"]["success_response"]["$defs"]["ResponseResult"]["oneOf"]
+        .as_array()
+        .unwrap();
+    for (method, params, result) in cases {
+        let wire = json!({"id":"change-review","method":method,"params":params});
+        let parsed: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            crate::api::server::api_method_name_for_test(&parsed.method),
+            method
+        );
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+
+        let kind = result["type"].as_str().unwrap();
+        assert_eq!(
+            schema_replies
+                .iter()
+                .filter(|entry| entry["properties"]["type"]["const"] == kind)
+                .count(),
+            1,
+            "{kind}"
+        );
+        let wire = json!({"id":"change-review","result":result});
+        let parsed = crate::api::client::parse_response_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire, "{kind}");
+    }
+}
+
+#[test]
 fn pane_file_typed_client_accepts_an_unfamiliar_archive_format() {
     let reply = serde_json::json!({
         "id": "preview",

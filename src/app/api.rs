@@ -1547,7 +1547,11 @@ impl App {
                 }
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
-            Method::PaneFiles(_) | Method::PaneChanges(_) => {
+            Method::PaneFiles(_)
+            | Method::PaneChanges(_)
+            | Method::PaneCheckouts(_)
+            | Method::PaneCommits(_)
+            | Method::PaneCommitCard(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

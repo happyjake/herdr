@@ -2936,10 +2936,28 @@
         },
         "PaneChangesParams": {
           "properties": {
+            "checkout_id": {
+              "description": "A checkout id this pane was given by `pane.checkouts`; the pane's own\ncheckout when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "count_only": {
               "default": false,
               "type": "boolean"
             },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id"
+          ],
+          "type": "object"
+        },
+        "PaneCheckoutsParams": {
+          "properties": {
             "pane_id": {
               "type": "string"
             }
@@ -3003,6 +3021,39 @@
                 "string",
                 "null"
               ]
+            }
+          },
+          "required": [
+            "pane_id"
+          ],
+          "type": "object"
+        },
+        "PaneCommitCardParams": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "id"
+          ],
+          "type": "object"
+        },
+        "PaneCommitsParams": {
+          "properties": {
+            "checkout_id": {
+              "description": "A checkout id this pane was given by `pane.checkouts`; the pane's own\ncheckout when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": "string"
             }
           },
           "required": [
@@ -3310,6 +3361,13 @@
         },
         "PaneFileSearchParams": {
           "properties": {
+            "checkout_id": {
+              "description": "A checkout id this pane was given by `pane.checkouts`; the pane's own\ncheckout when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "pane_id": {
               "type": "string"
             },
@@ -7106,6 +7164,54 @@
         {
           "properties": {
             "method": {
+              "const": "pane.checkouts",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneCheckoutsParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.commits",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneCommitsParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.commit.card",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneCommitCardParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.picture",
               "type": "string"
             },
@@ -9242,6 +9348,77 @@
           ],
           "type": "object"
         },
+        "CheckoutEntry": {
+          "description": "One checkout a pane reaches.",
+          "properties": {
+            "ahead": {
+              "description": "Commits on HEAD that the local default branch does not hold.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "default_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "main": {
+              "description": "Sent as true for a repository's main checkout.",
+              "type": "boolean"
+            },
+            "name": {
+              "type": "string"
+            },
+            "on_default": {
+              "type": "boolean"
+            },
+            "own": {
+              "description": "Sent as true for the checkout that holds the pane's working folder.",
+              "type": "boolean"
+            },
+            "repo": {
+              "description": "The folder name of the repository's main checkout.",
+              "type": "string"
+            },
+            "total": {
+              "description": "As `pane.changes` with `count_only`; left out until counted.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "repo",
+            "name",
+            "on_default"
+          ],
+          "type": "object"
+        },
         "CheckoutFile": {
           "properties": {
             "id": {
@@ -9407,6 +9584,46 @@
             "id",
             "name",
             "efforts"
+          ],
+          "type": "object"
+        },
+        "CommitCard": {
+          "properties": {
+            "at": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "issue_base": {
+              "description": "`https://github.com/OWNER/NAME/issues/` for a github.com origin.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "landed": {
+              "description": "True when the local default branch holds the commit.",
+              "type": "boolean"
+            },
+            "message": {
+              "description": "The whole message, subject included, cut at a line end within\n65,536 bytes.",
+              "type": "string"
+            },
+            "short": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "short",
+            "subject",
+            "message",
+            "at",
+            "landed"
           ],
           "type": "object"
         },
@@ -10583,6 +10800,31 @@
             }
           ]
         },
+        "LandedCommit": {
+          "properties": {
+            "at": {
+              "description": "The committer's time, in seconds since 1970 UTC.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "short": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "short",
+            "subject",
+            "at"
+          ],
+          "type": "object"
+        },
         "LayoutDescription": {
           "properties": {
             "focused_pane_id": {
@@ -10790,6 +11032,10 @@
             },
             "changes": {
               "description": "The server supports `pane.changes` and `pane.change.open`. Offered on macOS and Linux.",
+              "type": "boolean"
+            },
+            "checkouts": {
+              "description": "The server supports `pane.checkouts`, `pane.commits`, `pane.commit.card`\nand `checkout_id` in `pane.changes` and `pane.file.search`.",
               "type": "boolean"
             },
             "chunk_bytes": {
@@ -11050,6 +11296,55 @@
           ],
           "type": "object"
         },
+        "PaneCheckouts": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkouts": {
+              "description": "Left out, with `more`, until the list itself is known.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/CheckoutEntry"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "more": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
+          ],
+          "type": "object"
+        },
         "PaneCloseBy": {
           "enum": [
             "desk",
@@ -11058,6 +11353,106 @@
             "api"
           ],
           "type": "string"
+        },
+        "PaneCommit": {
+          "anyOf": [
+            {
+              "properties": {
+                "pending": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "pending",
+                "retry_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/CommitCard"
+            }
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "PaneCommits": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkout": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "landed": {
+              "description": "Left out, with `more`, while the commits are not known yet.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/LandedCommit"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "more": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
+          ],
+          "type": "object"
         },
         "PaneDirection": {
           "enum": [
@@ -14656,6 +15051,45 @@
               "properties": {
                 "type": {
                   "const": "pane_change_hunks",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneCheckouts",
+              "properties": {
+                "type": {
+                  "const": "pane_checkouts",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneCommits",
+              "properties": {
+                "type": {
+                  "const": "pane_commits",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneCommit",
+              "properties": {
+                "type": {
+                  "const": "pane_commit",
                   "type": "string"
                 }
               },

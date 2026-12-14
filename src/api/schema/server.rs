@@ -388,6 +388,10 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.file.search` and `pane.file.related`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_search: bool,
+    /// The server supports `pane.checkouts`, `pane.commits`, `pane.commit.card`
+    /// and `checkout_id` in `pane.changes` and `pane.file.search`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkouts: bool,
     /// Highest preview level supported by `pane.file.open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<u32>,

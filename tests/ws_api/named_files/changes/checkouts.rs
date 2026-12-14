@@ -3,6 +3,7 @@ use super::*;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 const EVERY_CHECKOUT: (&str, &str) = ("CHANGE_TEST_EVERY_CHECKOUT", "1");
 
@@ -196,18 +197,29 @@ fn commit_message(root: &Path, message: &[u8]) {
     let n = COMMITS.fetch_add(1, Ordering::Relaxed);
     fs::write(root.join("log.txt"), format!("commit {n}\n")).unwrap();
     let file = root.join(format!("../message-{n}"));
-    fs::write(&file, message).unwrap();
     git(root, &["add", "-A"]);
-    git(
+    // The object is written as given: `git commit` can re-encode a message
+    // that is not UTF-8.
+    let tree = git(root, &["write-tree"]);
+    let parent = git(root, &["rev-parse", "HEAD"]);
+    let at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut object = format!(
+        "tree {}\nparent {}\nauthor Test <test@example.invalid> {at} +0000\n\
+         committer Test <test@example.invalid> {at} +0000\n\n",
+        tree.trim(),
+        parent.trim()
+    )
+    .into_bytes();
+    object.extend_from_slice(message);
+    fs::write(&file, object).unwrap();
+    let id = git(
         root,
-        &[
-            "commit",
-            "-q",
-            "--cleanup=verbatim",
-            "-F",
-            file.to_str().unwrap(),
-        ],
+        &["hash-object", "-t", "commit", "-w", file.to_str().unwrap()],
     );
+    git(root, &["update-ref", "HEAD", id.trim()]);
 }
 
 /// A repository with two linked worktrees: `landed`, whose branch the

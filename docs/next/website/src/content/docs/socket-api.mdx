@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.commits`, `pane.commit.card`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1858,6 +1858,78 @@ refused by policy returns `file_refused`, and so does a missing source
 file with a link on its path. The server waits for the history within
 the hold; a failed history read ends the wait with an empty `together`
 and is kept as that file's answer for 30 seconds.
+
+**Checkouts in reach.** When the pong includes
+`capabilities.named_files.checkouts: true`, call `pane.checkouts` with
+`{pane_id}`. The `pane_checkouts` reply lists the checkout containing the
+pane's working folder, the checkout of each file the pane has named, and
+every other checkout Git lists for those repositories: the main checkout
+and each linked worktree. The server finds a named file's checkout on the
+file system from the first folder above it holding `.git`. A file in a
+linked worktree brings in its repository, a file in a submodule brings in
+the submodule's own repository, and a file outside any checkout brings in
+nothing. Up to eight repositories are in reach: the pane's own first, then
+those of the most recently named files.
+
+Each entry has the `id` that `pane.changes` gives the same checkout, the
+main checkout's folder name as `repo`, the checkout's folder `name`,
+`branch` (null when detached), `default_branch`, and `on_default`.
+`own: true` marks the checkout of the pane's working folder and
+`main: true` marks a repository's main checkout. `ahead` counts the
+commits of the checkout's HEAD that the local default branch does not
+hold; it is left out without a default branch. `total` and `hidden` are
+the change counts of `pane.changes` for that checkout. They are left out
+until counted, and the reply then has `partial: true` and `retry_ms: 500`.
+The server never waits for a count: it counts in the background while
+you keep asking, using at most two of the four Git jobs. A count that
+Git failed stays left out without `partial`.
+
+Entries list the pane's own repository first, then the others by `repo`.
+Within a repository the pane's own checkout comes first, then the main
+checkout, then the rest by `name`. The reply holds up to 40 entries and
+counts the rest in `more`. Checkouts the file policy refuses, and
+repositories whose Git directories it refuses, are neither listed nor
+counted. Before the server knows a repository's checkouts, the reply is
+exactly `partial: true`, zero `age_ms` and `took_ms`, and `retry_ms: 500`,
+without `checkouts` or `more`. A pane outside any checkout that has named
+no file gets `checkouts: []`, `more: 0`, and `partial: false`.
+
+Pass an entry's id as `checkout_id` to `pane.changes` or
+`pane.file.search` to ask about that checkout. The id must come from a
+`pane.checkouts` reply to the same pane, and the pane must still reach the
+checkout; any other id returns `checkout_unknown`. `printed` paths stay
+relative to the pane's working folder when the file lies under it. A
+changed-file id already names its checkout, so `pane.change.open`,
+`pane.change.hunks`, `pane.file.related`, and the named-file calls use it
+without `checkout_id`.
+
+**Landed commits.** Call `pane.commits` with `{pane_id, checkout_id?}`.
+The `pane_commits` reply carries the `checkout` as in `pane.changes` and
+`landed`: the 30 newest commits of the local default branch, following
+first parents, newest first. Each has an opaque `id`, the `short` hash, a
+`subject` of up to 200 characters (longer ones end in `…`), and `at`, the
+committer time in Unix seconds. `more: true` says older commits exist.
+Without a default branch, `landed` is empty and `more` is false. The
+server keeps the list until the default branch's tip moves. Before the
+checkout is known the reply has `checkout: null`, `partial: true`, zero
+timings, and `retry_ms: 500`; while the commits are read it has the same
+fields with the checkout. `checkout: null` with a `reason`, and
+`checkout_unknown`, follow `pane.changes`.
+
+**Commit card.** Call `pane.commit.card` with `{pane_id, id}` using a
+commit id from `pane.commits` for the same pane. The `pane_commit` reply
+has `id`, `short`, `subject`, `message`, `at`, `landed`, and, for an
+origin whose address is on github.com, `issue_base`:
+`https://github.com/OWNER/NAME/issues/`, built from the host, owner and
+name alone. `message` is the whole commit message, cut at a line end to
+65,536 bytes with `truncated: true`, with bytes that are not UTF-8
+replaced. `landed` is true while the local default branch holds the
+commit. A card still being read is `{type, id, pending: true,
+retry_ms: 500}`. An id that is malformed, from another pane, or evicted
+returns `commit_unknown`, and a commit Git no longer holds returns
+`commit_gone`. Each pane keeps up to 2,048 commit ids, dropping the least
+recently used. The card calls also return the pane errors,
+`named_files_off`, `changes_busy`, and `git_failed`.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On

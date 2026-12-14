@@ -1,4 +1,6 @@
 mod checkout;
+mod checkouts;
+mod commits;
 mod git_lane;
 mod repository;
 mod search;
@@ -22,8 +24,12 @@ use crate::api::{
 };
 use crate::pane::PaneProcessProbe;
 
-use super::{open::OpenState, ListedFile, Listing, PaneFiles, SharedNamedFiles};
+use super::{open::OpenState, policy, ListedFile, Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Work};
+pub(in crate::api) use checkouts::handle_checkouts;
+pub(in crate::api::named_files) use checkouts::Grants;
+pub(in crate::api::named_files) use commits::CommitTable;
+pub(in crate::api) use commits::{handle_commit_card, handle_commits};
 pub(super) use git_lane::Lane;
 use repository::{DiscoveryError, Repository};
 pub(in crate::api) use search::{handle_related, handle_search};
@@ -39,6 +45,42 @@ struct Context {
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     table: Weak<PaneFiles>,
+}
+
+impl Context {
+    /// The pane's working folder, canonical.
+    fn working_folder(&self) -> Option<PathBuf> {
+        self.probe
+            .as_ref()
+            .and_then(PaneProcessProbe::working_folder)
+            .or_else(|| self.cwd.clone())
+            .and_then(|cwd| cwd.canonicalize().ok())
+    }
+}
+
+/// The checkout a request is about: the one `checkout_id` names when given,
+/// which must be one this pane was given and still reaches, else the one
+/// that holds the pane's working folder.
+fn chosen_checkout(
+    context: &Context,
+    table: &PaneFiles,
+    checkout: Option<&str>,
+    policy: &policy::Policy,
+) -> Result<(Repository, PathBuf), PrepareError> {
+    let cwd = context.working_folder();
+    if let Some(checkout) = checkout {
+        let repo = checkouts::granted(table, cwd.as_deref(), checkout, policy)
+            .ok_or(PrepareError::Error("checkout_unknown"))?;
+        let cwd = cwd.unwrap_or_else(|| repo.root.clone());
+        return Ok((repo, cwd));
+    }
+    let cwd = cwd.ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
+    let repo = Repository::discover(&cwd, policy).map_err(|error| match error {
+        DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
+        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Refused => PrepareError::RepositoryRefused,
+    })?;
+    Ok((repo, cwd))
 }
 
 impl PartialEq for PaneChangesCapture {
@@ -170,7 +212,10 @@ pub(in crate::api) fn handle_changes(
     handle(
         id,
         params.pane_id,
-        QueryParams::List { count_only },
+        QueryParams::List {
+            count_only,
+            checkout: params.checkout_id,
+        },
         api_tx,
         shared,
     )
@@ -208,7 +253,10 @@ pub(in crate::api) fn handle_change_hunks(
 
 #[derive(Clone)]
 enum QueryParams {
-    List { count_only: bool },
+    List {
+        count_only: bool,
+        checkout: Option<String>,
+    },
     Open(String),
     Hunks(String),
 }
@@ -288,7 +336,7 @@ fn handle(
         .filter(|_| cached)
         .map(|ready| ms(ready.finished.elapsed()));
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
-        (Some(Answer::Listed(report)), QueryParams::List { count_only }) => reply(
+        (Some(Answer::Listed(report)), QueryParams::List { count_only, .. }) => reply(
             id,
             ResponseResult::PaneChanges(PaneChangeList {
                 checkout: Some(report.checkout.clone()),
@@ -326,7 +374,7 @@ fn handle(
                 result: ChangeHunksResult::Ready(result.clone()),
             }),
         ),
-        (Some(Answer::GitFailed(took)), QueryParams::List { count_only }) => {
+        (Some(Answer::GitFailed(took)), QueryParams::List { count_only, .. }) => {
             let mut list = empty(count_only);
             list.took_ms = *took;
             list.reason = Some(ChangeListReason::GitFailed);
@@ -401,29 +449,36 @@ fn prepare(
                 .ok_or(PrepareError::Error("change_unknown"))?,
         ),
     };
-    let cwd = context
-        .probe
-        .as_ref()
-        .and_then(PaneProcessProbe::working_folder)
-        .or(context.cwd);
-    let cwd = cwd
-        .and_then(|cwd| cwd.canonicalize().ok())
-        .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
     let policy = listing.policy.get().ok_or(match params {
         QueryParams::List { .. } => PrepareError::Pending,
         QueryParams::Open(_) | QueryParams::Hunks(_) => PrepareError::Error("change_refused"),
     })?;
-    let repo = Repository::discover(&cwd, &policy.policy).map_err(|error| match error {
-        DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
-        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
-        DiscoveryError::Refused => PrepareError::RepositoryRefused,
-    })?;
+    // A changed file's id names its own checkout.
+    let (repo, cwd) = match (&listed, &params) {
+        (Some(listed), _) => {
+            let repo =
+                Repository::at(&listed.checkout, &policy.policy).map_err(|error| match error {
+                    DiscoveryError::Refused => PrepareError::Error("change_refused"),
+                    DiscoveryError::Missing | DiscoveryError::Invalid => {
+                        PrepareError::Error("change_gone")
+                    }
+                })?;
+            let cwd = context
+                .working_folder()
+                .unwrap_or_else(|| repo.root.clone());
+            (repo, cwd)
+        }
+        (None, QueryParams::List { checkout, .. }) => {
+            chosen_checkout(&context, &table, checkout.as_deref(), &policy.policy)?
+        }
+        (None, _) => return Err(PrepareError::Error("change_unknown")),
+    };
     let root = repo.root.clone();
     if listed.as_ref().is_some_and(|path| path.checkout != root) {
         return Err(PrepareError::Error("change_gone"));
     }
     let query = match (params, listed) {
-        (QueryParams::List { count_only }, _) => Query::List { count_only },
+        (QueryParams::List { count_only, .. }, _) => Query::List { count_only },
         (QueryParams::Open(_), Some(listed)) => Query::Open(listed.path),
         (QueryParams::Hunks(_), Some(listed)) => Query::Hunks(listed.path),
         (_, None) => return Err(PrepareError::Error("change_unknown")),
@@ -577,7 +632,7 @@ fn empty(count_only: bool) -> PaneChangeList {
 
 fn pending(id: String, params: QueryParams) -> String {
     match params {
-        QueryParams::List { count_only } => {
+        QueryParams::List { count_only, .. } => {
             let mut list = empty(count_only);
             list.partial = true;
             list.retry_ms = Some(RETRY_MS);
@@ -608,7 +663,7 @@ fn pending(id: String, params: QueryParams) -> String {
 
 fn no_checkout(id: String, params: &QueryParams, reason: ChangeListReason) -> String {
     match params {
-        QueryParams::List { count_only } => {
+        QueryParams::List { count_only, .. } => {
             let mut list = empty(*count_only);
             list.reason = Some(reason);
             reply(id, ResponseResult::PaneChanges(list))
@@ -637,6 +692,9 @@ fn failure(id: String, code: &str) -> String {
         "changes_busy" => "change review is busy",
         "git_failed" => "git could not compute the change",
         "server_unavailable" => "pane lookup is unavailable",
+        "checkout_unknown" => "unknown checkout",
+        "commit_unknown" => "unknown commit",
+        "commit_gone" => "commit no longer exists",
         _ => "changed file could not be handed over",
     };
     error_response_json(id, code, message.into())
@@ -655,6 +713,7 @@ mod tests {
             PaneChangesParams {
                 pane_id: "pane".into(),
                 count_only: true,
+                checkout_id: None,
             },
             &api,
             &shared,
