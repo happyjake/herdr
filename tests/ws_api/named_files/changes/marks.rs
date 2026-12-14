@@ -530,3 +530,84 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
         "ticket_unknown"
     );
 }
+
+#[test]
+fn change_review_change_marks_capability_and_wire_artifacts() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let named = fixture.request("ping", json!({}))["result"]["capabilities"]["named_files"].clone();
+    assert_eq!(named["change_marks"], true);
+    assert_eq!(named["change_marks"], named["changes"]);
+    let list = listed(&fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+    let other = fixture.pane_at(&root);
+    assert_eq!(
+        hunks_reply(&fixture, &other, id)["error"]["code"],
+        "change_unknown"
+    );
+    fixture.reload("extra_secrets = ['base.txt']");
+    assert_eq!(
+        hunks_reply(&fixture, &pane, id)["error"]["code"],
+        "change_refused"
+    );
+    fixture.reload("enabled = false");
+    let ping = fixture.request("ping", json!({}));
+    assert!(ping["result"]["capabilities"].get("named_files").is_none());
+    assert_eq!(
+        hunks_reply(&fixture, &pane, id)["error"]["code"],
+        "named_files_off"
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(
+        &fs::read(root.join("docs/next/api/herdr-api.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let request_schema = &schema["schemas"]["request"];
+    let method = request_schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|method| method["properties"]["method"]["const"] == "pane.change.hunks")
+        .expect("hunks request");
+    let params = method["properties"]["params"]["$ref"].as_str().unwrap();
+    let params = schema.pointer(params.strip_prefix('#').unwrap()).unwrap();
+    let fields = params["properties"].as_object().unwrap();
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["id", "pane_id"]
+    );
+    let drop = &request_schema["$defs"]["PaneFileTicketDropParams"];
+    assert_eq!(drop["properties"].as_object().unwrap().len(), 1);
+    assert_eq!(drop["required"], json!(["ticket"]));
+
+    let result = &schema["schemas"]["success_response"];
+    let defs = &result["$defs"];
+    assert_eq!(
+        defs["NamedFilesCapability"]["properties"]["change_marks"]["type"],
+        "boolean"
+    );
+    assert!(defs["ChangedFile"]["properties"]["hash"]["type"].is_array());
+    assert!(result.to_string().contains("\"pane_change_hunks\""));
+    let doc =
+        fs::read_to_string(root.join("docs/next/website/src/content/docs/socket-api.mdx")).unwrap();
+    for term in [
+        "capabilities.named_files.change_marks",
+        "pane.change.hunks",
+        "pane_change_hunks",
+        "old_no_newline",
+        "removed_cut",
+        "removed_bytes",
+        "2,000 hunks",
+        "changed-file id",
+    ] {
+        assert!(
+            doc.contains(term),
+            "socket API documentation is missing {term}"
+        );
+    }
+}
