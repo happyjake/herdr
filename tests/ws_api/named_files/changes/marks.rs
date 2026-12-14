@@ -1,0 +1,223 @@
+use super::*;
+
+fn hunks_reply(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    fixture.request("pane.change.hunks", json!({"pane_id":pane,"id":id}))
+}
+
+fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    until(|| {
+        let reply = hunks_reply(fixture, pane, id);
+        assert_eq!(reply["result"]["type"], "pane_change_hunks", "{reply}");
+        let result = &reply["result"];
+        (result["pending"] != true).then(|| result.clone())
+    })
+}
+
+fn oracle(root: &Path, base: &str, paths: &[&str]) -> (Vec<Value>, usize) {
+    let output = git_command(root)
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=none",
+            "-M",
+            "-U0",
+            base,
+            "--",
+        ])
+        .args(paths)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    fn range(word: &str) -> (u64, u64) {
+        let (start, count) = word[1..].split_once(',').unwrap_or((&word[1..], "1"));
+        (start.parse().unwrap(), count.parse().unwrap())
+    }
+
+    let mut expected = Vec::new();
+    let mut removed_bytes = 0;
+    let records: Vec<_> = output
+        .stdout
+        .split_inclusive(|&byte| byte == b'\n')
+        .collect();
+    for (index, line) in records.iter().enumerate() {
+        let Some(header) = line.strip_prefix(b"@@ ") else {
+            continue;
+        };
+        let mut ranges = std::str::from_utf8(header.split(|&b| b == b'@').next().unwrap())
+            .unwrap()
+            .split_ascii_whitespace();
+        let (old_start, old_lines) = range(ranges.next().unwrap());
+        let (new_start, new_lines) = range(ranges.next().unwrap());
+        let mut hunk = json!({
+            "old_start":old_start,"old_lines":old_lines,
+            "new_start":new_start,"new_lines":new_lines,
+        });
+        let mut removed = Vec::new();
+        let mut last = 0;
+        for line in &records[index + 1..] {
+            match line[0] {
+                b'-' => removed.extend_from_slice(&line[1..]),
+                b'+' => {}
+                b'\\' if last == b'-' => {
+                    hunk["old_no_newline"] = true.into();
+                    assert_eq!(removed.pop(), Some(b'\n'));
+                }
+                b'\\' if last == b'+' => hunk["new_no_newline"] = true.into(),
+                _ => break,
+            }
+            last = line[0];
+        }
+        if old_lines > 0 {
+            hunk["removed"] = String::from_utf8_lossy(&removed).into_owned().into();
+        }
+        removed_bytes += removed.len();
+        expected.push(hunk);
+    }
+    (expected, removed_bytes)
+}
+
+#[test]
+fn change_review_hunks_match_git_zero_context() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let dependency = fixture.home.join("dependency");
+    repo(&root, "main");
+    repo(&dependency, "main");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            dependency.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let cases = [
+        (
+            "edit.txt",
+            "first\noriginal\nlast\n",
+            "first\nreplacement\nlast\n",
+        ),
+        ("first.txt", "first\nsecond\n", "changed\nsecond\n"),
+        ("last.txt", "first\nlast\n", "first\nchanged\n"),
+        ("top.txt", "remove\nkeep\n", "keep\n"),
+        ("end.txt", "keep\nremove\n", "keep\n"),
+        ("add.txt", "keep\n", "added\nkeep\n"),
+        ("no-end.txt", "keep\nold", "keep\nnew"),
+        ("add-end.txt", "same", "same\n"),
+        ("remove-end.txt", "same\n", "same"),
+        ("branch.txt", "on the base\n", "committed on topic\n"),
+        (
+            "staged.txt",
+            "before stage\n",
+            "only in the index and working file\n",
+        ),
+    ];
+    for (path, before, _) in cases {
+        fs::write(root.join(path), before).unwrap();
+    }
+    let rename: String = (0..30).map(|n| format!("keep this line {n}\n")).collect();
+    fs::write(root.join("before.txt"), &rename).unwrap();
+    fs::write(root.join("deleted.txt"), "deleted\n").unwrap();
+    fs::write(root.join("binary.dat"), b"before\0binary").unwrap();
+    commit(&root);
+
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("branch.txt"), cases[9].2).unwrap();
+    commit(&root);
+    git(&root, &["switch", "-q", "main"]);
+    fs::write(root.join("default-only.txt"), "ahead of merge base\n").unwrap();
+    commit(&root);
+    git(&root, &["switch", "-q", "topic"]);
+    let base = git(&root, &["merge-base", "HEAD", "main"]);
+    assert_ne!(base, git(&root, &["rev-parse", "main"]));
+
+    for (path, _, after) in cases {
+        fs::write(root.join(path), after).unwrap();
+    }
+    git(&root, &["add", "staged.txt"]);
+    git(&root, &["mv", "before.txt", "after.txt"]);
+    fs::write(
+        root.join("after.txt"),
+        rename.replace("line 12", "line changed"),
+    )
+    .unwrap();
+    fs::write(root.join("tracked-new.txt"), "tracked\n").unwrap();
+    git(&root, &["add", "tracked-new.txt"]);
+    fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+    fs::write(root.join("binary.dat"), b"after\0binary").unwrap();
+    let module = root.join("module");
+    fs::write(module.join("base.txt"), "new submodule commit\n").unwrap();
+    git(
+        &module,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qam",
+            "snapshot",
+        ],
+    );
+    git(&root, &["config", "diff.external", "false"]);
+
+    let pane = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    assert_eq!(list["total"], cases.len() + 6, "{list}");
+    assert!(!list.to_string().contains("default-only.txt"));
+    for (path, from) in cases
+        .into_iter()
+        .map(|(path, _, _)| (path, None))
+        .chain([("after.txt", Some("before.txt"))])
+    {
+        let paths: Vec<_> = from.into_iter().chain([path]).collect();
+        let (expected, bytes) = oracle(&root, base.trim(), &paths);
+        assert!(!expected.is_empty(), "{path}");
+        let row = file(&list, path);
+        let result = hunks(&fixture, &pane, &row["id"]);
+        assert_eq!(result["id"], row["id"], "{path}");
+        assert_eq!(result["path"], path);
+        assert_eq!(result["kind"], row["kind"], "{path}");
+        assert_eq!(result["from"].as_str(), from, "{path}");
+        assert_eq!(result["hunks"], json!(expected), "{path}");
+        assert_eq!(result["total"], expected.len(), "{path}");
+        assert_eq!(result["removed_bytes"], bytes, "{path}");
+        assert_eq!(result["truncated"], false, "{path}");
+        assert!(result["version"].is_string(), "{path}");
+    }
+    for (path, kind) in [
+        ("tracked-new.txt", "new"),
+        ("untracked.txt", "new"),
+        ("deleted.txt", "deleted"),
+    ] {
+        let result = hunks(&fixture, &pane, &file(&list, path)["id"]);
+        assert_eq!(result["kind"], kind, "{path}");
+        assert_eq!(result["whole"], true, "{path}");
+        assert_eq!(result["hunks"], json!([]), "{path}");
+        assert_eq!(result["total"], 0, "{path}");
+        assert_eq!(result["removed_bytes"], 0, "{path}");
+        assert_eq!(result["truncated"], false, "{path}");
+        assert_eq!(result.get("version").is_some(), kind == "new", "{path}");
+    }
+    let binary = hunks(&fixture, &pane, &file(&list, "binary.dat")["id"]);
+    assert_eq!(binary["binary"], true);
+    assert!(binary.get("hunks").is_none());
+    let row = file(&list, "module");
+    let submodule = hunks(&fixture, &pane, &row["id"]);
+    let patch = open(&fixture, &pane, &row["id"]);
+    assert_eq!(submodule["kind"], "submodule");
+    assert!(submodule.get("hunks").is_none());
+    for side in ["from_commit", "to_commit"] {
+        assert!(submodule[side].is_string(), "{submodule}");
+        assert_eq!(submodule[side], patch["result"][side]);
+    }
+}

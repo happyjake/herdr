@@ -2,6 +2,9 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+#[path = "changes/marks.rs"]
+mod marks;
+
 fn git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
