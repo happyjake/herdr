@@ -408,16 +408,21 @@ fn change_review_retry_uses_the_completed_scan_before_refreshing() {
     let (root, pane) = stand_in.checkout("one");
     fs::write(root.join(".git/delay"), ".3").unwrap();
     assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
-    for _ in 0..2 {
-        thread::sleep(Duration::from_millis(500));
-        let result = changes(&stand_in.fixture, &pane);
-        if result["partial"] == false {
-            assert_eq!(result["total"], 1, "{result}");
-            assert!(result["age_ms"].as_u64().unwrap() > 0);
-            return;
-        }
-    }
-    panic!("polling missed a completed scan");
+    let finished = (0..2)
+        .find_map(|_| {
+            thread::sleep(Duration::from_millis(500));
+            let result = changes(&stand_in.fixture, &pane);
+            (result["partial"] == false).then_some(result)
+        })
+        .expect("polling missed a completed scan");
+    assert_eq!(finished["total"], 1, "{finished}");
+
+    fs::write(root.join(".git/stall"), "").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let held = changes(&stand_in.fixture, &pane);
+    assert_eq!(held["partial"], false, "{held}");
+    assert_eq!(held["total"], 1, "{held}");
+    assert!(held["age_ms"].as_u64().unwrap() > 0);
 }
 
 #[test]
