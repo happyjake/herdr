@@ -39,6 +39,44 @@ use super::{
 const POLL: Duration = Duration::from_millis(5);
 const HISTORY_LIMIT: usize = 10;
 
+/// What is left of a request's hold. Every wait within it goes through
+/// [`Hold::wait`] or [`Hold::step`], so none runs past the deadline.
+#[derive(Clone, Copy)]
+pub(super) struct Hold<'a> {
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Hold<'_> {
+    pub(super) fn check(&self) -> io::Result<()> {
+        match self.step() {
+            Some(_) => Ok(()),
+            None => Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+
+    /// The longest the next wait may last: the smaller of a poll and what
+    /// is left of the hold. `None` once it has run out or the request was
+    /// cancelled.
+    pub(super) fn step(&self) -> Option<Duration> {
+        let left = remaining(self.deadline);
+        if (self.cancelled)() || left.is_zero() {
+            return None;
+        }
+        Some(left.min(POLL))
+    }
+
+    /// Calls `wait` with each step until it yields or the hold runs out.
+    pub(super) fn wait<T>(&self, mut wait: impl FnMut(Duration) -> Option<T>) -> Option<T> {
+        while let Some(step) = self.step() {
+            if let Some(value) = wait(step) {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
 /// The judgment a row of `pane.changes` passes, made at answer time for every
 /// path that is listed: the name, and what the path is on disk now. A kept
 /// name verdict only filters the candidates; it never permits a listing.
@@ -237,6 +275,10 @@ fn handle(
             .as_ref()
             .is_some_and(|request| request.cancelled.load(Ordering::Acquire))
     };
+    let hold = Hold {
+        deadline,
+        cancelled: &cancelled,
+    };
     let kind = match &request {
         Request::Search(_) => None,
         Request::Related(file) => Some(file.clone()),
@@ -262,16 +304,13 @@ fn handle(
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let prepared = loop {
-        if cancelled() {
-            break None;
-        }
-        match receiver.recv_timeout(remaining(deadline).min(POLL)) {
-            Ok(result) => break Some(result),
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-            Err(_) => break None,
-        }
-    };
+    let prepared = hold
+        .wait(|step| match receiver.recv_timeout(step) {
+            Ok(result) => Some(Some(result)),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(None),
+        })
+        .flatten();
     let prepared = match prepared {
         Some(Ok(prepared)) => prepared,
         Some(Err(PrepareError::Api(response))) => return response,
@@ -299,12 +338,7 @@ fn handle(
     let cached = prepared.submission.kept.is_some();
     let answer = prepared.submission.kept.clone().or_else(|| {
         let flight = prepared.submission.flight.as_ref()?;
-        while !cancelled() && Instant::now() < deadline {
-            if let Some(ready) = flight.wait(remaining(deadline).min(POLL)) {
-                return Some(ready);
-            }
-        }
-        None
+        hold.wait(|step| flight.wait(step))
     });
     if cancelled() {
         return pending(id, &request, known());
@@ -346,22 +380,20 @@ fn handle(
             let Some(flight) = identify else {
                 return pending(id, &request, None);
             };
-            let learned = loop {
-                if let Some(checkout) = flight.checkout() {
-                    break Ok(checkout.clone());
-                }
-                if cancelled() || Instant::now() >= deadline {
-                    break Err(None);
-                }
-                if let Some(ready) = flight.wait(remaining(deadline).min(POLL)) {
-                    break match ready.answer.as_ref() {
+            let learned = flight.checkout().cloned().map(Ok).or_else(|| {
+                hold.wait(|step| {
+                    if let Some(checkout) = flight.checkout() {
+                        return Some(Ok(checkout.clone()));
+                    }
+                    Some(match flight.wait(step)?.answer.as_ref() {
                         Answer::Identified(checkout) => Ok((**checkout).clone()),
                         Answer::GitFailed(took) => Err(Some((ChangeListReason::GitFailed, *took))),
                         Answer::RepositoryRefused => Err(Some((ChangeListReason::NoCheckout, 0))),
                         _ => Err(None),
-                    };
-                }
-            };
+                    })
+                })
+            });
+            let learned = learned.unwrap_or(Err(None));
             match learned {
                 Ok(checkout) => checkout,
                 Err(Some((reason, took))) => return unavailable(id, &request, reason, took),
@@ -372,13 +404,7 @@ fn handle(
     let Some(policy) = listing.policy.get() else {
         return pending(id, &request, Some(checkout));
     };
-    let check = || {
-        if cancelled() || Instant::now() >= deadline {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            Ok(())
-        }
-    };
+    let check = || hold.check();
     let current = {
         let shared = shared.clone();
         let listing = listing.clone();
@@ -391,7 +417,7 @@ fn handle(
                     .is_some_and(|policy| policy.generation == generation)
         }
     };
-    let verdicts = index::verdicts(&ready.answer, &prepared.repo.root, &policy, current, check);
+    let verdicts = index::verdicts(&ready.answer, &prepared.repo.root, &policy, current, hold);
     let allowed = match verdicts {
         Ok(allowed) => allowed,
         Err(_) => return pending(id, &request, Some(checkout)),
@@ -445,7 +471,7 @@ fn handle(
                 checkout,
                 policy: &policy,
             }
-            .finish(index, &allowed, check);
+            .finish(index, &allowed, hold);
             match result {
                 Ok(response) => reply(id, ResponseResult::PaneFileRelated(response)),
                 Err(PrepareError::Error(code)) => failure(id, code),
@@ -615,8 +641,9 @@ impl RelatedRequest<'_> {
         self,
         index: &index::Index,
         allowed: &[bool],
-        check: impl Fn() -> io::Result<()>,
+        hold: Hold<'_>,
     ) -> Result<PaneFileRelated, PrepareError> {
+        let check = || hold.check();
         let Self {
             prepared,
             listing,
@@ -636,7 +663,7 @@ impl RelatedRequest<'_> {
         if !allowed[position] {
             return Err(PrepareError::Error("file_refused"));
         }
-        let nearby = ranking::neighbours(index, allowed, source, &check)
+        let nearby = ranking::neighbours(index, allowed, source, check)
             .map_err(|_| PrepareError::Pending)?;
         let disk = OnDisk::new(&policy.policy, &prepared.repo.root);
         let nearby = ranking::Neighbours {
@@ -663,13 +690,10 @@ impl RelatedRequest<'_> {
                 })
                 .and_then(|submission| {
                     submission.kept.map(|ready| (ready, true)).or_else(|| {
+                        // A read that finishes after the hold is left out.
                         let flight = submission.flight?;
-                        while check().is_ok() {
-                            if let Some(ready) = flight.wait(POLL) {
-                                return Some((ready, false));
-                            }
-                        }
-                        None
+                        hold.wait(|step| flight.wait(step))
+                            .map(|ready| (ready, false))
                     })
                 }),
             _ => None,
@@ -887,4 +911,42 @@ fn read_record(input: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<boo
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_wait_is_never_asked_to_outlast_the_hold() {
+        let open = || false;
+        let left = Duration::from_millis(2);
+        let hold = Hold {
+            deadline: Instant::now() + left,
+            cancelled: &open,
+        };
+        let mut asked = Vec::new();
+        // A stand-in that stalls for every step it is given.
+        let got = hold.wait(|step| {
+            asked.push(step);
+            std::thread::sleep(step);
+            None::<()>
+        });
+        assert_eq!(got, None);
+        assert!(!asked.is_empty());
+        assert!(asked.iter().all(|step| *step <= left), "{asked:?}");
+
+        let spent = Hold {
+            deadline: Instant::now(),
+            cancelled: &open,
+        };
+        let mut called = false;
+        let got = spent.wait(|_| {
+            called = true;
+            Some(())
+        });
+        assert_eq!(got, None);
+        assert!(!called);
+        assert!(spent.check().is_err());
+    }
 }

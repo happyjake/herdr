@@ -1,7 +1,7 @@
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::platform::named_file::{self, Facts};
 
@@ -9,11 +9,10 @@ use super::super::super::{policy::Policy, policy_cache::PolicySnapshot};
 use super::super::checkout::{ms, Answer, Work};
 use super::super::git_lane::{path_from_git, Command, Git};
 use super::super::repository::Repository;
-use super::read_record;
+use super::{read_record, Hold};
 
 const PATH_LIMIT: usize = 200_000;
 const CHUNK: usize = 128;
-const POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::api::named_files::changes) struct Stamp(Option<Facts>);
@@ -82,8 +81,8 @@ impl Index {
 
 /// The kept name verdicts of `answer`'s list under `policy`. When they are
 /// not complete, the one pass for this list and policy generation is started
-/// or joined, and the caller waits for it while `check` allows. A request
-/// whose wait ends leaves the pass running; a later request finds it further
+/// or joined, and the caller waits for it within `hold`. A request
+/// whose hold ends leaves the pass running; a later request finds it further
 /// along or done. A pass ends early when `current` says its policy or its
 /// listing was replaced, or when its list is dropped.
 pub(super) fn verdicts(
@@ -91,7 +90,7 @@ pub(super) fn verdicts(
     root: &Path,
     policy: &Arc<PolicySnapshot>,
     current: impl Fn() -> bool + Send + 'static,
-    check: impl Fn() -> io::Result<()>,
+    hold: Hold<'_>,
 ) -> io::Result<Arc<[bool]>> {
     let Answer::Indexed(index) = answer.as_ref() else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -129,10 +128,10 @@ pub(super) fn verdicts(
                 return Err(io::ErrorKind::Interrupted.into());
             }
         }
-        check()?;
+        let step = hold.step().ok_or(io::ErrorKind::TimedOut)?;
         state = verdicts
             .finished
-            .wait_timeout(state, POLL)
+            .wait_timeout(state, step)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
