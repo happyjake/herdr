@@ -138,3 +138,50 @@ fn file_search_reports_match_totals_and_index_truncation() {
     assert_eq!(missing["truncated"], true);
     assert_eq!(missing["files"], json!([]));
 }
+
+fn related_reply(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    fixture.request("pane.file.related", json!({"pane_id":pane,"file_id":id}))
+}
+
+fn related(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    until(|| {
+        let reply = related_reply(fixture, pane, id);
+        assert_eq!(reply["result"]["type"], "pane_file_related", "{reply}");
+        let result = &reply["result"];
+        (result["partial"] == false).then(|| result.clone())
+    })
+}
+
+#[test]
+fn file_search_and_related_omit_refused_paths_from_every_count() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for path in [
+        "src/needle.go",
+        "src/needle.spec.go",
+        "src/.env",
+        "src/neighbour.go",
+        ".ssh/needle_test.go",
+    ] {
+        write(&root, path, "tracked content\n");
+    }
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    fixture.reload("extra_secrets = ['needle.spec.go']");
+
+    let matches = search(&fixture, &pane, "needle");
+    assert_eq!(matches["total"], 1, "{matches}");
+    assert_eq!(paths(&matches["files"]), ["src/needle.go"]);
+    assert_eq!(search(&fixture, &pane, ".env")["total"], 0);
+    let related = related(&fixture, &pane, &matches["files"][0]["id"]);
+    assert_eq!(related["pair"], json!([]), "{related}");
+    assert_eq!(paths(&related["together"]), ["src/neighbour.go"]);
+    assert_eq!(related["together"][0]["count"], 1);
+    assert_eq!(paths(&related["folder"]), ["src/neighbour.go"]);
+    assert_eq!(related["folder_total"], 1);
+    for hidden in ["needle_test", "needle.spec", ".env"] {
+        assert!(!related.to_string().contains(hidden), "{related}");
+    }
+}
