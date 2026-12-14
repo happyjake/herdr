@@ -481,6 +481,22 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             json!({"ticket":"t_test"}),
             json!({"type":"ok"}),
         ),
+        (
+            "pane.file.search",
+            json!({"pane_id":"w1:p1","query":"read view"}),
+            json!({
+                "type":"pane_file_search","checkout":null,"files":[],"total":0,
+                "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
+            }),
+        ),
+        (
+            "pane.file.related",
+            json!({"pane_id":"w1:p1","file_id":"g_test"}),
+            json!({
+                "type":"pane_file_related","checkout":null,
+                "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
+            }),
+        ),
     ];
     let names = cases.each_ref().map(|(name, ..)| *name);
     let is_named_file_method =
