@@ -123,6 +123,10 @@ if [ "${cwd##*/}" = checkout ]; then
         *' --untracked-files=all '*|*' --others '*)
             if [ -e "$cwd/.git/delay" ]; then sleep "$(cat "$cwd/.git/delay")"; fi;;
     esac
+    case " $* " in
+        *' status '*' -- base.txt '*|*' status '*' -- second.txt '*)
+            while [ -e "$cwd/.git/stall-opens" ]; do sleep .04; done;;
+    esac
     if [ -e "$cwd/.git/stall" ]; then
         while [ -e "$cwd/.git/stall" ]; do sleep .04; done
     fi
@@ -159,13 +163,18 @@ exec /usr/bin/git "$@"
     }
 
     fn child(&self, after: usize) -> i32 {
+        self.child_matching(after, |_| true)
+    }
+
+    fn child_matching(&self, after: usize, matches: impl Fn(&str) -> bool) -> i32 {
         until(|| {
             self.calls()
                 .lines()
                 .skip(after)
                 .find(|line| {
-                    line.contains(" --no-optional-locks ")
-                        || line.contains("\t--no-optional-locks ")
+                    matches(line)
+                        && (line.contains(" --no-optional-locks ")
+                            || line.contains("\t--no-optional-locks "))
                 })
                 .and_then(|line| line.split('\t').next()?.parse().ok())
         })
@@ -211,7 +220,7 @@ fn change_review_stuck_git_is_reaped_after_its_last_waiter_expires() {
     until(|| (!alive(child)).then_some(()));
     assert!(start.elapsed() >= Duration::from_secs(4));
     fs::remove_file(stall).unwrap();
-    assert_eq!(listed(&stand_in.fixture, &pane)["total"], 1);
+    list_when(&stand_in.fixture, &pane, |report| report["total"] == 1);
 }
 
 #[test]
@@ -247,7 +256,8 @@ fn change_review_newer_open_cancels_and_reaps_the_previous_git() {
     let (root, pane) = stand_in.checkout("one");
     fs::write(root.join("second.txt"), "second\n").unwrap();
     let list = listed(&stand_in.fixture, &pane);
-    fs::write(root.join(".git/stall"), "").unwrap();
+    let stall = root.join(".git/stall-opens");
+    fs::write(&stall, "").unwrap();
     let after = stand_in.calls().lines().count();
     let first = stand_in.fixture.request(
         "pane.change.open",
@@ -255,7 +265,9 @@ fn change_review_newer_open_cancels_and_reaps_the_previous_git() {
     );
     assert_eq!(first["result"]["pending"], true, "{first}");
     assert_eq!(first["result"]["retry_ms"], 500);
-    let child = stand_in.child(after);
+    let child = stand_in.child_matching(after, |line| {
+        line.contains(" status ") && line.ends_with(" -- base.txt")
+    });
     assert!(
         alive(child),
         "the first Git process should still be stalled"
@@ -274,7 +286,7 @@ fn change_review_newer_open_cancels_and_reaps_the_previous_git() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    fs::remove_file(root.join(".git/stall")).unwrap();
+    fs::remove_file(stall).unwrap();
     assert_eq!(
         open(&stand_in.fixture, &pane, second)["result"]["path"],
         "second.txt"
