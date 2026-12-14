@@ -26,10 +26,14 @@ fn count(fixture: &NamedFileServer, pane: &str) -> Value {
 }
 
 fn count_once(fixture: &NamedFileServer, pane: &str) -> Value {
-    let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    let reply = count_reply(fixture, pane);
     let result = &reply["result"];
     assert_eq!(result["type"], "pane_changes", "{reply}");
     result.clone()
+}
+
+fn count_reply(fixture: &NamedFileServer, pane: &str) -> Value {
+    fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}))
 }
 
 fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
@@ -458,7 +462,7 @@ fn change_review_one_count_finishes_when_git_takes_seven_seconds() {
 }
 
 #[test]
-fn change_review_slow_count_finishes_after_the_requesting_pane_closes() {
+fn change_review_slow_count_finishes_when_another_requesting_pane_stays_open() {
     let _lock = test_lock();
     let stand_in = StandIn::start();
     let fixture = &stand_in.fixture;
@@ -466,6 +470,7 @@ fn change_review_slow_count_finishes_after_the_requesting_pane_closes() {
     let next_pane = fixture.pane_at(&root);
     fs::write(root.join(".git/delay"), "7").unwrap();
     assert_eq!(count_once(fixture, &pane)["partial"], true);
+    assert_eq!(count_once(fixture, &next_pane)["partial"], true);
     let closed = fixture.request("pane.close", json!({"pane_id":pane}));
     assert_eq!(closed["result"]["type"], "ok", "{closed}");
 
@@ -500,4 +505,168 @@ fn change_review_slow_count_refresh_is_kept_between_fifteen_second_polls() {
     assert_eq!(next["total"], 2, "{next}");
     assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
     assert_eq!(next["retry_ms"], 500, "{next}");
+}
+
+#[test]
+fn change_review_closed_panes_free_all_four_count_slots() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let checkouts: Vec<_> = (0..5).map(|n| stand_in.checkout(&n.to_string())).collect();
+    let children: Vec<_> = checkouts[..4]
+        .iter()
+        .map(|(root, pane)| {
+            fs::write(root.join(".git/stall"), "").unwrap();
+            let after = stand_in.calls().lines().count();
+            assert_eq!(count_once(fixture, pane)["partial"], true);
+            let child = stand_in.child(after);
+            assert!(alive(child));
+            child
+        })
+        .collect();
+    for (_, pane) in &checkouts[..4] {
+        let closed = fixture.request("pane.close", json!({"pane_id":pane}));
+        assert_eq!(closed["result"]["type"], "ok", "{closed}");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let pane = &checkouts[4].1;
+    loop {
+        let reply = count_reply(fixture, pane);
+        assert!(
+            Instant::now() < deadline,
+            "live checkout did not get a count within 3 seconds of closing the four panes: {reply}"
+        );
+        if reply["result"]["partial"] == false {
+            assert_eq!(reply["result"]["total"], 1, "{reply}");
+            assert!(children.into_iter().all(|child| !alive(child)));
+            break;
+        }
+        assert!(
+            reply["error"]["code"] == "changes_busy" || reply["result"]["partial"] == true,
+            "{reply}"
+        );
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+#[test]
+fn change_review_silent_hunks_releases_the_checkout_for_a_count() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let (root, pane) = stand_in.checkout("one");
+    let list = listed(fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+    fs::write(root.join(".git/stall-hunks-retry"), "").unwrap();
+    let after = stand_in.calls().lines().count();
+    let start = Instant::now();
+    let first = fixture.request("pane.change.hunks", json!({"pane_id":pane,"id":id}));
+    assert_eq!(first["result"]["pending"], true, "{first}");
+    let child = stand_in.child_matching(after, |line| line.contains(" -U0 "));
+    assert!(alive(child));
+    while alive(child) {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "silent hunks Git child was still alive after 8 seconds"
+        );
+        thread::sleep(Duration::from_millis(35));
+    }
+    assert!(start.elapsed() >= Duration::from_secs(5));
+
+    fs::write(root.join("added.txt"), "second change\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let reply = count_once(fixture, &pane);
+        assert!(Instant::now() < deadline, "live count was blocked: {reply}");
+        if reply["partial"] == false && reply["total"] == 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+#[test]
+fn change_review_stuck_git_is_reaped_after_its_kind_specific_lease() {
+    struct Trial {
+        kind: &'static str,
+        start: Instant,
+        child: i32,
+        window: std::ops::Range<Duration>,
+        reaped: Option<Duration>,
+    }
+
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let list_checkout = stand_in.checkout("list");
+    let count_checkout = stand_in.checkout("count");
+    let shared_checkout = stand_in.checkout("shared");
+    let mut trials = Vec::new();
+    for (kind, (root, pane), min, max) in [
+        ("list", &list_checkout, 5, 8),
+        ("count", &count_checkout, 18, 22),
+        ("list shared with a count", &shared_checkout, 18, 22),
+    ] {
+        fs::write(root.join(".git/stall"), "").unwrap();
+        let after = stand_in.calls().lines().count();
+        let start = Instant::now();
+        let first = if kind == "count" {
+            count_once(fixture, pane)
+        } else {
+            changes(fixture, pane)
+        };
+        assert_eq!(first["partial"], true, "{first}");
+        let child = stand_in.child(after);
+        assert!(alive(child));
+        let start = if root == &shared_checkout.0 {
+            let count_start = Instant::now();
+            assert_eq!(count_once(fixture, pane)["partial"], true);
+            assert_eq!(changes(fixture, pane)["partial"], true);
+            assert!(alive(child));
+            // Both requests joined the same stalled command.
+            assert_eq!(stand_in.calls().lines().count(), after + 1);
+            count_start
+        } else {
+            start
+        };
+        trials.push(Trial {
+            kind,
+            start,
+            child,
+            window: Duration::from_secs(min)..Duration::from_secs(max),
+            reaped: None,
+        });
+    }
+
+    // Observe independent checkouts together so the long leases run in parallel.
+    let deadline = Instant::now() + Duration::from_secs(23);
+    while trials.iter().any(|trial| trial.reaped.is_none()) {
+        assert!(
+            Instant::now() < deadline,
+            "expired Git child was not reaped"
+        );
+        for trial in &mut trials {
+            if trial.reaped.is_none() && !alive(trial.child) {
+                trial.reaped = Some(trial.start.elapsed());
+            }
+        }
+        thread::sleep(Duration::from_millis(35));
+    }
+    for Trial {
+        kind,
+        window,
+        reaped,
+        ..
+    } in trials
+    {
+        let elapsed = reaped.unwrap();
+        assert!(
+            window.contains(&elapsed),
+            "{kind} Git child was reaped after {elapsed:?}, expected {window:?}"
+        );
+    }
+    let (root, pane) = list_checkout;
+    fs::remove_file(root.join(".git/stall")).unwrap();
+    list_when(fixture, &pane, |reply| reply["total"] == 1);
 }

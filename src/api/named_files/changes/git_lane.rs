@@ -19,7 +19,8 @@ const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
 const JOB_LIMIT: Duration = Duration::from_secs(30);
 // The count polls every 15 seconds. Allow three seconds for scheduling.
-const WAITER_LEASE: Duration = Duration::from_secs(18);
+const COUNT_LEASE: Duration = Duration::from_secs(18);
+const WAITER_LEASE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
 const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -83,7 +84,7 @@ pub(super) struct Flight {
 
 impl Flight {
     fn new(work: Work) -> Self {
-        let waiters = Mutex::new(vec![(work.owner.clone(), Instant::now() + WAITER_LEASE)]);
+        let waiters = Mutex::new(vec![(work.owner.clone(), Self::lease_end(&work.query))]);
         Self {
             work,
             cancelled: AtomicBool::new(false),
@@ -105,25 +106,44 @@ impl Flight {
         });
     }
 
-    fn renew(&self, owner: &Weak<PaneFiles>) {
+    fn lease_end(query: &Query) -> Instant {
+        let lease = if matches!(query, Query::List { count_only: true }) {
+            COUNT_LEASE
+        } else {
+            WAITER_LEASE
+        };
+        Instant::now() + lease
+    }
+
+    fn renew(&self, work: &Work) {
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        waiters.retain(|(existing, until)| !existing.ptr_eq(owner) && *until > now);
-        waiters.push((owner.clone(), now + WAITER_LEASE));
+        waiters.retain(|(_, until)| *until > now);
+        let deadline = Self::lease_end(&work.query);
+        // A list and count may share a flight. Keep the latest expiration
+        // among the requests from this pane.
+        if let Some((_, until)) = waiters
+            .iter_mut()
+            .find(|(owner, _)| owner.ptr_eq(&work.owner))
+        {
+            *until = (*until).max(deadline);
+        } else {
+            waiters.push((work.owner.clone(), deadline));
+        }
     }
 
     fn wanted(&self) -> bool {
         if self.cancelled.load(Ordering::Acquire) {
             return false;
         }
-        // Interest lasts for the whole lease, including brief gaps after
-        // a connection closes or a pane is retired.
         let now = Instant::now();
         self.waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|(_, until)| *until > now)
+            .any(|(owner, until)| {
+                *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
+            })
     }
 
     pub(super) fn wait(&self, remaining: Duration) -> Option<Ready> {
@@ -237,7 +257,7 @@ impl Lane {
                 .chain(&entry.waiting)
                 .find(|job| !job.cancelled.load(Ordering::Acquire) && job.work.covers(&work))
             {
-                existing.renew(&work.owner);
+                existing.renew(&work);
                 return Some(Submission {
                     kept,
                     flight: Some(existing.clone()),
