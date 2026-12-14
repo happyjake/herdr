@@ -138,6 +138,7 @@ if [ "${cwd##*/}" = checkout ]; then
                     /usr/bin/git "$@" || exit_code=$?
                     : > "$cwd/.git/hunks-printed"
                     while [ -e "$cwd/.git/stall-hunks" ]; do sleep .04; done
+                    if [ -e "$cwd/.git/fail-completed-hunks" ]; then exit 75; fi
                     exit "$exit_code"
                 fi
             fi
