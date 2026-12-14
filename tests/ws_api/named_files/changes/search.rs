@@ -554,3 +554,43 @@ fn file_search_related_history_uses_git_peers_and_keeps_completed_history() {
         "file_refused"
     );
 }
+
+fn related_pending(checkout: &Value) -> String {
+    format!(
+        r#"{{"id":"named-file-test","result":{{"type":"pane_file_related","checkout":{},"partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}}}}"#,
+        checkout_bytes(checkout)
+    )
+}
+
+#[test]
+fn file_search_and_related_use_exact_pending_wire_shapes() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let (unknown_root, unknown) = stand_in.checkout("discovering");
+    let named = super::super::open::listed(fixture, &unknown, &["base.txt"]);
+    let (known_root, known) = stand_in.checkout("known");
+    let report = listed(fixture, &known);
+    let target = &file(&report, "base.txt")["id"];
+
+    fs::write(unknown_root.join(".git/stall"), "").unwrap();
+    fs::write(known_root.join(".git/stall-index"), "").unwrap();
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    for (pane, id, checkout) in [
+        (&unknown, &json!(named["base.txt"]), &Value::Null),
+        (&known, target, &report["checkout"]),
+    ] {
+        let search = raw_reply(
+            &mut ws,
+            "pane.file.search",
+            json!({"pane_id":pane,"query":"base"}),
+        );
+        assert_eq!(search, search_pending(checkout));
+        let related = raw_reply(
+            &mut ws,
+            "pane.file.related",
+            json!({"pane_id":pane,"file_id":id}),
+        );
+        assert_eq!(related, related_pending(checkout));
+    }
+}
