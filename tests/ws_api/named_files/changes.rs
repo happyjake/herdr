@@ -332,3 +332,239 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
     fs::write(root.join("base.txt"), "changed again and longer\n").unwrap();
     assert_eq!(listed(&stand_in.fixture, &pane)["reason"], "git_failed");
 }
+
+#[test]
+fn change_review_real_checkout_lists_each_kind_and_opens_the_matching_change() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let dependency = fixture.home.join("dependency");
+    repo(&root, "main");
+    repo(&dependency, "main");
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/remove.txt"), "remove\nthis\n").unwrap();
+    fs::write(root.join("rename-old.txt"), "keep the contents\n").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            dependency.to_str().unwrap(),
+            "module",
+        ],
+    );
+    commit(&root);
+    let before = git(&dependency, &["rev-parse", "HEAD"]);
+    fs::write(dependency.join("base.txt"), "next\n").unwrap();
+    commit(&dependency);
+    let after = git(&dependency, &["rev-parse", "HEAD"]);
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("base.txt"), "from the branch\n").unwrap();
+    fs::rename(root.join("rename-old.txt"), root.join("renamed.txt")).unwrap();
+    fs::write(root.join("src/new.txt"), "committed new\n").unwrap();
+    commit(&root);
+    git(
+        &root.join("module"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            dependency.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git(
+        &root.join("module"),
+        &["checkout", "--detach", "-q", after.trim()],
+    );
+    fs::write(root.join("base.txt"), "from the branch and the worktree\n").unwrap();
+    fs::remove_file(root.join("src/remove.txt")).unwrap();
+    fs::write(root.join("src/untracked.txt"), "untracked\n").unwrap();
+    fs::write(root.join("binary.dat"), b"binary\0contents").unwrap();
+    fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+    fs::write(root.join(".git/never-read"), "content outside the link\n").unwrap();
+    symlink(".git/never-read", root.join("link.txt")).unwrap();
+    let pane = fixture.pane_at(&root.join("src"));
+
+    let list = listed(&fixture, &pane);
+    assert_eq!(list["total"], 8, "{list}");
+    assert_eq!(list["hidden"], 0);
+    assert_eq!(list["checkout"]["branch"], "topic");
+    assert_eq!(list["checkout"]["default_branch"], "main");
+    assert_eq!(list["checkout"]["on_default"], false);
+    let paths: Vec<_> = list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "base.txt",
+            "binary.dat",
+            "link.txt",
+            "module",
+            "renamed.txt",
+            "src/new.txt",
+            "src/remove.txt",
+            "src/untracked.txt"
+        ]
+    );
+    assert_eq!(file(&list, "base.txt")["kind"], "edited");
+    assert_eq!(file(&list, "base.txt")["uncommitted"], true);
+    assert_eq!(file(&list, "base.txt")["printed"], "~/checkout/base.txt");
+    assert_eq!(file(&list, "base.txt")["added"], 1);
+    assert_eq!(file(&list, "base.txt")["removed"], 1);
+    assert_eq!(file(&list, "renamed.txt")["kind"], "renamed");
+    assert_eq!(file(&list, "renamed.txt")["from"], "rename-old.txt");
+    assert_eq!(file(&list, "renamed.txt")["uncommitted"], false);
+    assert_eq!(file(&list, "src/new.txt")["kind"], "new");
+    assert_eq!(file(&list, "src/new.txt")["uncommitted"], false);
+    assert_eq!(file(&list, "src/remove.txt")["kind"], "deleted");
+    assert_eq!(file(&list, "src/remove.txt")["removed"], 2);
+    assert_eq!(file(&list, "src/untracked.txt")["printed"], "untracked.txt");
+    assert_eq!(file(&list, "src/untracked.txt")["untracked"], true);
+    assert_eq!(file(&list, "binary.dat")["binary"], true);
+    assert!(file(&list, "binary.dat").get("added").is_none());
+    assert_eq!(file(&list, "module")["kind"], "submodule");
+    let get = |path| open(&fixture, &pane, &file(&list, path)["id"])["result"].clone();
+    for (path, text) in [
+        ("base.txt", "+from the branch and the worktree\n"),
+        ("src/remove.txt", "-remove\n-this\n"),
+        ("link.txt", "+.git/never-read\n"),
+    ] {
+        let result = get(path);
+        let patch = result["patch"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert!(patch.contains(text), "{patch}");
+        assert!(!patch.contains("content outside the link"));
+        assert_eq!(result["bytes"], patch.len());
+        assert_eq!(result["truncated"], false);
+        assert!(!result["hash"].as_str().unwrap().is_empty());
+    }
+    let binary = get("binary.dat");
+    assert_eq!(binary["binary"], true);
+    assert!(binary.get("patch").is_none());
+    let submodule = get("module");
+    assert_eq!(submodule["kind"], "submodule");
+    assert!(before.starts_with(submodule["from_commit"].as_str().unwrap()));
+    assert!(after.starts_with(submodule["to_commit"].as_str().unwrap()));
+    assert!(submodule.get("patch").is_none());
+    let cached = listed(&fixture, &pane);
+    assert_eq!(cached["files"], list["files"]);
+    assert!(cached["age_ms"].as_u64().unwrap() > 0);
+    let count = until(|| {
+        let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+        assert_eq!(reply["result"]["type"], "pane_changes", "{reply}");
+        (reply["result"]["partial"] == false).then(|| reply["result"].clone())
+    });
+    assert_eq!(count["total"], 8);
+    assert!(count.get("files").is_none());
+}
+
+#[test]
+fn change_review_default_uses_only_existing_local_branches_in_order() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "master");
+    git(&root, &["branch", "preferred"]);
+    git(&root, &["branch", "main"]);
+    git(&root, &["branch", "origin-default"]);
+    git(
+        &root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/origin-default",
+        ],
+    );
+    git(&root, &["config", "land.default", "preferred"]);
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("branch.txt"), "branch change\n").unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let first = listed(&fixture, &pane);
+    assert_eq!(first["checkout"]["default_branch"], "preferred");
+    assert_eq!(first["total"], 1);
+    git(&root, &["config", "land.default", "missing"]);
+    assert_eq!(
+        listed(&fixture, &pane)["checkout"]["default_branch"],
+        "origin-default"
+    );
+    git(&root, &["branch", "-D", "origin-default"]);
+    assert_eq!(
+        listed(&fixture, &pane)["checkout"]["default_branch"],
+        "main"
+    );
+    git(&root, &["branch", "-D", "main"]);
+    assert_eq!(
+        listed(&fixture, &pane)["checkout"]["default_branch"],
+        "master"
+    );
+    git(&root, &["branch", "-D", "master"]);
+    fs::write(root.join("uncommitted.txt"), "working\n").unwrap();
+    let no_default = listed(&fixture, &pane);
+    assert!(no_default["checkout"]["default_branch"].is_null());
+    assert_eq!(no_default["total"], 1);
+    assert_eq!(no_default["files"][0]["path"], "uncommitted.txt");
+    git(&root, &["branch", "main", "preferred"]);
+    git(&root, &["checkout", "--detach", "-q", "topic"]);
+    let detached = listed(&fixture, &pane);
+    assert!(detached["checkout"]["branch"].is_null());
+    assert_eq!(detached["checkout"]["default_branch"], "main");
+    assert_eq!(detached["total"], 2);
+    git(&root, &["switch", "-q", "main"]);
+    let on_default = listed(&fixture, &pane);
+    assert_eq!(on_default["checkout"]["on_default"], true);
+    assert_eq!(on_default["total"], 1);
+    assert_eq!(on_default["checkout"]["id"], first["checkout"]["id"]);
+}
+
+#[test]
+fn change_review_linked_worktree_and_held_index_lock_need_no_repository_write() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let linked = fixture.home.join("linked");
+    repo(&root, "main");
+    git(
+        &root,
+        &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join("base.txt"), "linked edit\n").unwrap();
+    let git_dir = PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]).trim());
+    let index = git_dir.join("index");
+    let before = fs::read(&index).unwrap();
+    let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+    let lock = git_dir.join("index.lock");
+    fs::write(&lock, "other process owns this lock").unwrap();
+    let pane = fixture.pane_at(&linked);
+    let list = listed(&fixture, &pane);
+    assert_eq!(list["checkout"]["name"], "linked");
+    assert_eq!(list["checkout"]["default_branch"], "main");
+    let id = &file(&list, "base.txt")["id"];
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "other process owns this lock"
+    );
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(listed(&fixture, &pane)["total"], 1);
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+    assert!(!lock.exists());
+    assert!(!root.join(".git/index.lock").exists());
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+    let outside = listed(&fixture, &fixture.pane());
+    assert_eq!(outside["reason"], "no_checkout");
+    assert!(outside["checkout"].is_null());
+    assert_eq!(outside["total"], 0);
+}
