@@ -185,3 +185,75 @@ fn file_search_and_related_omit_refused_paths_from_every_count() {
         assert!(!related.to_string().contains(hidden), "{related}");
     }
 }
+
+fn checkout_bytes(checkout: &Value) -> String {
+    if checkout.is_null() {
+        return "null".into();
+    }
+    format!(
+        r#"{{"id":{},"name":{},"branch":{},"default_branch":{},"on_default":{}}}"#,
+        checkout["id"],
+        checkout["name"],
+        checkout["branch"],
+        checkout["default_branch"],
+        checkout["on_default"]
+    )
+}
+
+fn search_pending(checkout: &Value) -> String {
+    format!(
+        r#"{{"id":"named-file-test","result":{{"type":"pane_file_search","checkout":{},"files":[],"total":0,"partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}}}}"#,
+        checkout_bytes(checkout)
+    )
+}
+
+#[test]
+fn file_search_newest_request_supersedes_a_waiting_search() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    write(&root, "second.txt", "tracked\n");
+    commit(&root);
+    let fixture = &stand_in.fixture;
+    let known = listed(fixture, &pane);
+    let stall = root.join(".git/stall-index");
+    fs::write(&stall, "").unwrap();
+    let address = fixture.server.as_ref().unwrap().ws_addr;
+    let mut old = WsClient::connect(address, TEST_TOKEN);
+    let mut new = WsClient::connect(address, TEST_TOKEN);
+    let after = stand_in.calls().lines().count();
+
+    old.send(&request(
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"base"}),
+    ));
+    let child = stand_in.child_matching(after, |line| line.contains(" ls-files "));
+    new.send(&request(
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"second"}),
+    ));
+    let before = Instant::now();
+    assert_eq!(
+        old.read_raw(Duration::from_secs(2)),
+        search_pending(&known["checkout"])
+    );
+    assert!(before.elapsed() < Duration::from_millis(600));
+    assert!(alive(child), "the shared index scan was still stalled");
+    fs::remove_file(stall).unwrap();
+    let first = new.read_json(Duration::from_secs(2));
+    let result = if first["result"]["partial"] == true {
+        search(fixture, &pane, "second")
+    } else {
+        first["result"].clone()
+    };
+    assert_eq!(paths(&result["files"]), ["second.txt"]);
+    assert_eq!(
+        stand_in
+            .calls()
+            .lines()
+            .skip(after)
+            .filter(|line| { line.contains("--no-optional-locks") && line.contains(" ls-files ") })
+            .count(),
+        1
+    );
+}
