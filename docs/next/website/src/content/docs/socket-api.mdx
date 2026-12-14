@@ -1722,6 +1722,8 @@ request after that delay. An untracked file can have no line counts when
 it is too large to count within the scan.
 If the folder has no checkout or Git fails, `checkout` is null and `reason`
 is `no_checkout` or `git_failed`.
+The server also returns `no_checkout` when the file policy refuses a Git
+directory, common directory, or object store used by the checkout.
 
 **Open a change.** Call `pane.change.open` with `{pane_id, id}` using the
 id from `pane.changes` for that pane. The `pane_change` result has `id`,

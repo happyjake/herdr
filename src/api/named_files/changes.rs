@@ -1,7 +1,8 @@
 mod checkout;
 mod git_lane;
+mod repository;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -18,11 +19,11 @@ use crate::api::{
     ApiRequestMessage, ApiRequestSender,
 };
 use crate::pane::PaneProcessProbe;
-use crate::workspace::git_worktree_info;
 
 use super::{Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Target, Work};
 pub(super) use git_lane::Lane;
+use repository::{DiscoveryError, Repository};
 
 const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;
@@ -68,17 +69,39 @@ struct ChangedPath {
 
 #[derive(Debug, Default)]
 pub(super) struct IdTable {
-    ids: HashMap<String, ChangedPath>,
+    ids: HashMap<String, IdEntry>,
     paths: HashMap<(PathBuf, PathBuf), String>,
-    oldest: VecDeque<String>,
+    oldest: BTreeMap<u64, String>,
+    sequence: u64,
+}
+
+#[derive(Debug)]
+struct IdEntry {
+    path: ChangedPath,
+    used: u64,
 }
 
 impl IdTable {
+    fn refresh(&mut self, id: &str) -> Option<&mut IdEntry> {
+        let entry = self.ids.get_mut(id)?;
+        self.oldest.remove(&entry.used);
+        self.sequence += 1;
+        entry.used = self.sequence;
+        self.oldest.insert(entry.used, id.to_owned());
+        Some(entry)
+    }
+
+    fn lookup(&mut self, id: &str) -> Option<ChangedPath> {
+        self.refresh(id).map(|entry| entry.path.clone())
+    }
+
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
         let key = (path.checkout.clone(), path.target.path.clone());
         if let Some(id) = self.paths.get(&key).cloned() {
-            self.ids.insert(id.clone(), path);
-            return Some(id);
+            if let Some(entry) = self.refresh(&id) {
+                entry.path = path;
+                return Some(id);
+            }
         }
         let id = loop {
             let mut bytes = [0; 16];
@@ -88,17 +111,42 @@ impl IdTable {
                 break id;
             }
         };
-        self.ids.insert(id.clone(), path);
+        self.sequence += 1;
+        self.ids.insert(
+            id.clone(),
+            IdEntry {
+                path,
+                used: self.sequence,
+            },
+        );
         self.paths.insert(key, id.clone());
-        self.oldest.push_back(id.clone());
-        if self.oldest.len() > super::MAX_PANE_FILES {
-            if let Some(oldest) = self.oldest.pop_front() {
-                if let Some(path) = self.ids.remove(&oldest) {
-                    self.paths.remove(&(path.checkout, path.target.path));
-                }
+        self.oldest.insert(self.sequence, id.clone());
+        Some(id)
+    }
+
+    fn evict_oldest_except<'a>(&mut self, published: impl Iterator<Item = &'a str>) {
+        let excess = self.ids.len().saturating_sub(super::MAX_PANE_FILES);
+        if excess == 0 {
+            return;
+        }
+        let published: HashSet<_> = published.collect();
+        let evicted: Vec<_> = self
+            .oldest
+            .iter()
+            .filter(|(_, id)| !published.contains(id.as_str()))
+            .take(excess)
+            .map(|(&used, _)| used)
+            .collect();
+        for used in evicted {
+            if let Some(entry) = self
+                .oldest
+                .remove(&used)
+                .and_then(|id| self.ids.remove(&id))
+            {
+                self.paths
+                    .remove(&(entry.path.checkout, entry.path.target.path));
             }
         }
-        Some(id)
     }
 }
 
@@ -141,6 +189,7 @@ enum QueryParams {
 
 enum PrepareError {
     NoCheckout(ChangeListReason),
+    RepositoryRefused,
     Api(String),
     Error(&'static str),
     Pending,
@@ -184,6 +233,7 @@ fn handle(
     } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => return no_checkout(id, &params, reason),
+        Ok(Err(PrepareError::RepositoryRefused)) => return repository_refused(id, &params),
         Ok(Err(PrepareError::Api(response))) => return response,
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
         Ok(Err(PrepareError::Pending)) | Err(_) => return pending(id, params),
@@ -249,6 +299,7 @@ fn handle(
             reply(id, ResponseResult::PaneChanges(list))
         }
         (Some(Answer::Refused), QueryParams::Open(_)) => failure(id, "change_refused"),
+        (Some(Answer::RepositoryRefused), params) => repository_refused(id, &params),
         (Some(Answer::Gone), QueryParams::Open(_)) => failure(id, "change_gone"),
         (Some(Answer::GitFailed(_)), QueryParams::Open(_)) => failure(id, "git_failed"),
         (_, params) => pending(id, params),
@@ -304,9 +355,7 @@ fn prepare(
                 .changed_ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .ids
-                .get(id)
-                .cloned()
+                .lookup(id)
                 .ok_or(PrepareError::Error("change_unknown"))?,
         ),
     };
@@ -318,18 +367,13 @@ fn prepare(
     let cwd = cwd
         .and_then(|cwd| cwd.canonicalize().ok())
         .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
-    let Some(repo) = git_worktree_info(&cwd).filter(|repo| !repo.is_bare) else {
-        let broken = cwd
-            .ancestors()
-            .any(|parent| parent.join(".git").symlink_metadata().is_ok());
-        let reason = if broken {
-            ChangeListReason::GitFailed
-        } else {
-            ChangeListReason::NoCheckout
-        };
-        return Err(PrepareError::NoCheckout(reason));
-    };
-    let root = repo.repo_root.clone();
+    let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+    let repo = Repository::discover(&cwd, &policy.policy).map_err(|error| match error {
+        DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
+        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Refused => PrepareError::RepositoryRefused,
+    })?;
+    let root = repo.root.clone();
     if listed.as_ref().is_some_and(|path| path.checkout != root) {
         return Err(PrepareError::Error("change_gone"));
     }
@@ -339,11 +383,7 @@ fn prepare(
         (QueryParams::Open(_), None) => return Err(PrepareError::Error("change_unknown")),
     };
     if let Query::Open(target) = &query {
-        if !listing
-            .policy
-            .get()
-            .is_some_and(|policy| target.allowed(&root, &policy.policy))
-        {
+        if !target.allowed(&root, &policy.policy) {
             return Err(PrepareError::Error("change_refused"));
         }
     }
@@ -394,7 +434,7 @@ fn file_rows(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let policy = listing.policy.get();
-    report
+    let files: Vec<_> = report
         .rows
         .iter()
         .filter_map(|row| {
@@ -425,7 +465,9 @@ fn file_rows(
                 uncommitted: row.uncommitted,
             })
         })
-        .collect()
+        .collect();
+    table.evict_oldest_except(files.iter().map(|file| file.id.as_str()));
+    files
 }
 
 fn empty(count_only: bool) -> PaneChangeList {
@@ -471,6 +513,13 @@ fn no_checkout(id: String, params: &QueryParams, reason: ChangeListReason) -> St
             reply(id, ResponseResult::PaneChanges(list))
         }
         QueryParams::Open(_) => failure(id, "change_gone"),
+    }
+}
+
+fn repository_refused(id: String, params: &QueryParams) -> String {
+    match params {
+        QueryParams::List { .. } => no_checkout(id, params, ChangeListReason::NoCheckout),
+        QueryParams::Open(_) => failure(id, "change_refused"),
     }
 }
 

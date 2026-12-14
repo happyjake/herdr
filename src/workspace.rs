@@ -30,10 +30,7 @@ pub use self::{
     tab::{NewPane, Tab},
 };
 pub(crate) use self::{
-    git::{
-        git_project_dir, git_status_snapshot_for_cwd_with_demand, git_worktree_info,
-        GitWorktreeInfo,
-    },
+    git::{git_project_dir, git_status_snapshot_for_cwd_with_demand},
     tab::MovedPane,
 };
 

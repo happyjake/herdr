@@ -241,6 +241,12 @@ impl Policy {
         self.allows_lexical(spelling, &path.lexical)
     }
 
+    pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
+        self.resolve_absolute(spelling)
+            .map(|place| place.canonical)
+            .map_err(|rejected| rejected.reason)
+    }
+
     fn allows_lexical(&self, spelling: &Path, lexical: &Path) -> bool {
         spelling.is_absolute()
             && lexical.is_absolute()

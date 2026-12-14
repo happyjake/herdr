@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use crate::api::schema::{ChangeCheckout, ChangeKind, ChangeOpenResult};
 use crate::platform::named_file;
-use crate::workspace::GitWorktreeInfo;
 
 use super::super::{policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
+use super::repository::Repository;
 
 mod patch;
 
@@ -72,7 +72,7 @@ impl Target {
 }
 
 pub(super) struct Work {
-    pub(super) repo: GitWorktreeInfo,
+    pub(super) repo: Repository,
     pub(super) query: Query,
     pub(super) listing: Arc<Listing>,
     pub(super) checkout_id: String,
@@ -84,6 +84,7 @@ pub(super) enum Answer {
     Opened(Box<ChangeOpenResult>),
     GitFailed(u64),
     Refused,
+    RepositoryRefused,
     Gone,
     Superseded,
 }
@@ -106,7 +107,9 @@ pub(super) struct Row {
 
 impl Work {
     pub(super) fn covers(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.listing, &other.listing) && self.query.covers(&other.query)
+        self.repo == other.repo
+            && Arc::ptr_eq(&self.listing, &other.listing)
+            && self.query.covers(&other.query)
     }
 
     pub(super) fn run(&self, git: &Git<'_>) -> Answer {
@@ -115,7 +118,7 @@ impl Work {
             return Answer::Superseded;
         };
         let policy = &policy.policy;
-        let root = &self.repo.repo_root;
+        let root = &self.repo.root;
         let result = match &self.query {
             Query::List { count_only } => {
                 self.describe(git, root, policy, *count_only)
@@ -126,7 +129,13 @@ impl Work {
             }
             Query::Open(target) => self.open(git, root, policy, target),
         };
-        result.unwrap_or_else(|_| Answer::GitFailed(ms(start.elapsed())))
+        match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
+            Ok(answer) => answer,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Answer::RepositoryRefused
+            }
+            Err(_) => Answer::GitFailed(ms(start.elapsed())),
+        }
     }
 
     fn describe(

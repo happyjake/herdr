@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::super::{Listing, PaneFiles};
 use super::checkout::{Answer, Query, Work};
+use super::repository::Repository;
 
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
@@ -41,6 +42,7 @@ struct Checkout {
 }
 
 struct Kept {
+    repo: Repository,
     query: Query,
     listing: Arc<Listing>,
     ready: Ready,
@@ -150,7 +152,7 @@ impl Lane {
     }
 
     pub(super) fn submit(&self, work: Work) -> Option<Submission> {
-        let root = work.repo.repo_root.clone();
+        let root = work.repo.root.clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running >= JOBS;
         let mut kept = None;
@@ -161,7 +163,9 @@ impl Lane {
                 .iter()
                 .rev()
                 .find(|item| {
-                    Arc::ptr_eq(&item.listing, &work.listing) && item.query.covers(&work.query)
+                    item.repo == work.repo
+                        && Arc::ptr_eq(&item.listing, &work.listing)
+                        && item.query.covers(&work.query)
                 })
                 .map(|item| item.ready.clone());
             if let Some(existing) = entry
@@ -294,6 +298,7 @@ impl CheckoutSlot {
                             && matches!(flight.work.query, Query::Open(_)))
                 });
                 entry.kept.push_back(Kept {
+                    repo: flight.work.repo.clone(),
                     query: flight.work.query.clone(),
                     listing: flight.work.listing.clone(),
                     ready: ready.clone(),
@@ -461,6 +466,14 @@ impl Git<'_> {
         read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
     ) -> io::Result<Option<T>> {
         self.check()?;
+        let policy = self
+            .flight
+            .work
+            .listing
+            .policy
+            .get()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        self.flight.work.repo.recheck(&policy.policy)?;
         let mut command = crate::noninteractive_process::command("git");
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -468,17 +481,11 @@ impl Git<'_> {
             }
         }
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let mut safe = OsString::from("safe.directory=");
-        safe.push(root);
         command
             .args([
                 "--no-optional-locks",
                 "--no-pager",
                 "--literal-pathspecs",
-                "-c",
-            ])
-            .arg(safe)
-            .args([
                 "-c",
                 "core.fsmonitor=false",
                 "-c",

@@ -562,6 +562,17 @@ fn change_review_real_checkout_lists_each_kind_and_opens_the_matching_change() {
     });
     assert_eq!(count["total"], 8);
     assert!(count.get("files").is_none());
+
+    let module = root.join("module");
+    fs::write(module.join("base.txt"), "submodule worktree edit\n").unwrap();
+    let subpane = fixture.pane_at(&module);
+    let sublist = listed(&fixture, &subpane);
+    assert_eq!(sublist["total"], 1, "{sublist}");
+    let opened = open(&fixture, &subpane, &file(&sublist, "base.txt")["id"]);
+    assert!(opened["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+submodule worktree edit\n"));
 }
 
 #[test]
@@ -1130,6 +1141,30 @@ fn change_review_refuses_disallowed_common_and_alternate_object_stores() {
         assert_eq!(report["hidden"], 0);
     }
     assert!(!stand_in.calls().contains("--no-optional-locks"));
+}
+
+#[test]
+fn change_review_refuses_a_kept_patch_after_its_repository_is_redirected() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let refused = fixture.home.join(".password-store");
+    repo(&root, "main");
+    repo(&refused, "main");
+    fs::write(root.join("base.txt"), "allowed local edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+
+    fs::rename(root.join(".git"), fixture.home.join("original-git")).unwrap();
+    fs::write(
+        root.join(".git"),
+        format!("gitdir: {}\n", refused.join(".git").display()),
+    )
+    .unwrap();
+    let reply = open(&fixture, &pane, id);
+    assert_eq!(reply["error"]["code"], "change_refused", "{reply}");
 }
 
 #[test]
