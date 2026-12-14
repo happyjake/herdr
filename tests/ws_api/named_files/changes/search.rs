@@ -594,3 +594,92 @@ fn file_search_and_related_use_exact_pending_wire_shapes() {
         assert_eq!(related, related_pending(checkout));
     }
 }
+
+#[test]
+fn file_search_wire_artifacts_and_trace_keep_paths_private() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    let path = "private-fixture/unique-search-token.txt";
+    write(&root, path, "tracked\n");
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+
+    let pong = fixture.request("ping", json!({}));
+    let caps = &pong["result"]["capabilities"]["named_files"];
+    assert_eq!(caps["file_search"], true);
+    assert_eq!(caps["file_search"], caps["changes"]);
+    let result = search(&fixture, &pane, "unique-search-token");
+    assert_eq!(result["total"], 1);
+    let id = &file(&result, path)["id"];
+    assert!(related(&fixture, &pane, id)["checkout"].is_object());
+
+    let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
+    for file in [log.with_file_name("named-files.log"), log] {
+        let log = fs::read_to_string(file).unwrap_or_default();
+        for text in [path, "unique-search-token", "private-fixture"] {
+            assert!(!log.contains(text), "file search text was logged: {text}");
+        }
+    }
+
+    fixture.reload("enabled = false");
+    assert_eq!(
+        search_reply(&fixture, &pane, "base")["error"]["code"],
+        "named_files_off"
+    );
+    assert_eq!(
+        related_reply(&fixture, &pane, id)["error"]["code"],
+        "named_files_off"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(
+        &fs::read(root.join("docs/next/api/herdr-api.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let request = &schema["schemas"]["request"];
+    for (method, selector) in [
+        ("pane.file.search", "query"),
+        ("pane.file.related", "file_id"),
+    ] {
+        let method = request["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["method"]["const"] == method)
+            .expect(method);
+        let target = method["properties"]["params"]["$ref"].as_str().unwrap();
+        let params = schema.pointer(target.strip_prefix('#').unwrap()).unwrap();
+        let fields = params["properties"].as_object().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[selector]["type"], "string");
+        assert_eq!(fields["pane_id"]["type"], "string");
+    }
+    let success = &schema["schemas"]["success_response"];
+    assert_eq!(
+        success["$defs"]["NamedFilesCapability"]["properties"]["file_search"]["type"],
+        "boolean"
+    );
+    for kind in ["pane_file_search", "pane_file_related"] {
+        assert!(
+            success.to_string().contains(kind),
+            "missing response type {kind}"
+        );
+    }
+    let doc =
+        fs::read_to_string(root.join("docs/next/website/src/content/docs/socket-api.mdx")).unwrap();
+    for term in [
+        "capabilities.named_files.file_search",
+        "pane.file.search",
+        "pane.file.related",
+        "200,000",
+        "folder_total",
+        "word start",
+        "no_checkout",
+    ] {
+        assert!(
+            doc.contains(term),
+            "socket API documentation is missing {term}"
+        );
+    }
+}
