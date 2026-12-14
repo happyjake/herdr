@@ -439,7 +439,7 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
     let text_id = &file(&list, "base.txt")["id"];
     let track_id = &file(&list, "track.mp3")["id"];
     let deleted_id = &file(&list, "deleted.txt")["id"];
-    let named = super::super::listed(&fixture, &pane, &["base.txt", "track.mp3"]);
+    let named = super::super::open::listed(&fixture, &pane, &["base.txt", "track.mp3"]);
     let request_file = |method: &str, pane: &str, id: &Value, version: &Value| {
         fixture.request(
             method,

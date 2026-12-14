@@ -104,7 +104,7 @@ impl<'a> Client<'a> {
     }
 }
 
-fn listed(
+pub(super) fn listed(
     fixture: &NamedFileServer,
     pane: &str,
     names: &[&str],
