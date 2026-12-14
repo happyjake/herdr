@@ -1,4 +1,5 @@
 use std::sync::{
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, SyncSender},
     Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak,
 };
@@ -21,7 +22,12 @@ const RELOAD_WAIT: Duration = Duration::from_millis(250);
 pub(super) struct PolicySnapshot {
     pub(super) policy: Policy,
     pub(super) answers: Mutex<DiskAnswers>,
+    /// Names what the policy says: a refresh that builds an equal policy
+    /// keeps the generation of the one it replaces.
+    pub(super) generation: u64,
 }
+
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub(super) struct SnapshotCell {
@@ -42,11 +48,16 @@ impl SnapshotCell {
 
     fn publish(&self, policy: Policy) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = match current.as_ref() {
+            Some((_, previous)) if previous.policy == policy => previous.generation,
+            _ => GENERATIONS.fetch_add(1, Ordering::Relaxed),
+        };
         *current = Some((
             Instant::now(),
             Arc::new(PolicySnapshot {
                 policy,
                 answers: Mutex::default(),
+                generation,
             }),
         ));
         self.published.notify_all();
@@ -75,7 +86,7 @@ pub(super) struct PolicyWorker(Arc<OnceLock<Option<SyncSender<()>>>>);
 
 impl PolicyWorker {
     pub(super) fn start(&self, listing: &Arc<RwLock<Arc<Listing>>>) {
-        self.start_with(listing, REFRESH_INTERVAL, Policy::for_server);
+        self.start_with(listing, refresh_interval(), Policy::for_server);
     }
 
     pub(super) fn start_with(
@@ -108,6 +119,17 @@ impl PolicyWorker {
             let _ = wake.try_send(());
         }
     }
+}
+
+fn refresh_interval() -> Duration {
+    // Lets a test observe routine refreshes without waiting 30 seconds.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("HERDR_TEST_POLICY_REFRESH_MS")
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.max(50));
+    }
+    REFRESH_INTERVAL
 }
 
 fn run(

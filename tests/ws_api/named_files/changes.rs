@@ -137,7 +137,14 @@ if [ "${cwd##*/}" = checkout ]; then
         export GIT_TRACE2_EVENT
     fi
     case " $* " in
-        *' ls-files '*) while [ -e "$cwd/.git/stall-index" ]; do sleep .04; done;;
+        *' ls-files '*)
+            while [ -e "$cwd/.git/stall-index" ]; do sleep .04; done
+            if [ -e "$cwd/.git/mark-index-exit" ]; then
+                exit_code=0
+                /usr/bin/git "$@" || exit_code=$?
+                : > "$cwd/.git/index-exited"
+                exit "$exit_code"
+            fi;;
         *' log '*) while [ -e "$cwd/.git/stall-history" ]; do sleep .04; done;;
     esac
     case " $* " in

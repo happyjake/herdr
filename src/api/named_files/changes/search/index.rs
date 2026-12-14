@@ -1,7 +1,7 @@
 use std::io::{self, BufReader};
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use crate::api::schema::ChangeCheckout;
 use crate::platform::named_file::{self, Facts};
@@ -13,6 +13,8 @@ use super::super::repository::Repository;
 use super::read_record;
 
 const PATH_LIMIT: usize = 200_000;
+const CHUNK: usize = 128;
+const POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::api::named_files::changes) struct Stamp(Option<Facts>);
@@ -39,7 +41,7 @@ pub(in crate::api::named_files::changes) struct Index {
     pub(super) entries: Vec<Entry>,
     pub(super) truncated: bool,
     pub(super) took_ms: u64,
-    allowed: Mutex<Option<Allowed>>,
+    verdicts: Verdicts,
 }
 
 pub(super) struct Entry {
@@ -47,9 +49,19 @@ pub(super) struct Entry {
     pub(super) folded: Box<str>,
 }
 
-struct Allowed {
-    policy: Weak<PolicySnapshot>,
-    entries: Arc<[bool]>,
+/// The name verdicts of one policy generation. One pass at a time works
+/// them out for a list and a generation, apart from any request.
+#[derive(Default)]
+struct Verdicts {
+    state: Mutex<VerdictState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct VerdictState {
+    generation: Option<u64>,
+    entries: Option<Arc<[bool]>>,
+    running: bool,
 }
 
 impl Index {
@@ -57,38 +69,6 @@ impl Index {
         self.entries
             .binary_search_by(|entry| entry.path.as_os_str().cmp(path.as_os_str()))
             .ok()
-    }
-
-    pub(super) fn allowed(
-        &self,
-        repo: &Repository,
-        policy: &Arc<PolicySnapshot>,
-        check: impl Fn() -> io::Result<()>,
-    ) -> io::Result<Arc<[bool]>> {
-        {
-            let cached = self.allowed.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(allowed) = cached
-                .as_ref()
-                .filter(|allowed| allowed.policy.ptr_eq(&Arc::downgrade(policy)))
-            {
-                return Ok(allowed.entries.clone());
-            }
-        }
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for chunk in self.entries.chunks(128) {
-            check()?;
-            entries.extend(
-                chunk
-                    .iter()
-                    .map(|entry| allowed_path(&policy.policy, &repo.root, &entry.path)),
-            );
-        }
-        let entries: Arc<[bool]> = entries.into();
-        *self.allowed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Allowed {
-            policy: Arc::downgrade(policy),
-            entries: entries.clone(),
-        });
-        Ok(entries)
     }
 
     fn retained_bytes(&self) -> usize {
@@ -99,6 +79,135 @@ impl Index {
                 .map(|entry| entry.path.as_os_str().len() + entry.folded.len())
                 .sum::<usize>()
             + self.entries.len() * std::mem::size_of::<bool>()
+    }
+}
+
+/// The kept name verdicts of `answer`'s list under `policy`. When they are
+/// not complete, the one pass for this list and policy generation is started
+/// or joined, and the caller waits for it while `check` allows. A request
+/// whose wait ends leaves the pass running; a later request finds it further
+/// along or done. A pass ends early when `current` says its policy or its
+/// listing was replaced, or when its list is dropped.
+pub(super) fn verdicts(
+    answer: &Arc<Answer>,
+    root: &Path,
+    policy: &Arc<PolicySnapshot>,
+    current: impl Fn() -> bool + Send + 'static,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<Arc<[bool]>> {
+    let Answer::Indexed(index) = answer.as_ref() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let generation = policy.generation;
+    let verdicts = &index.verdicts;
+    let mut state = verdicts
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if state.generation != Some(generation) || (state.entries.is_none() && !state.running) {
+        *state = VerdictState {
+            generation: Some(generation),
+            entries: None,
+            running: true,
+        };
+        let pass = Pass {
+            answer: Arc::downgrade(answer),
+            root: root.to_path_buf(),
+            policy: policy.clone(),
+        };
+        if crate::thread_spawn::spawn_named("herdr-search-names", move || pass.run(current))
+            .is_err()
+        {
+            state.running = false;
+            return Err(io::ErrorKind::Other.into());
+        }
+    }
+    loop {
+        if state.generation == Some(generation) {
+            if let Some(entries) = &state.entries {
+                return Ok(entries.clone());
+            }
+            if !state.running {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+        check()?;
+        state = verdicts
+            .finished
+            .wait_timeout(state, POLL)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
+
+struct Pass {
+    answer: Weak<Answer>,
+    root: PathBuf,
+    policy: Arc<PolicySnapshot>,
+}
+
+impl Pass {
+    fn run(self, current: impl Fn() -> bool) {
+        let generation = self.policy.generation;
+        let mut judged = Vec::new();
+        loop {
+            // The pass holds its list only while it judges one chunk.
+            let Some(answer) = self.answer.upgrade() else {
+                return;
+            };
+            let Answer::Indexed(index) = answer.as_ref() else {
+                return;
+            };
+            let verdicts = &index.verdicts;
+            let mine = || {
+                verdicts
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .generation
+                    == Some(generation)
+            };
+            if !mine() {
+                return;
+            }
+            if !current() {
+                let mut state = verdicts
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.generation == Some(generation) {
+                    state.running = false;
+                    verdicts.finished.notify_all();
+                }
+                return;
+            }
+            let start = judged.len();
+            let Some(chunk) = index
+                .entries
+                .get(start..(start + CHUNK).min(index.entries.len()))
+            else {
+                return;
+            };
+            if chunk.is_empty() {
+                let mut state = verdicts
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.generation == Some(generation) {
+                    super::test_log(&format!("names {}", judged.len()));
+                    state.entries = Some(std::mem::take(&mut judged).into());
+                    state.running = false;
+                    verdicts.finished.notify_all();
+                }
+                return;
+            }
+            test_delay();
+            judged.extend(
+                chunk
+                    .iter()
+                    .map(|entry| allowed_path(&self.policy.policy, &self.root, &entry.path)),
+            );
+        }
     }
 }
 
@@ -117,53 +226,56 @@ pub(in crate::api::named_files::changes) fn read(
     let checkout = work.identify(git)?;
     git.publish_checkout(checkout.clone());
     let limit = path_limit();
-    let (paths, truncated) = git
+    // Paths are folded as git prints them, so the job ends, and frees the
+    // checkout's git slot, when ls-files exits. Names are judged apart from
+    // the job, by the pass of `verdicts`.
+    let (entries, truncated) = git
         .run(&work.repo.root, Command::Index, &[], None, |stdout| {
             let mut input = BufReader::new(stdout);
             let mut record = Vec::new();
-            let mut paths = Vec::new();
+            let mut entries = Vec::new();
             while read_record(&mut input, &mut record)? {
-                if paths.len() == limit {
+                if entries.len() == limit {
                     io::copy(&mut input, &mut io::sink())?;
-                    return Ok((paths, true));
+                    return Ok((entries, true));
                 }
                 let path = path_from_git(&record).ok_or(io::ErrorKind::InvalidData)?;
-                paths.push(path.into_boxed_path());
+                let folded = path.to_string_lossy().to_lowercase().into_boxed_str();
+                entries.push(Entry {
+                    path: path.into_boxed_path(),
+                    folded,
+                });
             }
-            Ok((paths, false))
+            Ok((entries, false))
         })?
         .ok_or(io::ErrorKind::InvalidData)?;
     if Stamp::read(&work.repo)? != stamp {
         return Ok(Answer::Superseded);
     }
-    let mut entries = Vec::with_capacity(paths.len());
-    for path in paths {
-        if entries.len() % 128 == 0 {
-            git.check()?;
-        }
-        let folded = path.to_string_lossy().to_lowercase().into_boxed_str();
-        entries.push(Entry { path, folded });
-    }
-    let mut index = Index {
+    let index = Index {
         checkout,
         entries,
         truncated,
-        took_ms: 0,
-        allowed: Mutex::new(None),
+        took_ms: ms(start.elapsed()),
+        verdicts: Verdicts::default(),
     };
-    let policy = work
-        .listing
-        .policy
-        .get()
-        .ok_or(io::ErrorKind::PermissionDenied)?;
-    index.allowed(&work.repo, &policy, || git.check())?;
-    index.took_ms = ms(start.elapsed());
     tracing::debug!(
         paths = index.entries.len(),
         bytes = index.retained_bytes(),
         "kept tracked paths"
     );
     Ok(Answer::Indexed(Box::new(index)))
+}
+
+/// A test-only pause per chunk of judged names, to make a pass longer than
+/// the hold.
+fn test_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("HERDR_TEST_SEARCH_JUDGE_DELAY_MS")
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 fn path_limit() -> usize {

@@ -224,3 +224,136 @@ fn file_search_disk_judgments_are_bounded_by_what_is_listed() {
     assert_eq!(disk.len(), 1, "{after}");
     assert!(disk[0] >= 50 && disk[0] <= 66, "{disk:?}");
 }
+
+fn log_lines(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn names_judged(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("names ")?.parse::<usize>().ok())
+        .sum()
+}
+
+fn many_files(root: &Path, count: usize) {
+    for n in 0..count {
+        write(
+            root,
+            &format!("bulk/{:02}/file-{n:04}.txt", n % 16),
+            "tracked\n",
+        );
+    }
+    commit(root);
+}
+
+#[test]
+fn file_search_same_content_policy_refresh_judges_nothing_again() {
+    let _lock = test_lock();
+    let judged = unique_test_dir().with_extension("judged.log");
+    let stand_in = StandIn::with_env(&[
+        ("HERDR_TEST_POLICY_REFRESH_MS", "100"),
+        ("HERDR_TEST_SEARCH_PASS_LOG", judged.to_str().unwrap()),
+    ]);
+    let (_root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    assert_eq!(search(fixture, &pane, "base")["total"], 1);
+    let calls = lane_calls(&stand_in);
+    let lines = log_lines(&judged);
+    assert!(names_judged(&lines) > 0, "{lines:?}");
+    // Several routine refreshes publish policies that say the same.
+    thread::sleep(Duration::from_millis(600));
+
+    let reply = search_reply(fixture, &pane, "base");
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert_eq!(paths(&reply["result"]["files"]), ["base.txt"]);
+    assert_eq!(lane_calls(&stand_in), calls);
+    assert_eq!(names_judged(&log_lines(&judged)[lines.len()..]), 0);
+    let _ = fs::remove_file(judged);
+}
+
+#[test]
+fn file_search_name_pass_longer_than_the_hold_finishes_across_retries() {
+    let _lock = test_lock();
+    // 1,000 paths are judged in 8 chunks of 128, 150 ms each: 1.2 s, more
+    // than four holds.
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_SEARCH_JUDGE_DELAY_MS", "150")],
+    );
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    many_files(&root, 1000);
+    let pane = fixture.pane_at(&root);
+    let known = listed(&fixture, &pane);
+    assert_eq!(search(&fixture, &pane, "file-0999")["total"], 1);
+    // A policy that really changed is judged again by one shared pass.
+    fixture.reload("extra_secrets = ['nothing-is-named-this']");
+
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let params = json!({"pane_id":pane,"query":"file-0999"});
+    let first = raw_reply(&mut ws, "pane.file.search", params.clone());
+    assert_eq!(first, search_pending(&known["checkout"]));
+    // Each retry waits one hold (250 ms) after the app's 500 ms: the pass
+    // ends within two retries, three on a slow machine. Allow six.
+    let mut replies = 1;
+    let result = loop {
+        thread::sleep(Duration::from_millis(500));
+        let reply: Value =
+            serde_json::from_str(&raw_reply(&mut ws, "pane.file.search", params.clone())).unwrap();
+        replies += 1;
+        if reply["result"]["partial"] == false {
+            break reply["result"].clone();
+        }
+        assert!(replies < 6, "the pass did not finish: {reply}");
+    };
+    assert_eq!(paths(&result["files"]), ["bulk/07/file-0999.txt"]);
+}
+
+#[test]
+fn file_search_index_job_frees_the_git_slot_when_ls_files_exits() {
+    let _lock = test_lock();
+    let stand_in = StandIn::with_env(&[("HERDR_TEST_SEARCH_JUDGE_DELAY_MS", "300")]);
+    let (root, pane) = stand_in.checkout("one");
+    many_files(&root, 1000);
+    let fixture = &stand_in.fixture;
+    fs::write(root.join(".git/mark-index-exit"), "").unwrap();
+    let exited = root.join(".git/index-exited");
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    ws.send(&request(
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"file-0001"}),
+    ));
+    until(|| exited.exists().then_some(()));
+    let after = lane_calls(&stand_in).len();
+    let asked = Instant::now();
+    let count = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    assert_eq!(count["result"]["type"], "pane_changes", "{count}");
+    let started = until(|| (lane_calls(&stand_in).len() > after).then(|| asked.elapsed()));
+    // Judging 1,000 names takes 2.4 s here; the count's git does not wait.
+    assert!(started < Duration::from_millis(1200), "{started:?}");
+    let _ = ws.read_raw(Duration::from_secs(2));
+}
+
+#[test]
+fn file_search_answer_after_a_policy_change_omits_the_newly_refused_path() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for path in ["src/needle.go", "src/secret-needle.go"] {
+        write(&root, path, "tracked\n");
+    }
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    assert_eq!(search(&fixture, &pane, "needle")["total"], 2);
+    fixture.reload("extra_secrets = ['secret-needle.go']");
+    let changed = search(&fixture, &pane, "needle");
+    assert_eq!(changed["total"], 1, "{changed}");
+    assert_eq!(paths(&changed["files"]), ["src/needle.go"]);
+}

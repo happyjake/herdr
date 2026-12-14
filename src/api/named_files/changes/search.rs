@@ -205,7 +205,7 @@ impl Prepared {
             && listing
                 .policy
                 .get()
-                .is_some_and(|current| std::ptr::eq(current.as_ref(), policy))
+                .is_some_and(|current| current.generation == policy.generation)
             && index::Stamp::read(&self.repo).ok() == Some(self.stamp)
     }
 }
@@ -336,7 +336,20 @@ fn handle(
             Ok(())
         }
     };
-    let allowed = match index.allowed(&prepared.repo, &policy, check) {
+    let current = {
+        let shared = shared.clone();
+        let listing = listing.clone();
+        let generation = policy.generation;
+        move || {
+            Arc::ptr_eq(&shared.current(), &listing)
+                && listing
+                    .policy
+                    .get()
+                    .is_some_and(|policy| policy.generation == generation)
+        }
+    };
+    let verdicts = index::verdicts(&ready.answer, &prepared.repo.root, &policy, current, check);
+    let allowed = match verdicts {
         Ok(allowed) => allowed,
         Err(_) => return pending(id, &request, Some(checkout)),
     };

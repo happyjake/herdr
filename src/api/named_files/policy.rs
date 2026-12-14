@@ -42,9 +42,34 @@ pub(crate) struct Policy {
     extra_secrets: Option<Vec<regex::Regex>>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Root {
     lexical: PathBuf,
     canonical: Option<PathBuf>,
+}
+
+/// Two policies are equal when they say the same: a routine refresh that
+/// builds an equal policy keeps what was judged under the previous one.
+impl PartialEq for Policy {
+    fn eq(&self, other: &Self) -> bool {
+        let same_secrets = match (&self.extra_secrets, &other.extra_secrets) {
+            (Some(left), Some(right)) => {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(left, right)| left.as_str() == right.as_str())
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        same_secrets
+            && self.home == other.home
+            && self.roots == other.roots
+            && self.home_forms == other.home_forms
+            && self.protected == other.protected
+            && self.agent_dirs == other.agent_dirs
+    }
 }
 
 impl Root {
