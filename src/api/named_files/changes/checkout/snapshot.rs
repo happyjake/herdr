@@ -130,6 +130,26 @@ pub(super) struct WorkingStamp {
     attributes: Vec<Option<Facts>>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(in crate::api::named_files::changes) struct HunkInputs {
+    index: Option<Facts>,
+    conversion: Option<ConversionStamp>,
+    working: Option<WorkingStamp>,
+}
+
+impl HunkInputs {
+    pub(in crate::api::named_files::changes) fn read(
+        repo: &Repository,
+        path: &Path,
+    ) -> Option<Self> {
+        Some(Self {
+            index: facts(&repo.git_dir.join("index")).ok()?,
+            conversion: ConversionStamp::read(repo),
+            working: WorkingStamp::read(&repo.root, path),
+        })
+    }
+}
+
 impl WorkingStamp {
     pub(super) fn read(root: &Path, path: &Path) -> Option<Self> {
         let file = named_file::inspect(&root.join(path)).ok()?;

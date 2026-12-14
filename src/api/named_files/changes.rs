@@ -278,6 +278,9 @@ fn handle(
     if !Arc::ptr_eq(&current, &listing) {
         return pending(id, params);
     }
+    if let (QueryParams::Hunks(_), Some(ready)) = (&params, &answer) {
+        shared.changes.discard_hunks_answer(&root, ready);
+    }
     let age = answer
         .as_ref()
         .filter(|_| cached)
@@ -331,9 +334,10 @@ fn handle(
             failure(id, "change_refused")
         }
         (Some(Answer::RepositoryRefused), params) => repository_refused(id, &params),
-        (Some(Answer::Gone), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
-            failure(id, "change_gone")
-        }
+        (
+            Some(Answer::Gone | Answer::HunksGone { .. }),
+            QueryParams::Open(_) | QueryParams::Hunks(_),
+        ) => failure(id, "change_gone"),
         (Some(Answer::GitFailed(_)), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
             failure(id, "git_failed")
         }
@@ -436,7 +440,7 @@ fn prepare(
         access: access.clone(),
     };
     let mut submission = lane
-        .submit(work)
+        .submit(work.clone())
         .ok_or(PrepareError::Error("changes_busy"))?;
     if let Some(Answer::Opened { target, .. } | Answer::Marked { target, .. }) =
         submission.kept.as_ref().map(|ready| &*ready.answer)
@@ -445,26 +449,46 @@ fn prepare(
             return Err(PrepareError::Error("change_refused"));
         }
     }
-    if let Some(
-        Answer::Marked {
-            target,
-            observed_version,
-            comparison,
-            ..
-        }
-        | Answer::Opened {
-            target,
-            observed_version,
-            comparison,
-            ..
-        },
-    ) = submission.kept.as_ref().map(|ready| &*ready.answer)
+    if let Some(Answer::Opened {
+        target,
+        observed_version,
+        comparison,
+        ..
+    }) = submission.kept.as_ref().map(|ready| &*ready.answer)
     {
         if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version
             || (comparison.is_some()
                 && checkout::snapshot::ComparisonStamp::read(&repo) != *comparison)
         {
             submission.kept = None;
+        }
+    }
+    if let (Query::Hunks(path), Some(ready)) = (&work.query, &submission.kept) {
+        let stamps = match ready.answer.as_ref() {
+            Answer::Marked {
+                observed_version,
+                comparison,
+                inputs,
+                ..
+            }
+            | Answer::HunksGone {
+                observed_version,
+                comparison,
+                inputs,
+            } => Some((observed_version, comparison, inputs)),
+            _ => None,
+        };
+        let valid = stamps.is_some_and(|(version, comparison, inputs)| {
+            comparison.is_some()
+                && inputs.is_some()
+                && checkout::snapshot::HunkInputs::read(&repo, path) == *inputs
+                && checkout::snapshot::ComparisonStamp::read(&repo) == *comparison
+                && access.working_version(&policy.policy, &root.join(path)) == *version
+        });
+        if !valid {
+            submission = lane
+                .submit_uncached(work)
+                .ok_or(PrepareError::Error("changes_busy"))?;
         }
     }
     Ok(Prepared {

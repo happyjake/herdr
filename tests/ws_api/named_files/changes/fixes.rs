@@ -170,6 +170,82 @@ fn change_review_kept_file_answers_follow_the_newest_change_list() {
             }
         }
     }
+
+    // Seed the kept one-line answer, then commit the remaining edit without
+    // first refreshing the list or changing the working file.
+    assert_eq!(hunks(&fixture, &pane, id)["hash"], *new_hash);
+    git(&root, &["add", "--", "base.txt"]);
+    git(&root, &["commit", "-qm", "commit the remaining edit"]);
+    assert_eq!(stat(), version);
+    let params = json!({"pane_id":pane,"id":id});
+    let reply = fixture.request("pane.change.hunks", params.clone());
+    let after_commit = if reply["result"]["pending"] == true {
+        until(|| {
+            let reply = fixture.request("pane.change.hunks", params.clone());
+            (reply["result"]["pending"] != true).then_some(reply)
+        })
+    } else {
+        reply
+    };
+    assert_eq!(
+        after_commit["error"]["code"], "change_gone",
+        "{after_commit}"
+    );
+}
+
+#[test]
+fn change_review_hunks_wait_for_validation_after_an_index_only_change() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let params = json!({"pane_id":pane,"id":id});
+    let in_flight = root.join(".git/stall-hunks");
+    let stall = root.join(".git/stall-hunks-retry");
+    fs::write(&in_flight, "").unwrap();
+    fs::write(&stall, "").unwrap();
+    let offset = stand_in.calls().lines().count();
+    let reply = fixture.request("pane.change.hunks", params.clone());
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    let child = stand_in.child_matching(offset, |line| line.contains(" -U0 "));
+    until(|| root.join(".git/hunks-printed").exists().then_some(()));
+    fs::remove_file(in_flight).unwrap();
+    until(|| (!alive(child)).then_some(()));
+    let stat = || {
+        fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))["result"]["version"]
+            .clone()
+    };
+    let version = stat();
+    git(&root, &["rm", "--cached", "--", "base.txt"]);
+    assert_eq!(stat(), version, "the working file was not touched");
+
+    let reply = fixture.request("pane.change.hunks", params.clone());
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    assert_eq!(reply["result"]["retry_ms"], 500);
+    fs::remove_file(stall).unwrap();
+    let checked = hunks(fixture, &pane, id);
+    assert_eq!(checked["kind"], "deleted", "{checked}");
+    assert_eq!(checked["whole"], true);
+    assert_ne!(checked["hash"], file(&report, "base.txt")["hash"]);
+}
+
+#[test]
+fn change_review_ready_hunks_wait_for_a_new_check_on_the_next_read() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let first = hunks(fixture, &pane, id);
+    let stall = root.join(".git/stall-hunks-retry");
+    fs::write(&stall, "").unwrap();
+    let reply = fixture.request("pane.change.hunks", json!({"pane_id":pane,"id":id}));
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    fs::remove_file(stall).unwrap();
+    assert_eq!(hunks(fixture, &pane, id), first);
 }
 
 fn commands(stand_in: &StandIn) -> Vec<String> {

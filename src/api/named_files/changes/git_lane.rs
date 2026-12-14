@@ -144,6 +144,16 @@ impl Drop for ResolverSlot {
 }
 
 impl Lane {
+    pub(super) fn discard_hunks_answer(&self, root: &Path, ready: &Ready) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.checkouts.get_mut(root) {
+            entry.kept.retain(|item| {
+                !matches!(item.query, Query::Hunks(_))
+                    || !Arc::ptr_eq(&item.ready.answer, &ready.answer)
+            });
+        }
+    }
+
     pub(super) fn resolve<T: Send + 'static>(
         &self,
         prepare: impl FnOnce() -> T + Send + 'static,
@@ -165,6 +175,14 @@ impl Lane {
     }
 
     pub(super) fn submit(&self, work: Work) -> Option<Submission> {
+        self.submit_with_cache(work, true)
+    }
+
+    pub(super) fn submit_uncached(&self, work: Work) -> Option<Submission> {
+        self.submit_with_cache(work, false)
+    }
+
+    fn submit_with_cache(&self, work: Work, read_kept: bool) -> Option<Submission> {
         let root = work.repo.root.clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running >= JOBS;
@@ -176,7 +194,8 @@ impl Lane {
                 .iter()
                 .rev()
                 .find(|item| {
-                    item.repo == work.repo
+                    read_kept
+                        && item.repo == work.repo
                         && Arc::ptr_eq(&item.listing, &work.listing)
                         && item.query.covers(&work.query)
                 })
@@ -202,6 +221,14 @@ impl Lane {
                         kept = None;
                     }
                 }
+            }
+            if let (Query::Hunks(_), Some(ready)) = (&work.query, kept.as_ref()) {
+                // A retry may claim an undelivered result. The caller
+                // checks its inputs before serving it or submitting again.
+                entry
+                    .kept
+                    .retain(|item| !Arc::ptr_eq(&item.ready.answer, &ready.answer));
+                return Some(Submission { kept, flight: None });
             }
             if let Some(existing) = entry
                 .running

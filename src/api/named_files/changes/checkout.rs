@@ -18,7 +18,7 @@ mod patch;
 pub(super) mod snapshot;
 
 use fingerprint::{working_ids, Delta, WORKING_SIZE_LIMIT};
-use snapshot::{ComparisonStamp, ConversionStamp, WorkingStamp};
+use snapshot::{ComparisonStamp, ConversionStamp, HunkInputs, WorkingStamp};
 
 const FILE_LIMIT: usize = 500;
 const SUBMODULE: &[u8] = b"160000";
@@ -88,6 +88,7 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Work {
     pub(super) repo: Repository,
     pub(super) query: Query,
@@ -110,11 +111,17 @@ pub(super) enum Answer {
         target: Target,
         observed_version: Option<String>,
         comparison: Option<ComparisonStamp>,
+        inputs: Option<HunkInputs>,
     },
     GitFailed(u64),
     Refused,
     RepositoryRefused,
     Gone,
+    HunksGone {
+        observed_version: Option<String>,
+        comparison: Option<ComparisonStamp>,
+        inputs: Option<HunkInputs>,
+    },
     Superseded,
 }
 
@@ -199,6 +206,11 @@ impl Work {
             }
             let before = version();
             let comparison = ComparisonStamp::read(&self.repo);
+            let inputs = if marks {
+                HunkInputs::read(&self.repo, path)
+            } else {
+                None
+            };
             let result = self.open(git, root, policy, path, marks, comparison.as_ref());
             let answer = self.checked_answer(result, policy, start);
             if matches!(answer, Answer::Refused | Answer::RepositoryRefused) {
@@ -207,6 +219,7 @@ impl Work {
             let after = version();
             if before != after
                 || (comparison.is_some() && ComparisonStamp::read(&self.repo) != comparison)
+                || (inputs.is_some() && HunkInputs::read(&self.repo, path) != inputs)
             {
                 continue;
             }
@@ -222,6 +235,7 @@ impl Work {
                         target,
                         observed_version: after,
                         comparison,
+                        inputs,
                     }
                 }
                 Answer::Opened { result, target, .. } => Answer::Opened {
@@ -229,6 +243,11 @@ impl Work {
                     target,
                     observed_version: after,
                     comparison,
+                },
+                Answer::Gone if marks => Answer::HunksGone {
+                    observed_version: after,
+                    comparison,
+                    inputs,
                 },
                 other => other,
             };
@@ -495,6 +514,7 @@ fn marked(target: Target, result: ChangeHunks) -> Answer {
         target,
         observed_version: None,
         comparison: None,
+        inputs: None,
     }
 }
 
