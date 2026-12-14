@@ -1718,8 +1718,8 @@ names. Hidden changes have no entry or id. Pass `count_only: true` to omit
 `took_ms` reports the time spent computing it. The server can send a held
 answer while refreshing it and includes `retry_ms: 500` in that reply.
 An incomplete list has `partial: true` and `retry_ms: 500`. Repeat the
-request after that delay. An untracked file can have no line counts when
-it is too large to count within the scan.
+request after that delay. A completed list can omit line counts for an
+untracked file that exceeds the counting limit.
 If the folder has no checkout or Git fails, `checkout` is null and `reason`
 is `no_checkout` or `git_failed`.
 The server also returns `no_checkout` when the file policy refuses a Git
@@ -1729,7 +1729,8 @@ directory, common directory, or object store used by the checkout.
 id from `pane.changes` for that pane. The `pane_change` result has `id`,
 `path`, `kind`, a UTF-8 unified `patch` with three lines of context, `bytes`,
 `truncated`, and a content `hash` stable across server runs. For tracked
-files the patch comes from Git using the list's base. For untracked files
+files the patch comes from Git using the current base, selected by the same
+rule as the list. For untracked files
 the server builds an addition without following links. `bytes` is the full
 patch size before replacing invalid UTF-8. The returned patch stops at a line
 end within 1,048,576 bytes, measured before that replacement. Binary changes

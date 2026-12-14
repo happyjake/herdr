@@ -24,7 +24,7 @@ type Paths<T> = HashMap<PathBuf, T>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Query {
     List { count_only: bool },
-    Open(Target),
+    Open(PathBuf),
 }
 
 impl Query {
@@ -48,7 +48,6 @@ impl Query {
 pub(super) struct Target {
     pub(super) path: PathBuf,
     pub(super) from: Option<PathBuf>,
-    pub(super) base: Arc<str>,
     pub(super) kind: ChangeKind,
     pub(super) untracked: bool,
 }
@@ -63,8 +62,8 @@ impl Target {
                 .is_none_or(|from| allowed(policy, &root.join(from), submodule))
     }
 
-    fn diff_args(&self) -> Vec<&OsStr> {
-        let mut args = vec![OsStr::new(self.base.as_ref()), OsStr::new("--")];
+    fn diff_args<'a>(&'a self, base: &'a str) -> Vec<&'a OsStr> {
+        let mut args = vec![OsStr::new(base), OsStr::new("--")];
         args.extend(self.from.as_deref().map(Path::as_os_str));
         args.push(self.path.as_os_str());
         args
@@ -81,7 +80,10 @@ pub(super) struct Work {
 
 pub(super) enum Answer {
     Listed(Box<Report>),
-    Opened(Box<ChangeOpenResult>),
+    Opened {
+        result: Box<ChangeOpenResult>,
+        target: Target,
+    },
     GitFailed(u64),
     Refused,
     RepositoryRefused,
@@ -95,7 +97,6 @@ pub(super) struct Report {
     pub(super) total: usize,
     pub(super) hidden: usize,
     pub(super) took_ms: u64,
-    pub(super) partial: bool,
 }
 
 pub(super) struct Row {
@@ -127,7 +128,7 @@ impl Work {
                         Answer::Listed(Box::new(report))
                     })
             }
-            Query::Open(target) => self.open(git, root, policy, target),
+            Query::Open(path) => self.open(git, root, policy, path),
         };
         match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
             Ok(answer) => answer,
@@ -145,32 +146,12 @@ impl Work {
         policy: &Policy,
         count_only: bool,
     ) -> io::Result<Report> {
-        let excludes = excludes(git, root)?;
-        let status = status(git, root, &[], excludes.as_deref())?;
-        let default = local_default(git, root)?;
-        let on_default = default
-            .as_ref()
-            .is_some_and(|(branch, _)| Some(branch) == status.branch.as_ref());
-        let base: Arc<str> = match (&status.head, &default) {
-            (Some(head), Some((_, tip))) if !on_default && head != tip => {
-                let output = git.output(
-                    root,
-                    Command::MergeBase,
-                    &[OsStr::new(head), OsStr::new(tip)],
-                    None,
-                )?;
-                Arc::from(oid(output.as_deref().ok_or_else(invalid)?)?)
-            }
-            (Some(head), _) => Arc::from(head.as_str()),
-            (None, _) => {
-                let format = required(git, root, Command::ObjectFormat, &[], None)?;
-                match trim(&format) {
-                    b"sha1" => Arc::from(EMPTY_SHA1_TREE),
-                    b"sha256" => Arc::from(EMPTY_SHA256_TREE),
-                    _ => return Err(invalid()),
-                }
-            }
-        };
+        let Comparison {
+            status,
+            default_branch,
+            on_default,
+            base,
+        } = comparison(git, root, &[])?;
         let mut report = Report {
             checkout: ChangeCheckout {
                 id: self.checkout_id.clone(),
@@ -180,23 +161,20 @@ impl Work {
                     .to_string_lossy()
                     .into_owned(),
                 branch: status.branch,
-                default_branch: default.map(|(branch, _)| branch),
+                default_branch,
                 on_default,
             },
             rows: Vec::new(),
             total: 0,
             hidden: 0,
             took_ms: 0,
-            partial: false,
         };
-        let args = [OsStr::new(base.as_ref()), OsStr::new("--")];
-        let mut rows = raw(git, root, &args, base.clone(), !count_only)?;
+        let mut rows = raw(git, root, &base, !count_only)?;
         for path in status.untracked {
             rows.entry(path.clone()).or_insert_with(|| Row {
                 target: Target {
                     path,
                     from: None,
-                    base: base.clone(),
                     kind: ChangeKind::New,
                     untracked: true,
                 },
@@ -237,57 +215,98 @@ impl Work {
                     Err(_) => git.check()?,
                 }
             }
-            report.partial |=
-                row.counts.is_none() && !row.binary && row.target.kind != ChangeKind::Submodule;
             report.rows.push(row);
         }
         Ok(report)
     }
 
-    fn open(
-        &self,
-        git: &Git<'_>,
-        root: &Path,
-        policy: &Policy,
-        target: &Target,
-    ) -> io::Result<Answer> {
-        if !target.allowed(root, policy) {
+    fn open(&self, git: &Git<'_>, root: &Path, policy: &Policy, path: &Path) -> io::Result<Answer> {
+        if !allowed(policy, &root.join(path), true) {
             return Ok(Answer::Refused);
         }
-        let mut current = raw(git, root, &target.diff_args(), target.base.clone(), false)?;
-        if let Some(row) = current.remove(&target.path) {
+        let comparison = comparison(git, root, &[OsStr::new("--"), path.as_os_str()])?;
+        // Git needs both sides in its input to recognize a rename and name its source.
+        let mut current = raw(git, root, &comparison.base, false)?;
+        if let Some(row) = current.remove(path) {
             let target = row.target;
             if !target.allowed(root, policy) {
                 return Ok(Answer::Refused);
             }
-            return patch::tracked(git, root, &target).map(|patch| {
+            return patch::tracked(git, root, &target, &comparison.base).map(|patch| {
                 if !target.allowed(root, policy) {
                     return Answer::Refused;
                 }
-                patch.map_or(Answer::Gone, |patch| Answer::Opened(Box::new(patch)))
+                patch.map_or(Answer::Gone, |patch| Answer::Opened {
+                    result: Box::new(patch),
+                    target,
+                })
             });
         }
-        if !target.untracked {
+        if !comparison.status.untracked.contains(path) {
             return Ok(Answer::Gone);
         }
-        let excludes = excludes(git, root)?;
-        let status = status(
-            git,
-            root,
-            &[OsStr::new("--"), target.path.as_os_str()],
-            excludes.as_deref(),
-        )?;
-        if !status.untracked.contains(&target.path) {
-            return Ok(Answer::Gone);
+        let target = Target {
+            path: path.to_path_buf(),
+            from: None,
+            kind: ChangeKind::New,
+            untracked: true,
+        };
+        if !target.allowed(root, policy) {
+            return Ok(Answer::Refused);
         }
-        match patch::untracked_open(git, root, target) {
-            Ok(patch) if target.allowed(root, policy) => Ok(Answer::Opened(Box::new(patch))),
+        match patch::untracked_open(git, root, &target) {
+            Ok(patch) if target.allowed(root, policy) => Ok(Answer::Opened {
+                result: Box::new(patch),
+                target,
+            }),
             Ok(_) => Ok(Answer::Refused),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Answer::Gone),
             Err(_) if !target.allowed(root, policy) => Ok(Answer::Refused),
             Err(_) => Ok(Answer::Superseded),
         }
     }
+}
+
+struct Comparison {
+    status: Status,
+    default_branch: Option<String>,
+    on_default: bool,
+    base: String,
+}
+
+fn comparison(git: &Git<'_>, root: &Path, status_paths: &[&OsStr]) -> io::Result<Comparison> {
+    let excludes = excludes(git, root)?;
+    let status = status(git, root, status_paths, excludes.as_deref())?;
+    let default = local_default(git, root)?;
+    let on_default = default
+        .as_ref()
+        .is_some_and(|(branch, _)| Some(branch) == status.branch.as_ref());
+    let base = match (&status.head, &default) {
+        (Some(head), Some((_, tip))) if !on_default && head != tip => {
+            let output = git.output(
+                root,
+                Command::MergeBase,
+                &[OsStr::new(head), OsStr::new(tip)],
+                None,
+            )?;
+            oid(output.as_deref().ok_or_else(invalid)?)?.to_owned()
+        }
+        (Some(head), _) => head.clone(),
+        (None, _) => {
+            let format = required(git, root, Command::ObjectFormat, &[], None)?;
+            match trim(&format) {
+                b"sha1" => EMPTY_SHA1_TREE.to_owned(),
+                b"sha256" => EMPTY_SHA256_TREE.to_owned(),
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    Ok(Comparison {
+        status,
+        default_branch: default.map(|(branch, _)| branch),
+        on_default,
+        base,
+    })
 }
 
 #[derive(Default)]
@@ -342,13 +361,8 @@ fn status(
     Ok(status)
 }
 
-fn raw(
-    git: &Git<'_>,
-    root: &Path,
-    args: &[&OsStr],
-    base: Arc<str>,
-    counts: bool,
-) -> io::Result<Paths<Row>> {
+fn raw(git: &Git<'_>, root: &Path, base: &str, counts: bool) -> io::Result<Paths<Row>> {
+    let args = &[OsStr::new(base), OsStr::new("--")];
     let output = required(git, root, Command::Raw { counts }, args, None)?;
     let mut records = nul_records(&output);
     let mut rows = Paths::<Row>::new();
@@ -382,7 +396,6 @@ fn raw(
             let target = Target {
                 path: path.clone(),
                 from,
-                base: base.clone(),
                 kind,
                 untracked: false,
             };
@@ -470,7 +483,7 @@ fn excludes(git: &Git<'_>, root: &Path) -> io::Result<Option<OsString>> {
     }))
 }
 
-fn allowed(policy: &Policy, path: &Path, submodule: bool) -> bool {
+pub(super) fn allowed(policy: &Policy, path: &Path, submodule: bool) -> bool {
     if !policy.allows_spelling(path) || !policy.allows_canonical(path) {
         return false;
     }

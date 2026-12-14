@@ -21,7 +21,7 @@ use crate::api::{
 use crate::pane::PaneProcessProbe;
 
 use super::{Listing, PaneFiles, SharedNamedFiles};
-use checkout::{ms, Answer, Query, Target, Work};
+use checkout::{ms, Answer, Query, Work};
 pub(super) use git_lane::Lane;
 use repository::{DiscoveryError, Repository};
 
@@ -64,7 +64,7 @@ impl PaneChangesCapture {
 #[derive(Clone, Debug)]
 struct ChangedPath {
     checkout: PathBuf,
-    target: Target,
+    path: PathBuf,
 }
 
 #[derive(Debug, Default)]
@@ -96,10 +96,9 @@ impl IdTable {
     }
 
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
-        let key = (path.checkout.clone(), path.target.path.clone());
+        let key = (path.checkout.clone(), path.path.clone());
         if let Some(id) = self.paths.get(&key).cloned() {
-            if let Some(entry) = self.refresh(&id) {
-                entry.path = path;
+            if self.refresh(&id).is_some() {
                 return Some(id);
             }
         }
@@ -143,8 +142,7 @@ impl IdTable {
                 .remove(&used)
                 .and_then(|id| self.ids.remove(&id))
             {
-                self.paths
-                    .remove(&(entry.path.checkout, entry.path.target.path));
+                self.paths.remove(&(entry.path.checkout, entry.path.path));
             }
         }
     }
@@ -258,24 +256,21 @@ fn handle(
         .filter(|_| cached)
         .map(|ready| ms(ready.finished.elapsed()));
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
-        (Some(Answer::Listed(report)), QueryParams::List { count_only }) => {
-            let partial = report.partial && !count_only;
-            reply(
-                id,
-                ResponseResult::PaneChanges(PaneChangeList {
-                    checkout: Some(report.checkout.clone()),
-                    files: (!count_only).then(|| file_rows(report, &root, &cwd, &table, &listing)),
-                    total: report.total,
-                    hidden: report.hidden,
-                    partial,
-                    age_ms: age.unwrap_or_default(),
-                    took_ms: report.took_ms,
-                    retry_ms: (partial || refreshing).then_some(RETRY_MS),
-                    reason: None,
-                }),
-            )
-        }
-        (Some(Answer::Opened(result)), QueryParams::Open(change_id)) => {
+        (Some(Answer::Listed(report)), QueryParams::List { count_only }) => reply(
+            id,
+            ResponseResult::PaneChanges(PaneChangeList {
+                checkout: Some(report.checkout.clone()),
+                files: (!count_only).then(|| file_rows(report, &root, &cwd, &table, &listing)),
+                total: report.total,
+                hidden: report.hidden,
+                partial: false,
+                age_ms: age.unwrap_or_default(),
+                took_ms: report.took_ms,
+                retry_ms: refreshing.then_some(RETRY_MS),
+                reason: None,
+            }),
+        ),
+        (Some(Answer::Opened { result, .. }), QueryParams::Open(change_id)) => {
             let mut result = (**result).clone();
             if let ChangeOpenResult::Ready {
                 age_ms, retry_ms, ..
@@ -382,11 +377,11 @@ fn prepare(
     }
     let query = match (params, listed) {
         (QueryParams::List { count_only }, _) => Query::List { count_only },
-        (QueryParams::Open(_), Some(listed)) => Query::Open(listed.target),
+        (QueryParams::Open(_), Some(listed)) => Query::Open(listed.path),
         (QueryParams::Open(_), None) => return Err(PrepareError::Error("change_unknown")),
     };
-    if let Query::Open(target) = &query {
-        if !target.allowed(&root, &policy.policy) {
+    if let Query::Open(path) = &query {
+        if !checkout::allowed(&policy.policy, &root.join(path), true) {
             return Err(PrepareError::Error("change_refused"));
         }
     }
@@ -400,6 +395,13 @@ fn prepare(
     let submission = lane
         .submit(work)
         .ok_or(PrepareError::Error("changes_busy"))?;
+    if let Some(Answer::Opened { target, .. }) =
+        submission.kept.as_ref().map(|ready| &*ready.answer)
+    {
+        if !target.allowed(&root, &policy.policy) {
+            return Err(PrepareError::Error("change_refused"));
+        }
+    }
     Ok(Prepared {
         root,
         cwd,
@@ -450,7 +452,7 @@ fn file_rows(
             };
             let id = table.remember(ChangedPath {
                 checkout: root.to_path_buf(),
-                target: target.clone(),
+                path: target.path.clone(),
             })?;
             Some(ChangedFile {
                 id,

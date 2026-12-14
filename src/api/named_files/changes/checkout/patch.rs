@@ -19,12 +19,13 @@ pub(super) fn tracked(
     git: &Git<'_>,
     root: &Path,
     target: &Target,
+    base: &str,
 ) -> io::Result<Option<ChangeOpenResult>> {
     let (output, hash) = git
         .run(
             root,
             Command::Patch,
-            &target.diff_args(),
+            &target.diff_args(base),
             None,
             |mut stdout| {
                 let mut output = Patch::default();
