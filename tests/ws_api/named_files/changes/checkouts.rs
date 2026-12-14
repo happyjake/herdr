@@ -1249,6 +1249,80 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
         json!({"pane_id":pane,"id":id}),
         "card warm",
     );
+
+    // Named files in distinct folders: the reach walk each request makes.
+    let mut paths = Vec::new();
+    for n in 0..4096 {
+        let folder = root.join(format!("named/d{n:04}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("f.txt"), "named\n").unwrap();
+        paths.push(format!("named/d{n:04}/f.txt"));
+    }
+    let list = checkouts(fixture, &pane);
+    let checkout = entry(&list, "big")["id"].clone();
+    let search = json!({"pane_id":pane,"query":"component_00001","checkout_id":checkout});
+    for (named, upto) in [("1000", 1000), ("4096", 4096)] {
+        let already = if upto == 1000 { 0 } else { 1000 };
+        name_files(fixture, &pane, &paths[already..upto]);
+        sample(
+            &stand_in,
+            "pane.checkouts",
+            json!({"pane_id":pane}),
+            &format!("checkouts settling, {named} named files"),
+        );
+        sample(
+            &stand_in,
+            "pane.checkouts",
+            json!({"pane_id":pane}),
+            &format!("checkouts warm, {named} named files"),
+        );
+        sample(
+            &stand_in,
+            "pane.file.search",
+            search.clone(),
+            &format!("search with a checkout id settling, {named} named files"),
+        );
+        sample(
+            &stand_in,
+            "pane.file.search",
+            search.clone(),
+            &format!("search with a checkout id warm, {named} named files"),
+        );
+    }
+}
+
+/// Makes the pane name each of `paths`, spelled relative to its folder,
+/// four hundred to a read.
+fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
+    static BATCHES: AtomicUsize = AtomicUsize::new(0);
+    for batch in paths.chunks(400) {
+        let marker = format!("batch {} ready", BATCHES.fetch_add(1, Ordering::Relaxed));
+        let mut rows = batch.join("\n");
+        rows.push_str(&format!("\n{marker}\n"));
+        fs::write(fixture.home.join("rows.pty"), rows).unwrap();
+        let sent = fixture.request(
+            "pane.send_text",
+            json!({"pane_id": pane, "text": "stty -echo; clear; cat \"$HOME/rows.pty\""}),
+        );
+        assert_eq!(sent["result"]["type"], "ok", "{sent}");
+        fixture.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+        let waited = fixture.request(
+            "pane.wait_for_output",
+            json!({
+                "pane_id": pane, "source":"recent", "lines": 24,
+                "match":{"type":"substring","value":marker},"timeout_ms":8000
+            }),
+        );
+        assert_eq!(waited["result"]["type"], "output_matched", "{waited}");
+        let read = fixture.request(
+            "pane.read",
+            json!({"pane_id":pane,"source":"recent","lines":600,"named_files":true}),
+        );
+        let named = read["result"]["read"]["files"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(named, batch.len(), "{read}");
+    }
 }
 
 fn changes_of(fixture: &NamedFileServer, pane: &str) -> Value {
@@ -1317,6 +1391,73 @@ fn a_repository_whose_main_checkout_the_rule_refuses_is_not_listed() {
     let changes = changes_of(fixture, &pane);
     assert_eq!(changes["checkout"]["name"], "allowed-wt", "{changes}");
     file(&changes, "base.txt");
+}
+
+#[test]
+fn a_thousand_named_files_in_one_checkout_answer_in_the_first_reply() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let main = fixture.home.join("proj/repo");
+    repo(&main, "main");
+    git(&main, &["worktree", "add", "-q", "-b", "side", "../side"]);
+    let side = fixture.home.join("proj/side");
+    let mut paths = Vec::new();
+    for n in 0..1040 {
+        let folder = side.join(format!("d{n:04}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("f.txt"), "named\n").unwrap();
+        paths.push(format!("d{n:04}/f.txt"));
+    }
+    let pane = fixture.pane_at(&side);
+    name_files(fixture, &pane, &paths);
+    let list = checkouts(fixture, &pane);
+    assert_eq!(names(&list), ["repo/side", "repo/repo"]);
+    let id = entry(&list, "side")["id"].clone();
+    complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"base","checkout_id":id}),
+    );
+
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert_eq!(names(&reply["result"]), ["repo/side", "repo/repo"]);
+    let reply = fixture.request(
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"bas","checkout_id":id}),
+    );
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
+}
+
+#[test]
+fn a_file_in_a_nested_repository_reaches_the_inner_one_in_either_order() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let outer = fixture.home.join("outer");
+    repo(&outer, "main");
+    fs::write(outer.join(".gitignore"), "inner/\n").unwrap();
+    commit(&outer);
+    let inner = outer.join("inner");
+    repo(&inner, "main");
+    fs::create_dir_all(inner.join("deep")).unwrap();
+    fs::write(inner.join("deep/a.txt"), "inner\n").unwrap();
+    fs::create_dir_all(outer.join("sib")).unwrap();
+    fs::write(outer.join("sib/b.txt"), "outer\n").unwrap();
+    for order in [
+        ["inner/deep/a.txt", "sib/b.txt"],
+        ["sib/b.txt", "inner/deep/a.txt"],
+    ] {
+        let pane = fixture.pane_at(&fixture.home);
+        for path in order {
+            name_file(fixture, &pane, &outer.join(path));
+        }
+        let mut listed = names(&checkouts(fixture, &pane));
+        listed.sort();
+        assert_eq!(listed, ["inner/inner", "outer/outer"], "{order:?}");
+    }
 }
 
 /// The lane processes of `command` that ran at once, at most, from the

@@ -56,18 +56,16 @@ pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> R
         commons.insert(own.common_dir.clone());
         repositories.push(own.clone());
     }
-    let mut folders = HashSet::new();
+    let mut walk = Walk::new(policy);
     for path in table.named_paths() {
         if repositories.len() >= REPOSITORY_LIMIT {
             break;
         }
-        let Some(folder) = path.parent() else {
-            continue;
-        };
-        if !folders.insert(folder.to_path_buf()) {
-            continue;
-        }
-        let Ok(repo) = Repository::discover(folder, policy) else {
+        let Some(repo) = path
+            .parent()
+            .and_then(|folder| walk.root_of(folder))
+            .and_then(|root| walk.repository(&root))
+        else {
             continue;
         };
         if commons.insert(repo.common_dir.clone()) {
@@ -75,6 +73,60 @@ pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> R
         }
     }
     Reach { own, repositories }
+}
+
+/// One request's walk over the named files' folders: each folder is looked
+/// at once and each checkout resolved once.
+struct Walk<'a> {
+    policy: &'a Policy,
+    /// The checkout root each folder visited leads to, or none.
+    leads: HashMap<PathBuf, Option<PathBuf>>,
+    resolved: HashMap<PathBuf, Option<Repository>>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(policy: &'a Policy) -> Self {
+        Self {
+            policy,
+            leads: HashMap::new(),
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// The first folder at or above `folder` that holds a `.git`, as
+    /// discovery finds it. A walk that meets a folder already visited stops
+    /// there: every folder below it was looked at for a `.git` of its own.
+    fn root_of(&mut self, folder: &Path) -> Option<PathBuf> {
+        let mut visited = Vec::new();
+        let mut found = None;
+        for ancestor in folder.ancestors() {
+            if let Some(known) = self.leads.get(ancestor) {
+                found = known.clone();
+                break;
+            }
+            visited.push(ancestor.to_path_buf());
+            match ancestor.join(".git").symlink_metadata() {
+                Ok(_) => {
+                    found = Some(ancestor.to_path_buf());
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => break,
+            }
+        }
+        for folder in visited {
+            self.leads.insert(folder, found.clone());
+        }
+        found
+    }
+
+    fn repository(&mut self, root: &Path) -> Option<Repository> {
+        let policy = self.policy;
+        self.resolved
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Repository::at(root, policy).ok())
+            .clone()
+    }
 }
 
 /// The checkout at `root` when a pane may be given it: the hand-over rule's
