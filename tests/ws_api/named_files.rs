@@ -6,6 +6,8 @@ use drain_result::{PeerDrain, PeerEnd};
 
 use super::*;
 
+#[path = "named_files/changes.rs"]
+mod changes;
 #[path = "named_files/files.rs"]
 mod files;
 #[path = "named_files/open.rs"]
