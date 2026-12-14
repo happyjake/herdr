@@ -1249,3 +1249,32 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
         "card warm",
     );
 }
+
+#[test]
+fn a_message_of_replaced_bytes_is_cut_on_a_character_and_says_so() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    let mut no_line_end = b"Subject\n\n".to_vec();
+    no_line_end.extend([0xff; 30_000]);
+    commit_message(&root, &no_line_end);
+    let mut one_line = vec![0xff; 30_000];
+    one_line.push(b'\n');
+    commit_message(&root, &one_line);
+    let pane = fixture.pane_at(&root);
+    let landed = commits(&fixture, &pane)["landed"].clone();
+
+    let reply = card(&fixture, &pane, &landed[1]["id"]);
+    assert_eq!(reply["result"]["message"], "Subject\n\n", "{reply}");
+    assert_eq!(reply["result"]["truncated"], true, "{reply}");
+    let reply = card(&fixture, &pane, &landed[0]["id"]);
+    let message = reply["result"]["message"].as_str().unwrap();
+    assert_eq!(reply["result"]["truncated"], true);
+    assert!(
+        message.len() <= 65_536 && message.len() > 65_530,
+        "{}",
+        message.len()
+    );
+    assert!(message.chars().all(|ch| ch == '\u{fffd}'));
+}

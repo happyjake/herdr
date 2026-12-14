@@ -240,29 +240,33 @@ pub(super) fn card(git: &Git<'_>, repo: &Repository, query: &CardQuery) -> io::R
     })))
 }
 
-/// The message of a commit object: the text after its header, cut at a line
-/// end to the byte bound, with bytes that are not UTF-8 replaced.
+/// The message of a commit object: the text after its header, with bytes
+/// that are not UTF-8 replaced, cut to the byte bound at a line end (at the
+/// last whole character when no line end lies inside it).
 fn message(object: &[u8]) -> Message {
     let body = object
         .windows(2)
         .position(|pair| pair == b"\n\n")
         .map_or(&[][..], |at| &object[at + 2..]);
-    let (body, truncated) = if body.len() > MESSAGE_BYTES {
-        let line = body[..MESSAGE_BYTES]
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |at| at + 1);
-        (&body[..line], true)
-    } else {
-        (body, false)
-    };
-    let mut text = String::from_utf8_lossy(body).into_owned();
-    // A replacement character is three bytes: replacing keeps the bound.
-    while text.len() > MESSAGE_BYTES {
-        let line = text[..text.len() - 1].rfind('\n').map_or(0, |at| at + 1);
-        text.truncate(line);
+    // Replacing never shortens the text: what lies past the bound's last
+    // character is never needed.
+    let read = &body[..body.len().min(MESSAGE_BYTES + 4)];
+    let text = String::from_utf8_lossy(read);
+    if text.len() <= MESSAGE_BYTES {
+        return Message {
+            text: text.into_owned(),
+            truncated: false,
+        };
     }
-    Message { text, truncated }
+    let mut end = MESSAGE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').map_or(end, |at| at + 1);
+    Message {
+        text: text[..end].to_owned(),
+        truncated: true,
+    }
 }
 
 /// The issues address of a github.com origin, from its host, owner and name
@@ -814,6 +818,45 @@ mod tests {
         let whole = message(b"tree x\n\nsubject\n\nbody\n");
         assert_eq!(whole.text, "subject\n\nbody\n");
         assert!(!whole.truncated);
+    }
+
+    #[test]
+    fn replaced_bytes_are_cut_on_a_character_and_say_the_message_was_cut() {
+        // No line end inside the bound: the cut falls on the last whole
+        // replacement character.
+        let mut no_line = b"tree x\n\n".to_vec();
+        no_line.extend([0xff; 30_000]);
+        no_line.push(b'\n');
+        let cut = message(&no_line);
+        assert!(cut.truncated);
+        assert_eq!(cut.text.len(), MESSAGE_BYTES - MESSAGE_BYTES % 3);
+        assert!(cut.text.chars().all(|ch| ch == char::REPLACEMENT_CHARACTER));
+        // The text ends inside a character and holds an early line end.
+        let mut subject = b"tree x\n\nSubject\n\n".to_vec();
+        subject.extend([0xff; 30_000]);
+        let cut = message(&subject);
+        assert!(cut.truncated);
+        assert_eq!(cut.text, "Subject\n\n");
+        // Text that only grows past the bound by replacement is cut too.
+        let mut grown = b"tree x\n\n".to_vec();
+        grown.extend(b"line\n".repeat(13_000));
+        grown.extend([0xff; 400]);
+        grown.extend(b"\r\n");
+        assert!(grown.len() - 8 <= MESSAGE_BYTES);
+        let cut = message(&grown);
+        assert!(cut.truncated && cut.text.len() <= MESSAGE_BYTES);
+        assert!(cut.text.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_message_of_exactly_the_bound_is_whole() {
+        let mut object = b"tree x\n\n".to_vec();
+        let body = "é".repeat(MESSAGE_BYTES / 2);
+        object.extend(body.as_bytes());
+        assert_eq!(body.len(), MESSAGE_BYTES);
+        let whole = message(&object);
+        assert!(!whole.truncated);
+        assert_eq!(whole.text, body);
     }
 
     #[test]
