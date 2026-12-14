@@ -716,13 +716,14 @@ impl PaneFiles {
     }
 
     /// The canonical paths of the files this pane named, newest first.
-    fn named_paths(&self) -> Vec<PathBuf> {
+    /// The files the pane named, newest first.
+    fn named_entries(&self) -> Vec<IdEntry> {
         let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         table
             .oldest_first
             .iter()
             .rev()
-            .filter_map(|id| Some(table.by_id.get(id)?.file.canonical.clone()))
+            .filter_map(|id| table.by_id.get(id).cloned())
             .collect()
     }
 

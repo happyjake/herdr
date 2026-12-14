@@ -57,11 +57,26 @@ pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> R
         repositories.push(own.clone());
     }
     let mut walk = Walk::new(policy);
-    for path in table.named_paths() {
+    for entry in table.named_entries() {
         if repositories.len() >= REPOSITORY_LIMIT {
             break;
         }
-        let Some(repo) = path
+        // A file whose folder leads to no repository, or to one already in
+        // reach, adds nothing and needs no judgment.
+        let Some(folder) = entry.file.canonical.parent() else {
+            continue;
+        };
+        match walk.root_of(folder).and_then(|root| walk.repository(&root)) {
+            Some(repo) if !commons.contains(&repo.common_dir) => {}
+            _ => continue,
+        }
+        // The file gives reach only while the rule allows it, and only to
+        // the repository of the place that judgment returns.
+        let Some(Some(judged)) = entry.judged(policy) else {
+            continue;
+        };
+        let Some(repo) = judged
+            .canonical
             .parent()
             .and_then(|folder| walk.root_of(folder))
             .and_then(|root| walk.repository(&root))

@@ -9,7 +9,10 @@ use crate::api::{
     ApiRequestSender,
 };
 
-use super::{policy::Policy, IdEntry, PaneFiles, SharedNamedFiles};
+use super::{
+    policy::{JudgedFile, Policy},
+    IdEntry, PaneFiles, SharedNamedFiles,
+};
 
 const MAX_FILES: usize = 512;
 const JUDGMENT_BUDGET: Duration = Duration::from_secs(2);
@@ -116,15 +119,24 @@ impl PaneFiles {
     }
 }
 
+impl IdEntry {
+    /// The file as this list judges it at the request: `None` when the
+    /// hand-over rule refuses it, else what it found (`None` when gone).
+    pub(super) fn judged(&self, policy: &Policy) -> Option<Option<JudgedFile>> {
+        let metadata = policy.judge_listing(&self.file.spelling).ok()?;
+        if metadata.is_none() && !policy.allows_canonical(&self.original.canonical) {
+            return None;
+        }
+        // Secret globs match the literal spelling, including dots and separators.
+        if self.original.spelling.as_os_str() != self.file.spelling.as_os_str() {
+            policy.judge_listing(&self.original.spelling).ok()?;
+        }
+        Some(metadata)
+    }
+}
+
 fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntry> {
-    let metadata = policy.judge_listing(&entry.file.spelling).ok()?;
-    if metadata.is_none() && !policy.allows_canonical(&entry.original.canonical) {
-        return None;
-    }
-    // Secret globs match the literal spelling, including dots and separators.
-    if entry.original.spelling.as_os_str() != entry.file.spelling.as_os_str() {
-        policy.judge_listing(&entry.original.spelling).ok()?;
-    }
+    let metadata = entry.judged(policy)?;
     let canonical = metadata
         .as_ref()
         .map_or(&entry.original.canonical, |metadata| &metadata.canonical);

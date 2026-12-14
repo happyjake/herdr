@@ -1394,6 +1394,43 @@ fn a_repository_whose_main_checkout_the_rule_refuses_is_not_listed() {
 }
 
 #[test]
+fn a_named_file_gives_reach_only_while_the_rule_allows_it() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let zeta = fixture.home.join("zeta");
+    repo(&zeta, "main");
+    fs::write(zeta.join("notes.md"), "notes\n").unwrap();
+    fs::write(zeta.join("kept.txt"), "kept\n").unwrap();
+    let unreached = fixture.home.join("unreached");
+    repo(&unreached, "main");
+    let plain = fixture.home.join("plain");
+    fs::create_dir_all(plain.join("sub")).unwrap();
+    fs::write(plain.join("sub/readme.txt"), "plain\n").unwrap();
+
+    let pane = fixture.pane_at(&own);
+    name_file(fixture, &pane, &zeta.join("notes.md"));
+    name_file(fixture, &pane, &plain.join("sub/readme.txt"));
+    assert_eq!(names(&checkouts(fixture, &pane)), ["own/own", "zeta/zeta"]);
+    // One allowed and one refused file of the same repository keep it in
+    // reach.
+    let both = fixture.pane_at(&own);
+    name_file(fixture, &both, &zeta.join("notes.md"));
+    name_file(fixture, &both, &zeta.join("kept.txt"));
+
+    fixture.reload("extra_secrets = ['notes.md']");
+    fs::remove_dir_all(&plain).unwrap();
+    std::os::unix::fs::symlink(&unreached, &plain).unwrap();
+    let files = fixture.request("pane.files", json!({"pane_id":pane}));
+    assert_eq!(files["result"]["files"], json!([]), "{files}");
+    let list = checkouts(fixture, &pane);
+    assert_eq!(names(&list), ["own/own"]);
+    assert_eq!(names(&checkouts(fixture, &both)), ["own/own", "zeta/zeta"]);
+}
+
+#[test]
 fn a_thousand_named_files_in_one_checkout_answer_in_the_first_reply() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
