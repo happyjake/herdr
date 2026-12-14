@@ -410,6 +410,123 @@ fn change_review_save_after_git_prints_hunks_requires_a_retry() {
     assert_eq!(result["hunks"], json!(expected));
     assert_eq!(result["hunks"][0]["new_lines"], 2);
     let stat = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}));
-    assert!(stat["result"]["file"]["version"].is_string(), "{stat}");
-    assert_eq!(result["version"], stat["result"]["file"]["version"]);
+    assert!(stat["result"]["version"].is_string(), "{stat}");
+    assert_eq!(result["version"], stat["result"]["version"]);
+}
+
+#[test]
+fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+    commit(&root);
+    let text = "whole file\nsecond line\n";
+    fs::write(root.join("base.txt"), text).unwrap();
+    fs::write(
+        root.join("track.mp3"),
+        include_bytes!("../fixtures/id3.mp3"),
+    )
+    .unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+
+    let pane = fixture.pane_at(&root);
+    let other = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    let text_id = &file(&list, "base.txt")["id"];
+    let track_id = &file(&list, "track.mp3")["id"];
+    let deleted_id = &file(&list, "deleted.txt")["id"];
+    let named = super::super::listed(&fixture, &pane, &["base.txt", "track.mp3"]);
+    let request_file = |method: &str, pane: &str, id: &Value, version: &Value| {
+        fixture.request(
+            method,
+            match method {
+                "pane.file.open" => json!({"pane_id":pane,"file_id":id,"preview":2}),
+                "pane.file.chunk" => {
+                    json!({"pane_id":pane,"file_id":id,"version":version,"offset":0})
+                }
+                "pane.file.ticket" => json!({"pane_id":pane,"file_id":id,"version":version}),
+                _ => json!({"pane_id":pane,"file_id":id}),
+            },
+        )
+    };
+    let opened = request_file(
+        "pane.file.open",
+        &pane,
+        &json!(named["base.txt"]),
+        &Value::Null,
+    );
+    assert_eq!(opened["result"]["text"]["content"], text, "{opened}");
+    let version = &opened["result"]["file"]["version"];
+    let track = request_file(
+        "pane.file.open",
+        &pane,
+        &json!(named["track.mp3"]),
+        &Value::Null,
+    );
+    let track_version = &track["result"]["file"]["version"];
+
+    for (method, result_type) in [
+        ("pane.file.open", "pane_file"),
+        ("pane.file.stat", "pane_file_stat"),
+        ("pane.file.chunk", "pane_file_chunk"),
+    ] {
+        let changed = request_file(method, &pane, text_id, version);
+        assert_eq!(changed["result"]["type"], result_type, "{changed}");
+        assert_eq!(
+            changed,
+            request_file(method, &pane, &json!(named["base.txt"]), version)
+        );
+        if method == "pane.file.chunk" {
+            assert_eq!(
+                STANDARD
+                    .decode(changed["result"]["bytes_b64"].as_str().unwrap())
+                    .unwrap(),
+                text.as_bytes()
+            );
+        }
+    }
+    let changed_track = request_file("pane.file.ticket", &pane, track_id, track_version);
+    assert_eq!(
+        changed_track["result"]["type"], "pane_file_ticket",
+        "{changed_track}"
+    );
+    let token = &changed_track["result"]["ticket"];
+    let renew = json!({"pane_id":pane,"file_id":track_id,"ticket":token});
+    assert_eq!(
+        fixture.request("pane.file.ticket", renew.clone())["result"]["ticket"],
+        *token
+    );
+
+    fixture.reload("extra_secrets = ['track.mp3']");
+    for method in [
+        "pane.file.open",
+        "pane.file.stat",
+        "pane.file.chunk",
+        "pane.file.ticket",
+    ] {
+        for (owner, id, code) in [
+            (&pane, track_id, "file_refused"),
+            (&other, track_id, "file_unknown"),
+            (&pane, deleted_id, "file_gone"),
+        ] {
+            let reply = request_file(method, owner, id, track_version);
+            assert_eq!(reply["error"]["code"], code, "{method}: {reply}");
+        }
+    }
+    assert_eq!(
+        fixture.request("pane.file.ticket", renew.clone())["error"]["code"],
+        "file_refused"
+    );
+    for _ in 0..2 {
+        let drop = fixture.request("pane.file.ticket.drop", json!({"ticket":token}));
+        assert_eq!(drop["result"]["type"], "ok", "{drop}");
+    }
+    assert_eq!(
+        fixture.request("pane.file.ticket", renew)["error"]["code"],
+        "ticket_unknown"
+    );
 }
