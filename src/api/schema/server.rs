@@ -385,6 +385,9 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.change.hunks` and changed-file ids in named-file requests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub change_marks: bool,
+    /// The server supports `pane.file.search` and `pane.file.related`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_search: bool,
     /// Highest preview level supported by `pane.file.open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<u32>,

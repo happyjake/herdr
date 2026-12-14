@@ -3293,6 +3293,36 @@
             "type": "object"
           }
         },
+        "PaneFileRelatedParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id"
+          ],
+          "type": "object"
+        },
+        "PaneFileSearchParams": {
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "query"
+          ],
+          "type": "object"
+        },
         "PaneFileStatParams": {
           "properties": {
             "file_id": {
@@ -7172,6 +7202,38 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.search",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileSearchParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.file.related",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileRelatedParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.report_agent",
               "type": "string"
             },
@@ -9180,6 +9242,25 @@
           ],
           "type": "object"
         },
+        "CheckoutFile": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "printed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "printed"
+          ],
+          "type": "object"
+        },
         "ClaudeAgentSettings": {
           "description": "Exactly one of `default` and `reason` is non-null.",
           "properties": {
@@ -10234,6 +10315,28 @@
           ],
           "type": "object"
         },
+        "FileSearchMatch": {
+          "properties": {
+            "changed": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "printed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "printed"
+          ],
+          "type": "object"
+        },
         "IndexedTurn": {
           "properties": {
             "answer": {
@@ -10693,6 +10796,10 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "file_search": {
+              "description": "The server supports `pane.file.search` and `pane.file.related`.",
+              "type": "boolean"
             },
             "files": {
               "description": "The server supports `pane.files`.",
@@ -11179,6 +11286,159 @@
           "required": [
             "media_type",
             "size"
+          ],
+          "type": "object"
+        },
+        "PaneFileRelated": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkout": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "folder": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/CheckoutFile"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folder_total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pair": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/CheckoutFile"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "together": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/RelatedHistoryFile"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
+          ],
+          "type": "object"
+        },
+        "PaneFileSearch": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkout": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "files": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FileSearchMatch"
+              },
+              "type": "array"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "files",
+            "total",
+            "partial",
+            "age_ms",
+            "took_ms"
           ],
           "type": "object"
         },
@@ -13362,6 +13622,32 @@
           ],
           "type": "string"
         },
+        "RelatedHistoryFile": {
+          "properties": {
+            "count": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "printed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "printed",
+            "count"
+          ],
+          "type": "object"
+        },
         "ResponseResult": {
           "oneOf": [
             {
@@ -14370,6 +14656,32 @@
               "properties": {
                 "type": {
                   "const": "pane_change_hunks",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneFileSearch",
+              "properties": {
+                "type": {
+                  "const": "pane_file_search",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneFileRelated",
+              "properties": {
+                "type": {
+                  "const": "pane_file_related",
                   "type": "string"
                 }
               },

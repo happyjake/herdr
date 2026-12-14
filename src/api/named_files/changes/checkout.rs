@@ -11,6 +11,7 @@ use crate::platform::named_file;
 use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
+use super::search::{history, index};
 
 mod fingerprint;
 mod hunks;
@@ -32,17 +33,23 @@ pub(super) enum Query {
     List { count_only: bool },
     Open(PathBuf),
     Hunks(PathBuf),
+    Index(index::Stamp),
+    Together { path: PathBuf, head: history::Head },
 }
 
 impl Query {
-    pub(super) fn is_file(&self) -> bool {
-        matches!(self, Self::Open(_) | Self::Hunks(_))
+    pub(super) fn replaces_kind(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::Hunks(_) | Self::Index(_))
+    }
+
+    pub(super) fn is_catalog(&self) -> bool {
+        matches!(self, Self::Index(_) | Self::Together { .. })
     }
 
     pub(super) fn path(&self) -> Option<&Path> {
         match self {
             Self::Open(path) | Self::Hunks(path) => Some(path),
-            Self::List { .. } => None,
+            _ => None,
         }
     }
 
@@ -113,6 +120,8 @@ pub(super) enum Answer {
         comparison: Option<ComparisonStamp>,
         inputs: Option<HunkInputs>,
     },
+    Indexed(Box<index::Index>),
+    History(Box<history::History>),
     GitFailed(u64),
     Refused,
     RepositoryRefused,
@@ -184,6 +193,8 @@ impl Work {
             Query::Open(path) | Query::Hunks(path) => {
                 return self.read_change(git, root, policy, path, start);
             }
+            Query::Index(stamp) => index::read(self, git, *stamp),
+            Query::Together { path, head } => history::read(git, &self.repo, path, head),
         };
         self.checked_answer(result, policy, start)
     }
@@ -270,6 +281,36 @@ impl Work {
         }
     }
 
+    pub(super) fn identify(&self, git: &Git<'_>) -> io::Result<ChangeCheckout> {
+        let Comparison {
+            status,
+            default_branch,
+            on_default,
+            ..
+        } = comparison(git, &self.repo.root, &[])?;
+        Ok(self.checkout(status.branch, default_branch, on_default))
+    }
+
+    fn checkout(
+        &self,
+        branch: Option<String>,
+        default_branch: Option<String>,
+        on_default: bool,
+    ) -> ChangeCheckout {
+        let root = &self.repo.root;
+        ChangeCheckout {
+            id: self.checkout_id.clone(),
+            name: root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            branch,
+            default_branch,
+            on_default,
+        }
+    }
+
     fn describe(
         &self,
         git: &Git<'_>,
@@ -290,17 +331,7 @@ impl Work {
             base,
         } = comparison(git, root, &[])?;
         let mut report = Report {
-            checkout: ChangeCheckout {
-                id: self.checkout_id.clone(),
-                name: root
-                    .file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                branch: status.branch.clone(),
-                default_branch,
-                on_default,
-            },
+            checkout: self.checkout(status.branch.clone(), default_branch, on_default),
             rows: Vec::new(),
             total: 0,
             hidden: 0,

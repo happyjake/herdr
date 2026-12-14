@@ -106,6 +106,10 @@ struct StandIn {
 
 impl StandIn {
     fn start() -> Self {
+        Self::with_env(&[])
+    }
+
+    fn with_env(extra_env: &[(&str, &str)]) -> Self {
         let base = unique_test_dir();
         let bin = base.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -167,15 +171,13 @@ exec /usr/bin/git "$@"
         fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let canonical = base.canonicalize().unwrap();
-        let fixture = NamedFileServer::start_with(
-            base.clone(),
-            "",
-            &[
-                ("PATH", &path),
-                ("CHANGE_TEST_ROOT", canonical.to_str().unwrap()),
-                ("CHANGE_TEST_LOG", log.to_str().unwrap()),
-            ],
-        );
+        let mut env = vec![
+            ("PATH", path.as_str()),
+            ("CHANGE_TEST_ROOT", canonical.to_str().unwrap()),
+            ("CHANGE_TEST_LOG", log.to_str().unwrap()),
+        ];
+        env.extend_from_slice(extra_env);
+        let fixture = NamedFileServer::start_with(base.clone(), "", &env);
         Self { fixture, log }
     }
 

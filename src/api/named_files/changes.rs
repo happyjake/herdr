@@ -1,6 +1,7 @@
 mod checkout;
 mod git_lane;
 mod repository;
+mod search;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use super::{open::OpenState, ListedFile, Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Work};
 pub(super) use git_lane::Lane;
 use repository::{DiscoveryError, Repository};
+pub(in crate::api) use search::{handle_related, handle_search};
 
 const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;

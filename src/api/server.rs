@@ -1028,6 +1028,12 @@ fn handle_request(
         Method::PaneFileTicketDrop(params) => {
             super::named_files::handle_ticket_drop(request.id, params, &live.named_files)
         }
+        Method::PaneFileSearch(params) => {
+            super::named_files::handle_search(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneFileRelated(params) => {
+            super::named_files::handle_related(request.id, params, api_tx, &live.named_files)
+        }
         Method::ServerReloadConfig(params) => {
             let response = dispatch_to_app(
                 Request {

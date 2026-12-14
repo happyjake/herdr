@@ -135,6 +135,8 @@ operations::define_operations! {
     PaneFileChunk(PaneFileChunkParams) => "pane.file.chunk", false, false;
     PaneFileTicket(PaneFileTicketParams) => "pane.file.ticket", false, false;
     PaneFileTicketDrop(PaneFileTicketDropParams) => "pane.file.ticket.drop", false, false;
+    PaneFileSearch(PaneFileSearchParams) => "pane.file.search", false, false;
+    PaneFileRelated(PaneFileRelatedParams) => "pane.file.related", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;

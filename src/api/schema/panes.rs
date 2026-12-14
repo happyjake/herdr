@@ -1470,6 +1470,76 @@ pub struct PaneFileTicketDropParams {
     pub ticket: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileSearchParams {
+    pub pane_id: String,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileRelatedParams {
+    pub pane_id: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CheckoutFile {
+    pub id: String,
+    pub path: String,
+    pub printed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileSearchMatch {
+    #[serde(flatten)]
+    pub file: CheckoutFile,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RelatedHistoryFile {
+    #[serde(flatten)]
+    pub file: CheckoutFile,
+    pub count: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileSearch {
+    pub checkout: Option<ChangeCheckout>,
+    pub files: Vec<FileSearchMatch>,
+    pub total: usize,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileRelated {
+    pub checkout: Option<ChangeCheckout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Vec<CheckoutFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub together: Option<Vec<RelatedHistoryFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Vec<CheckoutFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_total: Option<usize>,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = reject_conflicting_place_selectors)]

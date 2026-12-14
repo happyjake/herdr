@@ -1,0 +1,714 @@
+pub(super) mod history;
+pub(super) mod index;
+mod ranking;
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, PoisonError, Weak,
+};
+use std::time::{Duration, Instant};
+
+use crate::api::{
+    schema::{
+        ChangeCheckout, ChangeListReason, CheckoutFile, FileSearchMatch, PaneFileRelated,
+        PaneFileRelatedParams, PaneFileSearch, PaneFileSearchParams, RelatedHistoryFile,
+        ResponseResult,
+    },
+    server::error_response_json,
+    ApiRequestSender,
+};
+
+use super::super::{
+    policy::Refusal, policy_cache::PolicySnapshot, Listing, PaneFiles, SharedNamedFiles,
+};
+use super::checkout::{ms, Answer, Query, Work};
+use super::git_lane::{Ready, Submission};
+use super::{
+    checkout_id, lookup_pane, remaining, reply, ChangedPath, DiscoveryError, PrepareError,
+    Repository, HOLD, RETRY_MS,
+};
+
+const POLL: Duration = Duration::from_millis(5);
+const HISTORY_LIMIT: usize = 10;
+
+#[derive(Default)]
+pub(super) struct Searches(Mutex<HashMap<String, Weak<AtomicBool>>>);
+
+struct SearchRequest {
+    searches: Arc<Searches>,
+    pane: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Searches {
+    fn start(self: &Arc<Self>, pane: &str) -> SearchRequest {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let previous = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pane.to_owned(), Arc::downgrade(&cancelled));
+        if let Some(previous) = previous.and_then(|old| old.upgrade()) {
+            previous.store(true, Ordering::Release);
+        }
+        SearchRequest {
+            searches: self.clone(),
+            pane: pane.to_owned(),
+            cancelled,
+        }
+    }
+}
+
+impl Drop for SearchRequest {
+    fn drop(&mut self) {
+        let mut live = self
+            .searches
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if live
+            .get(&self.pane)
+            .is_some_and(|key| key.ptr_eq(&Arc::downgrade(&self.cancelled)))
+        {
+            live.remove(&self.pane);
+        }
+    }
+}
+
+pub(in crate::api) fn handle_search(
+    id: String,
+    params: PaneFileSearchParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let query = &params.query;
+    if query.len() > 128
+        || query.chars().any(char::is_control)
+        || query.split_whitespace().next().is_none()
+    {
+        return failure(id, "invalid_params");
+    }
+    let terms = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    handle(id, params.pane_id, Request::Search(terms), api_tx, shared)
+}
+
+pub(in crate::api) fn handle_related(
+    id: String,
+    params: PaneFileRelatedParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    handle(
+        id,
+        params.pane_id,
+        Request::Related(params.file_id),
+        api_tx,
+        shared,
+    )
+}
+
+enum Request {
+    Search(Vec<String>),
+    Related(String),
+}
+
+struct Prepared {
+    repo: Repository,
+    cwd: PathBuf,
+    table: Arc<PaneFiles>,
+    source: Option<PathBuf>,
+    stamp: index::Stamp,
+    changed: Option<Ready>,
+    checkout: Option<ChangeCheckout>,
+    submission: Submission,
+}
+
+impl Prepared {
+    fn is_current(
+        &self,
+        shared: &SharedNamedFiles,
+        listing: &Arc<Listing>,
+        policy: &PolicySnapshot,
+    ) -> bool {
+        !self.table.is_retired()
+            && Arc::ptr_eq(&shared.current(), listing)
+            && listing
+                .policy
+                .get()
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), policy))
+            && index::Stamp::read(&self.repo).ok() == Some(self.stamp)
+    }
+}
+
+fn handle(
+    id: String,
+    pane: String,
+    request: Request,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let deadline = Instant::now() + hold();
+    let listing = shared.current();
+    if !listing.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let search_request =
+        matches!(request, Request::Search(_)).then(|| shared.changes.searches.start(&pane));
+    let cancelled = || {
+        search_request
+            .as_ref()
+            .is_some_and(|request| request.cancelled.load(Ordering::Acquire))
+    };
+    let kind = match &request {
+        Request::Search(_) => None,
+        Request::Related(file) => Some(file.clone()),
+    };
+    let resolver = {
+        let shared = shared.clone();
+        let listing = listing.clone();
+        let api_tx = api_tx.clone();
+        let id = id.clone();
+        let cancelled = search_request.as_ref().map(|guard| guard.cancelled.clone());
+        move || {
+            prepare(
+                id,
+                pane,
+                kind,
+                &api_tx,
+                &shared,
+                listing,
+                cancelled.as_deref(),
+            )
+        }
+    };
+    let Some(receiver) = shared.changes.resolve(resolver) else {
+        return failure(id, "changes_busy");
+    };
+    let prepared = loop {
+        if cancelled() {
+            break None;
+        }
+        match receiver.recv_timeout(remaining(deadline).min(POLL)) {
+            Ok(result) => break Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(_) => break None,
+        }
+    };
+    let prepared = match prepared {
+        Some(Ok(prepared)) => prepared,
+        Some(Err(PrepareError::Api(response))) => return response,
+        Some(Err(PrepareError::Error(code))) => return failure(id, code),
+        Some(Err(PrepareError::NoCheckout(reason))) => return unavailable(id, &request, reason, 0),
+        Some(Err(PrepareError::RepositoryRefused)) => {
+            return unavailable(id, &request, ChangeListReason::NoCheckout, 0)
+        }
+        Some(Err(PrepareError::Pending)) | None => return pending(id, &request, None),
+    };
+    let known = || {
+        prepared
+            .submission
+            .flight
+            .as_ref()
+            .and_then(|flight| flight.checkout())
+            .or(prepared.checkout.as_ref())
+            .cloned()
+    };
+    let cached = prepared.submission.kept.is_some();
+    let answer = prepared.submission.kept.clone().or_else(|| {
+        let flight = prepared.submission.flight.as_ref()?;
+        while !cancelled() && Instant::now() < deadline {
+            if let Some(ready) = flight.wait(remaining(deadline).min(POLL)) {
+                return Some(ready);
+            }
+        }
+        None
+    });
+    if cancelled() {
+        return pending(id, &request, known());
+    }
+    if prepared.table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    let current = shared.current();
+    if !current.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    if !Arc::ptr_eq(&listing, &current) {
+        return pending(id, &request, known());
+    }
+    let Some(ready) = answer else {
+        return pending(id, &request, known());
+    };
+    let index = match ready.answer.as_ref() {
+        Answer::Indexed(index) => index,
+        Answer::GitFailed(took) => {
+            return unavailable(id, &request, ChangeListReason::GitFailed, *took)
+        }
+        Answer::RepositoryRefused => {
+            return unavailable(id, &request, ChangeListReason::NoCheckout, 0)
+        }
+        _ => return pending(id, &request, known()),
+    };
+    let age = if cached {
+        ms(ready.finished.elapsed())
+    } else {
+        0
+    };
+    let start = Instant::now();
+    let checkout = known().unwrap_or_else(|| index.checkout.clone());
+    let Some(policy) = listing.policy.get() else {
+        return pending(id, &request, Some(checkout));
+    };
+    let check = || {
+        if cancelled() || Instant::now() >= deadline {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    };
+    let allowed = match index.allowed(&prepared.repo, &policy, check) {
+        Ok(allowed) => allowed,
+        Err(_) => return pending(id, &request, Some(checkout)),
+    };
+    match &request {
+        Request::Search(terms) => {
+            let changed = changed_paths(prepared.changed.as_ref());
+            let Ok((matches, total)) = ranking::search(index, &allowed, terms, &changed, check)
+            else {
+                return pending(id, &request, Some(checkout));
+            };
+            if check().is_err() || !prepared.is_current(shared, &listing, &policy) {
+                return pending(id, &request, Some(checkout));
+            }
+            let paths = matches.iter().map(|found| found.path);
+            let published = Publisher::new(&prepared, &policy.policy, paths);
+            let files = matches
+                .into_iter()
+                .filter_map(|found| {
+                    Some(FileSearchMatch {
+                        file: published.file(found.path)?,
+                        changed: found.changed,
+                    })
+                })
+                .collect();
+            reply(
+                id,
+                ResponseResult::PaneFileSearch(PaneFileSearch {
+                    checkout: Some(checkout),
+                    files,
+                    total,
+                    partial: false,
+                    age_ms: age,
+                    took_ms: ms(start.elapsed()) + if cached { 0 } else { index.took_ms },
+                    retry_ms: None,
+                    reason: None,
+                    truncated: index.truncated,
+                }),
+            )
+        }
+        Request::Related(_) => {
+            let result = RelatedRequest {
+                prepared: &prepared,
+                listing: &listing,
+                shared,
+                age,
+                start,
+                checkout,
+                policy: &policy,
+            }
+            .finish(index, &allowed, check);
+            match result {
+                Ok(response) => reply(id, ResponseResult::PaneFileRelated(response)),
+                Err(PrepareError::Error(code)) => failure(id, code),
+                Err(PrepareError::NoCheckout(reason)) => unavailable(id, &request, reason, 0),
+                _ => pending(
+                    id,
+                    &request,
+                    known().or_else(|| Some(index.checkout.clone())),
+                ),
+            }
+        }
+    }
+}
+
+fn hold() -> Duration {
+    // The cancellation proof can observe a reply well before its hold
+    // expires even when its test server is scheduled slowly.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("HERDR_TEST_SEARCH_HOLD_MS")
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.clamp(250, 2000));
+    }
+    HOLD
+}
+
+fn prepare(
+    id: String,
+    pane: String,
+    file: Option<String>,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+    listing: Arc<Listing>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Prepared, PrepareError> {
+    let context = lookup_pane(id, pane, api_tx)?;
+    let table = context
+        .table
+        .upgrade()
+        .filter(|table| !table.is_retired())
+        .ok_or(PrepareError::Error("pane_not_found"))?;
+    let source = file
+        .as_ref()
+        .map(|id| {
+            table
+                .lookup_for_open(id)
+                .map(|lookup| lookup.file)
+                .ok_or(PrepareError::Error("file_unknown"))
+        })
+        .transpose()?;
+    let policy = listing.policy.get().ok_or(if source.is_some() {
+        PrepareError::Error("file_refused")
+    } else {
+        PrepareError::Pending
+    })?;
+    let policy = &policy.policy;
+    let source = source
+        .map(|source| match policy.judge_open(&source.spelling) {
+            Ok(judged) => {
+                if file.as_ref().is_some_and(|id| id.starts_with("g_")) {
+                    Ok(source.spelling)
+                } else {
+                    Ok(judged.canonical)
+                }
+            }
+            Err(rejected) if matches!(rejected.reason, Refusal::Gone) => Ok(source.spelling),
+            Err(_) => Err(PrepareError::Error("file_refused")),
+        })
+        .transpose()?;
+    let cwd = context
+        .probe
+        .as_ref()
+        .and_then(|probe| probe.working_folder())
+        .or(context.cwd)
+        .and_then(|cwd| cwd.canonicalize().ok())
+        .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
+    let repo = Repository::discover(&cwd, policy).map_err(|error| match error {
+        DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
+        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Refused => PrepareError::RepositoryRefused,
+    })?;
+    let source = source
+        .map(|source| {
+            source
+                .strip_prefix(&repo.root)
+                .map(Path::to_path_buf)
+                .map_err(|_| PrepareError::NoCheckout(ChangeListReason::NoCheckout))
+        })
+        .transpose()?;
+    if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
+        return Err(PrepareError::Pending);
+    }
+    let stamp = index::Stamp::read(&repo)
+        .map_err(|_| PrepareError::NoCheckout(ChangeListReason::GitFailed))?;
+    let changed = shared.changes.changed_list(&repo, &listing);
+    let checkout = shared.changes.known_checkout(&repo);
+    let submission = shared
+        .changes
+        .submit(Work {
+            checkout_id: checkout_id(&repo.root),
+            repo: repo.clone(),
+            query: Query::Index(stamp),
+            listing,
+            owner: context.table,
+            access: shared.access.clone(),
+        })
+        .ok_or(PrepareError::Error("changes_busy"))?;
+    Ok(Prepared {
+        repo,
+        cwd,
+        table,
+        source,
+        stamp,
+        changed,
+        checkout,
+        submission,
+    })
+}
+
+fn changed_paths(changed: Option<&Ready>) -> HashSet<&Path> {
+    match changed.map(|ready| ready.answer.as_ref()) {
+        Some(Answer::Listed(report)) => report
+            .rows
+            .iter()
+            .map(|row| row.target.path.as_path())
+            .collect(),
+        _ => HashSet::new(),
+    }
+}
+
+struct RelatedRequest<'a> {
+    prepared: &'a Prepared,
+    listing: &'a Arc<Listing>,
+    shared: &'a SharedNamedFiles,
+    age: u64,
+    start: Instant,
+    checkout: ChangeCheckout,
+    policy: &'a PolicySnapshot,
+}
+
+impl RelatedRequest<'_> {
+    fn finish(
+        self,
+        index: &index::Index,
+        allowed: &[bool],
+        check: impl Fn() -> io::Result<()>,
+    ) -> Result<PaneFileRelated, PrepareError> {
+        let Self {
+            prepared,
+            listing,
+            shared,
+            age,
+            start,
+            checkout,
+            policy,
+        } = self;
+        let source = prepared
+            .source
+            .as_deref()
+            .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
+        let position = index
+            .locate(source)
+            .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
+        if !allowed[position] {
+            return Err(PrepareError::Error("file_refused"));
+        }
+        let nearby = ranking::neighbours(index, allowed, source, &check)
+            .map_err(|_| PrepareError::Pending)?;
+        let head = history::Head::read(&prepared.repo).ok();
+        let history = head
+            .as_ref()
+            .filter(|head| **head != history::Head::Unborn)
+            .and_then(|head| {
+                shared
+                    .changes
+                    .submit(Work {
+                        checkout_id: checkout.id.clone(),
+                        repo: prepared.repo.clone(),
+                        query: Query::Together {
+                            path: source.to_path_buf(),
+                            head: head.clone(),
+                        },
+                        listing: listing.clone(),
+                        owner: Arc::downgrade(&prepared.table),
+                        access: shared.access.clone(),
+                    })?
+                    .kept
+            });
+        let together = match (head, history.as_ref().map(|ready| ready.answer.as_ref())) {
+            (Some(history::Head::Unborn), _) => Some(Vec::new()),
+            (_, Some(Answer::History(history))) => Some(
+                history
+                    .paths
+                    .iter()
+                    .filter_map(|(path, count)| {
+                        let position = index.locate(path)?;
+                        allowed[position].then_some((path.as_path(), *count))
+                    })
+                    .take(HISTORY_LIMIT)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        };
+        if check().is_err() || !prepared.is_current(shared, listing, policy) {
+            return Err(PrepareError::Pending);
+        }
+        let paths = nearby
+            .pair
+            .iter()
+            .chain(&nearby.folder)
+            .copied()
+            .chain(together.iter().flatten().map(|(path, _)| *path));
+        let published = Publisher::new(prepared, &policy.policy, paths);
+        let partial = together.is_none();
+        Ok(PaneFileRelated {
+            checkout: Some(checkout),
+            pair: Some(
+                nearby
+                    .pair
+                    .into_iter()
+                    .filter_map(|path| published.file(path))
+                    .collect(),
+            ),
+            together: together.map(|peers| {
+                peers
+                    .into_iter()
+                    .filter_map(|(path, count)| {
+                        Some(RelatedHistoryFile {
+                            file: published.file(path)?,
+                            count,
+                        })
+                    })
+                    .collect()
+            }),
+            folder: Some(
+                nearby
+                    .folder
+                    .into_iter()
+                    .filter_map(|path| published.file(path))
+                    .collect(),
+            ),
+            folder_total: Some(nearby.folder_total),
+            partial,
+            age_ms: age,
+            took_ms: ms(start.elapsed()),
+            retry_ms: partial.then_some(RETRY_MS),
+            reason: None,
+        })
+    }
+}
+
+struct Publisher<'a> {
+    prepared: &'a Prepared,
+    policy: &'a super::super::policy::Policy,
+    ids: HashMap<&'a Path, String>,
+}
+
+impl<'a> Publisher<'a> {
+    fn new(
+        prepared: &'a Prepared,
+        policy: &'a super::super::policy::Policy,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> Self {
+        let mut table = prepared
+            .table
+            .changed_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut ids = HashMap::new();
+        for path in paths {
+            if ids.contains_key(path) {
+                continue;
+            }
+            if let Some(id) = table.remember(ChangedPath {
+                checkout: prepared.repo.root.clone(),
+                path: path.to_path_buf(),
+            }) {
+                ids.insert(path, id);
+            }
+        }
+        table.evict_oldest_except(ids.values().map(String::as_str));
+        Self {
+            prepared,
+            policy,
+            ids,
+        }
+    }
+
+    fn file(&self, path: &Path) -> Option<CheckoutFile> {
+        let id = self.ids.get(path)?.clone();
+        let full = self.prepared.repo.root.join(path);
+        let printed = match full.strip_prefix(&self.prepared.cwd) {
+            Ok(relative) => relative.to_string_lossy().into_owned(),
+            Err(_) => self.policy.display_path(&full),
+        };
+        Some(CheckoutFile {
+            id,
+            path: path.to_string_lossy().into_owned(),
+            printed,
+        })
+    }
+}
+
+fn pending(id: String, request: &Request, checkout: Option<ChangeCheckout>) -> String {
+    reply(
+        id,
+        match request {
+            Request::Search(_) => ResponseResult::PaneFileSearch(PaneFileSearch {
+                checkout,
+                files: Vec::new(),
+                total: 0,
+                partial: true,
+                age_ms: 0,
+                took_ms: 0,
+                retry_ms: Some(RETRY_MS),
+                reason: None,
+                truncated: false,
+            }),
+            Request::Related(_) => ResponseResult::PaneFileRelated(PaneFileRelated {
+                checkout,
+                pair: None,
+                together: None,
+                folder: None,
+                folder_total: None,
+                partial: true,
+                age_ms: 0,
+                took_ms: 0,
+                retry_ms: Some(RETRY_MS),
+                reason: None,
+            }),
+        },
+    )
+}
+
+fn unavailable(id: String, request: &Request, reason: ChangeListReason, took_ms: u64) -> String {
+    reply(
+        id,
+        match request {
+            Request::Search(_) => ResponseResult::PaneFileSearch(PaneFileSearch {
+                checkout: None,
+                files: Vec::new(),
+                total: 0,
+                partial: false,
+                age_ms: 0,
+                took_ms,
+                retry_ms: None,
+                reason: Some(reason),
+                truncated: false,
+            }),
+            Request::Related(_) => ResponseResult::PaneFileRelated(PaneFileRelated {
+                checkout: None,
+                pair: Some(Vec::new()),
+                together: Some(Vec::new()),
+                folder: Some(Vec::new()),
+                folder_total: Some(0),
+                partial: false,
+                age_ms: 0,
+                took_ms,
+                retry_ms: None,
+                reason: Some(reason),
+            }),
+        },
+    )
+}
+
+fn failure(id: String, code: &str) -> String {
+    let message = match code {
+        "invalid_params" => {
+            "query must contain 1 to 128 bytes, a non-space character, and no control characters"
+        }
+        "file_unknown" => "the file id is unknown for this pane",
+        "file_refused" => "the file is not available for hand-over",
+        _ => return super::failure(id, code),
+    };
+    error_response_json(id, code, message.into())
+}
+
+fn read_record(input: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
+    const RECORD_LIMIT: usize = 16 * 1024;
+    record.clear();
+    let count = io::Read::take(&mut *input, RECORD_LIMIT as u64).read_until(0, record)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    if record.pop() != Some(0) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(true)
+}

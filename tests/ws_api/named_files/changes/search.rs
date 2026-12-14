@@ -210,7 +210,7 @@ fn search_pending(checkout: &Value) -> String {
 #[test]
 fn file_search_newest_request_supersedes_a_waiting_search() {
     let _lock = test_lock();
-    let stand_in = StandIn::start();
+    let stand_in = StandIn::with_env(&[("HERDR_TEST_SEARCH_HOLD_MS", "2000")]);
     let (root, pane) = stand_in.checkout("one");
     write(&root, "second.txt", "tracked\n");
     commit(&root);
@@ -223,6 +223,7 @@ fn file_search_newest_request_supersedes_a_waiting_search() {
     let mut new = WsClient::connect(address, TEST_TOKEN);
     let after = stand_in.calls().lines().count();
 
+    let before = Instant::now();
     old.send(&request(
         "pane.file.search",
         json!({"pane_id":pane,"query":"base"}),
@@ -232,12 +233,11 @@ fn file_search_newest_request_supersedes_a_waiting_search() {
         "pane.file.search",
         json!({"pane_id":pane,"query":"second"}),
     ));
-    let before = Instant::now();
     assert_eq!(
         old.read_raw(Duration::from_secs(2)),
         search_pending(&known["checkout"])
     );
-    assert!(before.elapsed() < Duration::from_millis(600));
+    assert!(before.elapsed() < Duration::from_millis(1500));
     assert!(alive(child), "the shared index scan was still stalled");
     fs::remove_file(stall).unwrap();
     let first = new.read_json(Duration::from_secs(2));

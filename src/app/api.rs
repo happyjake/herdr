@@ -1560,6 +1560,8 @@ impl App {
             | Method::PaneFileStat(_)
             | Method::PaneFileChunk(_)
             | Method::PaneFileTicket(_)
+            | Method::PaneFileSearch(_)
+            | Method::PaneFileRelated(_)
             | Method::PaneFileTicketDrop(_) => {
                 return responses::encode_error(
                     request.id,

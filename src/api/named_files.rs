@@ -26,6 +26,7 @@ use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessPr
 
 pub(crate) use changes::PaneChangesCapture;
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
+pub(super) use changes::{handle_related, handle_search};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
@@ -52,6 +53,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         // Checkouts are admitted only where the server can check their ownership.
         changes: cfg!(unix),
         change_marks: cfg!(unix),
+        file_search: cfg!(unix),
         preview: Some(2),
         ticket_ttl_ms: None,
         stat: true,

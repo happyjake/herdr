@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.file.search`, `pane.file.related`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1797,6 +1797,58 @@ working file under the same policy without running Git. An id outside the
 pane's table returns `file_unknown`, and a missing working file returns
 `file_gone`. Release a ticket with `pane.file.ticket.drop` using the
 ticket alone.
+
+**Search tracked files.** When the pong includes
+`capabilities.named_files.file_search: true`, call `pane.file.search` with
+`{pane_id, query}`. It searches paths in the checkout's Git index. A query
+must have 1 to 128 UTF-8 bytes, at least one non-space character, and no
+control characters. An invalid query returns `invalid_params`.
+
+Every space-separated term must match, ignoring letter case. Match rank
+runs from exact filename, filename prefix, word start, and filename
+substring through path substring, ordered characters in the filename,
+and ordered characters in the path. A word follows a dash, underscore,
+dot, or space, or starts at an uppercase letter after a lowercase letter.
+Terms containing a slash use the two path ranks. The worst term sets the
+file's rank. Ties put files in the checkout's kept change list first,
+followed by shorter paths and then path byte order. Those changed files
+carry `changed: true`.
+
+The `pane_file_search` reply includes up to 50 `files` and their true
+match count in `total`. Each file has `id`, `path`, and `printed` as in
+`pane.changes`. The id works with named-file opens, stats, chunks, and
+tickets. Paths refused by the file policy are excluded from the matches
+and count. The server searches up to 200,000 paths in index order and
+sends `truncated: true` if the index contains more. Held tracked paths
+are searched in memory while the index stays current.
+
+`checkout`, `partial`, `age_ms`, `took_ms`, and `retry_ms` follow the
+change list. A search that times out or is superseded replies with
+`partial: true`, empty `files`, zero `total`, `age_ms`, and `took_ms`,
+and `retry_ms: 500`. It includes the checkout when known and sends
+`checkout: null` otherwise. A newer query for the same pane supersedes
+an older waiting query.
+
+**Related files.** Call `pane.file.related` with `{pane_id, file_id}` from
+a named file, change, or search result. The `pane_file_related` reply has
+the same checkout and timing fields as the search reply. Its groups are
+`pair` (up to eight source or test names), `together` (up to ten files
+ordered by shared commit `count`, then path bytes), and `folder` (up to
+30 other files directly in the same folder, in name byte order).
+`folder_total` counts all allowed siblings. Pairs compare names with the
+extensions and test markers removed. The opposite test/source role comes
+first, then longer shared folder paths, then path bytes. The history uses
+up to 200 commits that touched the file and excludes merges, changes
+touching over 50 files, and files outside the current tracked list.
+
+The server sends the available groups with `partial: true` and
+`retry_ms: 500` while work continues. An omitted group is pending and an
+empty group has no entries. `folder_total` accompanies `folder`. Before
+the checkout is known, the partial reply has `checkout: null`, zero
+timings, and omits all groups. An untracked file or a file outside the
+checkout returns `reason: "no_checkout"` with a null checkout and all
+three groups empty. Invalid ids return `file_unknown`. A source file
+refused by policy returns `file_refused`.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On

@@ -7,16 +7,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Condvar, Mutex, PoisonError, Weak,
+    Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
 };
 use std::time::{Duration, Instant};
 
 use super::super::{Listing, PaneFiles};
 use super::checkout::{Answer, Query, Work};
 use super::repository::Repository;
+use super::search::Searches;
+use crate::api::schema::ChangeCheckout;
 
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
+const INDEX_CHECKOUTS: usize = 8;
+const HISTORIES_PER_CHECKOUT: usize = 16;
 const JOB_LIMIT: Duration = Duration::from_secs(30);
 // The count polls every 15 seconds. Allow three seconds for scheduling.
 const COUNT_LEASE: Duration = Duration::from_secs(18);
@@ -28,6 +32,7 @@ const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
     resolving: Arc<AtomicUsize>,
+    pub(super) searches: Arc<Searches>,
 }
 
 #[derive(Default)]
@@ -80,6 +85,7 @@ pub(super) struct Flight {
     result: Mutex<Option<Ready>>,
     waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
     ready: Condvar,
+    checkout: OnceLock<ChangeCheckout>,
 }
 
 impl Flight {
@@ -91,6 +97,7 @@ impl Flight {
             result: Mutex::default(),
             waiters,
             ready: Condvar::new(),
+            checkout: OnceLock::new(),
         }
     }
 
@@ -154,6 +161,10 @@ impl Flight {
             .0
             .clone()
     }
+
+    pub(super) fn checkout(&self) -> Option<&ChangeCheckout> {
+        self.checkout.get()
+    }
 }
 
 struct ResolverSlot(Arc<AtomicUsize>);
@@ -173,6 +184,43 @@ impl Lane {
                     || !Arc::ptr_eq(&item.ready.answer, &ready.answer)
             });
         }
+    }
+
+    pub(super) fn changed_list(&self, repo: &Repository, listing: &Arc<Listing>) -> Option<Ready> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)?
+            .kept
+            .iter()
+            .rev()
+            .find_map(|item| {
+                (item.repo == *repo
+                    && Arc::ptr_eq(listing, &item.listing)
+                    && matches!(item.query, Query::List { count_only: false })
+                    && matches!(item.ready.answer.as_ref(), Answer::Listed(_)))
+                .then(|| item.ready.clone())
+            })
+    }
+
+    pub(super) fn known_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)?
+            .kept
+            .iter()
+            .rev()
+            .find_map(|item| {
+                if item.repo != *repo {
+                    return None;
+                }
+                match item.ready.answer.as_ref() {
+                    Answer::Listed(report) => Some(report.checkout.clone()),
+                    Answer::Indexed(index) => Some(index.checkout.clone()),
+                    _ => None,
+                }
+            })
     }
 
     pub(super) fn resolve<T: Send + 'static>(
@@ -217,7 +265,7 @@ impl Lane {
                 .find(|item| {
                     read_kept
                         && item.repo == work.repo
-                        && Arc::ptr_eq(&item.listing, &work.listing)
+                        && (work.query.is_catalog() || Arc::ptr_eq(&item.listing, &work.listing))
                         && item.query.covers(&work.query)
                 })
                 .map(|item| item.ready.clone());
@@ -249,6 +297,9 @@ impl Lane {
                 entry
                     .kept
                     .retain(|item| !Arc::ptr_eq(&item.ready.answer, &ready.answer));
+                return Some(Submission { kept, flight: None });
+            }
+            if work.query.is_catalog() && kept.is_some() {
                 return Some(Submission { kept, flight: None });
             }
             if let Some(existing) = entry
@@ -378,12 +429,36 @@ impl CheckoutSlot {
                     finished,
                 };
                 entry.used = Some(finished);
-                entry.kept.retain(|item| {
-                    item.query != flight.work.query
-                        && !(flight.work.query.is_file()
-                            && item.query.same_kind(&flight.work.query))
-                });
-                if !matches!(ready.answer.as_ref(), Answer::Superseded) {
+                let catalog = flight.work.query.is_catalog();
+                let keep = if catalog {
+                    matches!(
+                        ready.answer.as_ref(),
+                        Answer::Indexed(_) | Answer::History(_)
+                    )
+                } else {
+                    !matches!(ready.answer.as_ref(), Answer::Superseded)
+                };
+                if !catalog || keep {
+                    entry.kept.retain(|item| {
+                        item.query != flight.work.query
+                            && !(flight.work.query.replaces_kind()
+                                && item.query.same_kind(&flight.work.query))
+                    });
+                }
+                if keep {
+                    if let Query::Together { head, .. } = &flight.work.query {
+                        entry.kept.retain(|item| !matches!(&item.query, Query::Together { head: old, .. } if old != head));
+                        let mut history = entry
+                            .kept
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, item)| matches!(item.query, Query::Together { .. }));
+                        if let Some((first, _)) = history.next() {
+                            if history.count() + 1 >= HISTORIES_PER_CHECKOUT {
+                                entry.kept.remove(first);
+                            }
+                        }
+                    }
                     entry.kept.push_back(Kept {
                         repo: flight.work.repo.clone(),
                         query: flight.work.query.clone(),
@@ -396,10 +471,30 @@ impl CheckoutSlot {
             entry.running = entry.waiting.pop_front();
             if entry.running.is_none() {
                 state.running -= 1;
+                trim_indexes(&mut state);
                 self.armed = false;
                 return;
             }
+            trim_indexes(&mut state);
         }
+    }
+}
+
+fn trim_indexes(state: &mut State) {
+    let indexed = state.checkouts.iter().filter(|(_, entry)| {
+        entry
+            .kept
+            .iter()
+            .any(|kept| matches!(kept.query, Query::Index(_)))
+    });
+    if indexed.clone().count() <= INDEX_CHECKOUTS {
+        return;
+    }
+    let oldest = indexed
+        .min_by_key(|(_, entry)| entry.used)
+        .map(|(root, _)| root.clone());
+    if let Some(entry) = oldest.and_then(|root| state.checkouts.get_mut(&root)) {
+        entry.kept.retain(|kept| !kept.query.is_catalog());
     }
 }
 
@@ -443,6 +538,8 @@ pub(super) enum Command {
     CheckedPatch,
     Hunks,
     ContentIds,
+    Index,
+    History,
 }
 
 impl Command {
@@ -573,6 +670,24 @@ impl Command {
                 "--inter-hunk-context=0",
                 "--unified=0",
             ],
+            Self::Index => &["ls-files", "--cached", "--deduplicate", "-z"],
+            Self::History => &[
+                "log",
+                "--full-history",
+                "--full-diff",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--diff-merges=first-parent",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-color",
+                "--name-only",
+                "-z",
+                "--format=%x00%P",
+                "-n",
+                "200",
+            ],
         }
     }
 }
@@ -590,6 +705,10 @@ impl Git<'_> {
             Answer::Listed(report) => Some(report),
             _ => None,
         }
+    }
+
+    pub(super) fn publish_checkout(&self, checkout: ChangeCheckout) {
+        let _ = self.flight.checkout.set(checkout);
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
