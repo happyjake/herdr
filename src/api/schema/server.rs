@@ -379,7 +379,7 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.files`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
-    /// The server supports `pane.changes` and `pane.change.open`.
+    /// The server supports `pane.changes` and `pane.change.open`. Offered on macOS and Linux.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changes: bool,
     /// Highest preview level supported by `pane.file.open`.

@@ -168,10 +168,16 @@ pub(crate) fn local_server_security_descriptor(
     user_security_descriptor("GRGW", &format!("S:(ML;;NRNW;;;{integrity})"))
 }
 
-fn with_current_user_sid<T>(
-    use_sid: impl FnOnce(windows_sys::Win32::Security::PSID) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+fn user_security_descriptor(
+    access: &str,
+    integrity_label: &str,
+) -> std::io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use widestring::{U16CStr, U16CString};
+    use windows_sys::Win32::Security::{
+        Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+        TOKEN_USER,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     let mut token = null_mut();
@@ -200,75 +206,12 @@ fn with_current_user_sid<T>(
     }
     // SAFETY: GetTokenInformation initialized the aligned TOKEN_USER and SID.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    use_sid(user.User.Sid)
-}
-
-pub(crate) fn owns_git_paths(paths: &[&std::path::Path]) -> std::io::Result<bool> {
-    use widestring::U16CString;
-    use windows_sys::Win32::Security::{
-        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-        CheckTokenMembership, EqualSid, IsWellKnownSid, WinBuiltinAdministratorsSid,
-        OWNER_SECURITY_INFORMATION,
-    };
-
-    with_current_user_sid(|user| {
-        for path in paths {
-            let name = U16CString::from_os_str(path.as_os_str())
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-            let mut owner = null_mut();
-            let mut descriptor = null_mut();
-            // SAFETY: The name is NUL-terminated and the output pointers are valid.
-            let error = unsafe {
-                GetNamedSecurityInfoW(
-                    name.as_ptr(),
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    &mut owner,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    &mut descriptor,
-                )
-            };
-            if error != 0 {
-                return Err(std::io::Error::from_raw_os_error(error as i32));
-            }
-            // SAFETY: The returned owner remains valid until the descriptor is freed.
-            let owned = unsafe {
-                let mut member = 0;
-                let owned = !owner.is_null()
-                    && (EqualSid(user, owner) != 0
-                        || (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-                            && CheckTokenMembership(null_mut(), owner, &mut member) != 0
-                            && member != 0));
-                LocalFree(descriptor);
-                owned
-            };
-            if !owned {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })
-}
-
-fn user_security_descriptor(
-    access: &str,
-    integrity_label: &str,
-) -> std::io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
-    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-    use widestring::{U16CStr, U16CString};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-
-    let sid_text = with_current_user_sid(|user| {
-        let mut sid = null_mut();
-        if unsafe { ConvertSidToStringSidW(user, &mut sid) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let text = unsafe { U16CStr::from_ptr_str(sid) }.to_string_lossy();
-        unsafe { LocalFree(sid.cast()) };
-        Ok(text)
-    })?;
+    let mut sid = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sid_text = unsafe { U16CStr::from_ptr_str(sid) }.to_string_lossy();
+    unsafe { LocalFree(sid.cast()) };
     // Use the account SID rather than the elevated token's Administrators owner.
     let sddl = U16CString::from_str(format!(
         "D:P(A;;GA;;;SY)(A;;{access};;;{sid_text}){integrity_label}"

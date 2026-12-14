@@ -1688,9 +1688,10 @@ It sends no `kind`, reads no file contents, and writes no named-file trace
 line. The request returns `named_files_off` when the operator has disabled
 named files and `pane_not_found` for an unknown pane.
 
-**Changes in a pane's checkout.** When the pong includes
-`capabilities.named_files.changes: true`, call `pane.changes` with
-`{pane_id}`. The `pane_changes` result describes the checkout containing
+**Changes in a pane's checkout.** Servers on macOS and Linux offer this;
+others leave `capabilities.named_files.changes` out of the pong. When the
+pong includes `capabilities.named_files.changes: true`, call `pane.changes`
+with `{pane_id}`. The `pane_changes` result describes the checkout containing
 the pane's working folder. `checkout` has an opaque `id`, the root folder's
 `name`, `branch`, `default_branch`, and `on_default`. A detached HEAD has a
 null `branch`. The server selects the first existing local branch named by

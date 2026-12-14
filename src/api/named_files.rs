@@ -49,7 +49,8 @@ pub(crate) fn capability() -> NamedFilesCapability {
         chunk_bytes: open::CHUNK_BYTES as u64,
         max_bytes: open::MAX_BYTES,
         files: true,
-        changes: true,
+        // Checkouts are admitted only where the server can check their ownership.
+        changes: cfg!(unix),
         preview: Some(2),
         ticket_ttl_ms: None,
         stat: true,

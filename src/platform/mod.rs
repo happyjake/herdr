@@ -393,12 +393,9 @@ pub(crate) mod git_job {
         false
     }
 
-    #[cfg(windows)]
-    pub(crate) use super::windows::owns_git_paths as owns_paths;
-
-    #[cfg(not(windows))]
+    /// No ownership check exists here, so no checkout counts as owned.
     pub(crate) fn owns_paths(_: &[&std::path::Path]) -> std::io::Result<bool> {
-        Err(std::io::ErrorKind::Unsupported.into())
+        Ok(false)
     }
 }
 

@@ -10540,7 +10540,7 @@
               "type": "boolean"
             },
             "changes": {
-              "description": "The server supports `pane.changes` and `pane.change.open`.",
+              "description": "The server supports `pane.changes` and `pane.change.open`. Offered on macOS and Linux.",
               "type": "boolean"
             },
             "chunk_bytes": {
