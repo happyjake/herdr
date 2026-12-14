@@ -111,3 +111,30 @@ fn file_search_ranks_terms_and_prefers_kept_changes() {
         );
     }
 }
+
+#[test]
+fn file_search_reports_match_totals_and_index_truncation() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_SEARCH_PATH_LIMIT", "65")],
+    );
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for n in 0..71 {
+        write(&root, &format!("a-match-{n:03}.txt"), "tracked\n");
+    }
+    commit(&root);
+
+    let pane = fixture.pane_at(&root);
+    let result = search(&fixture, &pane, "match");
+    assert_eq!(result["total"], 65, "{result}");
+    assert_eq!(result["truncated"], true);
+    let expected: Vec<_> = (0..50).map(|n| format!("a-match-{n:03}.txt")).collect();
+    assert_eq!(paths(&result["files"]), expected);
+    let missing = search(&fixture, &pane, "a-match-065.txt");
+    assert_eq!(missing["total"], 0);
+    assert_eq!(missing["truncated"], true);
+    assert_eq!(missing["files"], json!([]));
+}
