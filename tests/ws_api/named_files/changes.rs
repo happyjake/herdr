@@ -134,6 +134,7 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
         *) exec /usr/bin/git "$@";;
     esac
     if [ -e "$cwd/.git/fail" ]; then exit 75; fi
+    if [ -e "$CHANGE_TEST_ROOT/delay-every" ]; then sleep "$(cat "$CHANGE_TEST_ROOT/delay-every")"; fi
     if [ -e "$cwd/.git/trace-index" ]; then
         GIT_TRACE2_EVENT="$cwd/.git/trace-index.jsonl"
         export GIT_TRACE2_EVENT
@@ -179,6 +180,12 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
     esac
     if [ -e "$cwd/.git/stall" ]; then
         while [ -e "$cwd/.git/stall" ]; do sleep .04; done
+    fi
+    if [ -n "$CHANGE_TEST_LOG_ENDS" ]; then
+        exit_code=0
+        /usr/bin/git "$@" || exit_code=$?
+        printf '%s\tend\n' "$$" >> "$CHANGE_TEST_LOG"
+        exit "$exit_code"
     fi
 fi
 exec /usr/bin/git "$@"

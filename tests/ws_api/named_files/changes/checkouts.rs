@@ -1250,6 +1250,81 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
     );
 }
 
+/// Waits until every lane process the stand-in started has ended.
+fn lane_quiet(stand_in: &StandIn) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let calls = stand_in.calls();
+        let started = calls
+            .lines()
+            .filter(|line| line.contains("--no-optional-locks"))
+            .count();
+        let ended = calls.lines().filter(|line| line.ends_with("\tend")).count();
+        if started == ended {
+            thread::sleep(Duration::from_millis(100));
+            if stand_in.calls() == calls {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "NOT complete: the lane is still busy"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_card_whose_git_work_ends_between_two_asks_is_answered_by_the_next() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    commit_message(&root, b"Subject\n\nbody\n");
+    let pane = fixture.pane_at(&root);
+    let landed = commits(fixture, &pane)["landed"].clone();
+    let id = landed[0]["id"].clone();
+    let delay = base(&stand_in).join("delay-every");
+    let ask = |label: &str| {
+        lane_quiet(&stand_in);
+        let before = lane_calls(&stand_in).len();
+        let first = fixture.request("pane.commit.card", json!({"pane_id":pane,"id":id}));
+        assert_eq!(first["result"]["pending"], true, "{label}: {first}");
+        // The job ends after the reply, before the next ask.
+        lane_quiet(&stand_in);
+        let second = fixture.request("pane.commit.card", json!({"pane_id":pane,"id":id}));
+        assert_eq!(second["result"]["type"], "pane_commit", "{label}: {second}");
+        assert!(
+            second["result"].get("pending").is_none(),
+            "{label}: {second}"
+        );
+        let calls = lane_calls(&stand_in)[before..].to_vec();
+        (second, data_commands(&calls))
+    };
+
+    // Each git process takes 100 ms more: the card's check and three data
+    // commands end past the hold and before the next ask.
+    fs::write(&delay, "0.1").unwrap();
+    let (reply, ran) = ask("cold");
+    assert_eq!(reply["result"]["message"], "Subject\n\nbody\n");
+    assert_eq!(reply["result"]["landed"], true);
+    assert_eq!(ran, ["cat-file", "merge-base", "config"], "cold");
+
+    // The default tip moves: only whether the commit landed is read again.
+    fs::remove_file(&delay).unwrap();
+    commit_as(&root, "moved the tip");
+    assert_eq!(
+        commits(fixture, &pane)["landed"][0]["subject"],
+        "moved the tip"
+    );
+    // Two processes, each 200 ms more.
+    fs::write(&delay, "0.2").unwrap();
+    let (reply, ran) = ask("tip moved");
+    assert_eq!(reply["result"]["landed"], true);
+    assert_eq!(ran, ["merge-base"], "tip moved");
+}
+
 #[test]
 fn a_message_of_replaced_bytes_is_cut_on_a_character_and_says_so() {
     let _lock = test_lock();

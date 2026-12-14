@@ -465,6 +465,11 @@ impl CheckoutSlot {
                 Answer::Superseded
             };
             let learned = git.learned.take();
+            // A card's parts are kept as the job ends, whether or not a
+            // request still waits for them.
+            if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, &answer) {
+                self.lane.cards.keep(&flight.work.repo, query, parts);
+            }
             let mut state = self
                 .lane
                 .state

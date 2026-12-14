@@ -179,6 +179,10 @@ pub(in crate::api::named_files::changes) struct CardQuery {
     message: bool,
     landed: Option<String>,
     origin: bool,
+    // The inputs the parts read hold for, so the job keeps them when it ends.
+    stamp: Option<ObjectStamp>,
+    tip: Head,
+    config: Option<Option<Facts>>,
 }
 
 #[derive(Clone)]
@@ -333,7 +337,7 @@ struct Kept {
 }
 
 /// The files a commit's object is read from: its loose file and the packs.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ObjectStamp(Option<Facts>, Option<(std::time::SystemTime, u64)>);
 
 impl ObjectStamp {
@@ -352,9 +356,6 @@ fn config_facts(repo: &Repository) -> Option<Option<Facts>> {
 
 struct Needed {
     query: CardQuery,
-    stamp: Option<ObjectStamp>,
-    tip: Head,
-    config: Option<Option<Facts>>,
     have: CardParts,
 }
 
@@ -392,10 +393,10 @@ impl Cards {
                     .then(|| branch.map(str::to_owned))
                     .flatten(),
                 origin: origin.is_none(),
+                stamp,
+                tip: tip.clone(),
+                config,
             },
-            stamp,
-            tip: tip.clone(),
-            config,
             have: CardParts {
                 message,
                 landed,
@@ -404,7 +405,8 @@ impl Cards {
         }
     }
 
-    fn keep(&self, repo: &Repository, needed: &Needed, parts: &CardParts) {
+    /// Keeps what a card job read, when the job ends.
+    pub(super) fn keep(&self, repo: &Repository, query: &CardQuery, parts: &CardParts) {
         let mut repositories = self
             .repositories
             .lock()
@@ -413,23 +415,22 @@ impl Cards {
             repositories.clear();
         }
         let kept = repositories.entry(repo.common_dir.clone()).or_default();
-        if let (Some(message), Some(stamp)) = (&parts.message, &needed.stamp) {
+        if let (Some(message), Some(stamp)) = (&parts.message, &query.stamp) {
             if kept.messages.len() >= KEPT_PER_REPOSITORY {
                 kept.messages.clear();
             }
             kept.messages
-                .insert(needed.query.oid.clone(), (stamp.clone(), message.clone()));
+                .insert(query.oid.clone(), (stamp.clone(), message.clone()));
         }
         if let (Some(landed), Some(_), Head::Object(tip)) =
-            (parts.landed, &needed.query.landed, &needed.tip)
+            (parts.landed, &query.landed, &query.tip)
         {
             if kept.landed.len() >= KEPT_PER_REPOSITORY {
                 kept.landed.clear();
             }
-            kept.landed
-                .insert((needed.query.oid.clone(), tip.clone()), landed);
+            kept.landed.insert((query.oid.clone(), tip.clone()), landed);
         }
-        if let (Some(origin), Some(config)) = (&parts.origin, needed.config) {
+        if let (Some(origin), Some(config)) = (&parts.origin, query.config) {
             kept.origin = Some((config, origin.clone()));
         }
     }
@@ -713,8 +714,8 @@ pub(in crate::api) fn handle_commit_card(
             return pending_card(id, commit);
         };
         match ready.answer.as_ref() {
+            // The job kept what it read when it ended.
             Answer::Card(read) => {
-                shared.changes.cards.keep(&repo, &needed, read);
                 parts.message = parts.message.or_else(|| read.message.clone());
                 parts.landed = parts.landed.or(read.landed);
                 parts.origin = parts.origin.or_else(|| read.origin.clone());
