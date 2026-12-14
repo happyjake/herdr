@@ -322,3 +322,235 @@ fn file_search_reuses_index_without_git_until_git_add() {
         .iter()
         .any(|line| line.contains(" --numstat ")));
 }
+
+#[test]
+fn file_search_related_pairs_both_ways_and_caps_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    let source = "src/model/Widget.rs";
+    let test_names = [
+        "src/model/Widget-test.rs",
+        "src/model/Widget.spec.rs",
+        "src/model/Widget.test.rs",
+        "src/model/WidgetTest.rs",
+        "src/model/Widget_test.rs",
+        "src/model/test_Widget.rs",
+        "other/WidgetTests.rs",
+    ];
+    let preferred = "src/model/another/widget.hpp";
+    for path in [source, preferred, "other/Widget.c"]
+        .into_iter()
+        .chain(test_names)
+    {
+        write(&root, path, "tracked\n");
+    }
+    for n in 0..33 {
+        write(&root, &format!("src/model/000-{n:02}.rs"), "neighbour\n");
+    }
+    commit(&root);
+
+    let pane = fixture.pane_at(&root);
+    let all = search(&fixture, &pane, "widget");
+    let result = related(&fixture, &pane, &file(&all, source)["id"]);
+    let expected: Vec<_> = test_names.into_iter().chain([preferred]).collect();
+    assert_eq!(paths(&result["pair"]), expected);
+    assert_eq!(result["folder_total"], 39);
+    let folder: Vec<_> = (0..30)
+        .map(|n| format!("src/model/000-{n:02}.rs"))
+        .collect();
+    assert_eq!(paths(&result["folder"]), folder);
+
+    for path in test_names {
+        let back = related(&fixture, &pane, &file(&all, path)["id"]);
+        let pair = paths(&back["pair"]);
+        let expected = if path.starts_with("other/") {
+            ["other/Widget.c", source, preferred]
+        } else {
+            [source, preferred, "other/Widget.c"]
+        };
+        assert_eq!(pair[..3], expected, "{path}");
+        assert_eq!(pair.len(), 8, "{path}");
+        assert!(!pair.contains(&path), "{path}");
+    }
+}
+
+fn history_oracle(root: &Path, name: &str) -> Vec<(String, usize)> {
+    use std::collections::HashMap;
+    let tracked = git(root, &["ls-files", "-z"]);
+    let tracked: std::collections::HashSet<_> = tracked.split_terminator('\0').collect();
+    let mut counts = HashMap::<String, usize>::new();
+    for row in git(
+        root,
+        &[
+            "rev-list",
+            "--full-history",
+            "--parents",
+            "-n",
+            "200",
+            "HEAD",
+            "--",
+            name,
+        ],
+    )
+    .lines()
+    {
+        let mut ids = row.split_ascii_whitespace();
+        let oid = ids.next().unwrap();
+        if ids.count() > 1 {
+            continue;
+        }
+        let files = git(
+            root,
+            &[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "--name-only",
+                "--no-renames",
+                "-r",
+                "-z",
+                oid,
+            ],
+        );
+        let files: Vec<_> = files.split_terminator('\0').collect();
+        if files.len() <= 50 {
+            for path in files {
+                if path != name && tracked.contains(path) {
+                    *counts.entry(path.into()).or_default() += 1;
+                }
+            }
+        }
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_unstable_by(|(left, lc), (right, rc)| rc.cmp(lc).then_with(|| left.cmp(right)));
+    counts.truncate(10);
+    counts
+}
+
+#[test]
+fn file_search_related_history_uses_git_peers_and_keeps_completed_history() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let ancestor = git(&root, &["rev-parse", "HEAD"]);
+    let ancestor_tree = git(&root, &["rev-parse", "HEAD^{tree}"]);
+    let side = git(
+        &root,
+        &[
+            "commit-tree",
+            ancestor_tree.trim(),
+            "-p",
+            ancestor.trim(),
+            "-m",
+            "side history",
+        ],
+    );
+    for n in 0..13 {
+        write(&root, &format!("peer-{n:02}.txt"), "original peer\n");
+    }
+    for path in ["base.txt", "vanished.txt"] {
+        write(&root, path, "first co-change\n");
+    }
+    commit(&root);
+    for path in ["base.txt", "peer-00.txt", "vanished.txt"] {
+        write(&root, path, "second co-change\n");
+    }
+    commit(&root);
+    write(&root, "base.txt", "wide change\n");
+    for n in 0..51 {
+        write(&root, &format!("wide/{n:02}.txt"), "wide commit\n");
+    }
+    commit(&root);
+    fs::remove_file(root.join("vanished.txt")).unwrap();
+    commit(&root);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    write(&root, "base.txt", "merge-specific change\n");
+    write(&root, "merge-only.txt", "only in merge\n");
+    git(&root, &["add", "-A"]);
+    let tree = git(&root, &["write-tree"]);
+    let merged = git(
+        &root,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            head.trim(),
+            "-p",
+            side.trim(),
+            "-m",
+            "two parents",
+        ],
+    );
+    git(&root, &["update-ref", "HEAD", merged.trim()]);
+
+    write(&root, "untracked.txt", "in the checkout only\n");
+    let outside = fixture.home.join("outside.txt");
+    fs::write(&outside, "outside the checkout\n").unwrap();
+    let outside = outside.to_str().unwrap();
+    let named = super::super::open::listed(fixture, &pane, &["base.txt", "untracked.txt", outside]);
+    let discovered = search(fixture, &pane, "base");
+    let id = &file(&discovered, "base.txt")["id"];
+
+    let stall = root.join(".git/stall-history");
+    fs::write(&stall, "").unwrap();
+    let offset = stand_in.calls().lines().count();
+    let first = related_reply(fixture, &pane, &json!(named["base.txt"]));
+    assert_eq!(first["result"]["type"], "pane_file_related", "{first}");
+    assert_eq!(first["result"]["partial"], true, "{first}");
+    assert_eq!(first["result"]["retry_ms"], 500);
+    assert!(first["result"]["pair"].is_array());
+    assert!(first["result"]["folder"].is_array());
+    assert!(first["result"].get("together").is_none(), "{first}");
+    let child = stand_in.child_matching(offset, |line| line.contains(" log "));
+    assert!(alive(child));
+    fs::remove_file(stall).unwrap();
+
+    let expected = history_oracle(&root, "base.txt");
+    assert_eq!(expected.len(), 10);
+    assert_eq!(expected[0], ("peer-00.txt".into(), 2));
+    let result = related(fixture, &pane, id);
+    assert_eq!(result["pair"], first["result"]["pair"]);
+    assert_eq!(result["folder"], first["result"]["folder"]);
+    let peers: Vec<_> = result["together"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["path"].as_str().unwrap().to_owned(),
+                row["count"].as_u64().unwrap() as usize,
+            )
+        })
+        .collect();
+    assert_eq!(peers, expected);
+    let before = lane_calls(&stand_in);
+    assert_eq!(related(fixture, &pane, id)["together"], result["together"]);
+    assert_eq!(lane_calls(&stand_in), before);
+    for path in ["untracked.txt", outside] {
+        let result = related(fixture, &pane, &json!(named[path]));
+        assert_eq!(result["reason"], "no_checkout", "{result}");
+        assert!(result["checkout"].is_null());
+        for list in ["pair", "together", "folder"] {
+            assert_eq!(result[list], json!([]), "{result}");
+        }
+        assert_eq!(result["folder_total"], 0);
+    }
+
+    let other = fixture.pane_at(&root);
+    assert_eq!(
+        related_reply(fixture, &other, id)["error"]["code"],
+        "file_unknown"
+    );
+    write(&root, "base.txt", "later change\n");
+    write(&root, "peer-00.txt", "later change\n");
+    commit(&root);
+    assert_eq!(related(fixture, &pane, id)["together"][0]["count"], 3);
+    fixture.reload("extra_secrets = ['base.txt']");
+    assert_eq!(
+        related_reply(fixture, &pane, id)["error"]["code"],
+        "file_refused"
+    );
+}
