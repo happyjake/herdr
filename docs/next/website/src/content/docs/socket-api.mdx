@@ -1818,7 +1818,11 @@ The `pane_file_search` reply includes up to 50 `files` and their true
 match count in `total`. Each file has `id`, `path`, and `printed` as in
 `pane.changes`. The id works with named-file opens, stats, chunks, and
 tickets. Paths refused by the file policy are excluded from the matches
-and count. The server searches up to 200,000 paths in index order and
+and count. The policy judges every tracked path by its name for `total`,
+`folder_total`, and ranking, and judges each listed path again on disk at
+answer time, as a change list row is judged, skipping a path reached
+through a link that leads elsewhere so the next match takes its place;
+the counts can therefore include paths that cannot be listed. The server searches up to 200,000 paths in index order and
 sends `truncated: true` if the index contains more. Held tracked paths
 are searched in memory while the index stays current.
 
@@ -1826,8 +1830,10 @@ are searched in memory while the index stays current.
 change list. A search that times out or is superseded replies with
 `partial: true`, empty `files`, zero `total`, `age_ms`, and `took_ms`,
 and `retry_ms: 500`. It includes the checkout when known and sends
-`checkout: null` otherwise. A newer query for the same pane supersedes
-an older waiting query.
+`checkout: null` otherwise. A newer query for the same pane that the
+server has read supersedes an older waiting query; one connection's
+requests are read in order, so a newer query on the same connection is
+read after the older one is answered.
 
 **Related files.** Call `pane.file.related` with `{pane_id, file_id}` from
 a named file, change, or search result. The `pane_file_related` reply has
@@ -1848,7 +1854,10 @@ the checkout is known, the partial reply has `checkout: null`, zero
 timings, and omits all groups. An untracked file or a file outside the
 checkout returns `reason: "no_checkout"` with a null checkout and all
 three groups empty. Invalid ids return `file_unknown`. A source file
-refused by policy returns `file_refused`.
+refused by policy returns `file_refused`, and so does a missing source
+file with a link on its path. The server waits for the history within
+the hold; a failed history read ends the wait with an empty `together`
+and is kept as that file's answer for 30 seconds.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On
