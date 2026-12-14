@@ -12,15 +12,16 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{
     schema::{
-        ChangeListReason, ChangeOpenResult, ChangedFile, Method, PaneChange, PaneChangeList,
-        PaneChangeOpenParams, PaneChangesParams, Request, ResponseResult, SuccessResponse,
+        ChangeHunksResult, ChangeListReason, ChangeOpenResult, ChangedFile, Method, PaneChange,
+        PaneChangeHunks, PaneChangeHunksParams, PaneChangeList, PaneChangeOpenParams,
+        PaneChangesParams, Request, ResponseResult, SuccessResponse,
     },
     server::error_response_json,
     ApiRequestMessage, ApiRequestSender,
 };
 use crate::pane::PaneProcessProbe;
 
-use super::{Listing, PaneFiles, SharedNamedFiles};
+use super::{open::OpenState, ListedFile, Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Work};
 pub(super) use git_lane::Lane;
 use repository::{DiscoveryError, Repository};
@@ -93,6 +94,15 @@ impl IdTable {
 
     fn lookup(&mut self, id: &str) -> Option<ChangedPath> {
         self.refresh(id).map(|entry| entry.path.clone())
+    }
+
+    pub(super) fn named_file(&mut self, id: &str) -> Option<ListedFile> {
+        let path = self.lookup(id)?;
+        let spelling = path.checkout.join(path.path);
+        Some(ListedFile {
+            canonical: spelling.clone(),
+            spelling,
+        })
     }
 
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
@@ -179,10 +189,26 @@ pub(in crate::api) fn handle_change_open(
     )
 }
 
+pub(in crate::api) fn handle_change_hunks(
+    id: String,
+    params: PaneChangeHunksParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    handle(
+        id,
+        params.pane_id,
+        QueryParams::Hunks(params.id),
+        api_tx,
+        shared,
+    )
+}
+
 #[derive(Clone)]
 enum QueryParams {
     List { count_only: bool },
     Open(String),
+    Hunks(String),
 }
 
 enum PrepareError {
@@ -217,9 +243,10 @@ fn handle(
     let request_id = id.clone();
     let request_params = params.clone();
     let api_tx = api_tx.clone();
+    let access = shared.access.clone();
     let Some(receiver) = shared.changes.resolve(move || {
         let context = lookup_pane(request_id, pane_id, &api_tx)?;
-        prepare(lane, context, request_params, policy)
+        prepare(lane, context, request_params, policy, access)
     }) else {
         return failure(id, "changes_busy");
     };
@@ -287,16 +314,29 @@ fn handle(
                 }),
             )
         }
+        (Some(Answer::Marked { result, .. }), QueryParams::Hunks(change_id)) => reply(
+            id,
+            ResponseResult::PaneChangeHunks(PaneChangeHunks {
+                id: change_id,
+                result: ChangeHunksResult::Ready(result.clone()),
+            }),
+        ),
         (Some(Answer::GitFailed(took)), QueryParams::List { count_only }) => {
             let mut list = empty(count_only);
             list.took_ms = *took;
             list.reason = Some(ChangeListReason::GitFailed);
             reply(id, ResponseResult::PaneChanges(list))
         }
-        (Some(Answer::Refused), QueryParams::Open(_)) => failure(id, "change_refused"),
+        (Some(Answer::Refused), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
+            failure(id, "change_refused")
+        }
         (Some(Answer::RepositoryRefused), params) => repository_refused(id, &params),
-        (Some(Answer::Gone), QueryParams::Open(_)) => failure(id, "change_gone"),
-        (Some(Answer::GitFailed(_)), QueryParams::Open(_)) => failure(id, "git_failed"),
+        (Some(Answer::Gone), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
+            failure(id, "change_gone")
+        }
+        (Some(Answer::GitFailed(_)), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
+            failure(id, "git_failed")
+        }
         (_, params) => pending(id, params),
     }
 }
@@ -337,6 +377,7 @@ fn prepare(
     context: Context,
     params: QueryParams,
     listing: Arc<Listing>,
+    access: Arc<OpenState>,
 ) -> Result<Prepared, PrepareError> {
     let table = context
         .table
@@ -345,7 +386,7 @@ fn prepare(
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let listed = match &params {
         QueryParams::List { .. } => None,
-        QueryParams::Open(id) => Some(
+        QueryParams::Open(id) | QueryParams::Hunks(id) => Some(
             table
                 .changed_ids
                 .lock()
@@ -364,7 +405,7 @@ fn prepare(
         .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
     let policy = listing.policy.get().ok_or(match params {
         QueryParams::List { .. } => PrepareError::Pending,
-        QueryParams::Open(_) => PrepareError::Error("change_refused"),
+        QueryParams::Open(_) | QueryParams::Hunks(_) => PrepareError::Error("change_refused"),
     })?;
     let repo = Repository::discover(&cwd, &policy.policy).map_err(|error| match error {
         DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
@@ -378,9 +419,10 @@ fn prepare(
     let query = match (params, listed) {
         (QueryParams::List { count_only }, _) => Query::List { count_only },
         (QueryParams::Open(_), Some(listed)) => Query::Open(listed.path),
-        (QueryParams::Open(_), None) => return Err(PrepareError::Error("change_unknown")),
+        (QueryParams::Hunks(_), Some(listed)) => Query::Hunks(listed.path),
+        (_, None) => return Err(PrepareError::Error("change_unknown")),
     };
-    if let Query::Open(path) = &query {
+    if let Some(path) = query.path() {
         if !checkout::allowed(&policy.policy, &root.join(path), true) {
             return Err(PrepareError::Error("change_refused"));
         }
@@ -391,15 +433,26 @@ fn prepare(
         query,
         listing,
         owner: context.table,
+        access: access.clone(),
     };
-    let submission = lane
+    let mut submission = lane
         .submit(work)
         .ok_or(PrepareError::Error("changes_busy"))?;
-    if let Some(Answer::Opened { target, .. }) =
+    if let Some(Answer::Opened { target, .. } | Answer::Marked { target, .. }) =
         submission.kept.as_ref().map(|ready| &*ready.answer)
     {
         if !target.allowed(&root, &policy.policy) {
             return Err(PrepareError::Error("change_refused"));
+        }
+    }
+    if let Some(Answer::Marked {
+        target,
+        observed_version,
+        ..
+    }) = submission.kept.as_ref().map(|ready| &*ready.answer)
+    {
+        if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version {
+            submission.kept = None;
         }
     }
     Ok(Prepared {
@@ -415,14 +468,8 @@ fn remaining(deadline: Instant) -> Duration {
 }
 
 fn checkout_id(root: &Path) -> String {
-    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
-    let secret = SECRET.get_or_init(|| {
-        let mut secret = [0; 32];
-        let _ = getrandom::fill(&mut secret);
-        secret
-    });
     let mut hash = Sha256::new();
-    hash.update(secret);
+    hash.update(b"herdr-checkout-v1\0");
     hash.update(root.as_os_str().as_encoded_bytes());
     format!("c_{}", URL_SAFE_NO_PAD.encode(&hash.finalize()[..16]))
 }
@@ -468,6 +515,7 @@ fn file_rows(
                 binary: row.binary,
                 untracked: target.untracked,
                 uncommitted: row.uncommitted,
+                hash: row.hash.clone(),
             })
         })
         .collect();
@@ -507,6 +555,16 @@ fn pending(id: String, params: QueryParams) -> String {
                 },
             }),
         ),
+        QueryParams::Hunks(change_id) => reply(
+            id,
+            ResponseResult::PaneChangeHunks(PaneChangeHunks {
+                id: change_id,
+                result: ChangeHunksResult::Pending {
+                    pending: true,
+                    retry_ms: RETRY_MS,
+                },
+            }),
+        ),
     }
 }
 
@@ -517,14 +575,14 @@ fn no_checkout(id: String, params: &QueryParams, reason: ChangeListReason) -> St
             list.reason = Some(reason);
             reply(id, ResponseResult::PaneChanges(list))
         }
-        QueryParams::Open(_) => failure(id, "change_gone"),
+        QueryParams::Open(_) | QueryParams::Hunks(_) => failure(id, "change_gone"),
     }
 }
 
 fn repository_refused(id: String, params: &QueryParams) -> String {
     match params {
         QueryParams::List { .. } => no_checkout(id, params, ChangeListReason::NoCheckout),
-        QueryParams::Open(_) => failure(id, "change_refused"),
+        QueryParams::Open(_) | QueryParams::Hunks(_) => failure(id, "change_refused"),
     }
 }
 

@@ -1271,6 +1271,8 @@ pub struct PaneChangeOpenParams {
     pub id: String,
 }
 
+pub type PaneChangeHunksParams = PaneChangeOpenParams;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChangeCheckout {
     pub id: String,
@@ -1307,6 +1309,8 @@ pub struct ChangedFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub untracked: bool,
     pub uncommitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1365,6 +1369,60 @@ pub enum ChangeOpenResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         retry_ms: Option<u64>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneChangeHunks {
+    pub id: String,
+    #[serde(flatten)]
+    pub result: ChangeHunksResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum ChangeHunksResult {
+    Pending { pending: bool, retry_ms: u64 },
+    Ready(Box<ChangeHunks>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangeHunks {
+    pub path: String,
+    pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hunks: Option<Vec<ChangeHunk>>,
+    pub total: u64,
+    pub removed_bytes: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChangeHunk {
+    pub old_start: u64,
+    pub old_lines: u64,
+    pub new_start: u64,
+    pub new_lines: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_no_newline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_no_newline: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed_cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

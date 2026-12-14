@@ -1556,6 +1556,7 @@ impl App {
             }
             Method::PaneFileOpen(_)
             | Method::PaneChangeOpen(_)
+            | Method::PaneChangeHunks(_)
             | Method::PaneFileStat(_)
             | Method::PaneFileChunk(_)
             | Method::PaneFileTicket(_)

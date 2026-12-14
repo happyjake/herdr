@@ -994,6 +994,9 @@ fn handle_request(
         Method::PaneChangeOpen(params) => {
             super::named_files::handle_change_open(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneChangeHunks(params) => {
+            super::named_files::handle_change_hunks(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
             params,

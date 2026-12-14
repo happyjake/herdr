@@ -134,9 +134,13 @@ impl Trace {
             actor,
             pane_id: ids.map(|(pane_id, _)| pane_id),
             file_id: ids
-                .filter(|_| outcome == "file_unknown")
+                .filter(|(_, file_id)| outcome == "file_unknown" && !file_id.starts_with("g_"))
                 .map(|(_, file_id)| file_id),
-            path: facts.path.map(|path| path.to_string_lossy().into_owned()),
+            path: if ids.is_some_and(|(_, file_id)| file_id.starts_with("g_")) {
+                None
+            } else {
+                facts.path.map(|path| path.to_string_lossy().into_owned())
+            },
             size: facts.size,
             kind: facts.kind,
         };

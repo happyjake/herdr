@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1719,7 +1719,10 @@ names. Hidden changes have no entry or id. Pass `count_only: true` to omit
 `took_ms` reports the time spent computing it. The server can send a held
 answer while refreshing it and includes `retry_ms: 500` in that reply.
 An incomplete list has `partial: true` and `retry_ms: 500`. Repeat the
-request after that delay. A completed list can omit line counts for an
+request after that delay. If the checkout is still unknown when the hold
+expires, this reply has `checkout: null`, zero counts, empty `files` when
+requested, and omits `reason`. Keep displaying the previous result until
+the retry. A completed list can omit line counts for an
 untracked file that exceeds the counting limit.
 If the folder has no checkout or Git fails, `checkout` is null and `reason`
 is `no_checkout` or `git_failed`.
@@ -1744,13 +1747,56 @@ patch includes `age_ms` and includes `retry_ms` while a refresh runs. The
 connection to keep reads flowing during a large reply. A job runs for up to
 30 seconds while requests renew its five-second lease.
 
-Both calls return `named_files_off` when the operator disables the feature,
+The change calls return `named_files_off` when the operator disables the feature,
 `pane_not_found` for an unknown pane, and `changes_busy` when all four Git
 jobs are occupied. An open returns `change_unknown` for an invalid id,
 `change_refused` if the current file policy refuses it, or `change_gone`
 if the file no longer differs. A Git error during an open returns `git_failed`.
 The server keeps up to 4,096 change ids per
 pane and checks the file policy again on open.
+
+**Change marks.** When the pong includes
+`capabilities.named_files.change_marks: true`, the checkout's opaque
+`id` persists across server runs. Each available row `hash` matches the
+hash from both change reads and stays stable across server runs for the
+same change. The list can omit the hash for an incomplete scan, a working
+file larger than 8 MiB, or a submodule.
+
+Call `pane.change.hunks` with `{pane_id, id}` from the change list.
+The `pane_change_hunks` result has `id`, `path`, `kind`, and `hash`.
+Renames include `from` and compare the old path with the new one. Text
+changes list Git's zero-context hunks in order. Each hunk has
+`old_start`, `old_lines`, `new_start`, and `new_lines` from Git's hunk
+header. For a side with zero lines, its start names the line before the
+gap, with zero indicating the top of the file.
+
+`removed` contains the removed lines with their original line ends, decoded
+as UTF-8 with replacement for invalid bytes. An addition-only hunk omits
+`removed`. The server sends `old_no_newline` or `new_no_newline` only when
+the last line on that side of the hunk had no line end. Read added lines
+from the working file.
+
+`total` and `removed_bytes` give the full hunk count and removed size
+before UTF-8 replacement. Each reply retains up to 2,000 hunks and
+1,048,576 Git bytes of removed text. `truncated: true` indicates either
+limit cut the reply. A hunk that exceeds the remaining text budget retains
+its ranges and sends `removed_cut: true` in place of `removed`.
+
+New and deleted text files send `whole: true`, an empty `hunks` array,
+and zero counts. Binary files and submodules omit `hunks` and carry the
+same binary or submodule metadata as a patch open. `version` matches
+`pane.file.open` and `pane.file.stat` for the working file when present.
+If that version changes during Git work or the hold expires, the reply
+contains only `type`, `id`, `pending: true`, and `retry_ms: 500`. The
+same policy, refusals, hold, and Git lane limits apply as for the patch.
+
+With this capability, pass a changed-file id from the same pane as
+`file_id` to `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, or
+`pane.file.ticket`. These calls use the named-file limits and recheck the
+working file under the same policy without running Git. An id outside the
+pane's table returns `file_unknown`, and a missing working file returns
+`file_gone`. Release a ticket with `pane.file.ticket.drop` using the
+ticket alone.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On

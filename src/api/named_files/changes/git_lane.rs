@@ -296,8 +296,8 @@ impl CheckoutSlot {
                 entry.used = Some(finished);
                 entry.kept.retain(|item| {
                     item.query != flight.work.query
-                        && !(matches!(item.query, Query::Open(_))
-                            && matches!(flight.work.query, Query::Open(_)))
+                        && !(flight.work.query.is_file()
+                            && item.query.same_kind(&flight.work.query))
                 });
                 entry.kept.push_back(Kept {
                     repo: flight.work.repo.clone(),
@@ -353,6 +353,8 @@ pub(super) enum Command {
     ObjectFormat,
     Raw { counts: bool },
     Patch,
+    Hunks,
+    ContentIds,
 }
 
 impl Command {
@@ -406,6 +408,7 @@ impl Command {
             Self::Raw { counts: false } => &[
                 "diff",
                 "--raw",
+                "--abbrev=64",
                 "-z",
                 "--find-renames",
                 "--no-ext-diff",
@@ -415,6 +418,7 @@ impl Command {
             Self::Raw { counts: true } => &[
                 "diff",
                 "--raw",
+                "--abbrev=64",
                 "--numstat",
                 "-z",
                 "--find-renames",
@@ -432,6 +436,41 @@ impl Command {
                 "--ignore-submodules=none",
                 "--submodule=short",
                 "-U3",
+            ],
+            Self::Hunks => &[
+                "diff",
+                "--patch",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--find-renames",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--line-prefix=",
+                "--output-indicator-old=-",
+                "--output-indicator-new=+",
+                "--inter-hunk-context=0",
+                "-U0",
+            ],
+            Self::ContentIds => &[
+                "diff",
+                "--raw",
+                "--abbrev=64",
+                "-z",
+                "--patch",
+                "--full-index",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--line-prefix=",
+                "--output-indicator-old=-",
+                "--output-indicator-new=+",
+                "--inter-hunk-context=0",
+                "--unified=0",
             ],
         }
     }

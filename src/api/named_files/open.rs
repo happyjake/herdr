@@ -232,6 +232,11 @@ pub(in crate::api) fn handle_stat(
 }
 
 impl OpenState {
+    pub(super) fn working_version(&self, policy: &Policy, path: &Path) -> Option<String> {
+        let judged = policy.judge_open(path).ok()?;
+        self.version(judged.facts).ok()
+    }
+
     fn admit(&self) -> Result<SemaphorePermit<'_>, Failure> {
         self.readers.try_acquire().map_err(|_| Failure::Busy)
     }

@@ -13,7 +13,9 @@ fn git_command(cwd: &Path) -> Command {
         }
     }
     command
+        .args(["-c", "core.editor=true"])
         .current_dir(cwd)
+        .env("GIT_EDITOR", "true")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
     command

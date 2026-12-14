@@ -7060,6 +7060,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.change.hunks",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneChangeOpenParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.picture",
               "type": "string"
             },
@@ -8966,6 +8982,126 @@
           ],
           "type": "object"
         },
+        "ChangeHunk": {
+          "properties": {
+            "new_lines": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "new_no_newline": {
+              "type": "boolean"
+            },
+            "new_start": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "old_lines": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "old_no_newline": {
+              "type": "boolean"
+            },
+            "old_start": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "removed": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "removed_cut": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "old_start",
+            "old_lines",
+            "new_start",
+            "new_lines"
+          ],
+          "type": "object"
+        },
+        "ChangeHunks": {
+          "properties": {
+            "binary": {
+              "type": "boolean"
+            },
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "from_commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hash": {
+              "type": "string"
+            },
+            "hunks": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChangeHunk"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/ChangeKind"
+            },
+            "path": {
+              "type": "string"
+            },
+            "removed_bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "to_commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "total": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "whole": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "kind",
+            "hash",
+            "total",
+            "removed_bytes",
+            "truncated"
+          ],
+          "type": "object"
+        },
         "ChangeKind": {
           "enum": [
             "edited",
@@ -8997,6 +9133,12 @@
               "type": "boolean"
             },
             "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hash": {
               "type": [
                 "string",
                 "null"
@@ -10539,6 +10681,10 @@
               "description": "The server supports the two byte places in `pane.file.open`.",
               "type": "boolean"
             },
+            "change_marks": {
+              "description": "The server supports `pane.change.hunks` and changed-file ids in named-file requests.",
+              "type": "boolean"
+            },
             "changes": {
               "description": "The server supports `pane.changes` and `pane.change.open`. Offered on macOS and Linux.",
               "type": "boolean"
@@ -10680,6 +10826,39 @@
                 "hash"
               ],
               "type": "object"
+            }
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "PaneChangeHunks": {
+          "anyOf": [
+            {
+              "properties": {
+                "pending": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "pending",
+                "retry_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/ChangeHunks"
             }
           ],
           "properties": {
@@ -14178,6 +14357,19 @@
               "properties": {
                 "type": {
                   "const": "pane_change",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneChangeHunks",
+              "properties": {
+                "type": {
+                  "const": "pane_change_hunks",
                   "type": "string"
                 }
               },

@@ -5,14 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use crate::api::schema::{ChangeCheckout, ChangeKind, ChangeOpenResult};
+use crate::api::schema::{ChangeCheckout, ChangeHunks, ChangeKind, ChangeOpenResult};
 use crate::platform::named_file;
 
-use super::super::{policy::Policy, Listing, PaneFiles};
+use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
 
+mod fingerprint;
+mod hunks;
 mod patch;
+
+use fingerprint::{working_ids, Delta, WORKING_SIZE_LIMIT};
 
 const FILE_LIMIT: usize = 500;
 const SUBMODULE: &[u8] = b"160000";
@@ -25,9 +29,21 @@ type Paths<T> = HashMap<PathBuf, T>;
 pub(super) enum Query {
     List { count_only: bool },
     Open(PathBuf),
+    Hunks(PathBuf),
 }
 
 impl Query {
+    pub(super) fn is_file(&self) -> bool {
+        matches!(self, Self::Open(_) | Self::Hunks(_))
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Open(path) | Self::Hunks(path) => Some(path),
+            Self::List { .. } => None,
+        }
+    }
+
     pub(super) fn same_kind(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
@@ -76,6 +92,7 @@ pub(super) struct Work {
     pub(super) listing: Arc<Listing>,
     pub(super) checkout_id: String,
     pub(super) owner: Weak<PaneFiles>,
+    pub(super) access: Arc<OpenState>,
 }
 
 pub(super) enum Answer {
@@ -83,6 +100,11 @@ pub(super) enum Answer {
     Opened {
         result: Box<ChangeOpenResult>,
         target: Target,
+    },
+    Marked {
+        result: Box<ChangeHunks>,
+        target: Target,
+        observed_version: Option<String>,
     },
     GitFailed(u64),
     Refused,
@@ -104,6 +126,8 @@ pub(super) struct Row {
     pub(super) counts: Option<(u64, u64)>,
     pub(super) binary: bool,
     pub(super) uncommitted: bool,
+    pub(super) hash: Option<String>,
+    delta: Option<Delta>,
 }
 
 impl Work {
@@ -120,6 +144,11 @@ impl Work {
         };
         let policy = &policy.policy;
         let root = &self.repo.root;
+        let version = || {
+            let path = self.query.path()?;
+            self.access.working_version(policy, &root.join(path))
+        };
+        let before = version();
         let result = match &self.query {
             Query::List { count_only } => {
                 self.describe(git, root, policy, *count_only)
@@ -128,9 +157,27 @@ impl Work {
                         Answer::Listed(Box::new(report))
                     })
             }
-            Query::Open(path) => self.open(git, root, policy, path),
+            Query::Open(path) => self.open(git, root, policy, path, false),
+            Query::Hunks(path) => self.open(git, root, policy, path, true),
         };
         match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
+            Ok(Answer::Marked {
+                mut result, target, ..
+            }) => {
+                let after = version();
+                if before != after {
+                    return Answer::Superseded;
+                }
+                if target.kind != ChangeKind::Deleted {
+                    result.version = after.clone();
+                }
+                Answer::Marked {
+                    result,
+                    target,
+                    observed_version: after,
+                }
+            }
+            Ok(Answer::Opened { .. } | Answer::Gone) if before != version() => Answer::Superseded,
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Answer::RepositoryRefused
@@ -181,6 +228,8 @@ impl Work {
                 counts: None,
                 binary: false,
                 uncommitted: true,
+                hash: None,
+                delta: None,
             });
         }
         let mut rows: Vec<_> = rows.into_values().collect();
@@ -207,20 +256,31 @@ impl Work {
                     .as_ref()
                     .is_some_and(|from| status.dirty.contains(from));
             if row.target.untracked {
-                match patch::untracked_counts(git, &root.join(&row.target.path)) {
-                    Ok((binary, counts)) => {
+                match patch::untracked_summary(git, root, &row.target) {
+                    Ok((binary, counts, hash)) => {
                         row.binary = binary;
                         row.counts = counts;
+                        row.hash = hash;
                     }
                     Err(_) => git.check()?,
                 }
             }
             report.rows.push(row);
         }
+        if !count_only {
+            hash_tracked_rows(git, root, policy, &base, &mut report.rows)?;
+        }
         Ok(report)
     }
 
-    fn open(&self, git: &Git<'_>, root: &Path, policy: &Policy, path: &Path) -> io::Result<Answer> {
+    fn open(
+        &self,
+        git: &Git<'_>,
+        root: &Path,
+        policy: &Policy,
+        path: &Path,
+        marks: bool,
+    ) -> io::Result<Answer> {
         if !allowed(policy, &root.join(path), true) {
             return Ok(Answer::Refused);
         }
@@ -232,14 +292,20 @@ impl Work {
             if !target.allowed(root, policy) {
                 return Ok(Answer::Refused);
             }
-            return patch::tracked(git, root, &target, &comparison.base).map(|patch| {
-                if !target.allowed(root, policy) {
-                    return Answer::Refused;
-                }
-                patch.map_or(Answer::Gone, |patch| Answer::Opened {
-                    result: Box::new(patch),
-                    target,
-                })
+            let delta = row.delta.as_ref().ok_or_else(invalid)?;
+            let answer = if marks && target.kind != ChangeKind::Submodule {
+                hunks::tracked(git, root, &target, &comparison.base, delta)?
+                    .map_or(Answer::Gone, |result| marked(target.clone(), result))
+            } else {
+                patch::tracked(git, root, &target, &comparison.base, delta)?
+                    .map_or(Answer::Gone, |result| {
+                        rendered(target.clone(), result, marks)
+                    })
+            };
+            return Ok(if target.allowed(root, policy) {
+                answer
+            } else {
+                Answer::Refused
             });
         }
         if !comparison.status.untracked.contains(path) {
@@ -254,17 +320,79 @@ impl Work {
         if !target.allowed(root, policy) {
             return Ok(Answer::Refused);
         }
-        match patch::untracked_open(git, root, &target) {
-            Ok(patch) if target.allowed(root, policy) => Ok(Answer::Opened {
-                result: Box::new(patch),
-                target,
-            }),
+        match patch::untracked_open(git, root, &target, !marks) {
+            Ok(patch) if target.allowed(root, policy) => Ok(rendered(target, patch, marks)),
             Ok(_) => Ok(Answer::Refused),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Answer::Gone),
             Err(_) if !target.allowed(root, policy) => Ok(Answer::Refused),
             Err(_) => Ok(Answer::Superseded),
         }
     }
+}
+
+fn marked(target: Target, result: ChangeHunks) -> Answer {
+    Answer::Marked {
+        result: Box::new(result),
+        target,
+        observed_version: None,
+    }
+}
+
+fn rendered(target: Target, result: ChangeOpenResult, marks: bool) -> Answer {
+    if marks {
+        hunks::from_patch(&target, result).map_or(Answer::Gone, |result| marked(target, result))
+    } else {
+        Answer::Opened {
+            result: Box::new(result),
+            target,
+        }
+    }
+}
+
+fn hash_tracked_rows(
+    git: &Git<'_>,
+    root: &Path,
+    policy: &Policy,
+    base: &str,
+    rows: &mut [Row],
+) -> io::Result<()> {
+    // Raw records already contain the index object id for staged or
+    // committed contents. A zero worktree id needs a diff with full index
+    // headers, which is batched over the allowed paths in the reply.
+    let mut working = Vec::new();
+    for row in rows.iter_mut() {
+        let Some(delta) = &row.delta else { continue };
+        if row.target.kind == ChangeKind::Submodule {
+            continue;
+        }
+        if row.target.kind != ChangeKind::Deleted
+            && !root
+                .join(&row.target.path)
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.len() <= WORKING_SIZE_LIMIT)
+        {
+            continue;
+        }
+        if delta.needs_content_id() {
+            working.push(row);
+        } else {
+            row.hash = Some(delta.hash(&row.target, None));
+        }
+    }
+    let ids = working_ids(
+        git,
+        root,
+        base,
+        working.iter().map(|row| row.target.path.as_path()),
+    )?;
+    for row in working {
+        if let (Some(delta), Some(id)) = (&row.delta, ids.get(&row.target.path)) {
+            if row.target.allowed(root, policy) {
+                row.hash = Some(delta.hash(&row.target, Some(id)));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Comparison {
@@ -371,8 +499,10 @@ fn raw(git: &Git<'_>, root: &Path, base: &str, counts: bool) -> io::Result<Paths
             let mut fields = record[1..].split(|&byte| byte == b' ');
             let old_mode = fields.next().ok_or_else(invalid)?;
             let new_mode = fields.next().ok_or_else(invalid)?;
+            let old_id = oid(fields.next().ok_or_else(invalid)?)?;
+            let new_id = oid(fields.next().ok_or_else(invalid)?)?;
             let status = fields
-                .nth(2)
+                .next()
                 .and_then(|field| field.first())
                 .ok_or_else(invalid)?;
             let mut path = records.next().and_then(path_from_git).ok_or_else(invalid)?;
@@ -406,6 +536,13 @@ fn raw(git: &Git<'_>, root: &Path, base: &str, counts: bool) -> io::Result<Paths
                     counts: None,
                     binary: false,
                     uncommitted: false,
+                    hash: None,
+                    delta: Some(Delta {
+                        old_mode: String::from_utf8_lossy(old_mode).into_owned(),
+                        new_mode: String::from_utf8_lossy(new_mode).into_owned(),
+                        old_id: old_id.to_owned(),
+                        new_id: new_id.to_owned(),
+                    }),
                 },
             );
         } else {

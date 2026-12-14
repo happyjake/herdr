@@ -193,6 +193,12 @@ fn change_review_hunks_match_git_zero_context() {
         assert_eq!(result["removed_bytes"], bytes, "{path}");
         assert_eq!(result["truncated"], false, "{path}");
         assert!(result["version"].is_string(), "{path}");
+        assert_eq!(result["hash"], row["hash"], "{path}");
+        assert_eq!(
+            result["hash"],
+            open(&fixture, &pane, &row["id"])["result"]["hash"],
+            "{path}"
+        );
     }
     for (path, kind) in [
         ("tracked-new.txt", "new"),
@@ -212,6 +218,7 @@ fn change_review_hunks_match_git_zero_context() {
     assert_eq!(binary["binary"], true);
     assert!(binary.get("hunks").is_none());
     let row = file(&list, "module");
+    assert!(row.get("hash").is_none());
     let submodule = hunks(&fixture, &pane, &row["id"]);
     let patch = open(&fixture, &pane, &row["id"]);
     assert_eq!(submodule["kind"], "submodule");
@@ -344,10 +351,23 @@ fn change_review_hunk_caps_keep_true_counts_and_whole_ranges() {
 
     let pane = fixture.pane_at(&root);
     let list = listed(&fixture, &pane);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let mut read = |path| {
+        let id = &file(&list, path)["id"];
+        until(|| {
+            let reply = ws.request(&request(
+                "pane.change.hunks",
+                json!({"pane_id":pane,"id":id}),
+            ));
+            let result = &reply["result"];
+            assert_eq!(result["type"], "pane_change_hunks", "{reply}");
+            (result["pending"] != true).then(|| result.clone())
+        })
+    };
     let (expected, bytes) = oracle(&root, "HEAD", &["many.txt"]);
     assert_eq!(expected.len(), HUNK_LIMIT + 3);
     assert!(bytes > TEXT_LIMIT);
-    let result = hunks(&fixture, &pane, &file(&list, "many.txt")["id"]);
+    let result = read("many.txt");
     assert_eq!(result["total"], expected.len());
     assert_eq!(result["removed_bytes"], bytes);
     assert_eq!(result["truncated"], true);
@@ -364,7 +384,7 @@ fn change_review_hunk_caps_keep_true_counts_and_whole_ranges() {
             assert!(actual.get("removed").is_none(), "hunk {index}");
         }
     }
-    let exact = hunks(&fixture, &pane, &file(&list, "exact.txt")["id"]);
+    let exact = read("exact.txt");
     assert_eq!(exact["total"], 1);
     assert_eq!(exact["removed_bytes"], TEXT_LIMIT);
     assert_eq!(exact["truncated"], false);
@@ -468,6 +488,10 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
         &Value::Null,
     );
     let track_version = &track["result"]["file"]["version"];
+    let trace = server_log_path(&fixture.server.as_ref().unwrap().config_home)
+        .with_file_name("named-files.log");
+    let before = fs::read_to_string(&trace).unwrap().lines().count();
+    fs::rename(root.join(".git"), fixture.home.join("repository-storage")).unwrap();
 
     for (method, result_type) in [
         ("pane.file.open", "pane_file"),
@@ -529,6 +553,19 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
         fixture.request("pane.file.ticket", renew)["error"]["code"],
         "ticket_unknown"
     );
+    let events = fs::read_to_string(trace).unwrap();
+    let events: Vec<_> = events
+        .lines()
+        .skip(before)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| event["event"] == "ticket"));
+    assert!(!events
+        .iter()
+        .any(|event| event.get("path").is_some_and(|path| {
+            path.as_str()
+                .is_some_and(|path| path.ends_with("track.mp3"))
+        })));
 }
 
 #[test]

@@ -6,10 +6,10 @@ use sha2::{Digest, Sha256};
 
 use crate::platform::{git_job, named_file};
 
+use super::fingerprint::{change_hash, working_ids, Delta, WORKING_SIZE_LIMIT};
 use super::{ChangeKind, ChangeOpenResult, Command, Git, Target};
 
 const PATCH_LIMIT: usize = 1_048_576;
-const COUNT_LIMIT: u64 = 8 * 1024 * 1024;
 const BINARY_PROBE: usize = 8_000;
 const CHUNK: usize = 32 * 1024;
 
@@ -20,8 +20,10 @@ pub(super) fn tracked(
     root: &Path,
     target: &Target,
     base: &str,
+    delta: &Delta,
 ) -> io::Result<Option<ChangeOpenResult>> {
-    let (output, hash) = git
+    let submodule = target.kind == ChangeKind::Submodule;
+    let (output, digest) = git
         .run(
             root,
             Command::Patch,
@@ -29,14 +31,16 @@ pub(super) fn tracked(
             None,
             |mut stdout| {
                 let mut output = Patch::default();
-                let mut digest = Sha256::new();
+                let mut digest = submodule.then(Sha256::new);
                 let mut chunk = [0; CHUNK];
                 loop {
                     let size = stdout.read(&mut chunk)?;
                     if size == 0 {
-                        return Ok((output, format!("{:x}", digest.finalize())));
+                        return Ok((output, digest.map(Digest::finalize)));
                     }
-                    digest.update(&chunk[..size]);
+                    if let Some(digest) = &mut digest {
+                        digest.update(&chunk[..size]);
+                    }
                     output.push(&chunk[..size]);
                 }
             },
@@ -45,6 +49,14 @@ pub(super) fn tracked(
     if output.bytes == 0 {
         return Ok(None);
     }
+    let hash = if let Some(digest) = digest {
+        change_hash(target, &[&digest])
+    } else if delta.needs_content_id() {
+        let ids = working_ids(git, root, base, [target.path.as_path()])?;
+        delta.hash(target, ids.get(&target.path).map(String::as_str))
+    } else {
+        delta.hash(target, None)
+    };
     let mut result = Rendered {
         binary: false,
         from_commit: None,
@@ -74,33 +86,49 @@ fn short_commit(oid: &[u8]) -> Option<String> {
         .then(|| String::from_utf8_lossy(short).into_owned())
 }
 
-pub(super) fn untracked_counts(git: &Git<'_>, path: &Path) -> io::Result<(bool, Counts)> {
-    let mut input = Input::open(path)?;
+pub(super) fn untracked_summary(
+    git: &Git<'_>,
+    root: &Path,
+    target: &Target,
+) -> io::Result<(bool, Counts, Option<String>)> {
+    let mut input = Input::open(&root.join(&target.path))?;
     let mut chunk = [0; CHUNK];
     let probe = input.probe(&mut chunk[..BINARY_PROBE])?;
     let binary = chunk[..probe].contains(&0);
-    if binary || input.size > COUNT_LIMIT {
+    if input.size > WORKING_SIZE_LIMIT {
         input.verify()?;
-        return Ok((binary, None));
+        return Ok((binary, None, None));
     }
     let mut lines = LineCount::default();
-    lines.count(&chunk[..probe]);
+    let mut content = Sha256::new();
+    let mut size = probe;
     loop {
         git.check()?;
-        let size = input.read(&mut chunk)?;
         if size == 0 {
             break;
         }
-        lines.count(&chunk[..size]);
+        content.update(&chunk[..size]);
+        if !binary {
+            lines.count(&chunk[..size]);
+        }
+        size = input.read(&mut chunk)?;
     }
     input.verify()?;
-    Ok((false, Some((lines.total(), 0))))
+    Ok((
+        binary,
+        (!binary).then(|| (lines.total(), 0)),
+        Some(change_hash(
+            target,
+            &[input.mode.as_bytes(), &content.finalize()],
+        )),
+    ))
 }
 
 pub(super) fn untracked_open(
     git: &Git<'_>,
     root: &Path,
     target: &Target,
+    render_patch: bool,
 ) -> io::Result<ChangeOpenResult> {
     let mut input = Input::open(&root.join(&target.path))?;
     let mode = input.mode;
@@ -114,7 +142,7 @@ pub(super) fn untracked_open(
         git.check()?;
         let bytes = &chunk[..size];
         content.update(bytes);
-        if !binary {
+        if render_patch && !binary {
             addition.push(bytes);
         }
         size = input.read(&mut chunk)?;
@@ -127,10 +155,8 @@ pub(super) fn untracked_open(
     let old = quoted("a/", &target.path);
     let new = quoted("b/", &target.path);
     let header = format!("diff --git {old} {new}\nnew file mode {mode}\n");
-    let mut hash = Sha256::new();
-    hash.update(header.as_bytes());
-    hash.update(content.finalize());
-    if !binary {
+    let hash = change_hash(target, &[mode.as_bytes(), &content.finalize()]);
+    if render_patch && !binary {
         patch.push(header.as_bytes());
         let lines = addition.lines.total();
         if lines > 0 {
@@ -156,7 +182,7 @@ pub(super) fn untracked_open(
     }
     Ok(patch.finish(
         target,
-        format!("{:x}", hash.finalize()),
+        hash,
         Rendered {
             binary,
             from_commit: None,

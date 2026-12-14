@@ -25,7 +25,7 @@ use super::schema::{
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
 pub(crate) use changes::PaneChangesCapture;
-pub(super) use changes::{handle_change_open, handle_changes};
+pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
@@ -51,6 +51,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         files: true,
         // Checkouts are admitted only where the server can check their ownership.
         changes: cfg!(unix),
+        change_marks: cfg!(unix),
         preview: Some(2),
         ticket_ttl_ms: None,
         stat: true,
@@ -709,8 +710,16 @@ impl PaneFiles {
     }
 
     pub(crate) fn lookup_for_open(self: &Arc<Self>, file_id: &str) -> Option<FileLookup> {
+        let file = if file_id.starts_with("g_") {
+            self.changed_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .named_file(file_id)?
+        } else {
+            self.lookup(file_id)?
+        };
         Some(FileLookup {
-            file: self.lookup(file_id)?,
+            file,
             pane: Arc::downgrade(self),
         })
     }
