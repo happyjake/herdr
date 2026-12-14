@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::platform::named_file;
+use crate::platform::{git_job, named_file};
 
 use super::super::policy::{Policy, Refusal};
 
@@ -19,8 +19,10 @@ pub(super) enum DiscoveryError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Repository {
     pub(super) root: PathBuf,
-    git_dir: PathBuf,
-    common_dir: PathBuf,
+    pub(super) git_dir: PathBuf,
+    pub(super) common_dir: PathBuf,
+    pub(super) objects: PathBuf,
+    common_record: Option<Vec<u8>>,
     object_stores: BTreeSet<PathBuf>,
 }
 
@@ -45,8 +47,29 @@ impl Repository {
         }
     }
 
+    pub(super) fn check_git_layout(&self, policy: &Policy, output: &[u8]) -> io::Result<()> {
+        let mismatch = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let records = output.strip_suffix(b"\n").ok_or_else(mismatch)?;
+        let mut records = records.split(|&byte| byte == b'\n');
+        for expected in [&self.common_dir, &self.objects] {
+            let record = records.next().ok_or_else(mismatch)?;
+            #[cfg(windows)]
+            let record = record.strip_suffix(b"\r").unwrap_or(record);
+            let path = disk_path(record).map_err(|_| mismatch())?;
+            if !path.is_absolute() || directory(policy, &path).map_err(|_| mismatch())? != *expected
+            {
+                return Err(mismatch());
+            }
+        }
+        if records.next().is_some() {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     fn resolve(root: &Path, policy: &Policy) -> Result<Self, DiscoveryError> {
-        let marker = place(policy, &root.join(".git"))?;
+        let marker_path = root.join(".git");
+        let marker = place(policy, &marker_path)?;
         let metadata = marker
             .symlink_metadata()
             .map_err(|_| DiscoveryError::Invalid)?;
@@ -59,12 +82,27 @@ impl Repository {
                 .ok_or(DiscoveryError::Invalid)?;
             directory(policy, &root.join(disk_path(target)?))?
         };
-        let common_dir = match optional_metadata(policy, &git_dir.join("commondir"))? {
+        match git_dir.join("HEAD").symlink_metadata() {
+            Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(DiscoveryError::Missing)
+            }
+            _ => return Err(DiscoveryError::Invalid),
+        }
+        // Git skips discovery's ownership check when given an explicit Git directory.
+        if !git_job::owns_paths(&[root, &marker_path, &git_dir])
+            .map_err(|_| DiscoveryError::Invalid)?
+        {
+            return Err(DiscoveryError::Invalid);
+        }
+        let common_record = optional_metadata(policy, &git_dir.join("commondir"))?;
+        let common_dir = match common_record.as_deref() {
             None => git_dir.clone(),
             Some(value) => directory(policy, &git_dir.join(disk_path(value.trim_ascii())?))?,
         };
+        let objects = directory(policy, &common_dir.join("objects"))?;
         let mut object_stores = BTreeSet::new();
-        let mut remaining = vec![directory(policy, &common_dir.join("objects"))?];
+        let mut remaining = vec![objects.clone()];
         while let Some(store) = remaining.pop() {
             if !object_stores.insert(store.clone()) {
                 continue;
@@ -85,6 +123,8 @@ impl Repository {
             root: root.to_path_buf(),
             git_dir,
             common_dir,
+            objects,
+            common_record,
             object_stores,
         })
     }

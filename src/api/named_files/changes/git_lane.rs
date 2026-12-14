@@ -1,4 +1,5 @@
 //! Checkout admission, Git invocation and child lifetime.
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
@@ -269,6 +270,7 @@ impl CheckoutSlot {
             let git = Git {
                 flight: &flight,
                 deadline: Instant::now() + JOB_LIMIT,
+                layout_checked: Cell::new(false),
             };
             let answer = if flight.wanted() {
                 flight.work.run(&git)
@@ -341,6 +343,7 @@ impl Drop for CheckoutSlot {
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
+    Layout,
     Status,
     Refs,
     OriginHead,
@@ -355,6 +358,13 @@ pub(super) enum Command {
 impl Command {
     fn args(self) -> &'static [&'static str] {
         match self {
+            Self::Layout => &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--git-path",
+                "objects",
+            ],
             Self::Status => &[
                 "status",
                 "--porcelain=v2",
@@ -430,6 +440,7 @@ impl Command {
 pub(super) struct Git<'a> {
     flight: &'a Flight,
     deadline: Instant,
+    layout_checked: Cell<bool>,
 }
 
 impl Git<'_> {
@@ -447,14 +458,7 @@ impl Git<'_> {
         args: &[&OsStr],
         excludes: Option<&OsStr>,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.run(root, operation, args, excludes, |stdout| {
-            let mut output = Vec::new();
-            stdout.take(METADATA_LIMIT + 1).read_to_end(&mut output)?;
-            if output.len() as u64 > METADATA_LIMIT {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(output)
-        })
+        self.run(root, operation, args, excludes, read_metadata)
     }
 
     pub(super) fn run<T: Send>(
@@ -465,7 +469,36 @@ impl Git<'_> {
         excludes: Option<&OsStr>,
         read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
     ) -> io::Result<Option<T>> {
+        let repo = &self.flight.work.repo;
+        if root != repo.root {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if !self.layout_checked.get() {
+            let policy = self
+                .flight
+                .work
+                .listing
+                .policy
+                .get()
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let layout = self
+                .run_pinned(Command::Layout, &[], None, read_metadata)?
+                .ok_or(io::ErrorKind::InvalidData)?;
+            repo.check_git_layout(&policy.policy, &layout)?;
+            self.layout_checked.set(true);
+        }
+        self.run_pinned(operation, args, excludes, read)
+    }
+
+    fn run_pinned<T: Send>(
+        &self,
+        operation: Command,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
+        read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
+    ) -> io::Result<Option<T>> {
         self.check()?;
+        let repo = &self.flight.work.repo;
         let policy = self
             .flight
             .work
@@ -473,7 +506,7 @@ impl Git<'_> {
             .policy
             .get()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        self.flight.work.repo.recheck(&policy.policy)?;
+        repo.recheck(&policy.policy)?;
         let mut command = crate::noninteractive_process::command("git");
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -498,9 +531,15 @@ impl Git<'_> {
             setting.push(excludes);
             command.arg("-c").arg(setting);
         }
+        let mut git_dir = OsString::from("--git-dir=");
+        git_dir.push(&repo.git_dir);
+        let mut work_tree = OsString::from("--work-tree=");
+        work_tree.push(&repo.root);
         command
             .arg("-C")
-            .arg(root)
+            .arg(&repo.root)
+            .arg(git_dir)
+            .arg(work_tree)
             .args(operation.args())
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -514,6 +553,12 @@ impl Git<'_> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if !matches!(operation, Command::Layout) {
+            // Data commands use the paths the layout probe verified.
+            command
+                .env("GIT_COMMON_DIR", &repo.common_dir)
+                .env("GIT_OBJECT_DIRECTORY", &repo.objects);
+        }
         if matches!(operation, Command::Excludes) {
             if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
                 command.env("GIT_CONFIG_GLOBAL", global);
@@ -563,6 +608,15 @@ impl Git<'_> {
             Err(io::ErrorKind::InvalidData.into())
         })
     }
+}
+
+fn read_metadata(stdout: ChildStdout) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    stdout.take(METADATA_LIMIT + 1).read_to_end(&mut output)?;
+    if output.len() as u64 > METADATA_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(output)
 }
 
 struct GitChild {

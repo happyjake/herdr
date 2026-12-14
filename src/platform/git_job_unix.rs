@@ -1,9 +1,26 @@
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command};
+use std::{io, path::Path};
 
 pub(crate) fn executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     metadata.permissions().mode() & 0o100 != 0
+}
+
+pub(crate) fn owns_paths(paths: &[&Path]) -> io::Result<bool> {
+    // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let sudo_uid = (uid == 0)
+        .then(|| std::env::var("SUDO_UID").ok()?.parse::<libc::uid_t>().ok())
+        .flatten();
+    for path in paths {
+        let owner = path.symlink_metadata()?.uid();
+        if owner != uid && Some(owner) != sudo_uid {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn configure(command: &mut Command) {

@@ -392,6 +392,14 @@ pub(crate) mod git_job {
     pub(crate) fn executable(_: &std::fs::Metadata) -> bool {
         false
     }
+
+    #[cfg(windows)]
+    pub(crate) use super::windows::owns_git_paths as owns_paths;
+
+    #[cfg(not(windows))]
+    pub(crate) fn owns_paths(_: &[&std::path::Path]) -> std::io::Result<bool> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(not(windows))]
