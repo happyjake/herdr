@@ -6,6 +6,8 @@ use std::process::Command;
 mod fixes;
 #[path = "changes/marks.rs"]
 mod marks;
+#[path = "changes/search.rs"]
+mod search;
 
 fn git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
