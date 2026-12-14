@@ -155,6 +155,7 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done;;
         *' status '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-status" ]; do sleep .04; done
+            if [ -e "$CHANGE_TEST_ROOT/delay-status" ]; then sleep "$(cat "$CHANGE_TEST_ROOT/delay-status")"; fi
             if [ -e "$CHANGE_TEST_ROOT/fail-status-${cwd##*/}" ]; then
                 if [ -n "$CHANGE_TEST_LOG_ENDS" ]; then printf '%s\tend\n' "$$" >> "$CHANGE_TEST_LOG"; fi
                 exit 75

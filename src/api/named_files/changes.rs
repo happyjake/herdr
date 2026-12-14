@@ -27,7 +27,7 @@ use crate::pane::PaneProcessProbe;
 use super::{open::OpenState, policy, ListedFile, Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Work};
 pub(in crate::api) use checkouts::handle_checkouts;
-pub(in crate::api::named_files) use checkouts::Grants;
+pub(in crate::api::named_files) use checkouts::{CountFill, Grants};
 pub(in crate::api::named_files) use commits::CommitTable;
 pub(in crate::api) use commits::{handle_commit_card, handle_commits};
 pub(super) use git_lane::Lane;

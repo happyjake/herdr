@@ -659,6 +659,8 @@ pub(crate) struct PaneFiles {
     // The checkout ids this pane was given, and its commit ids.
     checkouts: Mutex<changes::Grants>,
     commits: Mutex<changes::CommitTable>,
+    // The pane's current pass over its checkouts' counts.
+    count_fill: Mutex<changes::CountFill>,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }

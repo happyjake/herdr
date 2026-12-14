@@ -204,6 +204,11 @@ fn reached_given(
         .then_some(repo)
 }
 
+/// When a pane's pass over its missing and old counts started, and when its
+/// client last asked.
+#[derive(Debug, Default)]
+pub(in crate::api::named_files) struct CountFill(Option<(Instant, Instant)>);
+
 /// The checkout ids a pane was given, so a later request can name one.
 #[derive(Debug, Default)]
 pub(in crate::api::named_files) struct Grants {
@@ -762,11 +767,25 @@ pub(in crate::api) fn handle_checkouts(
     let more = rows.len().saturating_sub(limit());
     rows.truncate(limit());
     let refresh_after = count_refresh();
+    // One pass: a count's age is judged as of the moment the pass started,
+    // so a count made or failed since then is not started again in it. A
+    // pass whose client stopped asking for longer than the age is forgotten.
+    let now = Instant::now();
+    let as_of = match prepared
+        .table
+        .count_fill
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+    {
+        Some((started, asked)) if now.duration_since(asked) <= refresh_after => started,
+        _ => now,
+    };
     // The rows to count again: those with no count first, then the oldest.
     let mut wanted = Vec::new();
     for (at, row) in rows.iter_mut().enumerate() {
         let kept = shared.changes.kept_count(&row.repo, &listing);
-        let old = |ready: &Ready| ready.finished.elapsed() >= refresh_after;
+        let old = |ready: &Ready| as_of.saturating_duration_since(ready.finished) >= refresh_after;
         match kept.as_ref().map(|ready| (ready, ready.answer.as_ref())) {
             Some((ready, Answer::Listed(report))) => {
                 row.entry.total = Some(report.total);
@@ -787,6 +806,13 @@ pub(in crate::api) fn handle_checkouts(
     }
     wanted.sort_unstable();
     let partial = !wanted.is_empty();
+    // The pass ends with the reply that finds nothing to count.
+    prepared
+        .table
+        .count_fill
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0 = partial.then_some((as_of, now));
     for (_, at) in wanted {
         let row = &rows[at];
         // Never waited for: the count is worked out behind the reply, and

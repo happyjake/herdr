@@ -1698,8 +1698,10 @@ fn lane_quiet(stand_in: &StandIn) {
 #[test]
 fn an_old_count_is_shown_and_counted_again_until_it_is_fresh() {
     let _lock = test_lock();
+    // The age holds a whole pass over the thirteen counts even when every
+    // git process is slow.
     let stand_in = stand_in(&[
-        ("HERDR_TEST_COUNT_REFRESH_MS", "6000"),
+        ("HERDR_TEST_COUNT_REFRESH_MS", "15000"),
         ("CHANGE_TEST_LOG_ENDS", "1"),
     ]);
     let fixture = &stand_in.fixture;
@@ -1725,7 +1727,7 @@ fn an_old_count_is_shown_and_counted_again_until_it_is_fresh() {
     assert_eq!(settled_calls(&stand_in, before), Vec::<String>::new());
 
     fs::write(fixture.home.join("proj/w12/base.txt"), "changed\n").unwrap();
-    thread::sleep(Duration::from_millis(6200));
+    thread::sleep(Duration::from_millis(15200));
     let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
     let result = &reply["result"];
     assert_eq!(result["partial"], true, "{reply}");
@@ -1964,4 +1966,143 @@ fn a_changed_file_the_rule_refuses_in_a_checkout_in_use_keeps_its_refusal() {
         json!({"pane_id":pane,"file_id":change}),
     );
     assert_eq!(code(&reply), "file_refused", "{reply}");
+}
+
+/// A repository `proj/repo` with twelve linked worktrees, `w01` to `w12`.
+fn thirteen(fixture: &NamedFileServer) -> Vec<String> {
+    let main = fixture.home.join("proj/repo");
+    repo(&main, "main");
+    let mut names = vec!["repo".to_owned()];
+    for n in 1..=12 {
+        let name = format!("w{n:02}");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", &name, &format!("../{name}")],
+        );
+        names.push(name);
+    }
+    names
+}
+
+/// How many counts started in each checkout of `names` after `offset`.
+fn count_starts(stand_in: &StandIn, offset: usize, names: &[String]) -> Vec<(String, usize)> {
+    let calls = lane_calls(stand_in);
+    names
+        .iter()
+        .map(|name| {
+            let started = calls[offset..]
+                .iter()
+                .filter(|line| {
+                    line.contains(" status ") && line.contains(&format!("/proj/{name} "))
+                })
+                .count();
+            (name.clone(), started)
+        })
+        .collect()
+}
+
+fn each_once(names: &[String]) -> Vec<(String, usize)> {
+    names.iter().map(|name| (name.clone(), 1)).collect()
+}
+
+// The fill tests: a count is old after 2 s, and each count takes 0.8 s more,
+// so one pass over 13 checkouts two at a time takes 5.6 s, past twice the age.
+const FILL_AGE: (&str, &str) = ("HERDR_TEST_COUNT_REFRESH_MS", "2000");
+const FILL_AGE_PAST: Duration = Duration::from_millis(2200);
+const STATUS_DELAY: &str = "0.8";
+
+/// Asks as the client asks, every 500 ms until the reply is complete.
+fn fill(stand_in: &StandIn, pane: &str, names: &[String]) -> (Value, Vec<(String, usize)>) {
+    let before = lane_calls(stand_in).len();
+    let list = checkouts(&stand_in.fixture, pane);
+    assert_eq!(list["partial"], false, "{list}");
+    assert!(list.get("retry_ms").is_none(), "{list}");
+    lane_quiet(stand_in);
+    (list, count_starts(stand_in, before, names))
+}
+
+#[test]
+fn a_fill_of_old_counts_slower_than_the_age_counts_each_checkout_once() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[FILL_AGE, ("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let names = thirteen(fixture);
+    let pane = fixture.pane_at(&fixture.home.join("proj/repo"));
+    fill(&stand_in, &pane, &names);
+    fs::write(base(&stand_in).join("delay-status"), STATUS_DELAY).unwrap();
+
+    thread::sleep(FILL_AGE_PAST);
+    let (_, started) = fill(&stand_in, &pane, &names);
+    assert_eq!(started, each_once(&names));
+    let most = most_at_once(&stand_in, "status");
+    assert!((1..=2).contains(&most), "{most} counts at once");
+
+    // A request the age after the fill ended starts the next one, which
+    // sees a change made meanwhile.
+    fs::write(fixture.home.join("proj/w12/base.txt"), "changed\n").unwrap();
+    thread::sleep(FILL_AGE_PAST);
+    let (list, started) = fill(&stand_in, &pane, &names);
+    assert_eq!(entry(&list, "w12")["total"], 1, "{list}");
+    assert_eq!(started, each_once(&names));
+}
+
+#[test]
+fn a_fill_with_a_failing_count_tries_it_once_and_ends() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[FILL_AGE, ("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let names = thirteen(fixture);
+    let pane = fixture.pane_at(&fixture.home.join("proj/repo"));
+    fill(&stand_in, &pane, &names);
+    fs::write(base(&stand_in).join("delay-status"), STATUS_DELAY).unwrap();
+    fs::write(base(&stand_in).join("fail-status-w05"), "").unwrap();
+
+    thread::sleep(FILL_AGE_PAST);
+    let (list, started) = fill(&stand_in, &pane, &names);
+    assert_eq!(started, each_once(&names));
+    assert!(entry(&list, "w05").get("total").is_none(), "{list}");
+    assert_eq!(entry(&list, "w04")["total"], 0, "{list}");
+    assert!(most_at_once(&stand_in, "status") <= 2);
+}
+
+#[test]
+fn a_cold_fill_slower_than_the_age_counts_each_checkout_once() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[FILL_AGE, ("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let names = thirteen(fixture);
+    fs::write(base(&stand_in).join("delay-status"), STATUS_DELAY).unwrap();
+    let pane = fixture.pane_at(&fixture.home.join("proj/repo"));
+    let (list, started) = fill(&stand_in, &pane, &names);
+    assert_eq!(entries(&list).len(), 13);
+    assert_eq!(started, each_once(&names));
+    assert!(most_at_once(&stand_in, "status") <= 2);
+}
+
+#[test]
+fn a_fill_left_half_done_past_the_age_judges_by_the_clock() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[FILL_AGE, ("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let names = thirteen(fixture);
+    let pane = fixture.pane_at(&fixture.home.join("proj/repo"));
+    fill(&stand_in, &pane, &names);
+    fs::write(base(&stand_in).join("delay-status"), STATUS_DELAY).unwrap();
+
+    // One ask starts a fill; its client stops asking.
+    thread::sleep(FILL_AGE_PAST);
+    let before = lane_calls(&stand_in).len();
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
+    lane_quiet(&stand_in);
+    let half: usize = count_starts(&stand_in, before, &names)
+        .iter()
+        .map(|(_, started)| started)
+        .sum();
+    assert!((1..13).contains(&half), "{half} counts in the half fill");
+
+    // Past the age, the counts that half fill made are old too.
+    thread::sleep(FILL_AGE_PAST);
+    let (_, started) = fill(&stand_in, &pane, &names);
+    assert_eq!(started, each_once(&names));
 }
