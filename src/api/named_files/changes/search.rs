@@ -536,6 +536,25 @@ fn prepare(
     })?;
     let policy = &policy.policy;
     let changed_id = file.as_ref().is_some_and(|id| id.starts_with("g_"));
+    // A changed file's id names its own checkout, settled before the file
+    // is judged: one the pane may not use now answers as no checkout.
+    let changed_checkout = file
+        .as_deref()
+        .filter(|_| changed_id)
+        .and_then(|id| {
+            table
+                .changed_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lookup(id)
+        })
+        .map(|changed| {
+            let cwd = context.working_folder();
+            checkouts::reached(&table, cwd.as_deref(), &changed.checkout, policy)
+                .map(|repo| (repo, cwd))
+                .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))
+        })
+        .transpose()?;
     let source = source
         .map(|source| {
             // A found file is judged as a row of the change list is. A missing
@@ -556,30 +575,8 @@ fn prepare(
             }
         })
         .transpose()?;
-    // A changed file's id names its own checkout.
-    let changed_checkout = file
-        .as_deref()
-        .filter(|_| changed_id)
-        .and_then(|id| {
-            table
-                .changed_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .lookup(id)
-        })
-        .map(|changed| changed.checkout);
     let (repo, cwd) = match changed_checkout {
-        Some(root) => {
-            let cwd = context.working_folder();
-            let repo =
-                checkouts::reached(&table, cwd.as_deref(), &root, policy).map_err(|withheld| {
-                    match withheld {
-                        checkouts::Withheld::Refused => PrepareError::Error("file_refused"),
-                        checkouts::Withheld::Gone | checkouts::Withheld::Unreached => {
-                            PrepareError::NoCheckout(ChangeListReason::NoCheckout)
-                        }
-                    }
-                })?;
+        Some((repo, cwd)) => {
             let cwd = cwd.unwrap_or_else(|| repo.root.clone());
             (repo, cwd)
         }

@@ -167,29 +167,20 @@ pub(super) fn may_give(root: &Path, policy: &Policy) -> Result<Repository, Disco
     Repository::at(&place, policy)
 }
 
-/// Why a pane may not use a checkout now.
-pub(super) enum Withheld {
-    /// The rule refuses the checkout.
-    Refused,
-    /// No checkout is at its root any more.
-    Gone,
-    /// The pane no longer reaches its repository.
-    Unreached,
-}
-
 /// The checkout at `root` when this pane may use it now: the pane's own
 /// checkout, judged as the calls without an id judge it, or one it may be
 /// given, of a repository it reaches. Every id that names a checkout is
-/// judged by this at each use.
+/// judged by this at each use, and answers as an id never given when the
+/// pane may not use that checkout, whatever the reason.
 pub(super) fn reached(
     table: &PaneFiles,
     cwd: Option<&Path>,
     root: &Path,
     policy: &Policy,
-) -> Result<Repository, Withheld> {
+) -> Option<Repository> {
     if let Some(own) = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok()) {
         if own.root == root {
-            return Ok(own);
+            return Some(own);
         }
     }
     reached_given(table, cwd, root, policy)
@@ -202,20 +193,15 @@ fn reached_given(
     cwd: Option<&Path>,
     root: &Path,
     policy: &Policy,
-) -> Result<Repository, Withheld> {
-    let repo = may_give(root, policy).map_err(|error| match error {
-        DiscoveryError::Refused => Withheld::Refused,
-        DiscoveryError::Missing | DiscoveryError::Invalid => Withheld::Gone,
-    })?;
-    if repo.root != root {
-        return Err(Withheld::Gone);
-    }
+) -> Option<Repository> {
+    let repo = may_give(root, policy)
+        .ok()
+        .filter(|repo| repo.root == root)?;
     reach_until(cwd, table, policy, Some(&repo.common_dir))
         .repositories
         .iter()
         .any(|reached| reached.common_dir == repo.common_dir)
         .then_some(repo)
-        .ok_or(Withheld::Unreached)
 }
 
 /// The checkout ids a pane was given, so a later request can name one.
@@ -267,7 +253,7 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = reached_given(table, cwd, &root, policy).ok()?;
+    let repo = reached_given(table, cwd, &root, policy)?;
     (checkout_id(&repo.root) == id).then_some(repo)
 }
 

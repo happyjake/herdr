@@ -1352,11 +1352,25 @@ fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
 /// The calls a pane may make with a changed-file id and a commit id, each
 /// with the code it answers once the pane may not use that checkout.
 fn assert_withheld(fixture: &NamedFileServer, pane: &str, change: &Value, commit: &Value) {
+    // Each answers as an id of the same form that was never given.
+    let never = |method: &str, id: &str| {
+        fixture.request(method, json!({"pane_id":pane,"id":id}))["error"].clone()
+    };
     let reply = fixture.request("pane.commit.card", json!({"pane_id":pane,"id":commit}));
     assert_eq!(code(&reply), "commit_unknown", "{reply}");
+    assert_eq!(
+        reply["error"],
+        never("pane.commit.card", "k_ffffffffffff"),
+        "{reply}"
+    );
     for method in ["pane.change.open", "pane.change.hunks"] {
         let reply = fixture.request(method, json!({"pane_id":pane,"id":change}));
         assert_eq!(code(&reply), "change_unknown", "{method}: {reply}");
+        assert_eq!(
+            reply["error"],
+            never(method, "g_AAAAAAAAAAAAAAAAAAAAAA"),
+            "{method}: {reply}"
+        );
     }
     let reply = fixture.request(
         "pane.file.related",
@@ -1871,4 +1885,83 @@ fn the_panes_own_checkout_at_a_root_the_place_rule_refuses_still_answers_its_ids
     assert_answered(fixture, &pane, &change, &commit);
     let list = checkouts(fixture, &pane);
     assert_eq!(list["checkouts"], json!([]), "{list}");
+}
+
+/// A pane that listed the changes and commits of `proj/left`, then moved
+/// out of it, with no file named there.
+struct Left {
+    pane: String,
+    root: PathBuf,
+    change: Value,
+    commit: Value,
+}
+
+fn left_repository(fixture: &NamedFileServer) -> Left {
+    let root = fixture.home.join("proj/left");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let commit = commits(fixture, &pane)["landed"][0]["id"].clone();
+    let change = file(&changes_of(fixture, &pane), "base.txt")["id"].clone();
+    assert_answered(fixture, &pane, &change, &commit);
+    let away = fixture.home.join("away");
+    fs::create_dir_all(&away).unwrap();
+    move_pane(fixture, &pane, &away);
+    Left {
+        pane,
+        root: root.canonicalize().unwrap(),
+        change,
+        commit,
+    }
+}
+
+#[test]
+fn an_old_changed_file_replaced_by_a_dangling_link_answers_as_never_given() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let left = left_repository(fixture);
+    fs::remove_file(left.root.join("base.txt")).unwrap();
+    std::os::unix::fs::symlink(left.root.join("nowhere"), left.root.join("base.txt")).unwrap();
+    assert_withheld(fixture, &left.pane, &left.change, &left.commit);
+}
+
+#[test]
+fn old_ids_of_a_repository_the_rule_refuses_after_a_reload_answer_as_never_given() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let left = left_repository(fixture);
+    fixture.reload("extra_secrets = ['**/proj/left']");
+    assert_withheld(fixture, &left.pane, &left.change, &left.commit);
+}
+
+#[test]
+fn old_ids_of_a_removed_repository_answer_as_never_given() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let left = left_repository(fixture);
+    fs::remove_dir_all(&left.root).unwrap();
+    assert_withheld(fixture, &left.pane, &left.change, &left.commit);
+}
+
+#[test]
+fn a_changed_file_the_rule_refuses_in_a_checkout_in_use_keeps_its_refusal() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/kept");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let change = file(&changes_of(fixture, &pane), "base.txt")["id"].clone();
+    fixture.reload("extra_secrets = ['base.txt']");
+    let reply = fixture.request("pane.change.open", json!({"pane_id":pane,"id":change}));
+    assert_eq!(code(&reply), "change_refused", "{reply}");
+    let reply = fixture.request(
+        "pane.file.related",
+        json!({"pane_id":pane,"file_id":change}),
+    );
+    assert_eq!(code(&reply), "file_refused", "{reply}");
 }

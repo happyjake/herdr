@@ -1749,8 +1749,8 @@ the job's 18-second lease. A Git job runs for at most 30 seconds.
 
 The change calls return `named_files_off` when the operator disables the feature,
 `pane_not_found` for an unknown pane, and `changes_busy` when all four Git
-jobs are occupied. An open returns `change_unknown` for an invalid id,
-`change_refused` if the current file policy refuses it, or `change_gone`
+jobs are occupied. An open returns `change_unknown` for an invalid id or
+an id whose checkout the pane may no longer use, `change_refused` if the current file policy refuses it, or `change_gone`
 if the file no longer differs. A Git error during an open returns `git_failed`.
 The server keeps up to 4,096 change ids per
 pane and checks the file policy again on open.
@@ -1853,7 +1853,8 @@ empty group has no entries. `folder_total` accompanies `folder`. Before
 the checkout is known, the partial reply has `checkout: null`, zero
 timings, and omits all groups. An untracked file or a file outside the
 checkout returns `reason: "no_checkout"` with a null checkout and all
-three groups empty. Invalid ids return `file_unknown`. A source file
+three groups empty, as does a changed-file id whose checkout the pane may
+no longer use. Invalid ids return `file_unknown`. A source file
 refused by policy returns `file_refused`, and so does a missing source
 file with a link on its path. The server waits for the history within
 the hold; a failed history read ends the wait with an empty `together`
@@ -1925,8 +1926,8 @@ name alone. `message` is the whole commit message, cut at a line end to
 65,536 bytes with `truncated: true`, with bytes that are not UTF-8
 replaced. `landed` is true while the local default branch holds the
 commit. A card still being read is `{type, id, pending: true,
-retry_ms: 500}`. An id that is malformed, from another pane, or evicted
-returns `commit_unknown`, and a commit Git no longer holds returns
+retry_ms: 500}`. An id that is malformed, from another pane, evicted, or
+of a checkout the pane may no longer use returns `commit_unknown`, and a commit Git no longer holds returns
 `commit_gone`. Each pane keeps up to 2,048 commit ids, dropping the least
 recently used. The card calls also return the pane errors,
 `named_files_off`, `changes_busy`, and `git_failed`.

@@ -918,7 +918,8 @@ fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
     let id = &file(&listed, "base.txt")["id"];
     assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
     fixture.reload("extra_roots = []");
-    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_refused");
+    // A checkout the pane may not use answers as an id never given.
+    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_unknown");
 }
 
 #[test]
@@ -1265,7 +1266,7 @@ fn change_review_refuses_a_kept_patch_after_its_repository_is_redirected() {
     )
     .unwrap();
     let reply = open(&fixture, &pane, id);
-    assert_eq!(reply["error"]["code"], "change_refused", "{reply}");
+    assert_eq!(reply["error"]["code"], "change_unknown", "{reply}");
 }
 
 #[test]

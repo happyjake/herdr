@@ -678,12 +678,7 @@ pub(in crate::api) fn handle_commit_card(
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
             let repo = checkouts::reached(&table, cwd.as_deref(), &entry.root, &policy.policy)
-                .map_err(|withheld| match withheld {
-                    checkouts::Withheld::Unreached => PrepareError::Error("commit_unknown"),
-                    checkouts::Withheld::Refused | checkouts::Withheld::Gone => {
-                        PrepareError::Error("commit_gone")
-                    }
-                })?;
+                .ok_or(PrepareError::Error("commit_unknown"))?;
             Ok((context, table, entry, repo))
         }
     };
