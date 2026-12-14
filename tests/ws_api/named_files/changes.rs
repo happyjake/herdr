@@ -356,10 +356,11 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
     for line in calls.lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let args = fields[3];
-        if !args.contains("safe.directory=") && !args.contains("--no-pager") {
+        if !args.contains("--no-pager") {
             continue;
         }
         git_calls += 1;
+        assert!(!args.contains("safe.directory"), "{line}");
         assert_eq!(fields[1], "0", "{line}");
         assert!(
             args.split_whitespace()
@@ -721,7 +722,9 @@ fn change_review_ids_are_pane_local_and_open_rechecks_the_hand_over_rule() {
     fs::write(protected.join("base.txt"), "protected fixture\n").unwrap();
     let protected_pane = fixture.pane_at(&protected);
     let protected_list = listed(&fixture, &protected_pane);
-    assert_eq!(protected_list["hidden"], 1, "{protected_list}");
+    assert_eq!(protected_list["reason"], "no_checkout", "{protected_list}");
+    assert!(protected_list["checkout"].is_null());
+    assert_eq!(protected_list["hidden"], 0);
     assert_eq!(protected_list["total"], 0);
     assert!(!protected_list.to_string().contains("base.txt"));
 }
@@ -799,7 +802,9 @@ fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
     let fixture = NamedFileServer::start();
     let pane = fixture.pane_at(&outside.0);
     let refused = listed(&fixture, &pane);
-    assert_eq!(refused["hidden"], 1, "{refused}");
+    assert_eq!(refused["reason"], "no_checkout", "{refused}");
+    assert!(refused["checkout"].is_null());
+    assert_eq!(refused["hidden"], 0);
     assert_eq!(refused["total"], 0);
     assert!(!refused.to_string().contains("base.txt"));
 
@@ -1046,4 +1051,141 @@ fn change_review_a_save_during_a_scan_does_not_fail_the_checkout() {
             .then_some(result)
     });
     assert_eq!(result["total"], 1);
+}
+
+#[test]
+fn change_review_refuses_git_pointers_into_disallowed_places_before_running_git() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let home = &stand_in.fixture.home;
+    let refused = home.join(".password-store");
+    repo(&refused, "main");
+    let refused_git = refused.join(".git");
+    for (kind, link) in [("gitfile", false), ("symlink", true)] {
+        let root = home.join(kind).join("checkout");
+        fs::create_dir_all(&root).unwrap();
+        if link {
+            symlink(&refused_git, root.join(".git")).unwrap();
+        } else {
+            fs::write(
+                root.join(".git"),
+                format!("gitdir: {}\n", refused_git.display()),
+            )
+            .unwrap();
+        }
+        let pane = stand_in.fixture.pane_at(&root);
+        let report = listed(&stand_in.fixture, &pane);
+        assert_eq!(report["reason"], "no_checkout", "{kind}");
+        assert!(report["checkout"].is_null(), "{kind}");
+        assert_eq!(report["files"], json!([]), "{kind}");
+        assert_eq!(report["total"], 0, "{kind}");
+        assert_eq!(report["hidden"], 0, "{kind}");
+        let response = open(&stand_in.fixture, &pane, &json!("g_AAAAAAAAAAAAAAAAAAAAAA"));
+        assert!(response["error"].is_object(), "{kind}");
+    }
+    assert!(!stand_in.calls().contains("--no-optional-locks"));
+}
+
+#[test]
+fn change_review_refuses_disallowed_common_and_alternate_object_stores() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let home = &stand_in.fixture.home;
+    let refused = home.join(".password-store");
+    repo(&refused, "main");
+    let refused_git = refused.join(".git");
+
+    let common = home.join("common").join("checkout");
+    repo(&common, "main");
+    fs::write(
+        common.join(".git/commondir"),
+        format!("{}\n", refused_git.display()),
+    )
+    .unwrap();
+
+    let alternate = home.join("alternate").join("checkout");
+    repo(&alternate, "main");
+    let shared_objects = home.join("shared/objects");
+    fs::create_dir_all(shared_objects.join("info")).unwrap();
+    fs::write(
+        alternate.join(".git/objects/info/alternates"),
+        "../../../../shared/objects\n",
+    )
+    .unwrap();
+    fs::write(
+        shared_objects.join("info/alternates"),
+        "../../.password-store/.git/objects\n",
+    )
+    .unwrap();
+
+    for root in [common, alternate] {
+        let pane = stand_in.fixture.pane_at(&root);
+        let report = listed(&stand_in.fixture, &pane);
+        assert_eq!(report["reason"], "no_checkout");
+        assert!(report["checkout"].is_null());
+        assert_eq!(report["files"], json!([]));
+        assert_eq!(report["total"], 0);
+        assert_eq!(report["hidden"], 0);
+    }
+    assert!(!stand_in.calls().contains("--no-optional-locks"));
+}
+
+#[test]
+fn change_review_keeps_the_pinned_id_in_a_list_that_exceeds_the_id_table() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "pinned edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let original = listed(&fixture, &pane);
+    let pinned = &file(&original, "base.txt")["id"];
+    let mut newest = original.clone();
+    for generation in 0..9 {
+        if generation > 0 {
+            fs::remove_dir_all(root.join(format!("files-{}", generation - 1))).unwrap();
+        }
+        let dir = format!("files-{generation}");
+        fs::create_dir(root.join(&dir)).unwrap();
+        for number in 0..499 {
+            fs::write(
+                root.join(&dir).join(format!("{number:03}.txt")),
+                "other edit\n",
+            )
+            .unwrap();
+        }
+        let first = format!("{dir}/000.txt");
+        newest = list_when(&fixture, &pane, |report| {
+            report["files"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["path"] == first))
+        });
+        assert_eq!(newest["total"], 500);
+    }
+    let freshest = &file(&newest, "base.txt")["id"];
+    assert_eq!(freshest, pinned);
+    let opened = open(&fixture, &pane, freshest);
+    assert_eq!(opened["result"]["type"], "pane_change", "{opened}");
+    assert!(opened["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+pinned edit\n"));
+}
+
+#[test]
+fn change_review_hides_a_rename_from_a_secret_shaped_name() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join(".env"), "rename fixture\n").unwrap();
+    commit(&root);
+    git(&root, &["mv", ".env", "ordinary.txt"]);
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["hidden"], 1);
+    assert_eq!(report["total"], 0);
+    assert_eq!(report["files"], json!([]));
 }
