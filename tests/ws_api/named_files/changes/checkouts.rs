@@ -1118,3 +1118,134 @@ fn checkouts_wire_artifacts_capability_and_trace_keep_names_private() {
         );
     }
 }
+
+/// Asks every 500 ms until a reply is neither partial nor pending, for at
+/// most 20 s, and prints the time, the replies and the lane's git processes.
+fn sample(stand_in: &StandIn, method: &str, params: Value, label: &str) -> Value {
+    let fixture = &stand_in.fixture;
+    let before = lane_calls(stand_in).len();
+    let start = Instant::now();
+    let mut replies = Vec::new();
+    loop {
+        let asked = Instant::now();
+        let reply = fixture.request(method, params.clone());
+        let result = &reply["result"];
+        let open = result["partial"] == true || result["pending"] == true;
+        replies.push(format!(
+            "{}ms{}",
+            asked.elapsed().as_millis(),
+            if open { "(partial)" } else { "" }
+        ));
+        let took = start.elapsed().as_millis();
+        if !open || start.elapsed() >= Duration::from_secs(20) {
+            let calls = settled_calls(stand_in, before);
+            let data = data_commands(&calls);
+            let state = if open {
+                "NOT complete after 20 s".to_owned()
+            } else {
+                format!("complete after {took} ms")
+            };
+            eprintln!(
+                "MEASURE {label}: {state}, replies [{}], lane git processes {} (data {data:?})",
+                replies.join(", "),
+                calls.len()
+            );
+            return reply;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+#[ignore = "manual timing sample"]
+fn measure_checkouts_commits_and_cards_on_a_big_repository() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("big");
+    repo(&root, "main");
+    for n in 0..22_000 {
+        let path = root.join(format!(
+            "pkg/mod_{:02}/sub_{}/component_{n:05}.ts",
+            n / 1000,
+            (n / 100) % 10
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "tracked\n").unwrap();
+    }
+    commit(&root);
+    for n in 0..40 {
+        commit_as(&root, &format!("landed {n}"));
+    }
+    let mut worktrees = Vec::new();
+    for n in 0..12 {
+        let name = format!("../big-wt-{n:02}");
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", &format!("wt-{n:02}"), &name],
+        );
+        let worktree = root.join(&name).canonicalize().unwrap();
+        fs::write(worktree.join("pkg/edit.ts"), format!("edit {n}\n")).unwrap();
+        worktrees.push(worktree);
+    }
+    let pane = fixture.pane_at(&root);
+
+    let before = lane_calls(&stand_in).len();
+    let start = Instant::now();
+    let first = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    let took = start.elapsed().as_millis();
+    // The list's own commands, read before the count jobs start below.
+    let listing: Vec<_> = lane_calls(&stand_in)[before..].to_vec();
+    eprintln!(
+        "MEASURE checkouts cold first reply: {took} ms, entries {}, lane git processes \
+         when it was sent {} (data {:?})",
+        first["result"]["checkouts"].as_array().map_or(0, Vec::len),
+        listing.len(),
+        data_commands(&listing)
+    );
+    let cold = sample(
+        &stand_in,
+        "pane.checkouts",
+        json!({"pane_id":pane}),
+        "checkouts cold until every count is in",
+    );
+    let listed = cold["result"]["checkouts"].as_array().unwrap();
+    assert_eq!(listed.len(), 13, "{cold}");
+    assert!(
+        listed.iter().all(|entry| entry.get("total").is_some()),
+        "{cold}"
+    );
+    sample(
+        &stand_in,
+        "pane.checkouts",
+        json!({"pane_id":pane}),
+        "checkouts warm",
+    );
+
+    sample(
+        &stand_in,
+        "pane.commits",
+        json!({"pane_id":pane}),
+        "commits cold",
+    );
+    let warm = sample(
+        &stand_in,
+        "pane.commits",
+        json!({"pane_id":pane}),
+        "commits warm",
+    );
+    let id = warm["result"]["landed"][3]["id"].clone();
+    assert!(id.is_string(), "{warm}");
+    sample(
+        &stand_in,
+        "pane.commit.card",
+        json!({"pane_id":pane,"id":id}),
+        "card cold",
+    );
+    sample(
+        &stand_in,
+        "pane.commit.card",
+        json!({"pane_id":pane,"id":id}),
+        "card warm",
+    );
+}
