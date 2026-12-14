@@ -568,3 +568,110 @@ fn change_review_linked_worktree_and_held_index_lock_need_no_repository_write() 
     assert!(outside["checkout"].is_null());
     assert_eq!(outside["total"], 0);
 }
+
+#[test]
+fn change_review_ids_are_pane_local_and_open_rechecks_the_hand_over_rule() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "changed and allowed\n").unwrap();
+    fs::write(root.join(".env"), "secret fixture\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let other = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["hidden"], 1);
+    assert!(!list.to_string().contains(".env"));
+    let id = &file(&list, "base.txt")["id"];
+    let encoded = id.as_str().unwrap();
+    assert_eq!(encoded.len(), 24);
+    assert!(encoded.starts_with("g_"));
+    for forged in [json!("g_not-an-id"), json!("g_AAAAAAAAAAAAAAAAAAAAAA")] {
+        assert_eq!(
+            open(&fixture, &pane, &forged)["error"]["code"],
+            "change_unknown"
+        );
+    }
+    assert_eq!(
+        open(&fixture, &other, id)["error"]["code"],
+        "change_unknown"
+    );
+    let allowed = open(&fixture, &pane, id);
+    assert_eq!(allowed["result"]["type"], "pane_change", "{allowed}");
+    let hash = allowed["result"]["hash"].clone();
+    fixture.reload("extra_secrets = ['base.txt']");
+    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_refused");
+    let hidden = listed(&fixture, &pane);
+    assert_eq!(hidden["total"], 0);
+    assert_eq!(hidden["hidden"], 2);
+    assert!(!hidden.to_string().contains("base.txt"));
+    fixture.reload("extra_secrets = []");
+    assert_eq!(open(&fixture, &pane, id)["result"]["hash"], hash);
+    fs::write(root.join("base.txt"), "original\n").unwrap();
+    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_gone");
+
+    let protected = fixture
+        .server
+        .as_ref()
+        .unwrap()
+        .config_home
+        .join("protected");
+    repo(&protected, "main");
+    fs::write(protected.join("base.txt"), "protected fixture\n").unwrap();
+    let protected_pane = fixture.pane_at(&protected);
+    let protected_list = listed(&fixture, &protected_pane);
+    assert_eq!(protected_list["hidden"], 1, "{protected_list}");
+    assert_eq!(protected_list["total"], 0);
+    assert!(!protected_list.to_string().contains("base.txt"));
+}
+
+#[test]
+fn change_review_feature_off_and_named_file_wire_bytes_are_preserved() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "changed\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    fixture.print(&pane, "base.txt\nrows ready");
+    let address = fixture.server.as_ref().unwrap().ws_addr;
+    let mut ws = WsClient::connect(address, TEST_TOKEN);
+    let read = json!({"pane_id":pane,"source":"recent","named_files":true,"lines":2});
+    let read_before = raw_reply(&mut ws, "pane.read", read.clone());
+    let named_before = raw_reply(&mut ws, "pane.files", json!({"pane_id":pane}));
+    let named: Value = serde_json::from_str(&named_before).unwrap();
+    let named_id = &named["result"]["files"][0]["id"];
+    assert!(named_id.is_string());
+    let named_params = json!({"pane_id":pane,"file_id":named_id});
+    let open_before = raw_reply(&mut ws, "pane.file.open", named_params.clone());
+    let ping = fixture.request("ping", json!({}));
+    assert_eq!(
+        ping["result"]["capabilities"]["named_files"]["changes"],
+        true
+    );
+    let list = listed(&fixture, &pane);
+    let id = &file(&list, "base.txt")["id"];
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+    assert_eq!(raw_reply(&mut ws, "pane.read", read), read_before);
+    assert_eq!(
+        raw_reply(&mut ws, "pane.files", json!({"pane_id":pane})),
+        named_before
+    );
+    assert_eq!(
+        raw_reply(&mut ws, "pane.file.open", named_params),
+        open_before
+    );
+
+    fixture.reload("enabled = false");
+    let ping = fixture.request("ping", json!({}));
+    assert!(ping["result"]["capabilities"].get("named_files").is_none());
+    assert_eq!(
+        fixture.request("pane.changes", json!({"pane_id":pane}))["error"]["code"],
+        "named_files_off"
+    );
+    assert_eq!(
+        open(&fixture, &pane, id)["error"]["code"],
+        "named_files_off"
+    );
+}
