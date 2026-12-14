@@ -1,0 +1,1100 @@
+//! The checkouts a pane reaches, landed commits and one commit's card.
+use super::*;
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const EVERY_CHECKOUT: (&str, &str) = ("CHANGE_TEST_EVERY_CHECKOUT", "1");
+
+/// A stand-in git that logs and stalls the lane's commands in every checkout
+/// of the test's tree, not only in folders named `checkout`.
+fn stand_in(extra_env: &[(&str, &str)]) -> StandIn {
+    let mut env = vec![EVERY_CHECKOUT];
+    env.extend_from_slice(extra_env);
+    StandIn::with_env(&env)
+}
+
+fn base(stand_in: &StandIn) -> PathBuf {
+    stand_in.log.parent().unwrap().canonicalize().unwrap()
+}
+
+fn lane_calls(stand_in: &StandIn) -> Vec<String> {
+    stand_in
+        .calls()
+        .lines()
+        .filter(|line| line.contains("--no-optional-locks"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The lane commands that started after `offset`, once the lane is quiet.
+fn settled_calls(stand_in: &StandIn, offset: usize) -> Vec<String> {
+    let mut seen = lane_calls(stand_in).len();
+    loop {
+        thread::sleep(Duration::from_millis(300));
+        let now = lane_calls(stand_in);
+        if now.len() == seen {
+            return now[offset..].to_vec();
+        }
+        seen = now.len();
+    }
+}
+
+/// The data command of each lane call, the lane's own check left out.
+fn data_commands(calls: &[String]) -> Vec<&'static str> {
+    calls
+        .iter()
+        .filter(|line| !line.contains("--git-common-dir --git-path objects"))
+        .map(|line| {
+            let command = line.split('\t').nth(3).unwrap_or_default();
+            [
+                "worktree",
+                "for-each-ref",
+                "ls-files",
+                "status",
+                "diff",
+                "log",
+                "cat-file",
+                "merge-base",
+                "config",
+                "symbolic-ref",
+            ]
+            .into_iter()
+            .find(|word| command.contains(&format!(" {word} ")))
+            .unwrap_or("other")
+        })
+        .collect()
+}
+
+/// Asks again every 500 ms while the reply is partial or pending, for at
+/// most 20 s.
+fn complete(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
+    let start = Instant::now();
+    loop {
+        let reply = fixture.request(method, params.clone());
+        let result = &reply["result"];
+        if result["partial"] != true && result["pending"] != true {
+            return reply;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "NOT complete after 20 s: {reply}"
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn checkouts(fixture: &NamedFileServer, pane: &str) -> Value {
+    let reply = complete(fixture, "pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["type"], "pane_checkouts", "{reply}");
+    reply["result"].clone()
+}
+
+fn commits(fixture: &NamedFileServer, pane: &str) -> Value {
+    let reply = complete(fixture, "pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["type"], "pane_commits", "{reply}");
+    reply["result"].clone()
+}
+
+fn card(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    complete(fixture, "pane.commit.card", json!({"pane_id":pane,"id":id}))
+}
+
+fn raw(fixture: &NamedFileServer, method: &str, params: Value) -> String {
+    let mut socket = UnixStream::connect(&fixture.server.as_ref().unwrap().socket_path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    writeln!(socket, "{}", request(method, params)).unwrap();
+    let mut reply = String::new();
+    BufReader::new(socket).read_line(&mut reply).unwrap();
+    reply.trim_end().to_owned()
+}
+
+fn entries(list: &Value) -> &[Value] {
+    list["checkouts"].as_array().unwrap()
+}
+
+fn entry<'a>(list: &'a Value, name: &str) -> &'a Value {
+    entries(list)
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name}: {list}"))
+}
+
+fn names(list: &Value) -> Vec<String> {
+    entries(list)
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}/{}",
+                entry["repo"].as_str().unwrap(),
+                entry["name"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+fn without_ids(list: &Value) -> Vec<Value> {
+    entries(list)
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            let id = entry.as_object_mut().unwrap().remove("id").unwrap();
+            assert!(id.as_str().unwrap().starts_with("c_"), "{id}");
+            entry
+        })
+        .collect()
+}
+
+/// Makes the pane name `path`: prints it and reads the pane with named files.
+fn name_file(fixture: &NamedFileServer, pane: &str, path: &Path) {
+    static PRINTS: AtomicUsize = AtomicUsize::new(0);
+    let marker = format!("printed {} ready", PRINTS.fetch_add(1, Ordering::Relaxed));
+    fs::write(
+        fixture.home.join("rows.pty"),
+        format!("{}\n{marker}\n", path.display()),
+    )
+    .unwrap();
+    let sent = fixture.request(
+        "pane.send_text",
+        json!({"pane_id": pane, "text": "stty -echo; clear; cat \"$HOME/rows.pty\""}),
+    );
+    assert_eq!(sent["result"]["type"], "ok", "{sent}");
+    fixture.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+    let waited = fixture.request(
+        "pane.wait_for_output",
+        json!({
+            "pane_id": pane, "source":"recent", "lines": 24,
+            "match":{"type":"substring","value":marker},"timeout_ms":4000
+        }),
+    );
+    assert_eq!(waited["result"]["type"], "output_matched", "{waited}");
+    let read = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    );
+    let printed = path.display().to_string();
+    assert!(
+        read["result"]["read"]["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file.to_string().contains(&printed))),
+        "{printed} was not named: {read}"
+    );
+}
+
+fn commit_as(root: &Path, subject: &str) {
+    static COMMITS: AtomicUsize = AtomicUsize::new(0);
+    let n = COMMITS.fetch_add(1, Ordering::Relaxed);
+    fs::write(root.join(format!("log-{n}.txt")), format!("{subject}\n")).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", subject]);
+}
+
+fn commit_message(root: &Path, message: &[u8]) {
+    static COMMITS: AtomicUsize = AtomicUsize::new(0);
+    let n = COMMITS.fetch_add(1, Ordering::Relaxed);
+    fs::write(root.join("log.txt"), format!("commit {n}\n")).unwrap();
+    let file = root.join(format!("../message-{n}"));
+    fs::write(&file, message).unwrap();
+    git(root, &["add", "-A"]);
+    git(
+        root,
+        &[
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+            "-F",
+            file.to_str().unwrap(),
+        ],
+    );
+}
+
+/// A repository with two linked worktrees: `landed`, whose branch the
+/// default branch holds, and `work`, with a commit and an edit it does not.
+struct Siblings {
+    main: PathBuf,
+    landed: PathBuf,
+    work: PathBuf,
+}
+
+fn siblings(home: &Path) -> Siblings {
+    let main = home.join("proj/repo");
+    repo(&main, "main");
+    git(&main, &["worktree", "add", "-q", "-b", "done", "../landed"]);
+    let landed = home.join("proj/landed");
+    fs::write(landed.join("landed.txt"), "landed\n").unwrap();
+    commit(&landed);
+    git(&main, &["merge", "-q", "--ff-only", "done"]);
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "feature", "../work"],
+    );
+    let work = home.join("proj/work");
+    fs::write(work.join("feature.txt"), "feature\n").unwrap();
+    commit(&work);
+    fs::write(work.join("base.txt"), "edited in work\n").unwrap();
+    Siblings {
+        main: main.canonicalize().unwrap(),
+        landed: landed.canonicalize().unwrap(),
+        work: work.canonicalize().unwrap(),
+    }
+}
+
+fn code(reply: &Value) -> &str {
+    reply["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+}
+
+#[test]
+fn a_repository_lists_its_main_checkout_and_both_worktrees_with_what_has_not_landed() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.work);
+    let list = checkouts(fixture, &pane);
+    assert_eq!(list["more"], 0, "{list}");
+    assert_eq!(list["partial"], false, "{list}");
+    assert_eq!(
+        without_ids(&list),
+        [
+            json!({"repo":"repo","name":"work","branch":"feature","default_branch":"main",
+                   "on_default":false,"own":true,"ahead":1,"total":2,"hidden":0}),
+            json!({"repo":"repo","name":"repo","branch":"main","default_branch":"main",
+                   "on_default":true,"main":true,"ahead":0,"total":0,"hidden":0}),
+            json!({"repo":"repo","name":"landed","branch":"done","default_branch":"main",
+                   "on_default":false,"ahead":0,"total":0,"hidden":0}),
+        ]
+    );
+    let own = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"count_only":true}),
+    );
+    assert_eq!(own["result"]["checkout"]["id"], entries(&list)[0]["id"]);
+    for entry in entries(&list) {
+        let count = complete(
+            fixture,
+            "pane.changes",
+            json!({"pane_id":pane,"count_only":true,"checkout_id":entry["id"]}),
+        );
+        let count = &count["result"];
+        assert_eq!(count["checkout"]["id"], entry["id"], "{count}");
+        assert_eq!(count["checkout"]["name"], entry["name"], "{count}");
+        assert_eq!(count["checkout"]["branch"], entry["branch"], "{count}");
+        assert_eq!(count["total"], entry["total"], "{count}");
+        assert_eq!(count["hidden"], entry["hidden"], "{count}");
+    }
+    let _ = (&tree.main, &tree.landed);
+}
+
+#[test]
+fn a_named_file_brings_its_repository_and_its_worktrees_into_reach() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("alpha");
+    repo(&own, "main");
+    let other = fixture.home.join("zeta/repo");
+    repo(&other, "main");
+    git(&other, &["worktree", "add", "-q", "-b", "side", "../side"]);
+    let side = fixture.home.join("zeta/side");
+    fs::write(side.join("notes.md"), "notes\n").unwrap();
+    let plain = fixture.home.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("readme.txt"), "plain\n").unwrap();
+
+    let pane = fixture.pane_at(&own);
+    assert_eq!(names(&checkouts(fixture, &pane)), ["alpha/alpha"]);
+    name_file(fixture, &pane, &plain.join("readme.txt"));
+    assert_eq!(names(&checkouts(fixture, &pane)), ["alpha/alpha"]);
+    name_file(fixture, &pane, &side.join("notes.md"));
+    let list = checkouts(fixture, &pane);
+    assert_eq!(names(&list), ["alpha/alpha", "repo/repo", "repo/side"]);
+    assert_eq!(entry(&list, "alpha")["own"], true);
+    assert_eq!(entry(&list, "alpha")["main"], true);
+    assert_eq!(entry(&list, "repo")["main"], true);
+    assert!(entry(&list, "repo").get("own").is_none());
+    assert!(entry(&list, "side").get("own").is_none());
+    assert!(entry(&list, "side").get("main").is_none());
+    assert_eq!(entry(&list, "side")["total"], 1, "{list}");
+
+    // Another pane that named nothing does not reach the second repository.
+    let other_pane = fixture.pane_at(&own);
+    assert_eq!(names(&checkouts(fixture, &other_pane)), ["alpha/alpha"]);
+}
+
+#[test]
+fn changes_and_search_answer_for_a_checkout_the_pane_was_given() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.main);
+    let list = checkouts(fixture, &pane);
+    let work = entry(&list, "work")["id"].clone();
+
+    let changes = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"checkout_id":work}),
+    );
+    let changes = &changes["result"];
+    assert_eq!(changes["checkout"]["id"], work, "{changes}");
+    assert_eq!(changes["checkout"]["name"], "work");
+    assert_eq!(changes["checkout"]["branch"], "feature");
+    assert_eq!(file(changes, "base.txt")["printed"], "~/proj/work/base.txt");
+    assert_eq!(
+        file(changes, "feature.txt")["printed"],
+        "~/proj/work/feature.txt"
+    );
+    let opened = open(fixture, &pane, &file(changes, "feature.txt")["id"]);
+    assert_eq!(opened["result"]["path"], "feature.txt", "{opened}");
+
+    let found = complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"feature","checkout_id":work}),
+    );
+    let found = &found["result"];
+    assert_eq!(found["checkout"]["id"], work, "{found}");
+    assert_eq!(found["files"][0]["path"], "feature.txt", "{found}");
+    assert_eq!(found["files"][0]["printed"], "~/proj/work/feature.txt");
+    let own = complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"feature"}),
+    );
+    assert_eq!(own["result"]["total"], 0, "{own}");
+
+    // A pane in the folder above the checkouts reaches them through a named
+    // file and spells their files relative to its own folder.
+    let above = fixture.pane_at(&fixture.home.join("proj"));
+    name_file(fixture, &above, &tree.work.join("feature.txt"));
+    let list = checkouts(fixture, &above);
+    assert_eq!(names(&list), ["repo/repo", "repo/landed", "repo/work"]);
+    let work = entry(&list, "work")["id"].clone();
+    let changes = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":above,"checkout_id":work}),
+    );
+    assert_eq!(
+        file(&changes["result"], "feature.txt")["printed"],
+        "work/feature.txt"
+    );
+    let found = complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":above,"query":"base","checkout_id":work}),
+    );
+    assert_eq!(found["result"]["files"][0]["printed"], "work/base.txt");
+}
+
+#[test]
+fn checkout_ids_are_refused_unless_given_to_this_pane_and_still_reached() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let other = fixture.home.join("other");
+    repo(&other, "main");
+    let pane = fixture.pane_at(&tree.main);
+    let other_pane = fixture.pane_at(&other);
+    let list = checkouts(fixture, &pane);
+    let other_list = checkouts(fixture, &other_pane);
+    let foreign = entries(&other_list)[0]["id"].clone();
+
+    let refused = |pane: &str, id: &Value| {
+        for (method, params) in [
+            ("pane.changes", json!({"pane_id":pane,"checkout_id":id})),
+            (
+                "pane.changes",
+                json!({"pane_id":pane,"count_only":true,"checkout_id":id}),
+            ),
+            (
+                "pane.file.search",
+                json!({"pane_id":pane,"query":"base","checkout_id":id}),
+            ),
+            ("pane.commits", json!({"pane_id":pane,"checkout_id":id})),
+        ] {
+            let reply = fixture.request(method, params);
+            assert_eq!(code(&reply), "checkout_unknown", "{method} {id}: {reply}");
+        }
+    };
+    for bad in [
+        json!(""),
+        json!("c_"),
+        json!("c_AAAAAAAAAAAAAAAAAAAAAA"),
+        json!("not-an-id"),
+        json!("g_AAAAAAAAAAAAAAAAAAAAAA"),
+        foreign.clone(),
+    ] {
+        refused(&pane, &bad);
+    }
+    // Reaching the repository is not enough: the id must have been given
+    // to this pane in an answer.
+    name_file(fixture, &pane, &other.join("base.txt"));
+    refused(&pane, &foreign);
+    let reached = checkouts(fixture, &pane);
+    assert_eq!(entry(&reached, "other")["id"], foreign);
+    let accepted = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"count_only":true,"checkout_id":foreign}),
+    );
+    assert_eq!(
+        accepted["result"]["checkout"]["name"], "other",
+        "{accepted}"
+    );
+
+    let landed = entry(&list, "landed")["id"].clone();
+    let work = entry(&list, "work")["id"].clone();
+    for id in [&landed, &work] {
+        let reply = complete(
+            fixture,
+            "pane.changes",
+            json!({"pane_id":pane,"count_only":true,"checkout_id":id}),
+        );
+        assert_eq!(reply["result"]["type"], "pane_changes", "{reply}");
+    }
+    // A checkout that is removed is no longer reached.
+    git(&tree.main, &["worktree", "remove", "--force", "../landed"]);
+    refused(&pane, &landed);
+    // Nor is one whose root the hand-over rule now refuses.
+    fixture.reload("extra_secrets = ['work']");
+    refused(&pane, &work);
+    assert!(!names(&checkouts(fixture, &pane))
+        .iter()
+        .any(|name| name.ends_with("/work") || name.ends_with("/landed")));
+}
+
+#[test]
+fn the_first_reply_lists_checkouts_without_waiting_for_counts() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.work);
+    let stall = base(&stand_in).join("stall-status");
+    fs::write(&stall, "").unwrap();
+    let start = Instant::now();
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert!(start.elapsed() < Duration::from_millis(2000), "{reply}");
+    // The list itself may need a retry on a slow machine; its counts never
+    // hold a reply back.
+    let reply = until(|| {
+        let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+        reply["result"].get("checkouts").is_some().then_some(reply)
+    });
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_checkouts", "{reply}");
+    assert_eq!(result["partial"], true, "{reply}");
+    assert_eq!(result["retry_ms"], 500, "{reply}");
+    assert_eq!(result["more"], 0, "{reply}");
+    assert_eq!(names(result), ["repo/work", "repo/repo", "repo/landed"]);
+    for entry in entries(result) {
+        assert!(entry.get("total").is_none(), "{entry}");
+        assert!(entry.get("hidden").is_none(), "{entry}");
+        assert!(entry.get("ahead").is_some(), "{entry}");
+    }
+    // The counts are being worked out behind the reply.
+    stand_in.child_matching(0, |line| line.contains(" status "));
+    fs::remove_file(&stall).unwrap();
+    let list = checkouts(fixture, &pane);
+    assert_eq!(entry(&list, "work")["total"], 2, "{list}");
+    assert_eq!(entry(&list, "repo")["total"], 0, "{list}");
+    assert_eq!(entry(&list, "landed")["hidden"], 0, "{list}");
+}
+
+#[test]
+fn the_reply_before_the_list_is_known_is_exact() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.work);
+    let stall = base(&stand_in).join("stall-worktrees");
+    fs::write(&stall, "").unwrap();
+    assert_eq!(
+        raw(fixture, "pane.checkouts", json!({"pane_id":pane})),
+        r#"{"id":"named-file-test","result":{"type":"pane_checkouts","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}}"#
+    );
+    fs::remove_file(&stall).unwrap();
+    assert_eq!(entries(&checkouts(fixture, &pane)).len(), 3);
+}
+
+#[test]
+fn more_checkouts_than_the_cap_are_counted_in_more() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("HERDR_TEST_CHECKOUTS_LIMIT", "3")]);
+    let fixture = &stand_in.fixture;
+    let main = fixture.home.join("proj/repo");
+    repo(&main, "main");
+    for name in ["w1", "w2", "w3", "w4"] {
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", name, &format!("../{name}")],
+        );
+    }
+    let pane = fixture.pane_at(&fixture.home.join("proj/w3"));
+    let list = checkouts(fixture, &pane);
+    assert_eq!(names(&list), ["repo/w3", "repo/repo", "repo/w1"]);
+    assert_eq!(list["more"], 2, "{list}");
+}
+
+#[test]
+fn eight_repositories_are_in_reach_the_own_one_and_the_newest_named() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    for n in 1..=9 {
+        let root = fixture.home.join(format!("r{n}"));
+        repo(&root, "main");
+        name_file(fixture, &pane, &root.join("base.txt"));
+    }
+    let list = checkouts(fixture, &pane);
+    assert_eq!(
+        names(&list),
+        ["own/own", "r3/r3", "r4/r4", "r5/r5", "r6/r6", "r7/r7", "r8/r8", "r9/r9"]
+    );
+    assert_eq!(list["more"], 0);
+}
+
+#[test]
+fn landed_commits_follow_first_parents_newest_first() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    commit_as(&root, "first on main");
+    git(&root, &["checkout", "-q", "-b", "side"]);
+    commit_as(&root, "side one");
+    commit_as(&root, "side two");
+    git(&root, &["checkout", "-q", "main"]);
+    commit_as(&root, "second on main");
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    commit_as(&root, "third on main");
+    git(&root, &["checkout", "-q", "-b", "later"]);
+    commit_as(&root, "not landed");
+    let pane = fixture.pane_at(&root);
+    let result = commits(&fixture, &pane);
+    assert_eq!(result["checkout"]["branch"], "later", "{result}");
+    assert_eq!(result["checkout"]["default_branch"], "main");
+    let landed = result["landed"].as_array().unwrap();
+    let subjects: Vec<_> = landed.iter().map(|commit| &commit["subject"]).collect();
+    assert_eq!(
+        subjects,
+        [
+            "third on main",
+            "merge side",
+            "second on main",
+            "first on main",
+            "snapshot"
+        ]
+    );
+    assert_eq!(result["more"], false);
+    let tip = git(&root, &["rev-parse", "main"]);
+    assert!(
+        tip.starts_with(landed[0]["short"].as_str().unwrap()),
+        "{result}"
+    );
+    let at: i64 = git(&root, &["log", "-1", "--format=%ct", "main"])
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(landed[0]["at"], at);
+    for commit in landed {
+        assert!(commit["id"].as_str().unwrap().starts_with("k_"), "{commit}");
+        assert_eq!(commit.as_object().unwrap().len(), 4, "{commit}");
+    }
+}
+
+#[test]
+fn landed_commits_stop_at_thirty_and_say_there_are_more() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    for n in 0..35 {
+        commit_as(&root, &format!("commit {n:02}"));
+    }
+    let long = "a".repeat(250);
+    commit_as(&root, &long);
+    let pane = fixture.pane_at(&root);
+    let result = commits(&fixture, &pane);
+    let landed = result["landed"].as_array().unwrap();
+    assert_eq!(landed.len(), 30);
+    assert_eq!(result["more"], true);
+    let subject = landed[0]["subject"].as_str().unwrap();
+    assert_eq!(subject.chars().count(), 200);
+    assert_eq!(subject, format!("{}…", "a".repeat(199)));
+    assert_eq!(landed[1]["subject"], "commit 34");
+    assert_eq!(landed[29]["subject"], "commit 06");
+}
+
+#[test]
+fn a_repository_without_a_default_branch_has_no_landed_commits_and_no_ahead() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "trunk");
+    let pane = fixture.pane_at(&root);
+    let result = commits(&fixture, &pane);
+    assert_eq!(
+        result["checkout"]["default_branch"],
+        Value::Null,
+        "{result}"
+    );
+    assert_eq!(result["landed"], json!([]));
+    assert_eq!(result["more"], false);
+    let list = checkouts(&fixture, &pane);
+    assert_eq!(
+        without_ids(&list),
+        [
+            json!({"repo":"repo","name":"repo","branch":"trunk","default_branch":null,
+                "on_default":false,"own":true,"main":true,"total":0,"hidden":0})
+        ]
+    );
+}
+
+#[test]
+fn a_detached_worktree_is_listed_with_no_branch_and_how_far_it_is_ahead() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let main = fixture.home.join("proj/repo");
+    repo(&main, "main");
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", "../loose", "HEAD"],
+    );
+    let loose = fixture.home.join("proj/loose");
+    commit_as(&loose, "detached work");
+    commit_as(&loose, "more detached work");
+    let pane = fixture.pane_at(&main);
+    let list = checkouts(&fixture, &pane);
+    assert_eq!(
+        without_ids(&list)[1],
+        json!({"repo":"repo","name":"loose","branch":null,"default_branch":"main",
+               "on_default":false,"ahead":2,"total":2,"hidden":0})
+    );
+}
+
+#[test]
+fn a_pane_in_no_checkout_with_no_named_file_reaches_nothing() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let result = checkouts(&fixture, &pane);
+    assert_eq!(result["checkouts"], json!([]), "{result}");
+    assert_eq!(result["more"], 0);
+    assert_eq!(result["partial"], false);
+    assert!(result.get("retry_ms").is_none(), "{result}");
+    let commits = fixture.request("pane.commits", json!({"pane_id":pane}));
+    assert_eq!(commits["result"]["checkout"], Value::Null, "{commits}");
+    assert_eq!(commits["result"]["reason"], "no_checkout", "{commits}");
+}
+
+#[test]
+fn landed_commits_are_kept_until_the_default_tip_moves() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = stand_in.checkout("one");
+    // The checkout's facts are kept by a count first: the commits then cost
+    // the lane's check and one data command.
+    let count = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"count_only":true}),
+    );
+    assert_eq!(
+        count["result"]["checkout"]["default_branch"], "main",
+        "{count}"
+    );
+    let before = settled_calls(&stand_in, 0).len();
+    let first = commits(fixture, &pane);
+    assert_eq!(first["landed"][0]["subject"], "snapshot", "{first}");
+    let calls = settled_calls(&stand_in, before);
+    assert_eq!(data_commands(&calls), ["log"], "{calls:#?}");
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+
+    let before = lane_calls(&stand_in).len();
+    let again = commits(fixture, &pane);
+    assert_eq!(again["landed"], first["landed"]);
+    assert!(settled_calls(&stand_in, before).is_empty());
+
+    commit_as(&root, "moved the tip");
+    let before = lane_calls(&stand_in).len();
+    let moved = commits(fixture, &pane);
+    assert_eq!(moved["landed"][0]["subject"], "moved the tip", "{moved}");
+    assert_eq!(
+        moved["landed"][1]["id"], first["landed"][0]["id"],
+        "{moved}"
+    );
+    let calls = settled_calls(&stand_in, before);
+    let data = data_commands(&calls);
+    assert_eq!(
+        data.iter().filter(|command| **command == "log").count(),
+        1,
+        "{calls:#?}"
+    );
+    assert!(
+        !data.contains(&"ls-files") && !data.contains(&"diff"),
+        "{calls:#?}"
+    );
+}
+
+#[test]
+fn the_reply_before_landed_commits_are_known_is_exact() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = stand_in.checkout("one");
+    fs::write(root.join(".git/stall"), "").unwrap();
+    assert_eq!(
+        raw(fixture, "pane.commits", json!({"pane_id":pane})),
+        r#"{"id":"named-file-test","result":{"type":"pane_commits","checkout":null,"partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}}"#
+    );
+    fs::remove_file(root.join(".git/stall")).unwrap();
+    let count = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"count_only":true}),
+    );
+    let checkout = count["result"]["checkout"].clone();
+    fs::write(root.join(".git/stall-history"), "").unwrap();
+    let reply: Value =
+        serde_json::from_str(&raw(fixture, "pane.commits", json!({"pane_id":pane}))).unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_commits","checkout":checkout,"partial":true,
+               "age_ms":0,"took_ms":0,"retry_ms":500})
+    );
+    fs::remove_file(root.join(".git/stall-history")).unwrap();
+    assert_eq!(commits(fixture, &pane)["landed"][0]["subject"], "snapshot");
+}
+
+#[test]
+fn commit_cards_carry_the_whole_message_and_whether_it_landed() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    let body = "Subject with body\n\nThe first body line.\nSee #12 and #34.\n";
+    commit_message(&root, body.as_bytes());
+    let mut long = b"Long message\n\n".to_vec();
+    for n in 0..1100 {
+        long.extend_from_slice(format!("{n:05} {}\n", "x".repeat(57)).as_bytes());
+    }
+    commit_message(&root, &long);
+    commit_message(
+        &root,
+        b"Bad \xff byte in a subject\n\nand \xfe in the body\n",
+    );
+    let pane = fixture.pane_at(&root);
+    let landed = commits(&fixture, &pane)["landed"].clone();
+    let [odd, long_commit, with_body] = [&landed[0], &landed[1], &landed[2]];
+
+    let reply = card(&fixture, &pane, &with_body["id"]);
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_commit", "{reply}");
+    assert_eq!(result["id"], with_body["id"]);
+    assert_eq!(result["short"], with_body["short"]);
+    assert_eq!(result["subject"], "Subject with body");
+    assert_eq!(result["message"], body);
+    assert_eq!(result["at"], with_body["at"]);
+    assert_eq!(result["landed"], true);
+    assert!(result.get("truncated").is_none(), "{reply}");
+    assert!(result.get("issue_base").is_none(), "{reply}");
+    let fields: Vec<_> = result.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(fields.len(), 7, "{fields:?}");
+
+    let reply = card(&fixture, &pane, &long_commit["id"]);
+    let message = reply["result"]["message"].as_str().unwrap();
+    assert_eq!(reply["result"]["truncated"], true);
+    assert!(
+        message.len() <= 65_536 && message.len() > 65_536 - 64,
+        "{}",
+        message.len()
+    );
+    assert!(message.ends_with('\n'));
+    assert!(long.starts_with(message.as_bytes()));
+
+    let reply = card(&fixture, &pane, &odd["id"]);
+    assert_eq!(reply["result"]["subject"], "Bad \u{fffd} byte in a subject");
+    assert_eq!(
+        reply["result"]["message"],
+        "Bad \u{fffd} byte in a subject\n\nand \u{fffd} in the body\n"
+    );
+    assert_eq!(odd["subject"], "Bad \u{fffd} byte in a subject");
+
+    // Moving the default branch back leaves the commit but not its landing.
+    git(&root, &["reset", "-q", "--hard", "HEAD~1"]);
+    let reply = card(&fixture, &pane, &odd["id"]);
+    assert_eq!(reply["result"]["landed"], false, "{reply}");
+    // Once the repository no longer has the commit it is gone.
+    git(&root, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&root, &["gc", "-q", "--prune=now"]);
+    let reply = card(&fixture, &pane, &odd["id"]);
+    assert_eq!(code(&reply), "commit_gone", "{reply}");
+
+    let other = fixture.pane_at(&root);
+    for id in [
+        with_body["id"].clone(),
+        json!("k_AAAAAAAAAAAAAAAAAAAAAA"),
+        json!("nope"),
+    ] {
+        let reply = fixture.request("pane.commit.card", json!({"pane_id":other,"id":id}));
+        assert_eq!(code(&reply), "commit_unknown", "{reply}");
+    }
+}
+
+#[test]
+fn commit_cards_name_an_issue_base_only_for_a_github_origin() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    let pane = fixture.pane_at(&root);
+    let id = commits(&fixture, &pane)["landed"][0]["id"].clone();
+    let issue_base = || card(&fixture, &pane, &id)["result"]["issue_base"].clone();
+    assert_eq!(issue_base(), Value::Null);
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/name.git",
+        ],
+    );
+    let expected = json!("https://github.com/owner/name/issues/");
+    for url in [
+        "https://github.com/owner/name.git",
+        "https://github.com/owner/name",
+        "https://github.com/owner/name/",
+        "http://github.com/owner/name.git",
+        "https://user:secret-token@github.com:443/owner/name.git",
+        "https://GitHub.COM/owner/name.git",
+        "git@github.com:owner/name.git",
+        "git@github.com:owner/name",
+        "github.com:owner/name.git",
+        "ssh://git@github.com/owner/name.git",
+        "ssh://git@github.com:22/owner/name.git",
+        "git+ssh://git@github.com/owner/name.git",
+        "ssh+git://git@github.com/owner/name.git",
+        "git://github.com/owner/name.git",
+    ] {
+        git(&root, &["remote", "set-url", "origin", url]);
+        assert_eq!(issue_base(), expected, "{url}");
+    }
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/Some-Owner/name.with.dots_1.git",
+        ],
+    );
+    assert_eq!(
+        issue_base(),
+        json!("https://github.com/Some-Owner/name.with.dots_1/issues/")
+    );
+    for url in [
+        "https://gitlab.com/owner/name.git",
+        "https://github.com.example.com/owner/name.git",
+        "https://example.com/github.com/owner/name.git",
+        "https://github.com/owner",
+        "https://github.com/owner/name/tree/main",
+        "https://github.com/owner/name?query=1",
+        "https://github.com/../name.git",
+        "git@gitlab.com:owner/name.git",
+        "/srv/git/github.com/owner/name.git",
+        "file:///github.com/owner/name.git",
+    ] {
+        git(&root, &["remote", "set-url", "origin", url]);
+        assert_eq!(issue_base(), Value::Null, "{url}");
+    }
+}
+
+#[test]
+fn the_new_calls_leave_every_index_file_byte_for_byte() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let tree = siblings(&fixture.home);
+    let index = |root: &Path| {
+        let path = git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        );
+        PathBuf::from(path.trim())
+    };
+    let roots = [&tree.main, &tree.landed, &tree.work];
+    // A touched tracked file is what makes a status refresh want to write.
+    for root in roots {
+        fs::File::open(root.join("base.txt"))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)),
+            )
+            .unwrap();
+    }
+    let before: Vec<_> = roots
+        .iter()
+        .map(|root| fs::read(index(root)).unwrap())
+        .collect();
+    let pane = fixture.pane_at(&tree.main);
+    let list = checkouts(&fixture, &pane);
+    assert_eq!(entry(&list, "landed")["total"], 0, "{list}");
+    let landed = commits(&fixture, &pane)["landed"].clone();
+    assert_eq!(
+        card(&fixture, &pane, &landed[0]["id"])["result"]["landed"],
+        true
+    );
+    for entry in entries(&list) {
+        complete(
+            &fixture,
+            "pane.commits",
+            json!({"pane_id":pane,"checkout_id":entry["id"]}),
+        );
+    }
+    let after: Vec<_> = roots
+        .iter()
+        .map(|root| fs::read(index(root)).unwrap())
+        .collect();
+    assert!(before == after, "an index file changed");
+}
+
+#[test]
+fn checkouts_wire_artifacts_capability_and_trace_keep_names_private() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("private-folder-token");
+    repo(&root, "main");
+    commit_as(&root, "private-subject-token");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "private-branch-token",
+            "../private-worktree-token",
+        ],
+    );
+    git(
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://private-user-token@github.com/private-owner-token/name.git",
+        ],
+    );
+    let pane = fixture.pane_at(&root);
+    let pong = fixture.request("ping", json!({}));
+    let caps = &pong["result"]["capabilities"]["named_files"];
+    assert_eq!(caps["checkouts"], true, "{pong}");
+    assert_eq!(caps["checkouts"], caps["changes"]);
+    let list = checkouts(&fixture, &pane);
+    assert_eq!(entries(&list).len(), 2);
+    let landed = commits(&fixture, &pane)["landed"].clone();
+    let reply = card(&fixture, &pane, &landed[0]["id"]);
+    assert_eq!(
+        reply["result"]["issue_base"],
+        "https://github.com/private-owner-token/name/issues/"
+    );
+    let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
+    for file in [log.with_file_name("named-files.log"), log] {
+        let log = fs::read_to_string(file).unwrap_or_default();
+        for text in [
+            "private-folder-token",
+            "private-subject-token",
+            "private-branch-token",
+            "private-worktree-token",
+            "private-user-token",
+            "private-owner-token",
+        ] {
+            assert!(!log.contains(text), "checkout text was logged: {text}");
+        }
+    }
+
+    fixture.reload("enabled = false");
+    for (method, params) in [
+        ("pane.checkouts", json!({"pane_id":pane})),
+        ("pane.commits", json!({"pane_id":pane})),
+        (
+            "pane.commit.card",
+            json!({"pane_id":pane,"id":landed[0]["id"]}),
+        ),
+    ] {
+        assert_eq!(code(&fixture.request(method, params)), "named_files_off");
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(
+        &fs::read(root.join("docs/next/api/herdr-api.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let request = &schema["schemas"]["request"];
+    let params = |method: &str| {
+        let method = request["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["method"]["const"] == method)
+            .unwrap_or_else(|| panic!("{method} is not in the schema"));
+        let target = method["properties"]["params"]["$ref"].as_str().unwrap();
+        schema.pointer(target.strip_prefix('#').unwrap()).unwrap()["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(params("pane.checkouts"), ["pane_id"]);
+    assert_eq!(params("pane.commits"), ["checkout_id", "pane_id"]);
+    assert_eq!(params("pane.commit.card"), ["id", "pane_id"]);
+    assert!(params("pane.changes").contains(&"checkout_id".to_owned()));
+    assert!(params("pane.file.search").contains(&"checkout_id".to_owned()));
+    let success = &schema["schemas"]["success_response"];
+    assert_eq!(
+        success["$defs"]["NamedFilesCapability"]["properties"]["checkouts"]["type"],
+        "boolean"
+    );
+    for kind in ["pane_checkouts", "pane_commits", "pane_commit"] {
+        assert!(
+            success.to_string().contains(&format!("\"{kind}\"")),
+            "missing response type {kind}"
+        );
+    }
+    let doc =
+        fs::read_to_string(root.join("docs/next/website/src/content/docs/socket-api.mdx")).unwrap();
+    for term in [
+        "capabilities.named_files.checkouts",
+        "pane.checkouts",
+        "pane.commits",
+        "pane.commit.card",
+        "checkout_unknown",
+        "commit_unknown",
+        "commit_gone",
+        "issue_base",
+        "65,536",
+    ] {
+        assert!(
+            doc.contains(term),
+            "socket API documentation is missing {term}"
+        );
+    }
+}

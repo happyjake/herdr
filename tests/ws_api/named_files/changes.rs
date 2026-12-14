@@ -2,6 +2,8 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+#[path = "changes/checkouts.rs"]
+mod checkouts;
 #[path = "changes/fixes.rs"]
 mod fixes;
 #[path = "changes/marks.rs"]
@@ -125,7 +127,7 @@ for arg do
     prev=$arg
 done
 case "$cwd" in "$CHANGE_TEST_ROOT"/*) ;; *) exit 75;; esac
-if [ "${cwd##*/}" = checkout ]; then
+if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
     printf '%s\t%s\t%s\t%s\n' "$$" "$GIT_OPTIONAL_LOCKS" "$(ps -o nice= -p "$$")" "$*" >> "$CHANGE_TEST_LOG"
     case " $* " in
         *' --no-optional-locks '*) ;;
@@ -148,6 +150,12 @@ if [ "${cwd##*/}" = checkout ]; then
         *' log '*)
             while [ -e "$cwd/.git/stall-history" ]; do sleep .04; done
             if [ -e "$cwd/.git/fail-history" ]; then exit 75; fi;;
+        *' worktree list '*)
+            while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done;;
+        *' status '*)
+            while [ -e "$CHANGE_TEST_ROOT/stall-status" ]; do sleep .04; done;;
+        *' cat-file '*)
+            while [ -e "$CHANGE_TEST_ROOT/stall-message" ]; do sleep .04; done;;
     esac
     case " $* " in
         *' --untracked-files=all '*|*' --others '*)
@@ -177,9 +185,15 @@ exec /usr/bin/git "$@"
 "#,
         )
         .unwrap();
-        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let canonical = base.canonicalize().unwrap();
+        // A freshly written script's first exec can be held by the system's
+        // scanner for seconds: run it once before anything is timed.
+        Command::new(&program)
+            .env("CHANGE_TEST_ROOT", &canonical)
+            .status()
+            .unwrap();
         let mut env = vec![
             ("PATH", path.as_str()),
             ("CHANGE_TEST_ROOT", canonical.to_str().unwrap()),
