@@ -221,3 +221,97 @@ fn change_review_hunks_match_git_zero_context() {
         assert_eq!(submodule[side], patch["result"][side]);
     }
 }
+
+#[test]
+fn change_review_hashes_agree_move_and_survive_restart() {
+    let _lock = test_lock();
+    let storage = ExternalDir(unique_test_dir());
+    let root = storage.0.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("binary.dat"), b"before\0binary").unwrap();
+    fs::write(root.join("deleted.txt"), "deleted\n").unwrap();
+    fs::write(root.join("normalized.txt"), "before\n").unwrap();
+    fs::write(
+        root.join(".gitattributes"),
+        "normalized.txt text eol=crlf\n",
+    )
+    .unwrap();
+    commit(&root);
+
+    fs::write(root.join("base.txt"), "first change\n").unwrap();
+    fs::write(root.join("binary.dat"), b"after\0binary").unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+    fs::write(root.join("normalized.txt"), "after\r\n").unwrap();
+    fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+    fs::File::create(root.join("large.bin"))
+        .unwrap()
+        .set_len(9 * 1024 * 1024)
+        .unwrap();
+    let start = || {
+        let fixture = NamedFileServer::start();
+        let pane = fixture.pane_at(&root);
+        (fixture, pane)
+    };
+    let (fixture, pane) = start();
+    let hashes = |fixture: &NamedFileServer, pane: &str, list: &Value| {
+        let mut hashes = Vec::new();
+        for path in [
+            "base.txt",
+            "binary.dat",
+            "deleted.txt",
+            "normalized.txt",
+            "untracked.txt",
+        ] {
+            let row = file(list, path);
+            let hash = row["hash"].as_str().expect(path);
+            assert!(!hash.is_empty(), "{path}");
+            assert_eq!(
+                open(fixture, pane, &row["id"])["result"]["hash"],
+                hash,
+                "{path}"
+            );
+            assert_eq!(hunks(fixture, pane, &row["id"])["hash"], hash, "{path}");
+            hashes.push(hash.to_owned());
+        }
+        assert!(file(list, "large.bin").get("hash").is_none());
+        hashes
+    };
+    let original_list = listed(&fixture, &pane);
+    let first = hashes(&fixture, &pane, &original_list);
+    assert!(original_list["checkout"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("c_"));
+
+    fs::write(root.join("base.txt"), "second change\nand another line\n").unwrap();
+    fs::write(root.join("binary.dat"), b"different\0binary").unwrap();
+    // This working-file rewrite leaves the Git change unaltered.
+    fs::write(root.join("normalized.txt"), "after\n").unwrap();
+    let changed = list_when(&fixture, &pane, |list| {
+        file(list, "base.txt")["hash"] != first[0] && file(list, "binary.dat")["hash"] != first[1]
+    });
+    for (index, path) in [
+        "base.txt",
+        "binary.dat",
+        "deleted.txt",
+        "normalized.txt",
+        "untracked.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = file(&changed, path);
+        until(|| {
+            (open(&fixture, &pane, &row["id"])["result"]["hash"] == row["hash"]).then_some(())
+        });
+        until(|| (hunks(&fixture, &pane, &row["id"])["hash"] == row["hash"]).then_some(()));
+        assert_eq!(row["hash"] == first[index], index > 1, "{path}");
+    }
+    let second = hashes(&fixture, &pane, &changed);
+    drop(fixture);
+
+    let (fixture, pane) = start();
+    let restarted = listed(&fixture, &pane);
+    assert_eq!(restarted["checkout"]["id"], original_list["checkout"]["id"]);
+    assert_eq!(hashes(&fixture, &pane, &restarted), second);
+}
