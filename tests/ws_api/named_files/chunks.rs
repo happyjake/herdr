@@ -89,16 +89,18 @@ fn assert_actor(event: &Value, client: &Client<'_>, local: bool) {
 
 #[test]
 fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
+    const SLOW_CHUNKS: usize = 4;
+    const STALLED_CHUNKS: usize = 32;
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    let expected: Vec<_> = (0..4 * CHUNK_BYTES)
+    let expected: Vec<_> = (0..SLOW_CHUNKS * CHUNK_BYTES)
         .map(|index| ((index / 251) ^ index) as u8)
         .collect();
     fs::write(fixture.home.join("export.bin"), &expected).unwrap();
     let marks = listed(&fixture, &pane, &["export.bin"]);
     let id = &marks["export.bin"];
-    let pipeline = |ws: &mut WsClient| {
+    let pipeline = |ws: &mut WsClient, chunks: usize| {
         let opened = ws.request(&request(
             "pane.file.open",
             json!({"pane_id": pane, "file_id": id}),
@@ -106,13 +108,16 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
         let version = result(&opened)["file"]["version"].as_str().unwrap();
         // Make localhost encounter backpressure as it would on a slow link.
         set_receive_buffer(&ws.websocket.get_ref().stream, 64 * 1024);
-        for offset in (0..expected.len()).step_by(CHUNK_BYTES) {
+        for chunk in 0..chunks {
+            let offset = (chunk % SLOW_CHUNKS) * CHUNK_BYTES;
             ws.send(&request_chunk(params(&pane, id, version, offset)));
         }
     };
 
     let mut stalled = Client::new(&fixture);
-    pipeline(&mut stalled.ws);
+    // Four encoded chunks can fit in an autotuned loopback send queue even
+    // when the receiver stops reading. Repeat offsets to exhaust the queue.
+    pipeline(&mut stalled.ws, STALLED_CHUNKS);
     let mut stalled_stream = BufReader::new(stalled.ws.websocket.into_inner().stream);
     let mut first = vec![0_u8; 100 * 1024];
     PeerReader::new(&mut stalled_stream, Instant::now() + PEER_DRAIN_TIMEOUT)
@@ -120,7 +125,7 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
         .unwrap();
 
     let mut slow = Client::new(&fixture);
-    pipeline(&mut slow.ws);
+    pipeline(&mut slow.ws, SLOW_CHUNKS);
     let mut stream = BufReader::new(slow.ws.websocket.into_inner().stream);
     let mut websocket = WebSocket::from_raw_socket(
         MobileReader {
@@ -149,7 +154,7 @@ fn named_file_chunks_deliver_to_a_slow_reader_and_disconnect_a_stalled_peer() {
     assert!(wait_for_write_timeout(&fixture));
     assert!(
         first.len() as u64 + drain_disconnected_peer(&mut stalled_stream)
-            < (expected.len() / 3 * 4) as u64
+            < (STALLED_CHUNKS * CHUNK_BYTES / 3 * 4) as u64
     );
 }
 
