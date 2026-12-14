@@ -100,6 +100,7 @@ pub(super) enum Answer {
     Opened {
         result: Box<ChangeOpenResult>,
         target: Target,
+        observed_version: Option<String>,
     },
     Marked {
         result: Box<ChangeHunks>,
@@ -111,6 +112,19 @@ pub(super) enum Answer {
     RepositoryRefused,
     Gone,
     Superseded,
+}
+
+impl Answer {
+    pub(super) fn change_hash(&self) -> Option<&str> {
+        match self {
+            Self::Opened { result, .. } => match result.as_ref() {
+                ChangeOpenResult::Ready { hash, .. } => Some(hash),
+                ChangeOpenResult::Pending { .. } => None,
+            },
+            Self::Marked { result, .. } => Some(&result.hash),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Report {
@@ -177,7 +191,18 @@ impl Work {
                     observed_version: after,
                 }
             }
-            Ok(Answer::Opened { .. } | Answer::Gone) if before != version() => Answer::Superseded,
+            Ok(Answer::Opened { result, target, .. }) => {
+                let after = version();
+                if before != after {
+                    return Answer::Superseded;
+                }
+                Answer::Opened {
+                    result,
+                    target,
+                    observed_version: after,
+                }
+            }
+            Ok(Answer::Gone) if before != version() => Answer::Superseded,
             Ok(answer) => answer,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Answer::RepositoryRefused
@@ -368,6 +393,7 @@ fn rendered(target: Target, result: ChangeOpenResult, marks: bool) -> Answer {
         Answer::Opened {
             result: Box::new(result),
             target,
+            observed_version: None,
         }
     }
 }

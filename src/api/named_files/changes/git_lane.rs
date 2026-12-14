@@ -42,6 +42,18 @@ struct Checkout {
     used: Option<Instant>,
 }
 
+impl Checkout {
+    fn full_list(&self, work: &Work) -> Option<&Ready> {
+        self.kept.iter().rev().find_map(|entry| {
+            (entry.repo == work.repo
+                && Arc::ptr_eq(&entry.listing, &work.listing)
+                && matches!(entry.query, Query::List { count_only: false })
+                && matches!(entry.ready.answer.as_ref(), Answer::Listed(_)))
+            .then_some(&entry.ready)
+        })
+    }
+}
+
 struct Kept {
     repo: Repository,
     query: Query,
@@ -169,6 +181,28 @@ impl Lane {
                         && item.query.covers(&work.query)
                 })
                 .map(|item| item.ready.clone());
+            if let (Some(path), Some(ready), Some(list)) =
+                (work.query.path(), kept.as_ref(), entry.full_list(&work))
+            {
+                // A new report can move the base without changing the
+                // working file's version. Discard an older answer unless
+                // the report confirms it still describes the same change.
+                if list.finished > ready.finished {
+                    let matches = match list.answer.as_ref() {
+                        Answer::Listed(report) => report.rows.iter().any(|row| {
+                            row.target.path == path
+                                && row
+                                    .hash
+                                    .as_deref()
+                                    .is_some_and(|hash| ready.answer.change_hash() == Some(hash))
+                        }),
+                        _ => false,
+                    };
+                    if !matches {
+                        kept = None;
+                    }
+                }
+            }
             if let Some(existing) = entry
                 .running
                 .iter()

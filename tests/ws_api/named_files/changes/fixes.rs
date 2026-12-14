@@ -106,3 +106,68 @@ fn change_review_touched_entries_never_write_the_index_or_change_the_list() {
         }
     }
 }
+
+fn edit_twice(root: &Path) {
+    fs::write(root.join("base.txt"), "first\nkeep\nkeep\nkeep\nlast\n").unwrap();
+    commit(root);
+    fs::write(
+        root.join("base.txt"),
+        "first edited\nkeep\nkeep\nkeep\nlast\n",
+    )
+    .unwrap();
+    git(root, &["add", "--", "base.txt"]);
+    fs::write(
+        root.join("base.txt"),
+        "first edited\nkeep\nkeep\nkeep\nlast edited\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn change_review_kept_file_answers_follow_the_newest_change_list() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    edit_twice(&root);
+    let pane = fixture.pane_at(&root);
+    let list = listed(&fixture, &pane);
+    let row = file(&list, "base.txt");
+    let id = &row["id"];
+    let previous = hunks(&fixture, &pane, id);
+    assert_eq!(previous["total"], 2);
+    let patch = open(&fixture, &pane, id);
+    assert_eq!(previous["hash"], patch["result"]["hash"]);
+    let stat = || {
+        fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))["result"]["version"]
+            .clone()
+    };
+    let version = stat();
+
+    git(&root, &["commit", "-qm", "commit staged line"]);
+    assert_eq!(stat(), version, "the working file was not touched");
+    let changed = list_when(&fixture, &pane, |list| file(list, "base.txt")["added"] == 1);
+    let new_hash = &file(&changed, "base.txt")["hash"];
+    assert!(new_hash.is_string());
+    assert_ne!(*new_hash, previous["hash"]);
+    for (method, kind) in [
+        ("pane.change.hunks", "pane_change_hunks"),
+        ("pane.change.open", "pane_change"),
+    ] {
+        let reply = fixture.request(method, json!({"pane_id":pane,"id":id}));
+        let result = &reply["result"];
+        assert_eq!(result["type"], kind, "{reply}");
+        if result["pending"] != true {
+            assert_eq!(&result["hash"], new_hash, "{reply}");
+            if method == "pane.change.hunks" {
+                assert_eq!(result["total"], 1, "{reply}");
+                assert_eq!(result["hunks"][0]["new_start"], 5);
+            } else {
+                assert!(!result["patch"]
+                    .as_str()
+                    .unwrap()
+                    .contains("+first edited\n"));
+            }
+        }
+    }
+}

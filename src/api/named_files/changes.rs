@@ -445,11 +445,18 @@ fn prepare(
             return Err(PrepareError::Error("change_refused"));
         }
     }
-    if let Some(Answer::Marked {
-        target,
-        observed_version,
-        ..
-    }) = submission.kept.as_ref().map(|ready| &*ready.answer)
+    if let Some(
+        Answer::Marked {
+            target,
+            observed_version,
+            ..
+        }
+        | Answer::Opened {
+            target,
+            observed_version,
+            ..
+        },
+    ) = submission.kept.as_ref().map(|ready| &*ready.answer)
     {
         if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version {
             submission.kept = None;
