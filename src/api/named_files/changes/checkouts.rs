@@ -13,11 +13,15 @@ use crate::api::schema::{CheckoutEntry, PaneCheckouts, PaneCheckoutsParams, Resp
 use crate::api::ApiRequestSender;
 use crate::platform::named_file::Facts;
 
-use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles, SharedNamedFiles};
+use super::super::{
+    open::OpenState,
+    policy::{Policy, Refusal},
+    Listing, PaneFiles, SharedNamedFiles,
+};
 use super::checkout::snapshot::ComparisonStamp;
 use super::checkout::{self, ms, oid, required, trim, Answer, Query, Work};
 use super::git_lane::{Command, Git, Lane, Ready};
-use super::repository::Repository;
+use super::repository::{DiscoveryError, Repository};
 use super::search::{history, index};
 use super::{
     checkout_id, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
@@ -73,6 +77,17 @@ pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> R
     Reach { own, repositories }
 }
 
+/// The checkout at `root` when a pane may be given it: the hand-over rule's
+/// judgment of the place allows the root, and the lane's check accepts the
+/// checkout at the place that judgment returns.
+pub(super) fn may_give(root: &Path, policy: &Policy) -> Result<Repository, DiscoveryError> {
+    let place = policy.judge_place(root).map_err(|refusal| match refusal {
+        Refusal::Gone => DiscoveryError::Missing,
+        Refusal::Refused => DiscoveryError::Refused,
+    })?;
+    Repository::at(&place, policy)
+}
+
 /// The checkout ids a pane was given, so a later request can name one.
 #[derive(Debug, Default)]
 pub(in crate::api::named_files) struct Grants {
@@ -122,7 +137,7 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = Repository::at(&root, policy).ok()?;
+    let repo = may_give(&root, policy).ok()?;
     (checkout_id(&repo.root) == id
         && reach(cwd, table, policy)
             .repositories
@@ -185,6 +200,8 @@ pub(super) struct Worktrees {
     /// The folder name of the repository's main checkout.
     repo: String,
     main_root: PathBuf,
+    /// The main record is a bare repository, with no checkout of its own.
+    main_bare: bool,
     checkouts: Vec<Worktree>,
     default_branch: Option<String>,
     pub(super) took_ms: u64,
@@ -323,6 +340,7 @@ pub(super) fn read(git: &Git<'_>, repo: &Repository) -> io::Result<Worktrees> {
     Ok(Worktrees {
         repo: folder_name(&first.path),
         main_root: first.path.clone(),
+        main_bare: first.bare,
         checkouts,
         default_branch: default.map(|(branch, _)| branch.to_owned()),
         took_ms: ms(start.elapsed()),
@@ -576,17 +594,25 @@ pub(in crate::api) fn handle_checkouts(
         } else {
             took += worktrees.took_ms;
         }
+        // A repository whose main checkout the rule refuses is left out
+        // whole: its name and place are that checkout's.
+        let main_allowed = if worktrees.main_bare {
+            policy.policy.judge_place(&worktrees.main_root).is_ok()
+        } else {
+            may_give(&worktrees.main_root, &policy.policy).is_ok()
+        };
+        if !main_allowed {
+            continue;
+        }
         let own_repo = prepared
             .own
             .as_ref()
             .is_some_and(|own| own.common_dir == job.repo.common_dir);
         for worktree in &worktrees.checkouts {
-            let Ok(root) = policy.policy.judge_place(&worktree.root) else {
+            let Ok(repo) = may_give(&worktree.root, &policy.policy) else {
                 continue;
             };
-            let Ok(repo) = Repository::at(&root, &policy.policy) else {
-                continue;
-            };
+            let root = repo.root.clone();
             if repo.common_dir != job.repo.common_dir {
                 continue;
             }

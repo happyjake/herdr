@@ -1251,6 +1251,74 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
     );
 }
 
+fn changes_of(fixture: &NamedFileServer, pane: &str) -> Value {
+    complete(fixture, "pane.changes", json!({"pane_id":pane}))["result"].clone()
+}
+
+#[test]
+fn a_checkout_id_whose_root_the_rule_refuses_after_a_reload_is_unknown() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.main);
+    let list = checkouts(fixture, &pane);
+    let work = entry(&list, "work")["id"].clone();
+    let reply = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"checkout_id":work}),
+    );
+    assert_eq!(reply["result"]["checkout"]["name"], "work", "{reply}");
+    // The pattern matches the checkout's root and nothing under it.
+    fixture.reload("extra_secrets = ['**/proj/work']");
+    assert_eq!(
+        names(&checkouts(fixture, &pane)),
+        ["repo/repo", "repo/landed"]
+    );
+    for (method, params) in [
+        ("pane.changes", json!({"pane_id":pane,"checkout_id":work})),
+        (
+            "pane.file.search",
+            json!({"pane_id":pane,"query":"feature","checkout_id":work}),
+        ),
+        ("pane.commits", json!({"pane_id":pane,"checkout_id":work})),
+    ] {
+        let reply = fixture.request(method, params);
+        assert_eq!(code(&reply), "checkout_unknown", "{method}: {reply}");
+    }
+}
+
+#[test]
+fn a_repository_whose_main_checkout_the_rule_refuses_is_not_listed() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let main = fixture.home.join("proj/refused-main");
+    repo(&main, "main");
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "feat", "../allowed-wt"],
+    );
+    let worktree = fixture.home.join("proj/allowed-wt");
+    fs::write(worktree.join("base.txt"), "edited\n").unwrap();
+    fixture.reload("extra_secrets = ['**/proj/refused-main']");
+    let pane = fixture.pane_at(&worktree);
+    let reply = until(|| {
+        let reply = raw(fixture, "pane.checkouts", json!({"pane_id":pane}));
+        reply.contains(r#""checkouts""#).then_some(reply)
+    });
+    assert!(!reply.contains("refused-main"), "{reply}");
+    let value: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(value["result"]["checkouts"], json!([]), "{reply}");
+    assert_eq!(value["result"]["more"], 0, "{reply}");
+    assert_eq!(value["result"]["partial"], false, "{reply}");
+    // The pane's own checkout still answers as before.
+    let changes = changes_of(fixture, &pane);
+    assert_eq!(changes["checkout"]["name"], "allowed-wt", "{changes}");
+    file(&changes, "base.txt");
+}
+
 /// The lane processes of `command` that ran at once, at most, from the
 /// stand-in's log of starts and ends.
 fn most_at_once(stand_in: &StandIn, command: &str) -> usize {
