@@ -177,10 +177,27 @@ pub(super) enum Withheld {
     Unreached,
 }
 
-/// The checkout at `root` when this pane may use it now: one it may be
+/// The checkout at `root` when this pane may use it now: the pane's own
+/// checkout, judged as the calls without an id judge it, or one it may be
 /// given, of a repository it reaches. Every id that names a checkout is
 /// judged by this at each use.
 pub(super) fn reached(
+    table: &PaneFiles,
+    cwd: Option<&Path>,
+    root: &Path,
+    policy: &Policy,
+) -> Result<Repository, Withheld> {
+    if let Some(own) = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok()) {
+        if own.root == root {
+            return Ok(own);
+        }
+    }
+    reached_given(table, cwd, root, policy)
+}
+
+/// The checkout at `root` when this pane may be given it and reaches its
+/// repository.
+fn reached_given(
     table: &PaneFiles,
     cwd: Option<&Path>,
     root: &Path,
@@ -250,7 +267,7 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = reached(table, cwd, &root, policy).ok()?;
+    let repo = reached_given(table, cwd, &root, policy).ok()?;
     (checkout_id(&repo.root) == id).then_some(repo)
 }
 

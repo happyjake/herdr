@@ -1854,3 +1854,21 @@ fn a_message_of_replaced_bytes_is_cut_on_a_character_and_says_so() {
     );
     assert!(message.chars().all(|ch| ch == '\u{fffd}'));
 }
+
+#[test]
+fn the_panes_own_checkout_at_a_root_the_place_rule_refuses_still_answers_its_ids() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    // The place rule refuses a folder named `token`; files in it are allowed.
+    let root = fixture.home.join("proj/token");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let changes = changes_of(fixture, &pane);
+    let change = file(&changes, "base.txt")["id"].clone();
+    let commit = commits(fixture, &pane)["landed"][0]["id"].clone();
+    assert_answered(fixture, &pane, &change, &commit);
+    let list = checkouts(fixture, &pane);
+    assert_eq!(list["checkouts"], json!([]), "{list}");
+}
