@@ -257,3 +257,68 @@ fn file_search_newest_request_supersedes_a_waiting_search() {
         1
     );
 }
+
+fn lane_calls(stand_in: &StandIn) -> Vec<String> {
+    stand_in
+        .calls()
+        .lines()
+        .filter(|line| line.contains("--no-optional-locks"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn file_search_reuses_index_without_git_until_git_add() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    assert_eq!(
+        paths(&search(fixture, &pane, "base")["files"]),
+        ["base.txt"]
+    );
+    let before = lane_calls(&stand_in);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|line| line.contains(" ls-files "))
+            .count(),
+        1
+    );
+    assert!(before
+        .iter()
+        .any(|line| line.contains("--git-common-dir --git-path objects")));
+
+    write(&root, "new-base.txt", "not in the index yet\n");
+    for query in ["b", "ba", "bas", "base", "new-base", "base.txt"] {
+        let result = search(fixture, &pane, query);
+        assert_eq!(
+            result["total"],
+            if query == "new-base" { 0 } else { 1 },
+            "{result}"
+        );
+        assert!(result["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file.get("changed").is_none()));
+    }
+    assert_eq!(lane_calls(&stand_in), before);
+
+    git(&root, &["add", "--", "new-base.txt"]);
+    assert_eq!(
+        paths(&search(fixture, &pane, "new-base")["files"]),
+        ["new-base.txt"]
+    );
+    let after = lane_calls(&stand_in);
+    assert_eq!(
+        after[before.len()..]
+            .iter()
+            .filter(|line| line.contains(" ls-files "))
+            .count(),
+        1
+    );
+    assert!(!after[before.len()..]
+        .iter()
+        .any(|line| line.contains(" --numstat ")));
+}
