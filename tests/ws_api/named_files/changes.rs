@@ -376,6 +376,8 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
         "pane_change"
     );
     let calls = stand_in.calls();
+    let root = root.canonicalize().unwrap();
+    let git_dir = root.join(".git").canonicalize().unwrap();
     let mut git_calls = 0;
     for line in calls.lines() {
         let fields: Vec<_> = line.split('\t').collect();
@@ -385,6 +387,14 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
         }
         git_calls += 1;
         assert!(!args.contains("safe.directory"), "{line}");
+        assert!(
+            args.contains(&format!("--git-dir={} ", git_dir.display())),
+            "{line}"
+        );
+        assert!(
+            args.contains(&format!("--work-tree={} ", root.display())),
+            "{line}"
+        );
         assert_eq!(fields[1], "0", "{line}");
         assert!(
             args.split_whitespace()
@@ -406,6 +416,11 @@ fn change_review_git_commands_disable_locks_and_external_programs_and_are_niced(
         }
     }
     assert!(git_calls > 1, "{calls}");
+    assert!(
+        calls.lines().any(|line| line.contains("rev-parse")
+            && line.contains("--git-common-dir --git-path objects")),
+        "{calls}"
+    );
     fs::write(root.join(".git/fail"), "").unwrap();
     fs::write(root.join("base.txt"), "changed again and longer\n").unwrap();
     list_when(&stand_in.fixture, &pane, |report| {
@@ -1329,4 +1344,132 @@ fn change_review_large_untracked_text_leaves_a_complete_list_without_line_counts
     assert_eq!(build["untracked"], true);
     assert!(build.get("added").is_none());
     assert!(build.get("removed").is_none());
+}
+
+#[test]
+fn change_review_refuses_layout_when_git_resolves_a_different_common_directory() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let refused = fixture.home.join(".password-store");
+    repo(&root, "main");
+    repo(&refused, "main");
+    fs::write(root.join("base.txt"), "allowed edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+
+    fs::create_dir_all(fixture.home.join("storage/objects")).unwrap();
+    symlink(refused.join(".git"), fixture.home.join("storage ")).unwrap();
+    fs::write(root.join(".git/commondir"), "../../storage \n").unwrap();
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["reason"], "no_checkout");
+    assert!(report["checkout"].is_null());
+    assert_eq!(report["files"], json!([]));
+    assert!(open(&fixture, &pane, id)["error"].is_object());
+}
+
+#[test]
+fn change_review_incomplete_git_directory_does_not_select_the_outer_checkout() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let outer = fixture.home.join("outer");
+    let inner = outer.join("inner");
+    let refused = fixture.home.join(".password-store");
+    repo(&refused, "main");
+    repo(&inner, "main");
+    fs::write(inner.join("base.txt"), "inner edit\n").unwrap();
+    let pane = fixture.pane_at(&inner);
+    let report = listed(&fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+
+    symlink(refused.join(".git"), outer.join(".git")).unwrap();
+    fs::rename(inner.join(".git"), fixture.home.join("old-inner-git")).unwrap();
+    fs::create_dir_all(inner.join(".git/objects")).unwrap();
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["reason"], "no_checkout");
+    assert!(report["checkout"].is_null());
+    assert_eq!(report["files"], json!([]));
+    assert!(open(&fixture, &pane, id)["error"].is_object());
+}
+
+#[test]
+fn change_review_pins_the_worktree_despite_repository_config_and_includes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let refused = fixture.home.join(".password-store");
+    fs::create_dir_all(&refused).unwrap();
+    fs::write(refused.join("base.txt"), "other file contents\n").unwrap();
+    fs::write(refused.join("outside.txt"), "outside fixture\n").unwrap();
+    for (directory, through_include) in [("direct", false), ("included", true)] {
+        let root = fixture.home.join(directory);
+        repo(&root, "main");
+        fs::write(root.join("base.txt"), "judged worktree edit\n").unwrap();
+        if through_include {
+            git(
+                &root,
+                &[
+                    "config",
+                    "--file",
+                    ".git/worktree-override",
+                    "core.worktree",
+                    refused.to_str().unwrap(),
+                ],
+            );
+            git(&root, &["config", "include.path", "worktree-override"]);
+        } else {
+            git(
+                &root,
+                &["config", "core.worktree", refused.to_str().unwrap()],
+            );
+        }
+        let pane = fixture.pane_at(&root);
+        let report = listed(&fixture, &pane);
+        assert_eq!(report["total"], 1, "{directory}");
+        assert_eq!(report["files"].as_array().unwrap().len(), 1);
+        let row = file(&report, "base.txt");
+        let reply = open(&fixture, &pane, &row["id"]);
+        let patch = reply["result"]["patch"].as_str().unwrap();
+        assert!(patch.contains("+judged worktree edit\n"));
+        assert!(!patch.contains("other file contents"));
+    }
+}
+
+#[test]
+fn change_review_lists_and_opens_a_separate_git_directory() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let git_dir = fixture.home.join("storage");
+    fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["config", "user.email", "test@example.invalid"]);
+    fs::write(root.join("base.txt"), "original\n").unwrap();
+    commit(&root);
+    fs::write(root.join("base.txt"), "separate worktree edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["checkout"]["branch"], "main");
+    assert_eq!(report["total"], 1);
+    let reply = open(&fixture, &pane, &file(&report, "base.txt")["id"]);
+    assert!(reply["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+separate worktree edit\n"));
 }
