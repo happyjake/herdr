@@ -461,6 +461,14 @@ fn checkout_ids_are_refused_unless_given_to_this_pane_and_still_reached() {
         accepted["result"]["checkout"]["name"], "other",
         "{accepted}"
     );
+    // Files named in seven newer repositories push it out of the eight in
+    // reach, while the checkout itself is still there.
+    for n in 0..7 {
+        let newer = fixture.home.join(format!("newer-{n}"));
+        repo(&newer, "main");
+        name_file(fixture, &pane, &newer.join("base.txt"));
+    }
+    refused(&pane, &foreign);
 
     let landed = entry(&list, "landed")["id"].clone();
     let work = entry(&list, "work")["id"].clone();
