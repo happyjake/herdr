@@ -357,3 +357,125 @@ fn file_search_answer_after_a_policy_change_omits_the_newly_refused_path() {
     assert_eq!(changed["total"], 1, "{changed}");
     assert_eq!(paths(&changed["files"]), ["src/needle.go"]);
 }
+
+/// The lane commands that started after `offset`, once the lane is quiet.
+fn settled_calls(stand_in: &StandIn, offset: usize) -> Vec<String> {
+    let mut seen = lane_calls(stand_in).len();
+    loop {
+        thread::sleep(Duration::from_millis(300));
+        let now = lane_calls(stand_in);
+        if now.len() == seen {
+            return now[offset..].to_vec();
+        }
+        seen = now.len();
+    }
+}
+
+fn data_commands(calls: &[String]) -> Vec<&str> {
+    calls
+        .iter()
+        .filter(|line| !line.contains("--git-common-dir --git-path objects"))
+        .map(|line| {
+            let command = line.split('\t').nth(3).unwrap_or_default();
+            [
+                "ls-files",
+                "status",
+                "diff",
+                "log",
+                "config",
+                "for-each-ref",
+                "symbolic-ref",
+            ]
+            .into_iter()
+            .find(|word| command.contains(&format!(" {word} ")))
+            .unwrap_or("other")
+        })
+        .collect()
+}
+
+#[test]
+fn file_search_checkout_follows_a_branch_rename_without_an_index_change() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let warm = search(fixture, &pane, "base");
+    assert_eq!(warm["checkout"]["branch"], "main");
+    assert_eq!(warm["checkout"]["on_default"], true);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    git(&root, &["branch", "-m", "renamed"]);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+
+    let offset = lane_calls(&stand_in).len();
+    let renamed = search(fixture, &pane, "base");
+    assert_eq!(renamed["checkout"]["branch"], "renamed", "{renamed}");
+    assert_eq!(renamed["checkout"]["on_default"], false);
+    assert_eq!(renamed["checkout"]["default_branch"], Value::Null);
+    assert_eq!(paths(&renamed["files"]), ["base.txt"]);
+    let searched = settled_calls(&stand_in, offset);
+    assert!(
+        !data_commands(&searched).contains(&"ls-files"),
+        "{searched:?}"
+    );
+
+    let offset = lane_calls(&stand_in).len();
+    let count = until(|| {
+        let reply = fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+        (reply["result"]["partial"] == false).then(|| reply["result"].clone())
+    });
+    assert_eq!(count["checkout"], renamed["checkout"]);
+    let counted = settled_calls(&stand_in, offset);
+    // One count job ends with its diff; a later poll may start a refresh.
+    let one_count = counted
+        .iter()
+        .position(|line| line.contains(" diff "))
+        .unwrap()
+        + 1;
+    assert!(
+        searched.len() <= one_count,
+        "search {searched:?} against count {:?}",
+        &counted[..one_count]
+    );
+}
+
+#[test]
+fn file_search_git_add_costs_only_the_lane_check_and_ls_files() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    assert_eq!(search(fixture, &pane, "base")["total"], 1);
+    write(&root, "added-later.txt", "untracked until added\n");
+    git(&root, &["add", "--", "added-later.txt"]);
+
+    let offset = lane_calls(&stand_in).len();
+    let found = search(fixture, &pane, "added-later");
+    assert_eq!(paths(&found["files"]), ["added-later.txt"]);
+    assert_eq!(found["checkout"]["branch"], "main");
+    let calls = settled_calls(&stand_in, offset);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(data_commands(&calls), ["ls-files"], "{calls:?}");
+}
+
+#[test]
+fn file_search_stat_only_index_refresh_costs_only_the_lane_check_and_ls_files() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    write(&root, "clean.txt", "clean tracked file\n");
+    git(&root, &["add", "--", "clean.txt"]);
+    git(&root, &["commit", "-qm", "clean file"]);
+    let fixture = &stand_in.fixture;
+    assert_eq!(search(fixture, &pane, "clean")["total"], 1);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    write(&root, "clean.txt", "clean tracked file\n");
+    git(&root, &["update-index", "-q", "--refresh"]);
+    assert_ne!(fs::read(root.join(".git/index")).unwrap(), index);
+
+    let offset = lane_calls(&stand_in).len();
+    assert_eq!(search(fixture, &pane, "clean")["total"], 1);
+    let calls = settled_calls(&stand_in, offset);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(data_commands(&calls), ["ls-files"], "{calls:?}");
+}

@@ -191,6 +191,7 @@ struct Prepared {
     changed: Option<Ready>,
     checkout: Option<ChangeCheckout>,
     submission: Submission,
+    identify: Option<Submission>,
 }
 
 impl Prepared {
@@ -274,12 +275,17 @@ fn handle(
         }
         Some(Err(PrepareError::Pending)) | None => return pending(id, &request, None),
     };
+    let identify = prepared
+        .identify
+        .as_ref()
+        .and_then(|identify| identify.flight.as_ref());
     let known = || {
         prepared
             .submission
             .flight
             .as_ref()
             .and_then(|flight| flight.checkout())
+            .or_else(|| identify?.checkout())
             .or(prepared.checkout.as_ref())
             .cloned()
     };
@@ -325,7 +331,37 @@ fn handle(
         0
     };
     let start = Instant::now();
-    let checkout = known().unwrap_or_else(|| index.checkout.clone());
+    let checkout = match known() {
+        Some(checkout) => checkout,
+        None => {
+            // The path list is held but the checkout's facts are not: wait
+            // for the job that learns them, within the hold.
+            let Some(flight) = identify else {
+                return pending(id, &request, None);
+            };
+            let learned = loop {
+                if let Some(checkout) = flight.checkout() {
+                    break Ok(checkout.clone());
+                }
+                if cancelled() || Instant::now() >= deadline {
+                    break Err(None);
+                }
+                if let Some(ready) = flight.wait(remaining(deadline).min(POLL)) {
+                    break match ready.answer.as_ref() {
+                        Answer::Identified(checkout) => Ok((**checkout).clone()),
+                        Answer::GitFailed(took) => Err(Some((ChangeListReason::GitFailed, *took))),
+                        Answer::RepositoryRefused => Err(Some((ChangeListReason::NoCheckout, 0))),
+                        _ => Err(None),
+                    };
+                }
+            };
+            match learned {
+                Ok(checkout) => checkout,
+                Err(Some((reason, took))) => return unavailable(id, &request, reason, took),
+                Err(None) => return pending(id, &request, None),
+            }
+        }
+    };
     let Some(policy) = listing.policy.get() else {
         return pending(id, &request, Some(checkout));
     };
@@ -407,11 +443,7 @@ fn handle(
                 Ok(response) => reply(id, ResponseResult::PaneFileRelated(response)),
                 Err(PrepareError::Error(code)) => failure(id, code),
                 Err(PrepareError::NoCheckout(reason)) => unavailable(id, &request, reason, 0),
-                _ => pending(
-                    id,
-                    &request,
-                    known().or_else(|| Some(index.checkout.clone())),
-                ),
+                _ => pending(id, &request, known()),
             }
         }
     }
@@ -513,11 +545,30 @@ fn prepare(
             checkout_id: checkout_id(&repo.root),
             repo: repo.clone(),
             query: Query::Index(stamp),
-            listing,
-            owner: context.table,
+            listing: listing.clone(),
+            owner: context.table.clone(),
             access: shared.access.clone(),
         })
         .ok_or(PrepareError::Error("changes_busy"))?;
+    // A held path list does not hold the checkout's facts: learn them when
+    // none are held that are still valid, or join a list that is reading them.
+    let identify = if checkout.is_none() && submission.kept.is_some() {
+        Some(
+            shared
+                .changes
+                .submit(Work {
+                    checkout_id: checkout_id(&repo.root),
+                    repo: repo.clone(),
+                    query: Query::Identify,
+                    listing,
+                    owner: context.table,
+                    access: shared.access.clone(),
+                })
+                .ok_or(PrepareError::Error("changes_busy"))?,
+        )
+    } else {
+        None
+    };
     Ok(Prepared {
         repo,
         cwd,
@@ -527,6 +578,7 @@ fn prepare(
         changed,
         checkout,
         submission,
+        identify,
     })
 }
 

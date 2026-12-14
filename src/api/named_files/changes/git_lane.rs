@@ -1,5 +1,5 @@
 //! Checkout admission, Git invocation and child lifetime.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
@@ -12,7 +12,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use super::super::{Listing, PaneFiles};
-use super::checkout::{Answer, Query, Work};
+use super::checkout::{Answer, CheckoutFactsStamp, Query, Work};
 use super::repository::Repository;
 use super::search::Searches;
 use crate::api::schema::ChangeCheckout;
@@ -47,6 +47,23 @@ struct Checkout {
     waiting: VecDeque<Arc<Flight>>,
     kept: VecDeque<Kept>,
     used: Option<Instant>,
+    facts: Option<CheckoutFacts>,
+}
+
+/// A checkout's facts as the last whole-checkout comparison read them, with
+/// the inputs they were read from.
+#[derive(Clone)]
+struct CheckoutFacts {
+    repo: Repository,
+    stamp: CheckoutFactsStamp,
+    checkout: ChangeCheckout,
+}
+
+impl CheckoutFacts {
+    fn valid(self, repo: &Repository) -> Option<ChangeCheckout> {
+        (self.repo == *repo && CheckoutFactsStamp::read(repo).as_ref() == Some(&self.stamp))
+            .then_some(self.checkout)
+    }
 }
 
 impl Checkout {
@@ -203,24 +220,14 @@ impl Lane {
             })
     }
 
+    /// The checkout's kept facts, when the inputs they were read from have
+    /// not changed since.
     pub(super) fn known_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .checkouts
-            .get(&repo.root)?
-            .kept
-            .iter()
-            .rev()
-            .find_map(|item| {
-                if item.repo != *repo {
-                    return None;
-                }
-                match item.ready.answer.as_ref() {
-                    Answer::Listed(report) => Some(report.checkout.clone()),
-                    Answer::Indexed(index) => Some(index.checkout.clone()),
-                    _ => None,
-                }
-            })
+        let facts = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.checkouts.get(&repo.root)?.facts.clone()?
+        };
+        facts.valid(repo)
     }
 
     pub(super) fn resolve<T: Send + 'static>(
@@ -397,21 +404,26 @@ impl CheckoutSlot {
                 state.checkouts.get(&self.root).and_then(|entry| {
                     let flight = entry.running.clone()?;
                     let list = entry.full_list(&flight.work).cloned();
-                    Some((flight, list))
+                    Some((flight, list, entry.facts.clone()))
                 })
             };
-            let Some((flight, list)) = work else { return };
+            let Some((flight, list, facts)) = work else {
+                return;
+            };
             let git = Git {
                 flight: &flight,
                 deadline: Instant::now() + JOB_LIMIT,
                 layout_checked: Cell::new(false),
                 list,
+                known: facts.and_then(|facts| facts.valid(&flight.work.repo)),
+                learned: RefCell::new(None),
             };
             let answer = if flight.wanted() {
                 flight.work.run(&git)
             } else {
                 Answer::Superseded
             };
+            let learned = git.learned.take();
             let mut state = self
                 .lane
                 .state
@@ -420,6 +432,13 @@ impl CheckoutSlot {
             let Some(entry) = state.checkouts.get_mut(&self.root) else {
                 return;
             };
+            if let Some((stamp, checkout)) = learned {
+                entry.facts = Some(CheckoutFacts {
+                    repo: flight.work.repo.clone(),
+                    stamp,
+                    checkout,
+                });
+            }
             if !flight.wanted() {
                 flight.abandon();
             } else {
@@ -697,6 +716,8 @@ pub(super) struct Git<'a> {
     deadline: Instant,
     layout_checked: Cell<bool>,
     list: Option<Ready>,
+    known: Option<ChangeCheckout>,
+    learned: RefCell<Option<(CheckoutFactsStamp, ChangeCheckout)>>,
 }
 
 impl Git<'_> {
@@ -709,6 +730,16 @@ impl Git<'_> {
 
     pub(super) fn publish_checkout(&self, checkout: ChangeCheckout) {
         let _ = self.flight.checkout.set(checkout);
+    }
+
+    /// The checkout's facts held by the lane when this job started, still
+    /// valid by the inputs they were read from.
+    pub(super) fn known_checkout(&self) -> Option<ChangeCheckout> {
+        self.known.clone()
+    }
+
+    pub(super) fn learn(&self, stamp: CheckoutFactsStamp, checkout: ChangeCheckout) {
+        *self.learned.borrow_mut() = Some((stamp, checkout));
     }
 
     pub(super) fn check(&self) -> io::Result<()> {

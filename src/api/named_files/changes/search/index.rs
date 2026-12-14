@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::api::schema::ChangeCheckout;
 use crate::platform::named_file::{self, Facts};
 
 use super::super::super::{policy::Policy, policy_cache::PolicySnapshot};
@@ -20,7 +19,7 @@ const POLL: Duration = Duration::from_millis(5);
 pub(in crate::api::named_files::changes) struct Stamp(Option<Facts>);
 
 impl Stamp {
-    pub(super) fn read(repo: &Repository) -> io::Result<Self> {
+    pub(in crate::api::named_files::changes) fn read(repo: &Repository) -> io::Result<Self> {
         facts(&repo.git_dir.join("index")).map(Self)
     }
 }
@@ -37,7 +36,6 @@ pub(super) fn facts(path: &Path) -> io::Result<Option<Facts>> {
 }
 
 pub(in crate::api::named_files::changes) struct Index {
-    pub(in crate::api::named_files::changes) checkout: ChangeCheckout,
     pub(super) entries: Vec<Entry>,
     pub(super) truncated: bool,
     pub(super) took_ms: u64,
@@ -223,8 +221,14 @@ pub(in crate::api::named_files::changes) fn read(
     stamp: Stamp,
 ) -> io::Result<Answer> {
     let start = Instant::now();
-    let checkout = work.identify(git)?;
-    git.publish_checkout(checkout.clone());
+    // Facts still valid by their own inputs are not read again: an index
+    // change then costs the lane's check and ls-files.
+    match git.known_checkout() {
+        Some(checkout) => git.publish_checkout(checkout),
+        None => {
+            work.identify(git)?;
+        }
+    }
     let limit = path_limit();
     // Paths are folded as git prints them, so the job ends, and frees the
     // checkout's git slot, when ls-files exits. Names are judged apart from
@@ -253,7 +257,6 @@ pub(in crate::api::named_files::changes) fn read(
         return Ok(Answer::Superseded);
     }
     let index = Index {
-        checkout,
         entries,
         truncated,
         took_ms: ms(start.elapsed()),

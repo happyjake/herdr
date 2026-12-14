@@ -30,11 +30,18 @@ type Paths<T> = HashMap<PathBuf, T>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Query {
-    List { count_only: bool },
+    List {
+        count_only: bool,
+    },
     Open(PathBuf),
     Hunks(PathBuf),
     Index(index::Stamp),
-    Together { path: PathBuf, head: history::Head },
+    Together {
+        path: PathBuf,
+        head: history::Head,
+    },
+    /// Learns the checkout's facts when none are held that are still valid.
+    Identify,
 }
 
 impl Query {
@@ -43,7 +50,10 @@ impl Query {
     }
 
     pub(super) fn is_catalog(&self) -> bool {
-        matches!(self, Self::Index(_) | Self::Together { .. })
+        matches!(
+            self,
+            Self::Index(_) | Self::Together { .. } | Self::Identify
+        )
     }
 
     pub(super) fn path(&self) -> Option<&Path> {
@@ -64,7 +74,7 @@ impl Query {
                 (
                     Self::List { count_only: false },
                     Self::List { count_only: true }
-                )
+                ) | (Self::List { .. }, Self::Identify)
             )
     }
 }
@@ -122,6 +132,7 @@ pub(super) enum Answer {
     },
     Indexed(Box<index::Index>),
     History(Box<history::History>),
+    Identified(Box<ChangeCheckout>),
     GitFailed(u64),
     Refused,
     RepositoryRefused,
@@ -194,6 +205,9 @@ impl Work {
                 return self.read_change(git, root, policy, path, start);
             }
             Query::Index(stamp) => index::read(self, git, *stamp),
+            Query::Identify => self
+                .identify(git)
+                .map(|checkout| Answer::Identified(Box::new(checkout))),
             Query::Together { path, head } => history::read(git, &self.repo, path, head),
         };
         self.checked_answer(result, policy, start)
@@ -287,8 +301,28 @@ impl Work {
             default_branch,
             on_default,
             ..
-        } = comparison(git, &self.repo.root, &[])?;
+        } = self.compare(git)?;
         Ok(self.checkout(status.branch, default_branch, on_default))
+    }
+
+    /// The whole-checkout comparison. The checkout's facts it yields are
+    /// published to the flight and kept by the lane with the inputs they were
+    /// read from, so a search can use them for as long as those inputs hold.
+    fn compare(&self, git: &Git<'_>) -> io::Result<Comparison> {
+        let before = CheckoutFactsStamp::read(&self.repo);
+        let comparison = comparison(git, &self.repo.root, &[])?;
+        let checkout = self.checkout(
+            comparison.status.branch.clone(),
+            comparison.default_branch.clone(),
+            comparison.on_default,
+        );
+        git.publish_checkout(checkout.clone());
+        if let Some(stamp) =
+            before.filter(|stamp| CheckoutFactsStamp::read(&self.repo).as_ref() == Some(stamp))
+        {
+            git.learn(stamp, checkout);
+        }
+        Ok(comparison)
     }
 
     fn checkout(
@@ -329,7 +363,7 @@ impl Work {
             default_branch,
             on_default,
             base,
-        } = comparison(git, root, &[])?;
+        } = self.compare(git)?;
         let mut report = Report {
             checkout: self.checkout(status.branch.clone(), default_branch, on_default),
             rows: Vec::new(),
@@ -665,6 +699,24 @@ fn hash_tracked_rows(
         }
     }
     Ok(())
+}
+
+/// The inputs a checkout's facts are read from: the comparison stamp (HEAD,
+/// config, refs) when it has a witness for the ref store, else the index
+/// file, as the kept list of tracked paths is.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CheckoutFactsStamp {
+    Comparison(ComparisonStamp),
+    Index(index::Stamp),
+}
+
+impl CheckoutFactsStamp {
+    pub(super) fn read(repo: &Repository) -> Option<Self> {
+        match ComparisonStamp::read(repo) {
+            Some(stamp) => Some(Self::Comparison(stamp)),
+            None => index::Stamp::read(repo).ok().map(Self::Index),
+        }
+    }
 }
 
 struct Comparison {
