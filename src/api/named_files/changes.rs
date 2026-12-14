@@ -25,6 +25,7 @@ use checkout::{ms, Answer, Query, Work};
 pub(super) use git_lane::Lane;
 
 const HOLD: Duration = Duration::from_millis(250);
+const REPLY_RESERVE: Duration = Duration::from_millis(20);
 const RETRY_MS: u64 = 500;
 
 #[derive(Clone, Debug, Default)]
@@ -155,7 +156,8 @@ fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + HOLD;
+    // Serialization and the socket write also use time on the connection.
+    let deadline = Instant::now() + (HOLD - REPLY_RESERVE);
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
