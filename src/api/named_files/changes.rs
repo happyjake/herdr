@@ -367,7 +367,10 @@ fn prepare(
     let cwd = cwd
         .and_then(|cwd| cwd.canonicalize().ok())
         .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
-    let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+    let policy = listing.policy.get().ok_or(match params {
+        QueryParams::List { .. } => PrepareError::Pending,
+        QueryParams::Open(_) => PrepareError::Error("change_refused"),
+    })?;
     let repo = Repository::discover(&cwd, &policy.policy).map_err(|error| match error {
         DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
         DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
