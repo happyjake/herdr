@@ -154,7 +154,11 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
         *' worktree list '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done;;
         *' status '*)
-            while [ -e "$CHANGE_TEST_ROOT/stall-status" ]; do sleep .04; done;;
+            while [ -e "$CHANGE_TEST_ROOT/stall-status" ]; do sleep .04; done
+            if [ -e "$CHANGE_TEST_ROOT/fail-status-${cwd##*/}" ]; then
+                if [ -n "$CHANGE_TEST_LOG_ENDS" ]; then printf '%s\tend\n' "$$" >> "$CHANGE_TEST_LOG"; fi
+                exit 75
+            fi;;
         *' cat-file '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-message" ]; do sleep .04; done;;
     esac

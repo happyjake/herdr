@@ -1,5 +1,6 @@
 //! The checkouts a pane reaches, landed commits and one commit's card.
 use super::*;
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1250,6 +1251,24 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
     );
 }
 
+/// The lane processes of `command` that ran at once, at most, from the
+/// stand-in's log of starts and ends.
+fn most_at_once(stand_in: &StandIn, command: &str) -> usize {
+    let mut running = HashSet::new();
+    let mut most = 0;
+    for line in stand_in.calls().lines() {
+        let mut fields = line.split('\t');
+        let pid = fields.next().unwrap_or_default().to_owned();
+        if line.ends_with("\tend") {
+            running.remove(&pid);
+        } else if line.contains("--no-optional-locks") && line.contains(&format!(" {command} ")) {
+            running.insert(pid);
+            most = most.max(running.len());
+        }
+    }
+    most
+}
+
 /// Waits until every lane process the stand-in started has ended.
 fn lane_quiet(stand_in: &StandIn) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1272,6 +1291,100 @@ fn lane_quiet(stand_in: &StandIn) {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn an_old_count_is_shown_and_counted_again_until_it_is_fresh() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("HERDR_TEST_COUNT_REFRESH_MS", "6000"),
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let main = fixture.home.join("proj/repo");
+    repo(&main, "main");
+    for n in 1..=12 {
+        let name = format!("w{n:02}");
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", &name, &format!("../{name}")],
+        );
+    }
+    let pane = fixture.pane_at(&main);
+    let list = checkouts(fixture, &pane);
+    assert_eq!(entries(&list).len(), 13);
+    assert!(entries(&list).iter().all(|row| row["total"] == 0), "{list}");
+    // Fresh counts: complete, and no git process runs.
+    lane_quiet(&stand_in);
+    let before = lane_calls(&stand_in).len();
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert!(reply["result"].get("retry_ms").is_none(), "{reply}");
+    assert_eq!(settled_calls(&stand_in, before), Vec::<String>::new());
+
+    fs::write(fixture.home.join("proj/w12/base.txt"), "changed\n").unwrap();
+    thread::sleep(Duration::from_millis(6200));
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    let result = &reply["result"];
+    assert_eq!(result["partial"], true, "{reply}");
+    assert_eq!(result["retry_ms"], 500, "{reply}");
+    assert!(
+        entries(result)
+            .iter()
+            .all(|row| row["total"] == 0 && row["hidden"] == 0),
+        "{reply}"
+    );
+    let list = checkouts(fixture, &pane);
+    assert_eq!(entry(&list, "w12")["total"], 1, "{list}");
+    assert_eq!(list["partial"], false);
+    lane_quiet(&stand_in);
+    let most = most_at_once(&stand_in, "status");
+    assert!((1..=2).contains(&most), "{most} counts at once");
+}
+
+#[test]
+fn a_failed_count_is_tried_again_only_by_a_request_after_the_age() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("HERDR_TEST_COUNT_REFRESH_MS", "3000"),
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let fail = base(&stand_in).join("fail-status-work");
+    fs::write(&fail, "").unwrap();
+    let pane = fixture.pane_at(&tree.main);
+    let work_counts = || {
+        lane_calls(&stand_in)
+            .iter()
+            .filter(|line| line.contains(" status ") && line.contains("/proj/work "))
+            .count()
+    };
+    let list = checkouts(fixture, &pane);
+    let start = Instant::now();
+    assert!(entry(&list, "work").get("total").is_none(), "{list}");
+    assert!(entry(&list, "work").get("hidden").is_none(), "{list}");
+    assert_eq!(entry(&list, "landed")["total"], 0, "{list}");
+    lane_quiet(&stand_in);
+    let failed = work_counts();
+    assert!(failed >= 1);
+    // Inside the age the failure is not tried again.
+    for _ in 0..3 {
+        let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+        assert_eq!(reply["result"]["partial"], false, "{reply}");
+        thread::sleep(Duration::from_millis(300));
+    }
+    lane_quiet(&stand_in);
+    assert_eq!(work_counts(), failed);
+    assert!(start.elapsed() < Duration::from_millis(3000));
+
+    fs::remove_file(&fail).unwrap();
+    thread::sleep(Duration::from_millis(3000).saturating_sub(start.elapsed()));
+    let reply = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
+    let list = checkouts(fixture, &pane);
+    assert_eq!(entry(&list, "work")["total"], 2, "{list}");
+    assert_eq!(work_counts(), failed + 1);
 }
 
 #[test]

@@ -424,6 +424,17 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
+fn count_refresh() -> Duration {
+    // Lets a test age a count without waiting for it.
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("HERDR_TEST_COUNT_REFRESH_MS")
+        .and_then(|value| value.to_str()?.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    COUNT_REFRESH
+}
+
 fn limit() -> usize {
     // Lets a test reach the cap with a handful of worktrees.
     #[cfg(debug_assertions)]
@@ -613,36 +624,47 @@ pub(in crate::api) fn handle_checkouts(
     rows.sort_by(|left, right| left.order.cmp(&right.order));
     let more = rows.len().saturating_sub(limit());
     rows.truncate(limit());
-    let mut partial = false;
-    for row in &mut rows {
+    let refresh_after = count_refresh();
+    // The rows to count again: those with no count first, then the oldest.
+    let mut wanted = Vec::new();
+    for (at, row) in rows.iter_mut().enumerate() {
         let kept = shared.changes.kept_count(&row.repo, &listing);
-        let refresh = match kept.as_ref().map(|ready| (ready, ready.answer.as_ref())) {
+        let old = |ready: &Ready| ready.finished.elapsed() >= refresh_after;
+        match kept.as_ref().map(|ready| (ready, ready.answer.as_ref())) {
             Some((ready, Answer::Listed(report))) => {
                 row.entry.total = Some(report.total);
                 row.entry.hidden = Some(report.hidden);
-                ready.finished.elapsed() >= COUNT_REFRESH
+                if old(ready) {
+                    wanted.push((Some(ready.finished), at));
+                }
             }
-            // A count that failed keeps its total left out.
-            Some((_, Answer::GitFailed(_) | Answer::RepositoryRefused)) => false,
-            _ => {
-                partial = true;
-                true
+            // A count that failed keeps its total left out, and is tried
+            // again only once it is as old as a count that is refreshed.
+            Some((ready, Answer::GitFailed(_) | Answer::RepositoryRefused)) => {
+                if old(ready) {
+                    wanted.push((Some(ready.finished), at));
+                }
             }
-        };
-        if refresh {
-            // Never waited for: the count is worked out behind the reply.
-            let _ = shared.changes.submit_spare(
-                Work {
-                    checkout_id: row.entry.id.clone(),
-                    repo: row.repo.clone(),
-                    query: Query::List { count_only: true },
-                    listing: listing.clone(),
-                    owner: Arc::downgrade(&prepared.table),
-                    access: shared.access.clone(),
-                },
-                COUNT_RESERVE,
-            );
+            _ => wanted.push((None, at)),
         }
+    }
+    wanted.sort_unstable();
+    let partial = !wanted.is_empty();
+    for (_, at) in wanted {
+        let row = &rows[at];
+        // Never waited for: the count is worked out behind the reply, and
+        // the client asks again while one is outstanding.
+        let _ = shared.changes.submit_spare(
+            Work {
+                checkout_id: row.entry.id.clone(),
+                repo: row.repo.clone(),
+                query: Query::List { count_only: true },
+                listing: listing.clone(),
+                owner: Arc::downgrade(&prepared.table),
+                access: shared.access.clone(),
+            },
+            COUNT_RESERVE,
+        );
     }
     let given: Vec<_> = rows
         .iter()
