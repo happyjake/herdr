@@ -81,6 +81,13 @@ impl<'a> OnDisk<'a> {
     }
 }
 
+/// Counts a history read that failed, for the trace. No path is written.
+fn history_failed() {
+    static FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let failures = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(failures, "file history read failed");
+}
+
 /// Appends one line to the test-only judgment log, when a test names one.
 fn test_log(line: &str) {
     #[cfg(debug_assertions)]
@@ -631,30 +638,48 @@ impl RelatedRequest<'_> {
         }
         let nearby = ranking::neighbours(index, allowed, source, &check)
             .map_err(|_| PrepareError::Pending)?;
-        let head = history::Head::read(&prepared.repo).ok();
-        let history = head
-            .as_ref()
-            .filter(|head| **head != history::Head::Unborn)
-            .and_then(|head| {
-                shared
-                    .changes
-                    .submit(Work {
-                        checkout_id: checkout.id.clone(),
-                        repo: prepared.repo.clone(),
-                        query: Query::Together {
-                            path: source.to_path_buf(),
-                            head: head.clone(),
-                        },
-                        listing: listing.clone(),
-                        owner: Arc::downgrade(&prepared.table),
-                        access: shared.access.clone(),
-                    })?
-                    .kept
-            });
         let disk = OnDisk::new(&policy.policy, &prepared.repo.root);
-        let together = match (head, history.as_ref().map(|ready| ready.answer.as_ref())) {
-            (Some(history::Head::Unborn), _) => Some(Vec::new()),
-            (_, Some(Answer::History(history))) => Some(disk.keep(
+        let nearby = ranking::Neighbours {
+            pair: disk.keep(nearby.pair, |path| path, ranking::PAIR_LIMIT),
+            folder: disk.keep(nearby.folder, |path| path, ranking::FOLDER_LIMIT),
+            folder_total: nearby.folder_total,
+        };
+        // The history read is waited for within the hold, as the path list
+        // is. A read that fails ends the waiting with an empty list.
+        let head = history::Head::read(&prepared.repo);
+        let history = match &head {
+            Ok(head) if *head != history::Head::Unborn => shared
+                .changes
+                .submit(Work {
+                    checkout_id: checkout.id.clone(),
+                    repo: prepared.repo.clone(),
+                    query: Query::Together {
+                        path: source.to_path_buf(),
+                        head: head.clone(),
+                    },
+                    listing: listing.clone(),
+                    owner: Arc::downgrade(&prepared.table),
+                    access: shared.access.clone(),
+                })
+                .and_then(|submission| {
+                    submission.kept.map(|ready| (ready, true)).or_else(|| {
+                        let flight = submission.flight?;
+                        while check().is_ok() {
+                            if let Some(ready) = flight.wait(POLL) {
+                                return Some((ready, false));
+                            }
+                        }
+                        None
+                    })
+                }),
+            _ => None,
+        };
+        let answer = history
+            .as_ref()
+            .map(|(ready, kept)| (ready.answer.as_ref(), *kept));
+        let together = match (&head, answer) {
+            (Ok(history::Head::Unborn), _) => Some(Vec::new()),
+            (_, Some((Answer::History(history), _))) => Some(disk.keep(
                 history.paths.iter().filter_map(|(path, count)| {
                     let position = index.locate(path)?;
                     allowed[position].then_some((path.as_path(), *count))
@@ -662,14 +687,21 @@ impl RelatedRequest<'_> {
                 |(path, _)| path,
                 HISTORY_LIMIT,
             )),
+            (Err(_), _) => {
+                history_failed();
+                Some(Vec::new())
+            }
+            (_, Some((Answer::GitFailed(_) | Answer::RepositoryRefused, kept))) => {
+                if !kept {
+                    history_failed();
+                }
+                Some(Vec::new())
+            }
             _ => None,
         };
-        let nearby = ranking::Neighbours {
-            pair: disk.keep(nearby.pair, |path| path, ranking::PAIR_LIMIT),
-            folder: disk.keep(nearby.folder, |path| path, ranking::FOLDER_LIMIT),
-            folder_total: nearby.folder_total,
-        };
-        if check().is_err() || !prepared.is_current(shared, listing, policy) {
+        // The history wait may use the rest of the hold; what follows it
+        // is bounded by the listed entries.
+        if !prepared.is_current(shared, listing, policy) {
             return Err(PrepareError::Pending);
         }
         disk.finish();

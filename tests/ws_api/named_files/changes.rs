@@ -145,7 +145,9 @@ if [ "${cwd##*/}" = checkout ]; then
                 : > "$cwd/.git/index-exited"
                 exit "$exit_code"
             fi;;
-        *' log '*) while [ -e "$cwd/.git/stall-history" ]; do sleep .04; done;;
+        *' log '*)
+            while [ -e "$cwd/.git/stall-history" ]; do sleep .04; done
+            if [ -e "$cwd/.git/fail-history" ]; then exit 75; fi;;
     esac
     case " $* " in
         *' --untracked-files=all '*|*' --others '*)

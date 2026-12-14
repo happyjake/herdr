@@ -22,6 +22,9 @@ const CHECKOUTS: usize = 64;
 const INDEX_CHECKOUTS: usize = 8;
 const HISTORIES_PER_CHECKOUT: usize = 16;
 const JOB_LIMIT: Duration = Duration::from_secs(30);
+// A failed history read is a file's answer for this long, so a retry does
+// not start the same failing read again at once.
+const FAILED_HISTORY_KEPT: Duration = Duration::from_secs(30);
 // The count polls every 15 seconds. Allow three seconds for scheduling.
 const COUNT_LEASE: Duration = Duration::from_secs(18);
 const WAITER_LEASE: Duration = Duration::from_secs(5);
@@ -274,6 +277,9 @@ impl Lane {
                         && item.repo == work.repo
                         && (work.query.is_catalog() || Arc::ptr_eq(&item.listing, &work.listing))
                         && item.query.covers(&work.query)
+                        && (!item.query.is_catalog()
+                            || !matches!(item.ready.answer.as_ref(), Answer::GitFailed(_))
+                            || item.ready.finished.elapsed() < FAILED_HISTORY_KEPT)
                 })
                 .map(|item| item.ready.clone());
             if let (Some(path), Some(ready), Some(list)) =
@@ -451,8 +457,9 @@ impl CheckoutSlot {
                 let catalog = flight.work.query.is_catalog();
                 let keep = if catalog {
                     matches!(
-                        ready.answer.as_ref(),
-                        Answer::Indexed(_) | Answer::History(_)
+                        (&flight.work.query, ready.answer.as_ref()),
+                        (_, Answer::Indexed(_) | Answer::History(_))
+                            | (Query::Together { .. }, Answer::GitFailed(_))
                     )
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)

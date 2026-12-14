@@ -479,3 +479,71 @@ fn file_search_stat_only_index_refresh_costs_only_the_lane_check_and_ls_files() 
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(data_commands(&calls), ["ls-files"], "{calls:?}");
 }
+
+fn related_history_fixture() -> (StandIn, PathBuf, String, Value) {
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    for path in ["src/open.rs", "src/peer.rs"] {
+        write(&root, path, "first\n");
+    }
+    git(&root, &["add", "--", "src"]);
+    git(&root, &["commit", "-qm", "two sources"]);
+    let found = search(&stand_in.fixture, &pane, "open.rs");
+    let id = file(&found, "src/open.rs")["id"].clone();
+    (stand_in, root, pane, id)
+}
+
+#[test]
+fn file_search_related_quick_history_completes_in_the_first_reply() {
+    let _lock = test_lock();
+    let (stand_in, _root, pane, id) = related_history_fixture();
+    let offset = lane_calls(&stand_in).len();
+    let reply = related_reply(&stand_in.fixture, &pane, &id);
+    let result = &reply["result"];
+    assert_eq!(result["partial"], false, "{reply}");
+    assert!(result.get("retry_ms").is_none(), "{reply}");
+    assert_eq!(paths(&result["together"]), ["src/peer.rs"]);
+    assert_eq!(paths(&result["folder"]), ["src/peer.rs"]);
+    let calls = settled_calls(&stand_in, offset);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(data_commands(&calls), ["log"], "{calls:?}");
+}
+
+#[test]
+fn file_search_related_history_slower_than_the_hold_comes_on_a_retry() {
+    let _lock = test_lock();
+    let (stand_in, root, pane, id) = related_history_fixture();
+    let stall = root.join(".git/stall-history");
+    fs::write(&stall, "").unwrap();
+    let first = related_reply(&stand_in.fixture, &pane, &id);
+    assert_eq!(first["result"]["partial"], true, "{first}");
+    assert_eq!(first["result"]["retry_ms"], 500);
+    assert!(first["result"].get("together").is_none(), "{first}");
+    assert_eq!(paths(&first["result"]["pair"]), Vec::<&str>::new());
+    assert_eq!(paths(&first["result"]["folder"]), ["src/peer.rs"]);
+    fs::remove_file(stall).unwrap();
+    let result = related(&stand_in.fixture, &pane, &id);
+    assert_eq!(paths(&result["together"]), ["src/peer.rs"]);
+}
+
+#[test]
+fn file_search_related_failed_history_ends_the_wait_and_is_kept() {
+    let _lock = test_lock();
+    let (stand_in, root, pane, id) = related_history_fixture();
+    fs::write(root.join(".git/fail-history"), "").unwrap();
+    let offset = lane_calls(&stand_in).len();
+    let first = related_reply(&stand_in.fixture, &pane, &id);
+    let result = &first["result"];
+    assert_eq!(result["partial"], false, "{first}");
+    assert_eq!(result["together"], json!([]), "{first}");
+    assert!(result.get("retry_ms").is_none(), "{first}");
+    assert_eq!(paths(&result["folder"]), ["src/peer.rs"]);
+    let failed = settled_calls(&stand_in, offset);
+    assert_eq!(data_commands(&failed), ["log"], "{failed:?}");
+
+    let offset = lane_calls(&stand_in).len();
+    let again = related_reply(&stand_in.fixture, &pane, &id);
+    assert_eq!(again["result"]["partial"], false, "{again}");
+    assert_eq!(again["result"]["together"], json!([]));
+    assert_eq!(settled_calls(&stand_in, offset), Vec::<String>::new());
+}
