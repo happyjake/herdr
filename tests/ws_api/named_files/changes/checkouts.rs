@@ -1291,6 +1291,30 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
     }
 }
 
+/// Moves the pane's shell to `folder` and waits until it is there.
+fn move_pane(fixture: &NamedFileServer, pane: &str, folder: &Path) {
+    static MOVES: AtomicUsize = AtomicUsize::new(0);
+    let marker = format!("moved {}", MOVES.fetch_add(1, Ordering::Relaxed));
+    let sent = fixture.request(
+        "pane.send_text",
+        // The typed line never holds the marker as the output spells it.
+        json!({"pane_id": pane, "text": format!(
+            "cd '{}' && clear && echo '{marker}' 'ready'",
+            folder.display()
+        )}),
+    );
+    assert_eq!(sent["result"]["type"], "ok", "{sent}");
+    fixture.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+    let waited = fixture.request(
+        "pane.wait_for_output",
+        json!({
+            "pane_id": pane, "source":"recent", "lines": 24,
+            "match":{"type":"substring","value":format!("{marker} ready")},"timeout_ms":4000
+        }),
+    );
+    assert_eq!(waited["result"]["type"], "output_matched", "{waited}");
+}
+
 /// Makes the pane name each of `paths`, spelled relative to its folder,
 /// four hundred to a read.
 fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
@@ -1323,6 +1347,124 @@ fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
             .map_or(0, Vec::len);
         assert_eq!(named, batch.len(), "{read}");
     }
+}
+
+/// The calls a pane may make with a changed-file id and a commit id, each
+/// with the code it answers once the pane may not use that checkout.
+fn assert_withheld(fixture: &NamedFileServer, pane: &str, change: &Value, commit: &Value) {
+    let reply = fixture.request("pane.commit.card", json!({"pane_id":pane,"id":commit}));
+    assert_eq!(code(&reply), "commit_unknown", "{reply}");
+    for method in ["pane.change.open", "pane.change.hunks"] {
+        let reply = fixture.request(method, json!({"pane_id":pane,"id":change}));
+        assert_eq!(code(&reply), "change_unknown", "{method}: {reply}");
+    }
+    let reply = fixture.request(
+        "pane.file.related",
+        json!({"pane_id":pane,"file_id":change}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_file_related","checkout":null,"pair":[],"together":[],"folder":[],
+            "folder_total":0,"partial":false,"age_ms":0,"took_ms":0,"reason":"no_checkout"
+        }),
+        "{reply}"
+    );
+}
+
+/// The four calls answer while the pane may use the checkout.
+fn assert_answered(fixture: &NamedFileServer, pane: &str, change: &Value, commit: &Value) {
+    let reply = card(fixture, pane, commit);
+    assert_eq!(reply["result"]["type"], "pane_commit", "{reply}");
+    let reply = open(fixture, pane, change);
+    assert_eq!(reply["result"]["type"], "pane_change", "{reply}");
+    assert_eq!(hunks(fixture, pane, change)["type"], "pane_change_hunks");
+    let reply = complete(
+        fixture,
+        "pane.file.related",
+        json!({"pane_id":pane,"file_id":change}),
+    );
+    assert!(reply["result"]["checkout"].is_object(), "{reply}");
+}
+
+fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    let reply = complete(
+        fixture,
+        "pane.change.hunks",
+        json!({"pane_id":pane,"id":id}),
+    );
+    reply["result"].clone()
+}
+
+#[test]
+fn ids_stop_working_once_their_repository_leaves_the_eight_in_reach() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let other = fixture.home.join("other");
+    repo(&other, "main");
+    fs::write(other.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&own);
+    name_file(fixture, &pane, &other.join("base.txt"));
+    let list = checkouts(fixture, &pane);
+    let id = entry(&list, "other")["id"].clone();
+    let landed = complete(
+        fixture,
+        "pane.commits",
+        json!({"pane_id":pane,"checkout_id":id}),
+    );
+    let commit = landed["result"]["landed"][0]["id"].clone();
+    let changes = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"checkout_id":id}),
+    );
+    let change = file(&changes["result"], "base.txt")["id"].clone();
+    assert_answered(fixture, &pane, &change, &commit);
+
+    for n in 0..7 {
+        let newer = fixture.home.join(format!("newer-{n}"));
+        repo(&newer, "main");
+        name_file(fixture, &pane, &newer.join("base.txt"));
+    }
+    assert!(!names(&checkouts(fixture, &pane)).contains(&"other/other".to_owned()));
+    assert_withheld(fixture, &pane, &change, &commit);
+}
+
+#[test]
+fn ids_stop_working_once_the_pane_moves_to_another_repository() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let first = fixture.home.join("first");
+    repo(&first, "main");
+    fs::write(first.join("base.txt"), "edited\n").unwrap();
+    let second = fixture.home.join("second");
+    repo(&second, "main");
+    let pane = fixture.pane_at(&first);
+    let commit = commits(fixture, &pane)["landed"][0]["id"].clone();
+    let change = file(&changes_of(fixture, &pane), "base.txt")["id"].clone();
+    assert_answered(fixture, &pane, &change, &commit);
+    move_pane(fixture, &pane, &second);
+    assert_withheld(fixture, &pane, &change, &commit);
+    // Back in the repository, the ids answer again.
+    move_pane(fixture, &pane, &first);
+    assert_answered(fixture, &pane, &change, &commit);
+}
+
+#[test]
+fn ids_keep_working_while_the_pane_moves_between_worktrees_of_one_repository() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let tree = siblings(&fixture.home);
+    let pane = fixture.pane_at(&tree.work);
+    let commit = commits(fixture, &pane)["landed"][0]["id"].clone();
+    let change = file(&changes_of(fixture, &pane), "base.txt")["id"].clone();
+    move_pane(fixture, &pane, &tree.landed);
+    assert_answered(fixture, &pane, &change, &commit);
 }
 
 fn changes_of(fixture: &NamedFileServer, pane: &str) -> Value {

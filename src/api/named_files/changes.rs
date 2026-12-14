@@ -456,16 +456,14 @@ fn prepare(
     // A changed file's id names its own checkout.
     let (repo, cwd) = match (&listed, &params) {
         (Some(listed), _) => {
-            let repo =
-                Repository::at(&listed.checkout, &policy.policy).map_err(|error| match error {
-                    DiscoveryError::Refused => PrepareError::Error("change_refused"),
-                    DiscoveryError::Missing | DiscoveryError::Invalid => {
-                        PrepareError::Error("change_gone")
-                    }
+            let cwd = context.working_folder();
+            let repo = checkouts::reached(&table, cwd.as_deref(), &listed.checkout, &policy.policy)
+                .map_err(|withheld| match withheld {
+                    checkouts::Withheld::Refused => PrepareError::Error("change_refused"),
+                    checkouts::Withheld::Gone => PrepareError::Error("change_gone"),
+                    checkouts::Withheld::Unreached => PrepareError::Error("change_unknown"),
                 })?;
-            let cwd = context
-                .working_folder()
-                .unwrap_or_else(|| repo.root.clone());
+            let cwd = cwd.unwrap_or_else(|| repo.root.clone());
             (repo, cwd)
         }
         (None, QueryParams::List { checkout, .. }) => {

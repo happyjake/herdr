@@ -32,8 +32,8 @@ use super::super::{
 use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
 use super::{
-    checkout_id, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, PrepareError,
-    Repository, HOLD, RETRY_MS,
+    checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath,
+    PrepareError, Repository, HOLD, RETRY_MS,
 };
 
 const POLL: Duration = Duration::from_millis(5);
@@ -570,11 +570,17 @@ fn prepare(
         .map(|changed| changed.checkout);
     let (repo, cwd) = match changed_checkout {
         Some(root) => {
+            let cwd = context.working_folder();
             let repo =
-                Repository::at(&root, policy).map_err(|_| PrepareError::Error("file_refused"))?;
-            let cwd = context
-                .working_folder()
-                .unwrap_or_else(|| repo.root.clone());
+                checkouts::reached(&table, cwd.as_deref(), &root, policy).map_err(|withheld| {
+                    match withheld {
+                        checkouts::Withheld::Refused => PrepareError::Error("file_refused"),
+                        checkouts::Withheld::Gone | checkouts::Withheld::Unreached => {
+                            PrepareError::NoCheckout(ChangeListReason::NoCheckout)
+                        }
+                    }
+                })?;
+            let cwd = cwd.unwrap_or_else(|| repo.root.clone());
             (repo, cwd)
         }
         None => chosen_checkout(&context, &table, checkout.as_deref(), policy)?,

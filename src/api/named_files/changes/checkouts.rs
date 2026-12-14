@@ -49,6 +49,16 @@ pub(super) struct Reach {
 /// named, on the file system alone: a named file's checkout is the first
 /// folder above it that holds a `.git`, judged as the pane's own is.
 pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> Reach {
+    reach_until(cwd, table, policy, None)
+}
+
+/// As [`reach`], stopping once the repository of `wanted` is in reach.
+fn reach_until(
+    cwd: Option<&Path>,
+    table: &PaneFiles,
+    policy: &Policy,
+    wanted: Option<&Path>,
+) -> Reach {
     let own = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok());
     let mut repositories = Vec::new();
     let mut commons = HashSet::new();
@@ -58,7 +68,9 @@ pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> R
     }
     let mut walk = Walk::new(policy);
     for entry in table.named_entries() {
-        if repositories.len() >= REPOSITORY_LIMIT {
+        if repositories.len() >= REPOSITORY_LIMIT
+            || wanted.is_some_and(|wanted| commons.contains(wanted))
+        {
             break;
         }
         // A file whose folder leads to no repository, or to one already in
@@ -155,6 +167,40 @@ pub(super) fn may_give(root: &Path, policy: &Policy) -> Result<Repository, Disco
     Repository::at(&place, policy)
 }
 
+/// Why a pane may not use a checkout now.
+pub(super) enum Withheld {
+    /// The rule refuses the checkout.
+    Refused,
+    /// No checkout is at its root any more.
+    Gone,
+    /// The pane no longer reaches its repository.
+    Unreached,
+}
+
+/// The checkout at `root` when this pane may use it now: one it may be
+/// given, of a repository it reaches. Every id that names a checkout is
+/// judged by this at each use.
+pub(super) fn reached(
+    table: &PaneFiles,
+    cwd: Option<&Path>,
+    root: &Path,
+    policy: &Policy,
+) -> Result<Repository, Withheld> {
+    let repo = may_give(root, policy).map_err(|error| match error {
+        DiscoveryError::Refused => Withheld::Refused,
+        DiscoveryError::Missing | DiscoveryError::Invalid => Withheld::Gone,
+    })?;
+    if repo.root != root {
+        return Err(Withheld::Gone);
+    }
+    reach_until(cwd, table, policy, Some(&repo.common_dir))
+        .repositories
+        .iter()
+        .any(|reached| reached.common_dir == repo.common_dir)
+        .then_some(repo)
+        .ok_or(Withheld::Unreached)
+}
+
 /// The checkout ids a pane was given, so a later request can name one.
 #[derive(Debug, Default)]
 pub(in crate::api::named_files) struct Grants {
@@ -204,13 +250,8 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = may_give(&root, policy).ok()?;
-    (checkout_id(&repo.root) == id
-        && reach(cwd, table, policy)
-            .repositories
-            .iter()
-            .any(|reached| reached.common_dir == repo.common_dir))
-    .then_some(repo)
+    let repo = reached(table, cwd, &root, policy).ok()?;
+    (checkout_id(&repo.root) == id).then_some(repo)
 }
 
 /// The files a list of worktrees is read from: the comparison's inputs and

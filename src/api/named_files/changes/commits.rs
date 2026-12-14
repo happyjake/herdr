@@ -20,8 +20,8 @@ use super::git_lane::{Command, Git, Ready, Submission};
 use super::repository::Repository;
 use super::search::{history::Head, index};
 use super::{
-    checkout_id, chosen_checkout, failure, lookup_pane, remaining, reply, Context, PrepareError,
-    HOLD, RETRY_MS,
+    checkout_id, checkouts, chosen_checkout, failure, lookup_pane, remaining, reply, Context,
+    PrepareError, HOLD, RETRY_MS,
 };
 
 const LANDED: usize = 30;
@@ -676,8 +676,14 @@ pub(in crate::api) fn handle_commit_card(
                 .lookup(&params.id)
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
-            let repo = Repository::at(&entry.root, &policy.policy)
-                .map_err(|_| PrepareError::Error("commit_gone"))?;
+            let cwd = context.working_folder();
+            let repo = checkouts::reached(&table, cwd.as_deref(), &entry.root, &policy.policy)
+                .map_err(|withheld| match withheld {
+                    checkouts::Withheld::Unreached => PrepareError::Error("commit_unknown"),
+                    checkouts::Withheld::Refused | checkouts::Withheld::Gone => {
+                        PrepareError::Error("commit_gone")
+                    }
+                })?;
             Ok((context, table, entry, repo))
         }
     };
