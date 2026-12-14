@@ -356,7 +356,7 @@ impl Patch {
     }
 }
 
-fn quoted(prefix: &str, path: &Path) -> String {
+pub(super) fn quoted(prefix: &str, path: &Path) -> String {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes
         .iter()
@@ -372,6 +372,10 @@ fn quoted(prefix: &str, path: &Path) -> String {
             b'\t' => result.push_str("\\t"),
             b'\n' => result.push_str("\\n"),
             b'\r' => result.push_str("\\r"),
+            0x07 => result.push_str("\\a"),
+            0x08 => result.push_str("\\b"),
+            0x0b => result.push_str("\\v"),
+            0x0c => result.push_str("\\f"),
             b' '..=b'~' => result.push(char::from(byte)),
             _ => result.push_str(&format!("\\{byte:03o}")),
         }

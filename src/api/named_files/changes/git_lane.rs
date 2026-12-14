@@ -352,6 +352,7 @@ pub(super) enum Command {
     MergeBase,
     ObjectFormat,
     Raw { counts: bool },
+    CachedRaw,
     Patch,
     Hunks,
     ContentIds,
@@ -426,6 +427,17 @@ impl Command {
                 "--no-textconv",
                 "--ignore-submodules=none",
             ],
+            Self::CachedRaw => &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--abbrev=64",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+            ],
             Self::Patch => &[
                 "diff",
                 "--patch",
@@ -466,6 +478,8 @@ impl Command {
                 "--no-color",
                 "--ignore-submodules=none",
                 "--submodule=short",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--line-prefix=",
                 "--output-indicator-old=-",
                 "--output-indicator-new=+",
@@ -563,8 +577,13 @@ impl Git<'_> {
                 "-c",
                 "core.untrackedCache=false",
                 "-c",
+                "diff.autoRefreshIndex=false",
+                "-c",
             ])
             .arg(format!("core.hooksPath={null}"));
+        if matches!(operation, Command::ContentIds) {
+            command.args(["-c", "core.quotePath=true"]);
+        }
         if let Some(excludes) = excludes {
             let mut setting = OsString::from("core.excludesFile=");
             setting.push(excludes);

@@ -210,7 +210,7 @@ impl Work {
                     .unwrap_or(root.as_os_str())
                     .to_string_lossy()
                     .into_owned(),
-                branch: status.branch,
+                branch: status.branch.clone(),
                 default_branch,
                 on_default,
             },
@@ -219,7 +219,15 @@ impl Work {
             hidden: 0,
             took_ms: 0,
         };
-        let mut rows = raw(git, root, &base, !count_only)?;
+        let mut rows = raw(
+            git,
+            root,
+            &base,
+            Command::Raw {
+                counts: !count_only,
+            },
+        )?;
+        resolve_stat_mismatches(git, root, policy, &base, &status, &mut rows)?;
         for path in status.untracked {
             rows.entry(path.clone()).or_insert_with(|| Row {
                 target: Target {
@@ -289,7 +297,19 @@ impl Work {
         }
         let comparison = comparison(git, root, &[OsStr::new("--"), path.as_os_str()])?;
         // Git needs both sides in its input to recognize a rename and name its source.
-        let mut current = raw(git, root, &comparison.base, false)?;
+        let mut current = raw(git, root, &comparison.base, Command::Raw { counts: false })?;
+        if let Some(row) = current.remove(path) {
+            current.clear();
+            current.insert(path.to_path_buf(), row);
+            resolve_stat_mismatches(
+                git,
+                root,
+                policy,
+                &comparison.base,
+                &comparison.status,
+                &mut current,
+            )?;
+        }
         if let Some(row) = current.remove(path) {
             let target = row.target;
             if !target.allowed(root, policy) {
@@ -446,6 +466,12 @@ struct Status {
     head: Option<String>,
     dirty: HashSet<PathBuf>,
     untracked: HashSet<PathBuf>,
+    indexed: Paths<IndexedStatus>,
+}
+
+struct IndexedStatus {
+    matches_worktree: bool,
+    id: String,
 }
 
 fn status(
@@ -476,13 +502,24 @@ fn status(
                 b'2' => 9,
                 _ => 10,
             };
-            let path = record
-                .splitn(spaces + 1, |&byte| byte == b' ')
+            let fields = || record.splitn(spaces + 1, |&byte| byte == b' ');
+            let path = fields()
                 .nth(spaces)
+                .and_then(path_from_git)
                 .ok_or_else(invalid)?;
-            status
-                .dirty
-                .insert(path_from_git(path).ok_or_else(invalid)?);
+            if *kind != b'u' {
+                let mut fields = fields().skip(1);
+                let xy = fields.next().ok_or_else(invalid)?;
+                let id = oid(fields.nth(5).ok_or_else(invalid)?)?;
+                status.indexed.insert(
+                    path.clone(),
+                    IndexedStatus {
+                        matches_worktree: xy.get(1) == Some(&b'.'),
+                        id: id.to_owned(),
+                    },
+                );
+            }
+            status.dirty.insert(path);
             if *kind == b'2' {
                 let original = records.next().and_then(path_from_git).ok_or_else(invalid)?;
                 status.dirty.insert(original);
@@ -492,9 +529,9 @@ fn status(
     Ok(status)
 }
 
-fn raw(git: &Git<'_>, root: &Path, base: &str, counts: bool) -> io::Result<Paths<Row>> {
+fn raw(git: &Git<'_>, root: &Path, base: &str, command: Command) -> io::Result<Paths<Row>> {
     let args = &[OsStr::new(base), OsStr::new("--")];
-    let output = required(git, root, Command::Raw { counts }, args, None)?;
+    let output = required(git, root, command, args, None)?;
     let mut records = nul_records(&output);
     let mut rows = Paths::<Row>::new();
     while let Some(record) = records.next() {
@@ -569,6 +606,73 @@ fn raw(git: &Git<'_>, root: &Path, base: &str, counts: bool) -> io::Result<Paths
         }
     }
     Ok(rows)
+}
+
+fn resolve_stat_mismatches(
+    git: &Git<'_>,
+    root: &Path,
+    policy: &Policy,
+    base: &str,
+    status: &Status,
+    rows: &mut Paths<Row>,
+) -> io::Result<()> {
+    let against_head = status.head.as_deref() == Some(base);
+    let mut index_changes = None;
+    let mut uncertain = Vec::new();
+    for (path, row) in rows.iter_mut() {
+        let Some(delta) = row.delta.as_mut().filter(|delta| delta.needs_content_id()) else {
+            continue;
+        };
+        if row.target.kind == ChangeKind::Submodule {
+            continue;
+        }
+        let could_be_unchanged =
+            row.target.kind == ChangeKind::Edited && delta.old_mode == delta.new_mode;
+        if let Some(indexed) = status.indexed.get(path) {
+            if indexed.matches_worktree {
+                delta.new_id.clone_from(&indexed.id);
+            } else if could_be_unchanged
+                && indexed.id != delta.old_id
+                && row.target.allowed(root, policy)
+            {
+                // An unstaged edit can restore the contents from the base,
+                // even though the index still differs from that base.
+                uncertain.push(path.clone());
+            }
+        } else if !status.dirty.contains(path) {
+            if !against_head && index_changes.is_none() {
+                index_changes = Some(raw(git, root, base, Command::CachedRaw)?);
+            }
+            let index_delta = index_changes
+                .as_ref()
+                .and_then(|changes| changes.get(path))
+                .and_then(|row| row.delta.as_ref());
+            if let Some(index_delta) = index_delta {
+                delta.new_id.clone_from(&index_delta.new_id);
+            } else if could_be_unchanged {
+                // Status found no edit against the index, and the index
+                // agrees with the comparison base at this path.
+                delta.new_id.clone_from(&delta.old_id);
+            }
+        }
+    }
+    if !uncertain.is_empty() {
+        let ids = working_ids(git, root, base, uncertain.iter().map(PathBuf::as_path))?;
+        for path in uncertain {
+            if let Some(delta) = rows.get_mut(&path).and_then(|row| row.delta.as_mut()) {
+                delta
+                    .new_id
+                    .clone_from(ids.get(&path).unwrap_or(&delta.old_id));
+            }
+        }
+    }
+    rows.retain(|_, row| {
+        row.target.kind != ChangeKind::Edited
+            || row.delta.as_ref().is_none_or(|delta| {
+                delta.old_mode != delta.new_mode || delta.old_id != delta.new_id
+            })
+    });
+    Ok(())
 }
 
 fn local_default(git: &Git<'_>, root: &Path) -> io::Result<Option<(String, String)>> {

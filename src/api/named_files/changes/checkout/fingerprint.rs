@@ -1,11 +1,11 @@
 //! Identify both sides by Git's modes and full object ids.
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{invalid, oid, Command, Git, Paths, Target};
+use super::{invalid, oid, patch::quoted, Command, Git, Paths, Target};
 use crate::api::schema::ChangeKind;
 
 pub(super) const WORKING_SIZE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -98,9 +98,9 @@ fn read_ids(git: &Git<'_>, root: &Path, args: &[&OsStr]) -> io::Result<Paths<Str
     git.run(root, Command::ContentIds, args, None, |stdout| {
         let mut input = BufReader::new(stdout);
         let mut record = Vec::new();
-        let mut sections = Vec::new();
-        // Raw NUL records enumerate patch sections in order. A type change
-        // generates a deletion section followed by an addition for one path.
+        let mut sections = std::collections::HashMap::new();
+        // With index refresh disabled, Git's raw records may include stat
+        // mismatches that have no patch. Match each patch to its own path.
         loop {
             let len = read_record(&mut input, &mut record, 0, 16 * 1024)?;
             if len <= 1 {
@@ -109,32 +109,32 @@ fn read_ids(git: &Git<'_>, root: &Path, args: &[&OsStr]) -> io::Result<Paths<Str
             let mut fields = record.split(|&byte| byte == b' ');
             let old_id = oid(fields.nth(2).ok_or_else(invalid)?)?;
             let new_id = oid(fields.next().ok_or_else(invalid)?)?;
-            let status = fields.next().ok_or_else(invalid)?;
             let id = if zero(new_id.as_bytes()) {
                 old_id.to_owned()
             } else {
                 new_id.to_owned()
             };
-            if status == b"T\0" {
-                sections.push(None);
-            }
             let len = read_record(&mut input, &mut record, 0, 16 * 1024)?;
             if len > record.len() {
                 return Err(invalid());
             }
             let path = super::path_from_git(record.strip_suffix(b"\0").ok_or_else(invalid)?)
                 .ok_or_else(invalid)?;
-            sections.push(Some((path, id)));
+            let header = format!(
+                "diff --git {} {}\n",
+                quoted("a/", &path),
+                quoted("b/", &path)
+            );
+            sections.insert(header.into_bytes(), (path, id));
         }
         let mut ids = Paths::new();
-        let mut sections = sections.into_iter();
-        let mut current: Option<(PathBuf, String)> = None;
-        while read_record(&mut input, &mut record, b'\n', 256)? > 0 {
+        let mut current = None;
+        while read_record(&mut input, &mut record, b'\n', 128 * 1024)? > 0 {
             if record.starts_with(b"diff --git ") {
                 if let Some((path, id)) = current.take() {
                     ids.insert(path, id);
                 }
-                current = sections.next().ok_or_else(invalid)?;
+                current = Some(sections.get(&record).ok_or_else(invalid)?.clone());
             } else if let Some((_, id)) = &mut current {
                 if let Some(index) = index_new_id(&record) {
                     *id = index.to_owned();
@@ -143,9 +143,6 @@ fn read_ids(git: &Git<'_>, root: &Path, args: &[&OsStr]) -> io::Result<Paths<Str
         }
         if let Some((path, id)) = current {
             ids.insert(path, id);
-        }
-        if sections.next().is_some() {
-            return Err(invalid());
         }
         Ok(ids)
     })?

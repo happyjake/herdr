@@ -2,6 +2,8 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+#[path = "changes/fixes.rs"]
+mod fixes;
 #[path = "changes/marks.rs"]
 mod marks;
 
@@ -124,6 +126,10 @@ if [ "${cwd##*/}" = checkout ]; then
         *) exec /usr/bin/git "$@";;
     esac
     if [ -e "$cwd/.git/fail" ]; then exit 75; fi
+    if [ -e "$cwd/.git/trace-index" ]; then
+        GIT_TRACE2_EVENT="$cwd/.git/trace-index.jsonl"
+        export GIT_TRACE2_EVENT
+    fi
     case " $* " in
         *' --untracked-files=all '*|*' --others '*)
             if [ -e "$cwd/.git/delay" ]; then sleep "$(cat "$cwd/.git/delay")"; fi;;
