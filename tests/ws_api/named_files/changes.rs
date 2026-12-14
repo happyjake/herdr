@@ -752,7 +752,21 @@ fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
 #[test]
 fn change_review_ignores_repository_program_hooks_and_filters() {
     let _lock = test_lock();
-    let fixture = NamedFileServer::start();
+    // The ordinary pane checkout indicator can also run Git. Neutralize its
+    // inherited config while the change lane exercises its own settings.
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[
+            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            ("GIT_CONFIG_KEY_1", "filter.probe.clean"),
+            ("GIT_CONFIG_VALUE_1", ""),
+            ("GIT_CONFIG_KEY_2", "filter.probe.process"),
+            ("GIT_CONFIG_VALUE_2", ""),
+        ],
+    );
     let root = fixture.home.join("checkout");
     repo(&root, "main");
     fs::write(
@@ -782,9 +796,6 @@ fn change_review_ignores_repository_program_hooks_and_filters() {
     }
     fs::write(root.join("base.txt"), "working contents\n").unwrap();
     let pane = fixture.pane_at(&root);
-    // The pane's ordinary checkout indicator may use Git before the change
-    // requests start. Clear its marker before measuring the change lane.
-    let _ = fs::remove_file(&marker);
     let list = listed(&fixture, &pane);
     let opened = open(&fixture, &pane, &file(&list, "base.txt")["id"]);
     assert!(opened["result"]["patch"]
