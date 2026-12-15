@@ -1300,6 +1300,13 @@ fn find_name_spends_its_count_bound_on_allowed_lines_only() {
     assert_eq!(rows(&reply), allowed_rows(), "{reply}");
     assert_eq!(reply["result"]["total"], 3, "{reply}");
     assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    // More lines of the refused file than rows are kept, each ranked ahead
+    // of the allowed line as a definition: the allowed row stays.
+    fs::write(linked.target.join("inner.txt"), "fn gizmo\n".repeat(600)).unwrap();
+    fs::write(linked.root.join("y.txt"), "the widget\na gizmo\n").unwrap();
+    let reply = linked.find("gizmo");
+    assert_eq!(rows(&reply), [("y.txt".to_owned(), 2, false)], "{reply}");
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
 }
 
 #[test]
