@@ -833,8 +833,11 @@ impl Command {
                 "--encoding=none",
             ],
             // `-n`, the start, `--` and the path follow.
+            // The root commit shows its files created whatever
+            // `log.showRoot` says.
             Self::FileLog => &[
                 "log",
+                "--root",
                 "--follow",
                 "--find-renames",
                 "--name-status",
@@ -858,14 +861,19 @@ impl Command {
                 "--no-color",
                 "--format=%H",
             ],
-            // The commit, `--` and the path follow.
+            // The commit, `--` and the path follow. The root commit shows
+            // its files created, and every header names `a/` and `b/`,
+            // whatever the repository's or the user's settings say.
             Self::CommitPatch => &[
                 "show",
                 "--format=",
+                "--root",
                 "--raw",
                 "--abbrev=64",
                 "-z",
                 "--patch",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--follow",
                 "--find-renames",
                 "--diff-merges=first-parent",
@@ -881,10 +889,13 @@ impl Command {
             Self::CommitPatchAlone => &[
                 "show",
                 "--format=",
+                "--root",
                 "--raw",
                 "--abbrev=64",
                 "-z",
                 "--patch",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--no-renames",
                 "--diff-merges=first-parent",
                 "--no-ext-diff",

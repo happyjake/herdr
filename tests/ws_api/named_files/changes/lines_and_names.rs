@@ -905,20 +905,21 @@ fn landed_id(fixture: &NamedFileServer, pane: &str, subject: &str) -> Value {
         .clone()
 }
 
-/// Git's own patch of `path` in HEAD.
-fn own_patch(root: &Path, path: &str) -> String {
+/// Git's own patch of `path` in `revision`.
+fn own_patch(root: &Path, revision: &str, path: &str) -> String {
     git(
         root,
         &[
             "show",
             "--format=",
             "--patch",
+            "--root",
             "--abbrev=64",
             "-U3",
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            "HEAD",
+            revision,
             "--",
             path,
         ],
@@ -944,7 +945,7 @@ fn assert_both_kinds(before: impl Fn(&Path), after: impl Fn(&Path), removed: &st
     let entry = found(fixture, &pane, "entry");
     let commit = landed_id(fixture, &pane, "change kind");
     let reply = commit_change(fixture, &pane, &commit, &entry);
-    let own = own_patch(&root, "entry");
+    let own = own_patch(&root, "HEAD", "entry");
     assert_eq!(
         own.matches("diff --git a/entry b/entry\n").count(),
         2,
@@ -979,6 +980,102 @@ fn a_regular_file_that_became_a_link_answers_the_files_removal_and_the_links_tar
         "\n-its own line\n",
         "\n+target.txt\n",
     );
+}
+
+/// The lane's commands of `word` since `offset`.
+fn commands_of(stand_in: &StandIn, offset: usize, word: &str) -> Vec<String> {
+    settled_calls(stand_in, offset)
+        .into_iter()
+        .filter(|line| line.contains(&format!(" {word} ")))
+        .collect()
+}
+
+/// A repository whose own config holds `settings`: one file in one commit
+/// still answers a patch whose header names `a/` and `b/`.
+fn assert_prefixes_pinned(settings: &[(&str, &str)]) {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/prefixed");
+    repo(&root, "main");
+    for (key, value) in settings {
+        git(&root, &["config", key, value]);
+    }
+    fs::write(root.join("base.txt"), "original\nedited\n").unwrap();
+    commit_all(&root, "edit");
+    let pane = fixture.pane_at(&root);
+    let base = found(fixture, &pane, "base.txt");
+    let commit = landed_id(fixture, &pane, "edit");
+    let before = lane_calls(&stand_in).len();
+    let reply = commit_change(fixture, &pane, &commit, &base);
+    let own = own_patch(&root, "HEAD", "base.txt");
+    assert!(own.contains("\n--- a/base.txt\n+++ b/base.txt\n"), "{own}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_commit_change","id":commit,"path":"base.txt","kind":"edited",
+            "patch":own,"bytes":own.len(),"truncated":false
+        }),
+        "{reply}"
+    );
+    let shows = commands_of(&stand_in, before, "show");
+    assert!(!shows.is_empty());
+    for show in shows {
+        assert!(
+            show.contains(" --src-prefix=a/ ") && show.contains(" --dst-prefix=b/ "),
+            "{show}"
+        );
+    }
+}
+
+#[test]
+fn a_repository_without_diff_prefixes_answers_a_commits_patch_with_a_and_b() {
+    assert_prefixes_pinned(&[("diff.noprefix", "true")]);
+}
+
+#[test]
+fn a_repository_with_its_own_diff_prefixes_answers_a_commits_patch_with_a_and_b() {
+    assert_prefixes_pinned(&[("diff.srcPrefix", "x/"), ("diff.dstPrefix", "y/")]);
+}
+
+#[test]
+fn a_repository_that_hides_its_root_commits_diff_still_answers_the_files_creation() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/rootless");
+    repo(&root, "main");
+    git(&root, &["config", "log.showRoot", "false"]);
+    fs::write(root.join("base.txt"), "original\nedited\n").unwrap();
+    commit_all(&root, "edit");
+    let pane = fixture.pane_at(&root);
+    let base = found(fixture, &pane, "base.txt");
+    let before = lane_calls(&stand_in).len();
+    let ids = history_ids(&history(fixture, &pane, &base));
+    let [_edit, create] = &ids[..] else {
+        panic!("{ids:?}")
+    };
+    let reply = commit_change(fixture, &pane, create, &base);
+    let own = own_patch(&root, "HEAD~1", "base.txt");
+    assert!(own.contains("\n+original\n"), "{own}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_commit_change","id":create,"path":"base.txt","kind":"new",
+            "patch":own,"bytes":own.len(),"truncated":false
+        }),
+        "{reply}"
+    );
+    // The file's log and the commit's show.
+    let commands: Vec<String> = commands_of(&stand_in, before, "log")
+        .into_iter()
+        .filter(|command| command.contains(" --follow "))
+        .chain(commands_of(&stand_in, before, "show"))
+        .collect();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    for command in commands {
+        assert!(command.contains(" --root "), "{command}");
+    }
 }
 
 // A named file is read in the checkout it lies in.
