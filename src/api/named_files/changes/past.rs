@@ -452,7 +452,10 @@ fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
     let mut input = BufReader::new(stdout);
     // A path that was a folder at the first parent matches its children
     // too: of all the raw records, the one whose path is the path then is
-    // the file's, and so is the diff section of the same rank.
+    // the file's, and so are its diff sections. Git writes one section per
+    // record, two for a record whose file changed kind (a link, a regular
+    // file, a submodule): the old kind's removal, then the new kind's
+    // creation.
     let mut chosen = None;
     let mut rank = 0_usize;
     let mut meta = Vec::new();
@@ -474,6 +477,11 @@ fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
             return Err(invalid());
         }
         let path = path_from_git(if paired { &second } else { &first }).ok_or_else(invalid)?;
+        let sections = if kind_changed(old_mode, new_mode)? {
+            2
+        } else {
+            1
+        };
         if chosen.is_none() && path == then {
             let submodule = old_mode == &b":160000"[..] || new_mode == &b"160000"[..];
             let (kind, from) = match status.first() {
@@ -491,15 +499,15 @@ fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
             } else {
                 kind
             };
-            chosen = Some((rank, kind, path, from, submodule));
+            chosen = Some((rank..rank + sections, kind, path, from, submodule));
         }
-        rank += 1;
+        rank += sections;
     }
     let Some((wanted, kind, path, from, submodule)) = chosen else {
         return Ok(Shown::Untouched);
     };
-    // The patch follows the empty record, one section per raw record, each
-    // starting with a `diff --git` line. Only the chosen one is kept.
+    // The patch follows the empty record, each section starting with a
+    // `diff --git` line. Only the chosen record's sections are kept.
     let mut prefix = Vec::new();
     let mut bytes = 0_u64;
     let mut piece = Vec::new();
@@ -515,7 +523,7 @@ fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
             section = Some(section.map_or(0, |section| section + 1));
         }
         line_start = piece.ends_with(b"\n");
-        if section != Some(wanted) {
+        if !section.is_some_and(|section| wanted.contains(&section)) {
             continue;
         }
         bytes += size as u64;
@@ -550,19 +558,40 @@ fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
     }))
 }
 
+/// Whether a raw record's two modes are of different kinds of file, which
+/// git shows as two sections. A mode of zero is a side without the file.
+fn kind_changed(old: &[u8], new: &[u8]) -> io::Result<bool> {
+    const KIND: u32 = 0o170_000;
+    let mode = |text: &[u8]| {
+        std::str::from_utf8(text)
+            .ok()
+            .and_then(|text| u32::from_str_radix(text, 8).ok())
+            .ok_or_else(invalid)
+    };
+    let (old, new) = (mode(old.strip_prefix(b":").unwrap_or(old))?, mode(new)?);
+    Ok(old != 0 && new != 0 && old & KIND != new & KIND)
+}
+
 /// A show output that names a path other than the file's own: never
 /// answered.
 fn foreign() -> io::Error {
     io::Error::other("the patch names another path")
 }
 
-/// Whether every path the patch's header names (`--- a/`, `+++ b/`,
-/// `rename from`, `rename to`, `copy from`, `copy to`) is `path` or `from`.
-/// The header ends at the first hunk.
+/// Whether every path the header of each of the patch's sections names
+/// (`--- a/`, `+++ b/`, `rename from`, `rename to`, `copy from`, `copy to`)
+/// is `path` or `from`. A section starts at a `diff --git` line and its
+/// header ends at its first hunk; no line of a hunk starts with `diff`.
 fn header_names_only(patch: &[u8], path: &Path, from: Option<&Path>) -> bool {
+    let mut header = true;
     for line in patch.split(|&byte| byte == b'\n') {
-        if line.starts_with(b"@@") {
-            break;
+        if line.starts_with(b"diff --git ") {
+            header = true;
+        } else if line.starts_with(b"@@") {
+            header = false;
+        }
+        if !header {
+            continue;
         }
         let named = if let Some(rest) = line
             .strip_prefix(b"--- ")
@@ -1199,6 +1228,52 @@ diff --git a/pages/two b/pages/two\ndeleted file mode 100644\n--- a/pages/two\n+
             "diff --git a/pages b/pages\nnew file mode 100644\n--- /dev/null\n+++ b/pages\n@@ -0,0 +1 @@\n+page\n"
         );
         assert_eq!(patch.bytes, text.len() as u64);
+    }
+
+    #[test]
+    fn a_type_change_is_two_sections_and_counts_as_two_before_a_later_record() {
+        let raw = b":120000 100644 aaa bbb T\0early\0:120000 100644 ccc ddd T\0late\0\0\
+diff --git a/early b/early\ndeleted file mode 120000\n--- a/early\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\\ No newline at end of file\n\
+diff --git a/early b/early\nnew file mode 100644\n--- /dev/null\n+++ b/early\n@@ -0,0 +1 @@\n+early text\n\
+diff --git a/late b/late\ndeleted file mode 120000\n--- a/late\n+++ /dev/null\n@@ -1 +0,0 @@\n-elsewhere\n\\ No newline at end of file\n\
+diff --git a/late b/late\nnew file mode 100644\n--- /dev/null\n+++ b/late\n@@ -0,0 +1 @@\n+late text\n";
+        for (name, wanted) in [
+            (
+                "early",
+                "diff --git a/early b/early\ndeleted file mode 120000\n--- a/early\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\\ No newline at end of file\n\
+diff --git a/early b/early\nnew file mode 100644\n--- /dev/null\n+++ b/early\n@@ -0,0 +1 @@\n+early text\n",
+            ),
+            (
+                "late",
+                "diff --git a/late b/late\ndeleted file mode 120000\n--- a/late\n+++ /dev/null\n@@ -1 +0,0 @@\n-elsewhere\n\\ No newline at end of file\n\
+diff --git a/late b/late\nnew file mode 100644\n--- /dev/null\n+++ b/late\n@@ -0,0 +1 @@\n+late text\n",
+            ),
+        ] {
+            let Shown::Patch(patch) = read_show(&raw[..], Path::new(name)).unwrap() else {
+                panic!("no patch for {name}")
+            };
+            assert_eq!(patch.kind, CommitChangeKind::Edited);
+            let text = patch.patch.unwrap();
+            assert_eq!(text, wanted);
+            assert_eq!(patch.bytes, text.len() as u64);
+            assert!(!patch.truncated && !patch.binary);
+        }
+        // Either section binary makes the change binary.
+        let binary = b":120000 100644 aaa bbb T\0a.bin\0\0\
+diff --git a/a.bin b/a.bin\ndeleted file mode 120000\n--- a/a.bin\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\
+diff --git a/a.bin b/a.bin\nnew file mode 100644\nBinary files /dev/null and b/a.bin differ\n";
+        let Shown::Patch(patch) = read_show(&binary[..], Path::new("a.bin")).unwrap() else {
+            panic!("no patch")
+        };
+        assert!(patch.binary && patch.patch.is_none());
+    }
+
+    #[test]
+    fn a_type_changes_second_section_naming_another_path_is_refused() {
+        let raw = b":120000 100644 aaa bbb T\0a.txt\0\0\
+diff --git a/a.txt b/a.txt\ndeleted file mode 120000\n--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\
+diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/other.txt\n@@ -0,0 +1 @@\n+text\n";
+        assert!(read_show(&raw[..], Path::new("a.txt")).is_err());
     }
 
     #[test]

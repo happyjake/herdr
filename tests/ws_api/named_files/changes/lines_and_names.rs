@@ -893,6 +893,94 @@ fn a_file_that_replaced_a_folder_answers_its_own_lines_and_nothing_of_the_folder
     assert_eq!(reply["result"]["bytes"], patch.len(), "{reply}");
 }
 
+/// The id the pane's landed list gives the commit `subject`.
+fn landed_id(fixture: &NamedFileServer, pane: &str, subject: &str) -> Value {
+    let landed = commits(fixture, pane)["landed"].clone();
+    landed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|commit| commit["subject"] == subject)
+        .unwrap_or_else(|| panic!("{subject}: {landed}"))["id"]
+        .clone()
+}
+
+/// Git's own patch of `path` in HEAD.
+fn own_patch(root: &Path, path: &str) -> String {
+    git(
+        root,
+        &[
+            "show",
+            "--format=",
+            "--patch",
+            "--abbrev=64",
+            "-U3",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+            "--",
+            path,
+        ],
+    )
+}
+
+/// `entry` was `before` and became `after` in the commit `change kind`:
+/// its change is both of git's sections for it, the old kind's removal and
+/// the new kind's creation, and nothing else.
+fn assert_both_kinds(before: impl Fn(&Path), after: impl Fn(&Path), removed: &str, added: &str) {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/kinds");
+    repo(&root, "main");
+    fs::write(root.join("target.txt"), "the target\n").unwrap();
+    before(&root.join("entry"));
+    commit_all(&root, "first kind");
+    fs::remove_file(root.join("entry")).unwrap();
+    after(&root.join("entry"));
+    commit_all(&root, "change kind");
+    let pane = fixture.pane_at(&root);
+    let entry = found(fixture, &pane, "entry");
+    let commit = landed_id(fixture, &pane, "change kind");
+    let reply = commit_change(fixture, &pane, &commit, &entry);
+    let own = own_patch(&root, "entry");
+    assert_eq!(
+        own.matches("diff --git a/entry b/entry\n").count(),
+        2,
+        "{own}"
+    );
+    assert!(own.contains(removed) && own.contains(added), "{own}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_commit_change","id":commit,"path":"entry","kind":"edited",
+            "patch":own,"bytes":own.len(),"truncated":false
+        }),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_link_that_became_a_regular_file_answers_the_links_removal_and_the_files_lines() {
+    assert_both_kinds(
+        |entry| std::os::unix::fs::symlink("target.txt", entry).unwrap(),
+        |entry| fs::write(entry, "its own line\n").unwrap(),
+        "\n-target.txt\n",
+        "\n+its own line\n",
+    );
+}
+
+#[test]
+fn a_regular_file_that_became_a_link_answers_the_files_removal_and_the_links_target() {
+    assert_both_kinds(
+        |entry| fs::write(entry, "its own line\n").unwrap(),
+        |entry| std::os::unix::fs::symlink("target.txt", entry).unwrap(),
+        "\n-its own line\n",
+        "\n+target.txt\n",
+    );
+}
+
 // A named file is read in the checkout it lies in.
 
 /// The id of a file the pane printed.
