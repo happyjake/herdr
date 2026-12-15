@@ -223,17 +223,6 @@ impl Lane {
         }
     }
 
-    /// Forgets a kept search answer that can no longer be served.
-    pub(super) fn discard_find_answer(&self, root: &Path, ready: &Ready) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = state.checkouts.get_mut(root) {
-            entry.kept.retain(|item| {
-                !matches!(item.query, Query::Find(_))
-                    || !Arc::ptr_eq(&item.ready.answer, &ready.answer)
-            });
-        }
-    }
-
     pub(super) fn changed_list(&self, repo: &Repository, listing: &Arc<Listing>) -> Option<Ready> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state

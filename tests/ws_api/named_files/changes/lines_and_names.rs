@@ -1540,45 +1540,35 @@ fn find_name_spends_its_count_bound_on_allowed_lines_only() {
 }
 
 #[test]
-fn find_name_served_again_drops_the_rows_and_lines_of_a_file_refused_since() {
+fn find_name_served_again_drops_the_rows_of_a_file_refused_since_and_keeps_its_count() {
     let _lock = test_lock();
     let linked = linked(LinkTo::Outside, &[]);
     let reply = linked.find("widget");
+    let searched = Instant::now();
     assert_eq!(reply["result"]["total"], 5, "{reply}");
     assert_eq!(rows(&reply).len(), 5, "{reply}");
     let before = lane_calls(&linked.stand_in).len();
     linked.link();
     // Asked again inside the time a search is kept: the kept search is
-    // served, without its file that is refused now.
+    // served. Its count speaks of the lines of files allowed when they
+    // were read; the rows of the file refused now are gone.
     let reply = linked.find("widget");
     assert_eq!(rows(&reply), allowed_rows(), "{reply}");
-    assert_eq!(reply["result"]["total"], 3, "{reply}");
-    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    assert_eq!(reply["result"]["total"], 5, "{reply}");
+    assert!(reply["result"]["age_ms"].as_u64().unwrap() > 0, "{reply}");
     let calls = settled_calls(&linked.stand_in, before);
     assert!(
         !calls.iter().any(|line| line.contains(" grep ")),
         "{calls:?}"
     );
-}
-
-#[test]
-fn find_name_searches_again_when_a_capped_count_loses_a_file_refused_since() {
-    let _lock = test_lock();
-    let linked = linked(LinkTo::Outside, &[("HERDR_TEST_FIND_COUNT_LIMIT", "3")]);
-    let reply = linked.find("widget");
-    assert_eq!(reply["result"]["total"], 3, "{reply}");
-    assert_eq!(reply["result"]["total_capped"], true, "{reply}");
-    let before = lane_calls(&linked.stand_in).len();
-    linked.link();
-    // The capped count cannot say how many allowed lines were left unread:
-    // the kept search is not served, and a new one counts them.
+    // Once the kept time is over, a new search counts nothing of it.
+    if let Some(left) = Duration::from_millis(10_500).checked_sub(searched.elapsed()) {
+        thread::sleep(left);
+    }
     let reply = linked.find("widget");
     assert_eq!(rows(&reply), allowed_rows(), "{reply}");
     assert_eq!(reply["result"]["total"], 3, "{reply}");
     assert!(reply["result"].get("total_capped").is_none(), "{reply}");
-    let calls = settled_calls(&linked.stand_in, before);
-    let greps = calls.iter().filter(|line| line.contains(" grep ")).count();
-    assert_eq!(greps, 1, "{calls:?}");
 }
 
 #[test]
@@ -2104,6 +2094,13 @@ fn measure_lines_history_and_find_name_on_a_big_repository() {
             whole["result"]["total"],
             whole["result"]["total_capped"],
             whole["result"]["matches"].as_array().map_or(0, Vec::len)
+        );
+        // A repeat inside the time a search is kept.
+        sample(
+            &stand_in,
+            "pane.name.find",
+            json!({"pane_id":pane,"name":name,"file_id":busy}),
+            &format!("find {label} repeat"),
         );
     }
     // Warm asks with 4,096 named files in the pane's table.

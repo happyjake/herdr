@@ -8,8 +8,9 @@
 //! each line around the name and the best rows are held, and the read stops,
 //! killing git, once the count passes its bound. Each file is judged on disk
 //! once, at its first counted line: a refused one adds no row and no count
-//! and does not spend the bound. The answer judges each counted file once
-//! more and totals the files that still pass.
+//! and does not spend the bound. The count speaks of the lines of files that
+//! were allowed when they were read; each reply judges the files of its rows
+//! again, the files it hands over to be opened.
 use std::cmp::Ordering as Order;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -92,9 +93,8 @@ pub(in crate::api::named_files::changes) struct FindQuery {
 
 pub(in crate::api::named_files::changes) struct Found {
     pub(super) rows: Vec<Row>,
-    /// The counted lines of each file that passed its judgment, in git's
-    /// order: their sum is the count.
-    pub(super) counts: Vec<(PathBuf, usize)>,
+    /// The lines counted, of files allowed when they were read.
+    pub(super) total: usize,
     pub(super) capped: bool,
     pub(super) took_ms: u64,
 }
@@ -272,34 +272,18 @@ impl FindRequest<'_> {
             }
             _ => return Err(PrepareError::Pending),
         };
-        // Each counted file is judged on disk once more, at answer time: a
-        // file refused since the search loses its rows and its lines.
+        // Each file a row names is judged on disk once, at answer time: the
+        // rows are what the reply hands over to be opened.
         let root = &prepared.repo.root;
-        let mut verdicts: HashMap<&Path, bool> = HashMap::with_capacity(found.counts.len());
-        let mut total = 0;
-        let mut dropped = false;
-        for (path, count) in &found.counts {
-            let allowed = *verdicts
-                .entry(path.as_path())
-                .or_insert_with(|| checkout::allowed(&policy.policy, &root.join(path), false));
-            if allowed {
-                total += count;
-            } else {
-                dropped = true;
-            }
-        }
-        if dropped && found.capped {
-            // A capped count without the refused file's lines cannot say
-            // how many allowed lines were left unread: search again.
-            shared
-                .changes
-                .discard_find_answer(&prepared.repo.root, &ready);
-            return Err(PrepareError::Pending);
-        }
+        let mut verdicts: HashMap<&Path, bool> = HashMap::new();
         let rows: Vec<&Row> = found
             .rows
             .iter()
-            .filter(|row| verdicts.get(row.path.as_path()).copied().unwrap_or(false))
+            .filter(|row| {
+                *verdicts.entry(row.path.as_path()).or_insert_with(|| {
+                    checkout::allowed(&policy.policy, &root.join(&row.path), false)
+                })
+            })
             .take(ROWS)
             .collect();
         if !prepared.is_current(shared, listing, policy) {
@@ -324,7 +308,7 @@ impl FindRequest<'_> {
         Ok(PaneNameFind {
             checkout: Some(checkout),
             matches,
-            total,
+            total: found.total,
             total_capped: found.capped,
             partial: false,
             age_ms: if cached {
@@ -360,14 +344,13 @@ pub(in crate::api::named_files::changes) fn read(
     })?;
     let mut found = found.unwrap_or_else(|| Found {
         rows: Vec::new(),
-        counts: Vec::new(),
+        total: 0,
         capped: false,
         took_ms: 0,
     });
     found.took_ms = ms(start.elapsed());
     tracing::debug!(
-        total = found.counts.iter().map(|(_, count)| count).sum::<usize>(),
-        files = found.counts.len(),
+        total = found.total,
         capped = found.capped,
         took_ms = found.took_ms,
         "name search read"
@@ -382,9 +365,10 @@ struct Scan<'a> {
     policy: &'a Policy,
     root: &'a Path,
     rows: Vec<Row>,
-    counts: Vec<(PathBuf, usize)>,
-    /// The last file judged refused: git writes a file's lines together, so
-    /// a file is judged once, at its first counted line.
+    /// The last file judged allowed and the last judged refused: git writes
+    /// a file's lines together, so a file is judged once, at its first
+    /// counted line.
+    allowed: Option<PathBuf>,
     refused: Option<PathBuf>,
     total: usize,
 }
@@ -398,7 +382,7 @@ impl<'a> Scan<'a> {
             policy,
             root,
             rows: Vec::new(),
-            counts: Vec::new(),
+            allowed: None,
             refused: None,
             total: 0,
         }
@@ -410,11 +394,11 @@ impl<'a> Scan<'a> {
         if self.refused.as_deref() == Some(path) {
             return false;
         }
-        if self.counts.last().is_some_and(|(last, _)| last == path) {
+        if self.allowed.as_deref() == Some(path) {
             return true;
         }
         if checkout::allowed(self.policy, &self.root.join(path), false) {
-            self.counts.push((path.to_path_buf(), 0));
+            self.allowed = Some(path.to_path_buf());
             true
         } else {
             self.refused = Some(path.to_path_buf());
@@ -449,9 +433,6 @@ impl<'a> Scan<'a> {
                 break;
             }
             self.total += 1;
-            if let Some((_, count)) = self.counts.last_mut() {
-                *count += 1;
-            }
             let row = Row {
                 definition: found.definition,
                 tapped: self.tapped == Some(path.as_path()),
@@ -466,7 +447,7 @@ impl<'a> Scan<'a> {
         Ok((
             Found {
                 rows: self.rows,
-                counts: self.counts,
+                total: self.total,
                 capped: stopped,
                 took_ms: 0,
             },
