@@ -825,6 +825,19 @@ fn find_name_cuts_a_long_line_around_the_name_on_a_character() {
     assert_eq!(short, "a \u{fffd} cog", "{reply}");
 }
 
+/// The older question's git ends well before the 5-second lease of its
+/// pane would have ended it.
+fn gone_before_the_lease_ends(pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the older git outlived the newer question"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn the_newest_find_of_a_pane_wins_and_the_older_git_is_gone() {
     let _lock = test_lock();
@@ -848,7 +861,7 @@ fn the_newest_find_of_a_pane_wins_and_the_older_git_is_gone() {
         json!({"pane_id":pane,"name":"second","file_id":tapped}),
     );
     assert_eq!(second["result"]["partial"], true, "{second}");
-    until(|| (!alive(older)).then_some(()));
+    gone_before_the_lease_ends(older);
     fs::remove_file(root.join(".git/stall-grep")).unwrap();
     let reply = find(fixture, &pane, "second", &tapped);
     assert_eq!(rows(&reply), [("use.txt".to_owned(), 3, false)], "{reply}");
@@ -875,7 +888,7 @@ fn the_newest_line_question_of_a_pane_wins_and_the_older_git_is_gone() {
     let older = stand_in.child_matching(before, |line| line.contains(" blame "));
     assert!(alive(older));
     assert_eq!(ask(4)["result"]["pending"], true);
-    until(|| (!alive(older)).then_some(()));
+    gone_before_the_lease_ends(older);
     fs::remove_file(root.join(".git/stall-blame")).unwrap();
     let reply = line_change(fixture, &pane, &id, 4);
     assert_eq!(reply["result"]["line_then"], 2, "{reply}");
@@ -1263,7 +1276,7 @@ fn measure_lines_history_and_find_name_on_a_big_repository() {
             (n / 100) % 10
         ));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let rare = if n % 7_000 == 3 { "rareName();\n" } else { "" };
+        let rare = if n % 7_500 == 3 { "rareName();\n" } else { "" };
         fs::write(path, format!("export const common = {n};\n{rare}")).unwrap();
     }
     commit(&root);
