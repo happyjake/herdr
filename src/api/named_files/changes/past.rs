@@ -312,9 +312,13 @@ pub(super) fn file_log(
 
 /// Reads `RS oid US short US time US subject NUL`, then the file's
 /// `LF status NUL path NUL [path NUL]`, for each commit.
+/// Parses the log's commits, newest first. Git's follow walks on into the
+/// file a copy came from: the commit that made the copy is the last one
+/// read.
 fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBuf)>> {
     let mut commits: Vec<(Commit, PathBuf)> = Vec::new();
     let mut rest = output;
+    let mut copied = false;
     while let Some(record) = rest.strip_prefix(b"\x1e") {
         let header_end = record
             .iter()
@@ -337,6 +341,7 @@ fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBu
             let status = fields.next().ok_or_else(invalid)?;
             let first = fields.next().ok_or_else(invalid)?;
             let mut used = status.len() + first.len() + 2;
+            copied = status.first() == Some(&b'C');
             let then = if matches!(status.first(), Some(b'R' | b'C')) {
                 let second = fields.next().ok_or_else(invalid)?;
                 used += second.len() + 1;
@@ -361,6 +366,9 @@ fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBu
             },
             path,
         ));
+        if copied {
+            return Ok(commits);
+        }
     }
     if !rest.is_empty() {
         return Err(invalid());
@@ -1131,6 +1139,15 @@ mod tests {
         );
         assert_eq!(commits[1].0.subject, "two");
         assert!(parse_file_log(b"\x1ezz\x1f1\x1f1\x1fs\0", Path::new("a")).is_err());
+        // A copy is the last commit: what git lists after it is another
+        // file's history.
+        let copied = format!(
+            "\x1e{one}\x1f1111111\x1f30\x1fcopy\0\nC090\0conf/.env\0sample.conf\0\
+             \x1e{two}\x1f2222222\x1f20\x1fsecret\0\nA\0conf/.env\0"
+        );
+        let commits = parse_file_log(copied.as_bytes(), Path::new("sample.conf")).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].1, PathBuf::from("sample.conf"));
     }
 
     #[test]

@@ -742,25 +742,74 @@ fn a_commit_that_adds_a_near_copy_of_an_allowed_file_answers_new_with_its_own_li
     assert!(!reply.to_string().contains("base-only"), "{reply}");
 }
 
+/// The history of a near copy is the commit that made it: a copy is never
+/// followed into the file it was copied from, also when that file changes
+/// later on a branch the default branch does not hold.
+fn assert_history_ends_at_the_copy(original: &str, secret: &str, copy: &str, value: &str) {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = copies(fixture, original, secret, copy, value);
+    git(&root, &["switch", "-q", "-c", "feature"]);
+    fs::write(root.join(original), settings("rotated-later")).unwrap();
+    commit_all(&root, "rotate the original");
+    let id = found(fixture, &pane, copy);
+    let reply = history(fixture, &pane, &id);
+    let result = &reply["result"];
+    let subjects: Vec<&str> = result["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|commit| commit["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects, ["samples"], "{reply}");
+    assert_eq!(result["more"], false, "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, &pane, &ids[0], &id);
+    assert_additions_only(&reply, copy, original, &settings(value));
+    // No id was given for the original's commits.
+    let reply = card(fixture, &pane, &json!("k_2"));
+    assert_eq!(code(&reply), "commit_unknown", "{reply}");
+}
+
 #[test]
-fn the_history_of_a_near_copy_lists_the_refused_files_commit_and_refuses_its_change() {
+fn the_history_of_a_near_copy_of_a_refused_file_ends_at_the_copy() {
+    let _lock = test_lock();
+    assert_history_ends_at_the_copy("conf/.env", "hunter2-real", "sample.conf", "changeme");
+}
+
+#[test]
+fn the_history_of_a_near_copy_of_an_allowed_file_ends_at_the_copy() {
+    let _lock = test_lock();
+    assert_history_ends_at_the_copy("base.conf", "base-only", "copy.conf", "copied");
+}
+
+#[test]
+fn a_renamed_file_edited_later_lists_every_commit_across_both_names() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
-    let (_root, pane) = copies(
-        fixture,
-        "conf/.env",
-        "hunter2-real",
-        "sample.conf",
-        "changeme",
+    let (root, pane) = renamed_story(fixture);
+    fs::write(root.join("tale.txt"), "the end\n").unwrap();
+    commit_all(&root, "edit the tale");
+    let id = found(fixture, &pane, "tale.txt");
+    let reply = history(fixture, &pane, &id);
+    let subjects: Vec<&str> = reply["result"]["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|commit| commit["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            "edit the tale",
+            "rename story",
+            "add a top",
+            "edit beta",
+            "create story"
+        ],
+        "{reply}"
     );
-    let sample = found(fixture, &pane, "sample.conf");
-    let reply = history(fixture, &pane, &sample);
-    let ids = history_ids(&reply);
-    assert_eq!(ids.len(), 2, "{reply}");
-    let reply = commit_change(fixture, &pane, &ids[1], &sample);
-    assert_eq!(code(&reply), "file_refused", "{reply}");
-    assert!(!reply.to_string().contains("hunter2-real"), "{reply}");
 }
 
 #[test]
