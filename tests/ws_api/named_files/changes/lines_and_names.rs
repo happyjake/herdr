@@ -536,6 +536,153 @@ fn a_path_from_then_or_its_rename_source_refused_now_is_file_refused() {
     }
 }
 
+/// The lines of a near copy: `secret` takes the place of the one line the
+/// copy changes.
+fn settings(secret: &str) -> String {
+    let mut text: String = (1..=12)
+        .map(|n| format!("SETTING_{n}=value {n}\n"))
+        .collect();
+    text.push_str(&format!("PASSWORD={secret}\n"));
+    text
+}
+
+/// A checkout where `original` is committed first with the line
+/// `PASSWORD=<secret>`, then `copy` is added as a near copy of it.
+fn copies(
+    fixture: &NamedFileServer,
+    original: &str,
+    secret: &str,
+    copy: &str,
+    value: &str,
+) -> (PathBuf, String) {
+    let root = fixture.home.join("proj/copies");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("conf")).unwrap();
+    fs::write(root.join(original), settings(secret)).unwrap();
+    commit_all(&root, "settings");
+    fs::write(root.join(copy), settings(value)).unwrap();
+    commit_all(&root, "samples");
+    let pane = fixture.pane_at(&root);
+    (root.canonicalize().unwrap(), pane)
+}
+
+/// A patch that adds every line of a new file and names no other path.
+fn assert_additions_only(reply: &Value, path: &str, other: &str, lines: &str) {
+    let result = &reply["result"];
+    assert_eq!(result["kind"], "new", "{reply}");
+    assert_eq!(result["path"], path, "{reply}");
+    assert!(result.get("from").is_none(), "{reply}");
+    let patch = result["patch"].as_str().unwrap();
+    assert!(!patch.contains(other), "{patch}");
+    assert!(!patch.contains("copy from"), "{patch}");
+    assert!(patch.contains("--- /dev/null\n"), "{patch}");
+    let added: String = lines.lines().map(|line| format!("+{line}\n")).collect();
+    assert!(patch.contains(&added), "{patch}");
+    for line in patch.lines() {
+        assert!(
+            !line.starts_with('-') || line == "--- /dev/null",
+            "{line}: {patch}"
+        );
+        assert!(!line.starts_with(' '), "{line}: {patch}");
+    }
+}
+
+#[test]
+fn a_commit_that_adds_a_near_copy_of_a_refused_file_answers_new_with_its_own_lines() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = copies(
+        fixture,
+        "conf/.env",
+        "hunter2-real",
+        "sample.conf",
+        "changeme",
+    );
+    let sample = found(fixture, &pane, "sample.conf");
+    let ids = history_ids(&history(fixture, &pane, &sample));
+    let reply = commit_change(fixture, &pane, &ids[0], &sample);
+    assert_additions_only(&reply, "sample.conf", "conf/.env", &settings("changeme"));
+    assert!(!reply.to_string().contains("hunter2-real"), "{reply}");
+}
+
+#[test]
+fn a_commit_that_adds_a_near_copy_of_an_allowed_file_answers_new_with_its_own_lines() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = copies(fixture, "base.conf", "base-only", "copy.conf", "copied");
+    let copy = found(fixture, &pane, "copy.conf");
+    let ids = history_ids(&history(fixture, &pane, &copy));
+    let reply = commit_change(fixture, &pane, &ids[0], &copy);
+    assert_additions_only(&reply, "copy.conf", "base.conf", &settings("copied"));
+    assert!(!reply.to_string().contains("base-only"), "{reply}");
+}
+
+#[test]
+fn the_history_of_a_near_copy_lists_the_refused_files_commit_and_refuses_its_change() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = copies(
+        fixture,
+        "conf/.env",
+        "hunter2-real",
+        "sample.conf",
+        "changeme",
+    );
+    let sample = found(fixture, &pane, "sample.conf");
+    let reply = history(fixture, &pane, &sample);
+    let ids = history_ids(&reply);
+    assert_eq!(ids.len(), 2, "{reply}");
+    let reply = commit_change(fixture, &pane, &ids[1], &sample);
+    assert_eq!(code(&reply), "file_refused", "{reply}");
+    assert!(!reply.to_string().contains("hunter2-real"), "{reply}");
+}
+
+#[test]
+fn a_rename_with_an_edit_answers_the_patch_between_the_two_names_with_its_context() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/moved");
+    repo(&root, "main");
+    let lines: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+    fs::write(root.join("old.txt"), &lines).unwrap();
+    commit_all(&root, "old");
+    git(&root, &["mv", "old.txt", "new.txt"]);
+    fs::write(root.join("new.txt"), lines.replace("line 5\n", "LINE 5\n")).unwrap();
+    commit_all(&root, "move and edit");
+    let pane = fixture.pane_at(&root);
+    let moved = found(fixture, &pane, "new.txt");
+    let ids = history_ids(&history(fixture, &pane, &moved));
+    let reply = commit_change(fixture, &pane, &ids[0], &moved);
+    let result = &reply["result"];
+    assert_eq!(result["kind"], "renamed", "{reply}");
+    assert_eq!(result["path"], "new.txt", "{reply}");
+    assert_eq!(result["from"], "old.txt", "{reply}");
+    let patch = result["patch"].as_str().unwrap();
+    assert!(patch.contains("--- a/old.txt\n+++ b/new.txt\n"), "{patch}");
+    // Three lines of context on each side of the edit.
+    assert!(
+        patch
+            .contains("\n line 2\n line 3\n line 4\n-line 5\n+LINE 5\n line 6\n line 7\n line 8\n"),
+        "{patch}"
+    );
+    // The name it came from, refused now, refuses the change.
+    fixture.reload("extra_secrets = ['old.txt']");
+    let reply = fixture.request(
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":ids[0],"file_id":moved}),
+    );
+    let reply = if reply["result"]["pending"] == true {
+        commit_change(fixture, &pane, &ids[0], &moved)
+    } else {
+        reply
+    };
+    assert_eq!(code(&reply), "file_refused", "{reply}");
+}
+
 // Find name.
 
 /// A checkout with lines that hold `widget` in the ways the ranking tells

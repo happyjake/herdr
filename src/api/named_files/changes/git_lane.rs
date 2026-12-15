@@ -654,7 +654,9 @@ pub(super) enum Command {
     Excludes,
     MergeBase,
     ObjectFormat,
-    Raw { counts: bool },
+    Raw {
+        counts: bool,
+    },
     CachedRaw,
     Patch,
     CheckedPatch,
@@ -673,6 +675,9 @@ pub(super) enum Command {
     Unlanded,
     Tracked,
     CommitPatch,
+    /// The same without following the path: a commit that added the file
+    /// shows it added, never copied from another file.
+    CommitPatchAlone,
     Grep,
 }
 
@@ -883,6 +888,24 @@ impl Command {
                 "--no-notes",
                 "-U3",
             ],
+            Self::CommitPatchAlone => &[
+                "show",
+                "--format=",
+                "--raw",
+                "--abbrev=64",
+                "-z",
+                "--patch",
+                "--no-renames",
+                "--diff-merges=first-parent",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--no-show-signature",
+                "--no-notes",
+                "-U3",
+            ],
             // `--`, the name as fixed text, `--` and what is left out follow.
             Self::Grep => &[
                 "grep",
@@ -1057,7 +1080,10 @@ impl Git<'_> {
                 "-c",
             ])
             .arg(format!("core.hooksPath={null}"));
-        if matches!(operation, Command::ContentIds) {
+        if matches!(
+            operation,
+            Command::ContentIds | Command::CommitPatch | Command::CommitPatchAlone
+        ) {
             command.args(["-c", "core.quotePath=true"]);
         }
         if let Some(excludes) = excludes {

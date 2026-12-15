@@ -402,9 +402,25 @@ pub(super) fn commit_patch(
         OsStr::new("--"),
         query.path.as_os_str(),
     ];
-    match git.run(&repo.root, Command::CommitPatch, &args, None, read_show) {
-        Ok(Some(Some(patch))) => Ok(Answer::CommitPatch(Box::new(patch))),
-        Ok(Some(None)) => Ok(Answer::CommitPatch(Box::new(CommitPatch {
+    let show = |operation| {
+        git.run_until(&repo.root, operation, &args, None, |stdout| {
+            // A copy is not read on: git is stopped at once.
+            read_show(stdout, &query.path).map(|shown| {
+                let copy = matches!(shown, Shown::Copy);
+                (shown, copy)
+            })
+        })
+    };
+    let shown = match show(Command::CommitPatch) {
+        // Following the path drew a file the commit added as a copy of
+        // another file: it is read again without following it.
+        Ok(Some(Shown::Copy)) => show(Command::CommitPatchAlone),
+        shown => shown,
+    };
+    match shown {
+        Ok(Some(Shown::Patch(patch))) => Ok(Answer::CommitPatch(Box::new(patch))),
+        Ok(Some(Shown::Copy)) => Err(io::Error::other("a copy without following")),
+        Ok(Some(Shown::Untouched)) => Ok(Answer::CommitPatch(Box::new(CommitPatch {
             kind: CommitChangeKind::None,
             path: query.path.clone(),
             from: None,
@@ -420,10 +436,18 @@ pub(super) fn commit_patch(
     }
 }
 
-fn read_show(stdout: impl Read) -> io::Result<Option<CommitPatch>> {
+enum Shown {
+    Untouched,
+    /// Git drew the file as a copy of another one.
+    Copy,
+    Patch(CommitPatch),
+}
+
+/// Reads what git showed for `then`, the path the file had in the commit.
+fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
     let mut input = BufReader::new(stdout);
     if input.fill_buf()?.is_empty() {
-        return Ok(None);
+        return Ok(Shown::Untouched);
     }
     let mut meta = Vec::new();
     if !read_record(&mut input, &mut meta)? || !meta.starts_with(b":") {
@@ -447,18 +471,14 @@ fn read_show(stdout: impl Read) -> io::Result<Option<CommitPatch>> {
             let second = path_from_git(&second).ok_or_else(invalid)?;
             (CommitChangeKind::Renamed, second, Some(first))
         }
-        Some(b'C') => {
-            let mut second = Vec::new();
-            if !read_record(&mut input, &mut second)? {
-                return Err(invalid());
-            }
-            let second = path_from_git(&second).ok_or_else(invalid)?;
-            (CommitChangeKind::New, second, None)
-        }
+        Some(b'C') => return Ok(Shown::Copy),
         Some(b'A') => (CommitChangeKind::New, first, None),
         Some(b'D') => (CommitChangeKind::Deleted, first, None),
         _ => (CommitChangeKind::Edited, first, None),
     };
+    if path != then {
+        return Err(foreign());
+    }
     let submodule = old_mode == &b":160000"[..] || new_mode == &b"160000"[..];
     let kind = if submodule {
         CommitChangeKind::Submodule
@@ -493,7 +513,12 @@ fn read_show(stdout: impl Read) -> io::Result<Option<CommitPatch>> {
             .map_or(0, |offset| offset + 1);
         prefix.truncate(end);
     }
-    Ok(Some(CommitPatch {
+    // Whatever git's status said, the patch's own header names the path
+    // then and the name it was renamed from, nothing else.
+    if !header_names_only(&prefix, &path, from.as_deref()) {
+        return Err(foreign());
+    }
+    Ok(Shown::Patch(CommitPatch {
         kind,
         path,
         from,
@@ -502,6 +527,64 @@ fn read_show(stdout: impl Read) -> io::Result<Option<CommitPatch>> {
         truncated,
         binary,
     }))
+}
+
+/// A show output that names a path other than the file's own: never
+/// answered.
+fn foreign() -> io::Error {
+    io::Error::other("the patch names another path")
+}
+
+/// Whether every path the patch's header names (`--- a/`, `+++ b/`,
+/// `rename from`, `rename to`, `copy from`, `copy to`) is `path` or `from`.
+/// The header ends at the first hunk.
+fn header_names_only(patch: &[u8], path: &Path, from: Option<&Path>) -> bool {
+    for line in patch.split(|&byte| byte == b'\n') {
+        if line.starts_with(b"@@") {
+            break;
+        }
+        let named = if let Some(rest) = line
+            .strip_prefix(b"--- ")
+            .or_else(|| line.strip_prefix(b"+++ "))
+        {
+            if rest == b"/dev/null" {
+                continue;
+            }
+            let rest = rest.strip_suffix(b"\t").unwrap_or(rest);
+            let Ok(name) = unquote(rest) else {
+                return false;
+            };
+            match name
+                .strip_prefix(b"a/")
+                .or_else(|| name.strip_prefix(b"b/"))
+            {
+                Some(name) => name.to_vec(),
+                None => return false,
+            }
+        } else if let Some(rest) = [
+            &b"rename from "[..],
+            b"rename to ",
+            b"copy from ",
+            b"copy to ",
+        ]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(*prefix))
+        {
+            let Ok(name) = unquote(rest) else {
+                return false;
+            };
+            name
+        } else {
+            continue;
+        };
+        let Some(named) = path_from_git(&named) else {
+            return false;
+        };
+        if named != path && Some(named.as_path()) != from {
+            return false;
+        }
+    }
+    true
 }
 
 // The requests.
@@ -1044,14 +1127,46 @@ mod tests {
     #[test]
     fn a_commit_patch_reads_its_raw_line_then_its_patch() {
         let raw = b":100644 100644 aaa bbb R070\0story.txt\0tale.txt\0\0diff --git a/story.txt b/tale.txt\n-beta\n+BETA\n";
-        let patch = read_show(&raw[..]).unwrap().unwrap();
+        let Shown::Patch(patch) = read_show(&raw[..], Path::new("tale.txt")).unwrap() else {
+            panic!("no patch")
+        };
         assert_eq!(patch.kind, CommitChangeKind::Renamed);
         assert_eq!(patch.from, Some(PathBuf::from("story.txt")));
         assert_eq!(patch.path, PathBuf::from("tale.txt"));
         assert!(patch.patch.unwrap().starts_with("diff --git"));
         let binary = b":100644 100644 aaa bbb M\0b.bin\0\0diff --git a/b.bin b/b.bin\nBinary files a/b.bin and b/b.bin differ\n";
-        let patch = read_show(&binary[..]).unwrap().unwrap();
+        let Shown::Patch(patch) = read_show(&binary[..], Path::new("b.bin")).unwrap() else {
+            panic!("no patch")
+        };
         assert!(patch.binary && patch.patch.is_none() && patch.bytes == 0);
-        assert!(read_show(&b""[..]).unwrap().is_none());
+        assert!(matches!(
+            read_show(&b""[..], Path::new("a")).unwrap(),
+            Shown::Untouched
+        ));
+    }
+
+    #[test]
+    fn a_patch_whose_header_names_another_path_is_refused() {
+        let third = b":100644 100644 aaa bbb M\0a.txt\0\0diff --git a/a.txt b/a.txt\n--- a/other.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        let a = Path::new("a.txt");
+        assert!(read_show(&third[..], a).is_err());
+        let copy = b":000000 100644 aaa bbb A\0a.txt\0\0diff --git a/a.txt b/a.txt\ncopy from secret.txt\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+y\n";
+        assert!(read_show(&copy[..], a).is_err());
+        // A record of another path is never answered.
+        assert!(read_show(&third[..], Path::new("b.txt")).is_err());
+        let quoted = b":100644 100644 aaa bbb M\0sp ace\0\0diff --git a/sp ace b/sp ace\n--- \"a/sp\\303\\251 ace\"\t\n+++ b/sp ace\t\n@@ -1 +1 @@\n-x\n+y\n";
+        assert!(read_show(&quoted[..], Path::new("sp ace")).is_err());
+        assert!(read_show(&quoted[..], Path::new("sp\u{e9} ace")).is_err());
+        // A removed line that reads like a header is a line of the file.
+        let own = b":100644 100644 aaa bbb M\0a.txt\0\0diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n--- a/other.txt\n+y\n";
+        let Shown::Patch(patch) = read_show(&own[..], a).unwrap() else {
+            panic!("no patch")
+        };
+        assert!(patch.patch.is_some());
+        let spaced = b":100644 100644 aaa bbb M\0sp\xc3\xa9 ace\0\0diff --git a/x b/x\n--- \"a/sp\\303\\251 ace\"\t\n+++ \"b/sp\\303\\251 ace\"\t\n@@ -1 +1 @@\n-x\n+y\n";
+        assert!(matches!(
+            read_show(&spaced[..], Path::new("sp\u{e9} ace")).unwrap(),
+            Shown::Patch(_)
+        ));
     }
 }
