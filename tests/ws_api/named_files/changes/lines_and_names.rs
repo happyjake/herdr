@@ -188,11 +188,12 @@ fn uncommitted_new_and_untracked_lines_answer_as_the_contract_says() {
         json!({"type":"pane_line_change","line":1,"uncommitted":true}),
         "{reply}"
     );
+    // A new file not yet added is not committed yet either.
     let untracked = file(&list, "untracked.txt")["id"].clone();
     let reply = line_change(fixture, &pane, &untracked, 1);
     assert_eq!(
         reply["result"],
-        json!({"type":"pane_line_change","checkout":null,"reason":"no_checkout"}),
+        json!({"type":"pane_line_change","line":1,"uncommitted":true}),
         "{reply}"
     );
     let current = version(fixture, &pane, &story);
@@ -306,7 +307,7 @@ fn history_stops_at_fifty_and_says_there_are_more() {
 }
 
 #[test]
-fn a_file_with_no_commits_has_an_empty_history_and_an_untracked_one_none() {
+fn a_staged_or_untracked_file_with_no_commits_has_an_empty_history() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
@@ -320,14 +321,90 @@ fn a_file_with_no_commits_has_an_empty_history_and_an_untracked_one_none() {
     assert_eq!(reply["result"]["more"], false, "{reply}");
     assert!(reply["result"].get("reason").is_none(), "{reply}");
     let reply = history(fixture, &pane, &file(&list, "untracked.txt")["id"]);
+    assert_eq!(reply["result"]["type"], "pane_file_history", "{reply}");
+    assert_eq!(reply["result"]["commits"], json!([]), "{reply}");
+    assert_eq!(reply["result"]["more"], false, "{reply}");
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert!(reply["result"].get("reason").is_none(), "{reply}");
+    assert!(reply["result"].get("checkout").is_none(), "{reply}");
+}
+
+/// A line of a file git holds no commit for, and that file's history.
+fn assert_not_committed_yet(fixture: &NamedFileServer, pane: &str, id: &Value) {
+    let reply = line_change(fixture, pane, id, 1);
     assert_eq!(
         reply["result"],
-        json!({
-            "type":"pane_file_history","checkout":null,"commits":[],"more":false,
-            "partial":false,"age_ms":0,"took_ms":0,"reason":"no_checkout"
-        }),
+        json!({"type":"pane_line_change","line":1,"uncommitted":true}),
         "{reply}"
     );
+    let reply = history(fixture, pane, id);
+    assert_eq!(reply["result"]["type"], "pane_file_history", "{reply}");
+    assert_eq!(reply["result"]["commits"], json!([]), "{reply}");
+    assert_eq!(reply["result"]["more"], false, "{reply}");
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert!(reply["result"].get("reason").is_none(), "{reply}");
+}
+
+#[test]
+fn a_new_file_answers_alike_before_and_after_it_is_added() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(root.join("fresh.txt"), "fresh\n").unwrap();
+    let id = file(&listed(fixture, &pane), "fresh.txt")["id"].clone();
+    let before = version(fixture, &pane, &id);
+    assert_not_committed_yet(fixture, &pane, &id);
+    git(&root, &["add", "fresh.txt"]);
+    assert_eq!(version(fixture, &pane, &id), before);
+    assert_not_committed_yet(fixture, &pane, &id);
+}
+
+#[test]
+fn a_staged_file_before_the_first_commit_is_not_committed_yet() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/unborn");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("first.txt"), "first\n").unwrap();
+    git(&root, &["add", "first.txt"]);
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "first.txt");
+    assert_not_committed_yet(fixture, &pane, &id);
+}
+
+#[test]
+fn a_named_file_outside_every_repository_has_no_checkout() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    let loose = fixture.home.join("loose");
+    fs::create_dir_all(&loose).unwrap();
+    fs::write(loose.join("note.txt"), "note\n").unwrap();
+    name_file(fixture, &pane, &loose.join("note.txt"));
+    let read = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    );
+    let id = read["result"]["read"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file.to_string().contains("note.txt"))
+        .unwrap_or_else(|| panic!("{read}"))["id"]
+        .clone();
+    let reply = line_change(fixture, &pane, &id, 1);
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","checkout":null,"reason":"no_checkout"}),
+        "{reply}"
+    );
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(reply["result"]["reason"], "no_checkout", "{reply}");
+    assert_eq!(reply["result"]["checkout"], Value::Null, "{reply}");
 }
 
 fn command_count(stand_in: &StandIn, offset: usize, word: &str) -> usize {

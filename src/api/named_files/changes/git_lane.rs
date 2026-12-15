@@ -673,7 +673,6 @@ pub(super) enum Command {
     Blame,
     FileLog,
     Unlanded,
-    Tracked,
     CommitPatch,
     /// The same without following the path: a commit that added the file
     /// shows it added, never copied from another file.
@@ -870,7 +869,6 @@ impl Command {
                 "--no-color",
                 "--format=%H",
             ],
-            Self::Tracked => &["ls-files", "--cached", "-z"],
             // The commit, `--` and the path follow.
             Self::CommitPatch => &[
                 "show",

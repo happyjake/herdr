@@ -47,7 +47,8 @@ pub(in crate::api::named_files::changes) struct LineQuery {
 pub(in crate::api::named_files::changes) enum Blamed {
     /// The working file is not the version the request was made for.
     Changed,
-    NotTracked,
+    /// Git holds no commit for the line: the file is new, untracked,
+    /// staged only, or the repository has no commit yet.
     Uncommitted,
     Commit {
         commit: Commit,
@@ -83,7 +84,7 @@ pub(super) fn line(
     let output = match git.output(root, Command::Blame, &args, None) {
         Ok(output) => output.ok_or_else(invalid)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Answer::Blamed(Box::new(Blamed::NotTracked)))
+            return Ok(Answer::Blamed(Box::new(Blamed::Uncommitted)))
         }
         Err(error) => return Err(error),
     };
@@ -219,13 +220,11 @@ pub(in crate::api::named_files::changes) struct FileLogQuery {
 pub(in crate::api::named_files::changes) struct FileLog {
     commits: Vec<(Commit, PathBuf, bool)>,
     more: bool,
-    tracked: bool,
     took_ms: u64,
 }
 
 /// Reads the file's commits from HEAD, following a rename, then which of
-/// them the default branch does not hold: at most two data commands. A file
-/// with no commits is looked up in the index instead.
+/// them the default branch does not hold: at most two data commands.
 pub(super) fn file_log(
     git: &Git<'_>,
     repo: &Repository,
@@ -257,12 +256,10 @@ pub(super) fn file_log(
         None => Vec::new(),
     };
     if commits.is_empty() {
-        let args = [OsStr::new("--"), path];
-        let tracked = !required(git, root, Command::Tracked, &args, None)?.is_empty();
+        // Not committed yet: tracked or not, the file has no history.
         return Ok(Answer::FileLog(Box::new(FileLog {
             commits: Vec::new(),
             more: false,
-            tracked,
             took_ms: ms(start.elapsed()),
         })));
     }
@@ -309,7 +306,6 @@ pub(super) fn file_log(
             })
             .collect(),
         more,
-        tracked: true,
         took_ms: ms(start.elapsed()),
     })))
 }
@@ -756,7 +752,6 @@ pub(in crate::api) fn handle_line_change(
     };
     let result = match blamed.as_ref() {
         Blamed::Changed => return failure(id, "file_changed"),
-        Blamed::NotTracked => return no_line_checkout(id, ChangeListReason::NoCheckout),
         Blamed::Uncommitted => PaneLineChange::Uncommitted {
             line,
             uncommitted: true,
@@ -895,9 +890,6 @@ pub(in crate::api) fn handle_file_history(
         Answer::RepositoryRefused => return no_history(id, ChangeListReason::NoCheckout),
         _ => return pending_history(id),
     };
-    if !log.tracked {
-        return no_history(id, ChangeListReason::NoCheckout);
-    }
     let given: Vec<_> = log
         .commits
         .iter()

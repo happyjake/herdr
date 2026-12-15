@@ -1949,9 +1949,10 @@ changed that line, as Git's own line history of the working file gives it:
 `line_then` is the line's number in that commit's version of the file.
 The commit's `id` opens with `pane.commit.card` and `pane.commit.change`.
 `landed` is true while the local default branch holds the commit. A line
-changed in the working file or the index, or a line of a new file, is
-`{type, line, uncommitted: true}`. A file Git does not track in a checkout
-the pane reaches, or a file id of a checkout the pane may no longer use, is
+changed in the working file or the index, or any line Git holds no commit
+for (a new file, added or not, or a repository with no commit yet), is
+`{type, line, uncommitted: true}`. A file outside every checkout the pane
+reaches, or a file id of a checkout the pane may no longer use, is
 `{type, checkout: null, reason: "no_checkout"}`. A line past the end of the
 file returns `invalid_params`. When the working file is not at `version`,
 before Git runs or after, the call returns `file_changed`: read the file
@@ -1972,9 +1973,10 @@ exist:
   "more": false, "partial": false, "age_ms": 0, "took_ms": 35 }
 ```
 
-Uncommitted work is not a row. A tracked file with no commits has
-`commits: []`. An untracked file is `checkout: null` with `reason:
-"no_checkout"`, empty `commits`, and zero timings. Before the history is
+Uncommitted work is not a row. A file in a checkout with no commits yet,
+added or not, has `commits: []`. A file outside every checkout the pane
+reaches is `checkout: null` with `reason: "no_checkout"`, empty
+`commits`, and zero timings. Before the history is
 known the reply is exactly `{type, partial: true, age_ms: 0, took_ms: 0,
 retry_ms: 500}`. The server keeps a file's history until the checkout's
 HEAD or the default branch's tip moves.
