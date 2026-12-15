@@ -683,6 +683,44 @@ fn a_rename_with_an_edit_answers_the_patch_between_the_two_names_with_its_contex
     assert_eq!(code(&reply), "file_refused", "{reply}");
 }
 
+#[test]
+fn a_file_that_replaced_a_folder_answers_its_own_lines_and_nothing_of_the_folder() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/pages");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("pages")).unwrap();
+    fs::write(root.join("pages/one"), "first child\n").unwrap();
+    fs::write(root.join("pages/two"), "second child\n").unwrap();
+    fs::write(root.join("pages/.env"), "SECRET=leaked-value\n").unwrap();
+    commit_all(&root, "folder");
+    fs::remove_dir_all(root.join("pages")).unwrap();
+    fs::write(root.join("pages"), "page text\nmore text\n").unwrap();
+    commit_all(&root, "file");
+    let pane = fixture.pane_at(&root);
+    let landed = commits(fixture, &pane)["landed"].clone();
+    let file_commit = landed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|commit| commit["subject"] == "file")
+        .unwrap_or_else(|| panic!("{landed}"))["id"]
+        .clone();
+    let pages = found(fixture, &pane, "pages");
+    let reply = commit_change(fixture, &pane, &file_commit, &pages);
+    assert_additions_only(&reply, "pages", "pages/", "page text\nmore text\n");
+    let text = reply.to_string();
+    assert!(!text.contains("\\u0000"), "{reply}");
+    assert!(!text.contains("child"), "{reply}");
+    assert!(
+        !text.contains("leaked-value") && !text.contains(".env"),
+        "{reply}"
+    );
+    let patch = reply["result"]["patch"].as_str().unwrap();
+    assert_eq!(reply["result"]["bytes"], patch.len(), "{reply}");
+}
+
 // Find name.
 
 /// A checkout with lines that hold `widget` in the ways the ranking tells

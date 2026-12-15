@@ -446,60 +446,77 @@ enum Shown {
 /// Reads what git showed for `then`, the path the file had in the commit.
 fn read_show(stdout: impl Read, then: &Path) -> io::Result<Shown> {
     let mut input = BufReader::new(stdout);
-    if input.fill_buf()?.is_empty() {
-        return Ok(Shown::Untouched);
-    }
+    // A path that was a folder at the first parent matches its children
+    // too: of all the raw records, the one whose path is the path then is
+    // the file's, and so is the diff section of the same rank.
+    let mut chosen = None;
+    let mut rank = 0_usize;
     let mut meta = Vec::new();
-    if !read_record(&mut input, &mut meta)? || !meta.starts_with(b":") {
-        return Err(invalid());
-    }
-    let fields: Vec<&[u8]> = meta.split(|&byte| byte == b' ').collect();
-    let [old_mode, new_mode, _, _, status] = fields[..] else {
-        return Err(invalid());
-    };
     let mut first = Vec::new();
-    if !read_record(&mut input, &mut first)? {
-        return Err(invalid());
-    }
-    let first = path_from_git(&first).ok_or_else(invalid)?;
-    let (kind, path, from) = match status.first() {
-        Some(b'R') => {
-            let mut second = Vec::new();
-            if !read_record(&mut input, &mut second)? {
-                return Err(invalid());
-            }
-            let second = path_from_git(&second).ok_or_else(invalid)?;
-            (CommitChangeKind::Renamed, second, Some(first))
+    let mut second = Vec::new();
+    while read_record(&mut input, &mut meta)? && !meta.is_empty() {
+        if !meta.starts_with(b":") {
+            return Err(invalid());
         }
-        Some(b'C') => return Ok(Shown::Copy),
-        Some(b'A') => (CommitChangeKind::New, first, None),
-        Some(b'D') => (CommitChangeKind::Deleted, first, None),
-        _ => (CommitChangeKind::Edited, first, None),
-    };
-    if path != then {
-        return Err(foreign());
+        let fields: Vec<&[u8]> = meta.split(|&byte| byte == b' ').collect();
+        let [old_mode, new_mode, _, _, status] = fields[..] else {
+            return Err(invalid());
+        };
+        if !read_record(&mut input, &mut first)? {
+            return Err(invalid());
+        }
+        let paired = matches!(status.first(), Some(b'R' | b'C'));
+        if paired && !read_record(&mut input, &mut second)? {
+            return Err(invalid());
+        }
+        let path = path_from_git(if paired { &second } else { &first }).ok_or_else(invalid)?;
+        if chosen.is_none() && path == then {
+            let submodule = old_mode == &b":160000"[..] || new_mode == &b"160000"[..];
+            let (kind, from) = match status.first() {
+                Some(b'C') => return Ok(Shown::Copy),
+                Some(b'R') => (
+                    CommitChangeKind::Renamed,
+                    Some(path_from_git(&first).ok_or_else(invalid)?),
+                ),
+                Some(b'A') => (CommitChangeKind::New, None),
+                Some(b'D') => (CommitChangeKind::Deleted, None),
+                _ => (CommitChangeKind::Edited, None),
+            };
+            let kind = if submodule {
+                CommitChangeKind::Submodule
+            } else {
+                kind
+            };
+            chosen = Some((rank, kind, path, from, submodule));
+        }
+        rank += 1;
     }
-    let submodule = old_mode == &b":160000"[..] || new_mode == &b"160000"[..];
-    let kind = if submodule {
-        CommitChangeKind::Submodule
-    } else {
-        kind
+    let Some((wanted, kind, path, from, submodule)) = chosen else {
+        return Ok(Shown::Untouched);
     };
-    // The raw lines end with an empty record; the patch follows.
-    let mut separator = [0; 1];
+    // The patch follows the empty record, one section per raw record, each
+    // starting with a `diff --git` line. Only the chosen one is kept.
     let mut prefix = Vec::new();
     let mut bytes = 0_u64;
-    if input.read(&mut separator)? == 1 {
-        let mut chunk = vec![0; CHUNK];
-        loop {
-            let size = input.read(&mut chunk)?;
-            if size == 0 {
-                break;
-            }
-            bytes += size as u64;
-            let retained = size.min(PATCH_LIMIT - prefix.len());
-            prefix.extend_from_slice(&chunk[..retained]);
+    let mut piece = Vec::new();
+    let mut line_start = true;
+    let mut section: Option<usize> = None;
+    loop {
+        piece.clear();
+        let size = io::Read::take(&mut input, CHUNK as u64).read_until(b'\n', &mut piece)?;
+        if size == 0 {
+            break;
         }
+        if line_start && piece.starts_with(b"diff --git ") {
+            section = Some(section.map_or(0, |section| section + 1));
+        }
+        line_start = piece.ends_with(b"\n");
+        if section != Some(wanted) {
+            continue;
+        }
+        bytes += size as u64;
+        let retained = size.min(PATCH_LIMIT - prefix.len());
+        prefix.extend_from_slice(&piece[..retained]);
     }
     let binary = prefix
         .split(|&byte| byte == b'\n')
@@ -1146,17 +1163,41 @@ mod tests {
     }
 
     #[test]
+    fn of_several_records_the_path_thens_record_and_section_are_read() {
+        let raw = b":100644 000000 aaa 000 D\0pages/one\0:000000 100644 000 bbb A\0pages\0:100644 000000 ccc 000 D\0pages/two\0\0\
+diff --git a/pages/one b/pages/one\ndeleted file mode 100644\n--- a/pages/one\n+++ /dev/null\n@@ -1 +0,0 @@\n-one\n\
+diff --git a/pages b/pages\nnew file mode 100644\n--- /dev/null\n+++ b/pages\n@@ -0,0 +1 @@\n+page\n\
+diff --git a/pages/two b/pages/two\ndeleted file mode 100644\n--- a/pages/two\n+++ /dev/null\n@@ -1 +0,0 @@\n-two\n";
+        let Shown::Patch(patch) = read_show(&raw[..], Path::new("pages")).unwrap() else {
+            panic!("no patch")
+        };
+        assert_eq!(patch.kind, CommitChangeKind::New);
+        let text = patch.patch.unwrap();
+        assert_eq!(
+            text,
+            "diff --git a/pages b/pages\nnew file mode 100644\n--- /dev/null\n+++ b/pages\n@@ -0,0 +1 @@\n+page\n"
+        );
+        assert_eq!(patch.bytes, text.len() as u64);
+    }
+
+    #[test]
     fn a_patch_whose_header_names_another_path_is_refused() {
         let third = b":100644 100644 aaa bbb M\0a.txt\0\0diff --git a/a.txt b/a.txt\n--- a/other.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n";
         let a = Path::new("a.txt");
         assert!(read_show(&third[..], a).is_err());
         let copy = b":000000 100644 aaa bbb A\0a.txt\0\0diff --git a/a.txt b/a.txt\ncopy from secret.txt\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+y\n";
         assert!(read_show(&copy[..], a).is_err());
-        // A record of another path is never answered.
-        assert!(read_show(&third[..], Path::new("b.txt")).is_err());
+        // Records of other paths only: the file was not touched.
+        assert!(matches!(
+            read_show(&third[..], Path::new("b.txt")).unwrap(),
+            Shown::Untouched
+        ));
         let quoted = b":100644 100644 aaa bbb M\0sp ace\0\0diff --git a/sp ace b/sp ace\n--- \"a/sp\\303\\251 ace\"\t\n+++ b/sp ace\t\n@@ -1 +1 @@\n-x\n+y\n";
         assert!(read_show(&quoted[..], Path::new("sp ace")).is_err());
-        assert!(read_show(&quoted[..], Path::new("sp\u{e9} ace")).is_err());
+        assert!(matches!(
+            read_show(&quoted[..], Path::new("sp\u{e9} ace")).unwrap(),
+            Shown::Untouched
+        ));
         // A removed line that reads like a header is a line of the file.
         let own = b":100644 100644 aaa bbb M\0a.txt\0\0diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n--- a/other.txt\n+y\n";
         let Shown::Patch(patch) = read_show(&own[..], a).unwrap() else {
