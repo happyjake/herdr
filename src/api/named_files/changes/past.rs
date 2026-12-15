@@ -572,6 +572,27 @@ fn kind_changed(old: &[u8], new: &[u8]) -> io::Result<bool> {
     Ok(old != 0 && new != 0 && old & KIND != new & KIND)
 }
 
+/// Whether a `diff --git` line's two names are `a/` and `path` or `from`,
+/// then `b/` and `path`. A name is C-quoted or raw, and a raw one may hold
+/// spaces: every space is tried as the one between the two names.
+fn diff_line_names_only(names: &[u8], path: &Path, from: Option<&Path>) -> bool {
+    let names_one = |name: &[u8], prefix: &[u8], from: Option<&Path>| {
+        let Ok(name) = unquote(name) else {
+            return false;
+        };
+        name.strip_prefix(prefix)
+            .and_then(path_from_git)
+            .is_some_and(|name| name == path || Some(name.as_path()) == from)
+    };
+    names
+        .iter()
+        .enumerate()
+        .filter(|(_, &byte)| byte == b' ')
+        .any(|(space, _)| {
+            names_one(&names[..space], b"a/", from) && names_one(&names[space + 1..], b"b/", None)
+        })
+}
+
 /// A show output that names a path other than the file's own: never
 /// answered.
 fn foreign() -> io::Error {
@@ -579,14 +600,19 @@ fn foreign() -> io::Error {
 }
 
 /// Whether every path the header of each of the patch's sections names
-/// (`--- a/`, `+++ b/`, `rename from`, `rename to`, `copy from`, `copy to`)
-/// is `path` or `from`. A section starts at a `diff --git` line and its
-/// header ends at its first hunk; no line of a hunk starts with `diff`.
+/// (`diff --git`, `--- a/`, `+++ b/`, `rename from`, `rename to`,
+/// `copy from`, `copy to`) is `path` or `from`. A section starts at a
+/// `diff --git` line and its header ends at its first hunk; no line of a
+/// hunk starts with `diff`.
 fn header_names_only(patch: &[u8], path: &Path, from: Option<&Path>) -> bool {
     let mut header = true;
     for line in patch.split(|&byte| byte == b'\n') {
-        if line.starts_with(b"diff --git ") {
+        if let Some(names) = line.strip_prefix(b"diff --git ") {
+            if !diff_line_names_only(names, path, from) {
+                return false;
+            }
             header = true;
+            continue;
         } else if line.starts_with(b"@@") {
             header = false;
         }
@@ -1277,6 +1303,63 @@ diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/other.txt
     }
 
     #[test]
+    fn a_section_whose_diff_line_names_another_path_is_refused() {
+        let a = Path::new("a.txt");
+        // An empty file made and a binary one name their paths on the
+        // `diff --git` line only.
+        let empty = b":000000 100644 aaa bbb A\0a.txt\0\0\
+diff --git a/other.txt b/other.txt\nnew file mode 100644\nindex 0000000..e69de29\n";
+        assert!(read_show(&empty[..], a).is_err());
+        let binary = b":000000 100644 aaa bbb A\0a.txt\0\0\
+diff --git a/other.txt b/other.txt\nnew file mode 100644\nindex 0000000..1111111\nBinary files /dev/null and b/other.txt differ\n";
+        assert!(read_show(&binary[..], a).is_err());
+        let half = b":100644 100644 aaa bbb M\0a.txt\0\0\
+diff --git a/other.txt b/a.txt\nindex 1111111..2222222 100644\n";
+        assert!(read_show(&half[..], a).is_err());
+        let renamed = b":100644 100644 aaa bbb R100\0old.txt\0a.txt\0\0\
+diff --git a/other.txt b/a.txt\nsimilarity index 100%\nrename from old.txt\nrename to a.txt\n";
+        assert!(read_show(&renamed[..], a).is_err());
+        // The second section of a change of kind is read too.
+        let second = b":120000 100644 aaa bbb T\0a.txt\0\0\
+diff --git a/a.txt b/a.txt\ndeleted file mode 120000\n--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n\
+diff --git a/other.txt b/other.txt\nnew file mode 100644\nindex 0000000..e69de29\n";
+        assert!(read_show(&second[..], a).is_err());
+    }
+
+    #[test]
+    fn a_diff_line_names_the_path_however_git_writes_it() {
+        let cases: [(&[u8], &str); 5] = [
+            (b"A\0a.txt\0\0diff --git a/a.txt b/a.txt\n", "a.txt"),
+            (
+                b"A\0sp ace b/x\0\0diff --git a/sp ace b/x b/sp ace b/x\n",
+                "sp ace b/x",
+            ),
+            (b"A\0b/a\0\0diff --git a/b/a b/b/a\n", "b/a"),
+            (
+                b"A\0q\"t\nn\0\0diff --git \"a/q\\\"t\\nn\" \"b/q\\\"t\\nn\"\n",
+                "q\"t\nn",
+            ),
+            (
+                b"A\0\xc3\xa9 x\0\0diff --git \"a/\\303\\251 x\" \"b/\\303\\251 x\"\n",
+                "\u{e9} x",
+            ),
+        ];
+        for (tail, path) in cases {
+            let mut raw = b":000000 100644 aaa bbb ".to_vec();
+            raw.extend_from_slice(tail);
+            raw.extend_from_slice(b"new file mode 100644\nindex 0000000..e69de29\n");
+            let shown = read_show(&raw[..], Path::new(path)).unwrap();
+            assert!(matches!(shown, Shown::Patch(_)), "{path:?}");
+        }
+        let renamed = b":100644 100644 aaa bbb R100\0old name\0a.txt\0\0\
+diff --git a/old name b/a.txt\nsimilarity index 100%\nrename from old name\nrename to a.txt\n";
+        let Shown::Patch(patch) = read_show(&renamed[..], Path::new("a.txt")).unwrap() else {
+            panic!("no patch")
+        };
+        assert_eq!(patch.from, Some(PathBuf::from("old name")));
+    }
+
+    #[test]
     fn a_patch_whose_header_names_another_path_is_refused() {
         let third = b":100644 100644 aaa bbb M\0a.txt\0\0diff --git a/a.txt b/a.txt\n--- a/other.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n";
         let a = Path::new("a.txt");
@@ -1300,7 +1383,7 @@ diff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/other.txt
             panic!("no patch")
         };
         assert!(patch.patch.is_some());
-        let spaced = b":100644 100644 aaa bbb M\0sp\xc3\xa9 ace\0\0diff --git a/x b/x\n--- \"a/sp\\303\\251 ace\"\t\n+++ \"b/sp\\303\\251 ace\"\t\n@@ -1 +1 @@\n-x\n+y\n";
+        let spaced = b":100644 100644 aaa bbb M\0sp\xc3\xa9 ace\0\0diff --git \"a/sp\\303\\251 ace\" \"b/sp\\303\\251 ace\"\n--- \"a/sp\\303\\251 ace\"\t\n+++ \"b/sp\\303\\251 ace\"\t\n@@ -1 +1 @@\n-x\n+y\n";
         assert!(matches!(
             read_show(&spaced[..], Path::new("sp\u{e9} ace")).unwrap(),
             Shown::Patch(_)
