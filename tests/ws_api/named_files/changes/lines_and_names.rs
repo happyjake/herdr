@@ -1218,6 +1218,26 @@ fn find_name_searches_again_when_a_capped_count_loses_a_file_refused_since() {
     assert_eq!(greps, 1, "{calls:?}");
 }
 
+#[test]
+fn find_name_rows_of_crlf_lines_hold_no_line_end() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    fs::write(root.join("crlf.txt"), "h\u{e9} doohickey\r\ndoohickey\r\n").unwrap();
+    commit_all(&root, "crlf");
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "doohickey", &tapped);
+    let texts: Vec<&str> = reply["result"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["h\u{e9} doohickey", "doohickey"], "{reply}");
+    assert_eq!(reply["result"]["total"], 2, "{reply}");
+}
+
 /// The older question's git ends well before the 5-second lease of its
 /// pane would have ended it.
 fn gone_before_the_lease_ends(pid: i32) {

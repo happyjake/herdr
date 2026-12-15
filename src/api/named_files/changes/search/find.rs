@@ -510,7 +510,7 @@ fn read_window(
     let low = at.saturating_sub(WINDOW);
     let high = at.saturating_add(name).saturating_add(WINDOW);
     let mut offset = 0_usize;
-    let mut cut_end = false;
+    let mut last = None;
     loop {
         let buffer = input.fill_buf()?;
         if buffer.is_empty() {
@@ -525,9 +525,7 @@ fn read_window(
         if start < end {
             window.extend_from_slice(&part[start..end]);
         }
-        if offset + part.len() > high {
-            cut_end = true;
-        }
+        last = part.last().copied().or(last);
         offset += part.len();
         let used = part.len() + usize::from(done);
         input.consume(used);
@@ -535,7 +533,16 @@ fn read_window(
             break;
         }
     }
-    Ok((low > 0, cut_end))
+    // The CR of a CRLF line end is not text of the line.
+    let length = if last == Some(b'\r') {
+        if high >= offset {
+            window.pop();
+        }
+        offset - 1
+    } else {
+        offset
+    };
+    Ok((low > 0, length > high))
 }
 
 struct LineFound {
@@ -731,5 +738,22 @@ mod tests {
         let mut rest = String::new();
         input.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "next");
+    }
+
+    #[test]
+    fn a_window_holds_no_cr_of_a_crlf_line_end() {
+        let mut window = Vec::new();
+        let mut input = io::Cursor::new(b"a name\r\nnext".to_vec());
+        let cut = read_window(&mut input, 3, 4, &mut window).unwrap();
+        assert_eq!((window.as_slice(), cut), (&b"a name"[..], (false, false)));
+        // The CR just past the window's end is no cut.
+        let mut line = b"name".to_vec();
+        line.extend(vec![b'y'; WINDOW]);
+        line.extend_from_slice(b"\r\n");
+        let mut input = io::Cursor::new(line);
+        let cut = read_window(&mut input, 1, 4, &mut window).unwrap();
+        assert_eq!(cut, (false, false));
+        assert_eq!(window.len(), WINDOW + 4);
+        assert_eq!(window.last(), Some(&b'y'));
     }
 }
