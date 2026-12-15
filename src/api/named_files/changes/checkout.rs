@@ -277,7 +277,7 @@ impl Work {
             Query::Line(line) => past::line(self, git, policy, line),
             Query::FileLog(log) => past::file_log(git, &self.repo, log),
             Query::CommitPatch(patch) => past::commit_patch(git, &self.repo, patch),
-            Query::Find(query) => find::read(git, &self.repo, query, start),
+            Query::Find(query) => find::read(git, &self.repo, policy, query, start),
         };
         self.checked_answer(result, policy, start)
     }

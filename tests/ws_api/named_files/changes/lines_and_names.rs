@@ -825,6 +825,168 @@ fn find_name_cuts_a_long_line_around_the_name_on_a_character() {
     assert_eq!(short, "a \u{fffd} cog", "{reply}");
 }
 
+/// Where a tracked folder's link leads in the linked-folder fixtures.
+#[derive(Clone, Copy)]
+enum LinkTo {
+    /// A folder outside the area the server allows.
+    Outside,
+    /// A folder inside the allowed area, outside the checkout: the file's
+    /// real path is not its spelling.
+    Inside,
+}
+
+struct Linked {
+    stand_in: StandIn,
+    root: PathBuf,
+    pane: String,
+    tapped: Value,
+    target: PathBuf,
+}
+
+/// A checkout with `deep/inner.txt` (the name `widget` on two lines and
+/// `sprocket` on one), `x.txt` and `y.txt` (`widget` on three lines in all)
+/// and a tracked `link.txt`. The folder `deep` sorts first, so its lines
+/// would be read before the allowed ones. Nothing is linked yet.
+fn linked(link_to: LinkTo, extra_env: &[(&str, &str)]) -> Linked {
+    let mut env = vec![("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")];
+    env.extend_from_slice(extra_env);
+    let stand_in = stand_in(&env);
+    let fixture = &stand_in.fixture;
+    let inner = "widget\nwidget here\nsprocket\n";
+    let target = match link_to {
+        LinkTo::Outside => fixture.home.parent().unwrap().join("outside"),
+        LinkTo::Inside => fixture.home.join("elsewhere"),
+    };
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("inner.txt"), inner).unwrap();
+    let root = fixture.home.join("proj/linked");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("deep")).unwrap();
+    fs::write(root.join("deep/inner.txt"), inner).unwrap();
+    fs::write(root.join("x.txt"), "widget one\nwidget two\n").unwrap();
+    fs::write(root.join("y.txt"), "the widget\n").unwrap();
+    fs::write(root.join("link.txt"), "plain\n").unwrap();
+    commit_all(&root, "linked");
+    let pane = fixture.pane_at(&root);
+    let root = root.canonicalize().unwrap();
+    let tapped = found(fixture, &pane, "y.txt");
+    Linked {
+        stand_in,
+        root,
+        pane,
+        tapped,
+        target,
+    }
+}
+
+impl Linked {
+    /// Replaces the tracked folder `deep` by a link to the target folder,
+    /// and the tracked file `link.txt` by a link to the target's file.
+    fn link(&self) {
+        fs::remove_dir_all(self.root.join("deep")).unwrap();
+        std::os::unix::fs::symlink(&self.target, self.root.join("deep")).unwrap();
+        fs::remove_file(self.root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(self.target.join("inner.txt"), self.root.join("link.txt"))
+            .unwrap();
+    }
+
+    fn find(&self, name: &str) -> Value {
+        find(&self.stand_in.fixture, &self.pane, name, &self.tapped)
+    }
+}
+
+fn allowed_rows() -> Vec<(String, u64, bool)> {
+    // The tapped file's row comes first.
+    vec![
+        ("y.txt".to_owned(), 1, false),
+        ("x.txt".to_owned(), 1, false),
+        ("x.txt".to_owned(), 2, false),
+    ]
+}
+
+/// A file reached through a linked folder adds neither rows nor lines: the
+/// name that stands only there answers nothing at all.
+fn assert_linked_file_counts_nothing(linked: &Linked) {
+    let reply = linked.find("widget");
+    assert_eq!(rows(&reply), allowed_rows(), "{reply}");
+    assert_eq!(reply["result"]["total"], 3, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    let reply = linked.find("sprocket");
+    assert_eq!(rows(&reply), [], "{reply}");
+    assert_eq!(reply["result"]["total"], 0, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+}
+
+#[test]
+fn find_name_counts_no_line_of_a_file_behind_a_folder_linked_out_of_the_area() {
+    let _lock = test_lock();
+    let linked = linked(LinkTo::Outside, &[]);
+    linked.link();
+    assert_linked_file_counts_nothing(&linked);
+}
+
+#[test]
+fn find_name_counts_no_line_of_a_file_whose_real_path_is_not_its_spelling() {
+    let _lock = test_lock();
+    let linked = linked(LinkTo::Inside, &[]);
+    linked.link();
+    assert_linked_file_counts_nothing(&linked);
+}
+
+#[test]
+fn find_name_spends_its_count_bound_on_allowed_lines_only() {
+    let _lock = test_lock();
+    let linked = linked(LinkTo::Outside, &[("HERDR_TEST_FIND_COUNT_LIMIT", "3")]);
+    linked.link();
+    let reply = linked.find("widget");
+    assert_eq!(rows(&reply), allowed_rows(), "{reply}");
+    assert_eq!(reply["result"]["total"], 3, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+}
+
+#[test]
+fn find_name_served_again_drops_the_rows_and_lines_of_a_file_refused_since() {
+    let _lock = test_lock();
+    let linked = linked(LinkTo::Outside, &[]);
+    let reply = linked.find("widget");
+    assert_eq!(reply["result"]["total"], 5, "{reply}");
+    assert_eq!(rows(&reply).len(), 5, "{reply}");
+    let before = lane_calls(&linked.stand_in).len();
+    linked.link();
+    // Asked again inside the time a search is kept: the kept search is
+    // served, without its file that is refused now.
+    let reply = linked.find("widget");
+    assert_eq!(rows(&reply), allowed_rows(), "{reply}");
+    assert_eq!(reply["result"]["total"], 3, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    let calls = settled_calls(&linked.stand_in, before);
+    assert!(
+        !calls.iter().any(|line| line.contains(" grep ")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn find_name_searches_again_when_a_capped_count_loses_a_file_refused_since() {
+    let _lock = test_lock();
+    let linked = linked(LinkTo::Outside, &[("HERDR_TEST_FIND_COUNT_LIMIT", "3")]);
+    let reply = linked.find("widget");
+    assert_eq!(reply["result"]["total"], 3, "{reply}");
+    assert_eq!(reply["result"]["total_capped"], true, "{reply}");
+    let before = lane_calls(&linked.stand_in).len();
+    linked.link();
+    // The capped count cannot say how many allowed lines were left unread:
+    // the kept search is not served, and a new one counts them.
+    let reply = linked.find("widget");
+    assert_eq!(rows(&reply), allowed_rows(), "{reply}");
+    assert_eq!(reply["result"]["total"], 3, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+    let calls = settled_calls(&linked.stand_in, before);
+    let greps = calls.iter().filter(|line| line.contains(" grep ")).count();
+    assert_eq!(greps, 1, "{calls:?}");
+}
+
 /// The older question's git ends well before the 5-second lease of its
 /// pane would have ended it.
 fn gone_before_the_lease_ends(pid: i32) {

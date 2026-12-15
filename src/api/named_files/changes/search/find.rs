@@ -6,7 +6,10 @@
 //! path list and its name verdicts: a folder whose every tracked file is
 //! refused is left out whole. The output is read as a stream: a window of
 //! each line around the name and the best rows are held, and the read stops,
-//! killing git, once the count passes its bound.
+//! killing git, once the count passes its bound. Each file is judged on disk
+//! once, at its first counted line: a refused one adds no row and no count
+//! and does not spend the bound. The answer judges each counted file once
+//! more and totals the files that still pass.
 use std::cmp::Ordering as Order;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -17,7 +20,9 @@ use std::time::Instant;
 
 use crate::api::schema::{ChangeCheckout, ChangeListReason, NameMatch, PaneNameFind};
 
-use super::super::super::{policy_cache::PolicySnapshot, Listing, SharedNamedFiles};
+use super::super::super::{
+    policy::Policy, policy_cache::PolicySnapshot, Listing, SharedNamedFiles,
+};
 use super::super::checkout::{self, ms, Answer, Query, Work};
 use super::super::git_lane::{path_from_git, Command, Git};
 use super::super::repository::Repository;
@@ -87,7 +92,9 @@ pub(in crate::api::named_files::changes) struct FindQuery {
 
 pub(in crate::api::named_files::changes) struct Found {
     pub(super) rows: Vec<Row>,
-    pub(super) total: usize,
+    /// The counted lines of each file that passed its judgment, in git's
+    /// order: their sum is the count.
+    pub(super) counts: Vec<(PathBuf, usize)>,
     pub(super) capped: bool,
     pub(super) took_ms: u64,
 }
@@ -265,17 +272,34 @@ impl FindRequest<'_> {
             }
             _ => return Err(PrepareError::Pending),
         };
-        // Each file a row names is judged on disk once, at answer time.
+        // Each counted file is judged on disk once more, at answer time: a
+        // file refused since the search loses its rows and its lines.
         let root = &prepared.repo.root;
-        let mut verdicts: HashMap<&Path, bool> = HashMap::new();
+        let mut verdicts: HashMap<&Path, bool> = HashMap::with_capacity(found.counts.len());
+        let mut total = 0;
+        let mut dropped = false;
+        for (path, count) in &found.counts {
+            let allowed = *verdicts
+                .entry(path.as_path())
+                .or_insert_with(|| checkout::allowed(&policy.policy, &root.join(path), false));
+            if allowed {
+                total += count;
+            } else {
+                dropped = true;
+            }
+        }
+        if dropped && found.capped {
+            // A capped count without the refused file's lines cannot say
+            // how many allowed lines were left unread: search again.
+            shared
+                .changes
+                .discard_find_answer(&prepared.repo.root, &ready);
+            return Err(PrepareError::Pending);
+        }
         let rows: Vec<&Row> = found
             .rows
             .iter()
-            .filter(|row| {
-                *verdicts.entry(row.path.as_path()).or_insert_with(|| {
-                    checkout::allowed(&policy.policy, &root.join(&row.path), false)
-                })
-            })
+            .filter(|row| verdicts.get(row.path.as_path()).copied().unwrap_or(false))
             .take(ROWS)
             .collect();
         if !prepared.is_current(shared, listing, policy) {
@@ -300,7 +324,7 @@ impl FindRequest<'_> {
         Ok(PaneNameFind {
             checkout: Some(checkout),
             matches,
-            total: found.total,
+            total,
             total_capped: found.capped,
             partial: false,
             age_ms: if cached {
@@ -319,6 +343,7 @@ impl FindRequest<'_> {
 pub(in crate::api::named_files::changes) fn read(
     git: &Git<'_>,
     repo: &Repository,
+    policy: &Policy,
     query: &FindQuery,
     start: Instant,
 ) -> io::Result<Answer> {
@@ -331,17 +356,18 @@ pub(in crate::api::named_files::changes) fn read(
     let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let limit = count_limit();
     let found = git.run_until(&repo.root, Command::Grep, &args, None, |stdout| {
-        Scan::new(query, limit).read(stdout)
+        Scan::new(query, limit, policy, &repo.root).read(stdout)
     })?;
     let mut found = found.unwrap_or_else(|| Found {
         rows: Vec::new(),
-        total: 0,
+        counts: Vec::new(),
         capped: false,
         took_ms: 0,
     });
     found.took_ms = ms(start.elapsed());
     tracing::debug!(
-        total = found.total,
+        total = found.counts.iter().map(|(_, count)| count).sum::<usize>(),
+        files = found.counts.len(),
         capped = found.capped,
         took_ms = found.took_ms,
         "name search read"
@@ -353,18 +379,46 @@ struct Scan<'a> {
     name: &'a str,
     tapped: Option<&'a Path>,
     limit: usize,
+    policy: &'a Policy,
+    root: &'a Path,
     rows: Vec<Row>,
+    counts: Vec<(PathBuf, usize)>,
+    /// The last file judged refused: git writes a file's lines together, so
+    /// a file is judged once, at its first counted line.
+    refused: Option<PathBuf>,
     total: usize,
 }
 
 impl<'a> Scan<'a> {
-    fn new(query: &'a FindQuery, limit: usize) -> Self {
+    fn new(query: &'a FindQuery, limit: usize, policy: &'a Policy, root: &'a Path) -> Self {
         Self {
             name: &query.name,
             tapped: query.tapped.as_deref(),
             limit,
+            policy,
+            root,
             rows: Vec::new(),
+            counts: Vec::new(),
+            refused: None,
             total: 0,
+        }
+    }
+
+    /// Whether a line of `path` that holds the name counts: the file is
+    /// judged on disk once, when its first such line is read.
+    fn counts_line(&mut self, path: &Path) -> bool {
+        if self.refused.as_deref() == Some(path) {
+            return false;
+        }
+        if self.counts.last().is_some_and(|(last, _)| last == path) {
+            return true;
+        }
+        if checkout::allowed(self.policy, &self.root.join(path), false) {
+            self.counts.push((path.to_path_buf(), 0));
+            true
+        } else {
+            self.refused = Some(path.to_path_buf());
+            false
         }
     }
 
@@ -387,11 +441,17 @@ impl<'a> Scan<'a> {
             let Some(found) = Found::line(&text, self.name, cut_start) else {
                 continue;
             };
+            if !self.counts_line(&path) {
+                continue;
+            }
             if self.total == self.limit {
                 stopped = true;
                 break;
             }
             self.total += 1;
+            if let Some((_, count)) = self.counts.last_mut() {
+                *count += 1;
+            }
             let row = Row {
                 definition: found.definition,
                 tapped: self.tapped == Some(path.as_path()),
@@ -406,7 +466,7 @@ impl<'a> Scan<'a> {
         Ok((
             Found {
                 rows: self.rows,
-                total: self.total,
+                counts: self.counts,
                 capped: stopped,
                 took_ms: 0,
             },
