@@ -637,7 +637,7 @@ fn one_file_in_a_merge_against_its_first_parent_a_cut_patch_and_a_binary() {
 }
 
 #[test]
-fn a_path_from_then_or_its_rename_source_refused_now_is_file_refused() {
+fn a_path_then_refused_now_is_file_refused_and_a_rename_from_it_answers_new() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
@@ -645,18 +645,29 @@ fn a_path_from_then_or_its_rename_source_refused_now_is_file_refused() {
     let tale = found(fixture, &pane, "tale.txt");
     let ids = history_ids(&history(fixture, &pane, &tale));
     fixture.reload("extra_secrets = ['story.txt']");
-    for id in [&ids[0], &ids[2]] {
+    let ask = |id: &Value| {
         let reply = fixture.request(
             "pane.commit.change",
             json!({"pane_id":pane,"id":id,"file_id":tale}),
         );
-        let reply = if reply["result"]["pending"] == true {
+        if reply["result"]["pending"] == true {
             commit_change(fixture, &pane, id, &tale)
         } else {
             reply
-        };
-        assert_eq!(code(&reply), "file_refused", "{reply}");
-    }
+        }
+    };
+    // An id given before the rule changed, for a commit under the name
+    // refused now.
+    let reply = ask(&ids[2]);
+    assert_eq!(code(&reply), "file_refused", "{reply}");
+    // The rename from it answers the file as that commit made it.
+    let reply = ask(&ids[0]);
+    assert_additions_only(
+        &reply,
+        "tale.txt",
+        "story.txt",
+        "top one\ntop two\nalpha\nBETA\ngamma\n",
+    );
 }
 
 /// The lines of a near copy: `secret` takes the place of the one line the
@@ -841,7 +852,8 @@ fn a_rename_with_an_edit_answers_the_patch_between_the_two_names_with_its_contex
             .contains("\n line 2\n line 3\n line 4\n-line 5\n+LINE 5\n line 6\n line 7\n line 8\n"),
         "{patch}"
     );
-    // The name it came from, refused now, refuses the change.
+    // The name it came from, refused now: the commit made the file, with
+    // its own lines.
     fixture.reload("extra_secrets = ['old.txt']");
     let reply = fixture.request(
         "pane.commit.change",
@@ -852,7 +864,12 @@ fn a_rename_with_an_edit_answers_the_patch_between_the_two_names_with_its_contex
     } else {
         reply
     };
-    assert_eq!(code(&reply), "file_refused", "{reply}");
+    assert_additions_only(
+        &reply,
+        "new.txt",
+        "old.txt",
+        &lines.replace("line 5\n", "LINE 5\n"),
+    );
 }
 
 #[test]
@@ -891,6 +908,141 @@ fn a_file_that_replaced_a_folder_answers_its_own_lines_and_nothing_of_the_folder
     );
     let patch = reply["result"]["patch"].as_str().unwrap();
     assert_eq!(reply["result"]["bytes"], patch.len(), "{reply}");
+}
+
+/// The subjects of a history reply, newest first; the history must say
+/// there is no more.
+fn whole_history(reply: &Value) -> Vec<String> {
+    let result = &reply["result"];
+    assert_eq!(result["more"], false, "{reply}");
+    result["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|commit| commit["subject"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_near_copy_git_pairs_with_a_refused_file_renamed_beside_it_lists_only_its_own_commit() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/paired");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("conf")).unwrap();
+    fs::write(root.join("conf/.env"), settings("hunter2-real")).unwrap();
+    commit_all(&root, "settings");
+    fs::write(root.join("conf/.env"), settings("rotated-real")).unwrap();
+    commit_all(&root, "rotate");
+    git(&root, &["mv", "conf/.env", "conf/prod.env"]);
+    fs::write(root.join("sample_a.conf"), settings("changeme")).unwrap();
+    commit_all(&root, "samples");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "sample_a.conf");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(whole_history(&reply), ["samples"], "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, &pane, &ids[0], &id);
+    assert_additions_only(&reply, "sample_a.conf", ".env", &settings("changeme"));
+    assert!(!reply.to_string().contains("real"), "{reply}");
+    // No id was given for the refused file's commits.
+    let reply = card(fixture, &pane, &json!("k_2"));
+    assert_eq!(code(&reply), "commit_unknown", "{reply}");
+}
+
+#[test]
+fn a_file_where_a_folder_stood_lists_its_own_commits_only() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/gap");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("gap_dir")).unwrap();
+    fs::write(root.join("gap_dir/.env"), "SECRET=leaked-value\n").unwrap();
+    fs::write(root.join("gap_dir/one"), "a child\n").unwrap();
+    commit_all(&root, "folder");
+    fs::write(root.join("gap_dir/.env"), "SECRET=other-value\n").unwrap();
+    commit_all(&root, "edit a child");
+    fs::remove_dir_all(root.join("gap_dir")).unwrap();
+    commit_all(&root, "remove the folder");
+    fs::write(root.join("gap_dir"), "gap text\n").unwrap();
+    commit_all(&root, "file");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "gap_dir");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(whole_history(&reply), ["file"], "{reply}");
+}
+
+#[test]
+fn a_file_that_replaced_a_folder_in_one_commit_lists_that_commit_and_answers_it() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/pages");
+    repo(&root, "main");
+    fs::create_dir_all(root.join("pages")).unwrap();
+    fs::write(root.join("pages/one"), "first child\n").unwrap();
+    fs::write(root.join("pages/.env"), "SECRET=leaked-value\n").unwrap();
+    commit_all(&root, "folder");
+    fs::remove_dir_all(root.join("pages")).unwrap();
+    fs::write(root.join("pages"), "page text\nmore text\n").unwrap();
+    commit_all(&root, "file");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "pages");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(whole_history(&reply), ["file"], "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, &pane, &ids[0], &id);
+    assert_additions_only(&reply, "pages", "pages/", "page text\nmore text\n");
+}
+
+#[test]
+fn the_history_of_a_file_renamed_from_a_refused_name_ends_at_the_rename_which_answers_new() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = renamed_story(fixture);
+    fixture.reload("extra_secrets = ['story.txt']");
+    let tale = found(fixture, &pane, "tale.txt");
+    let reply = history(fixture, &pane, &tale);
+    let reply = if reply["result"]["partial"] == true {
+        history(fixture, &pane, &tale)
+    } else {
+        reply
+    };
+    assert_eq!(whole_history(&reply), ["rename story"], "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, &pane, &ids[0], &tale);
+    assert_additions_only(
+        &reply,
+        "tale.txt",
+        "story.txt",
+        "top one\ntop two\nalpha\nBETA\ngamma\n",
+    );
+}
+
+#[test]
+fn a_file_deleted_and_made_again_lists_both_lives() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/lives");
+    repo(&root, "main");
+    fs::write(root.join("life.txt"), "first life\n").unwrap();
+    commit_all(&root, "first life");
+    fs::remove_file(root.join("life.txt")).unwrap();
+    commit_all(&root, "delete");
+    fs::write(root.join("life.txt"), "second life\n").unwrap();
+    commit_all(&root, "second life");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "life.txt");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(
+        whole_history(&reply),
+        ["second life", "delete", "first life"],
+        "{reply}"
+    );
 }
 
 /// The id the pane's landed list gives the commit `subject`.

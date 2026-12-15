@@ -1964,7 +1964,10 @@ older one still running. The subject is the first line of the message.
 with `{pane_id, file_id}`. The `pane_file_history` reply lists the commits
 reachable from the checkout's HEAD that changed the file, newest first,
 following it across a rename, up to 50, with `more: true` when older ones
-exist:
+exist. Each row is a commit with a change to the file itself, not to what
+lay under its path when it was a folder. The history ends at the commit
+that made the file as a copy of another file, or from a name the file
+policy refuses, judged at the request; older commits are not listed:
 
 ```json
 { "type": "pane_file_history",
@@ -1991,9 +1994,11 @@ this file only), `bytes`, `truncated`, and `binary`. The patch is cut at a
 line end at 1,048,576 bytes. A commit that did not touch the file is
 `kind: "none"` without `patch`. The file is looked up under the path it had
 in that commit, as the line or history answer that gave this pane the
-commit's id read it; otherwise under today's path. That path, today's path
-and a rename's `from` are each judged at the request, and a refused one
-returns `file_refused`. A reply still being read is `{type, id, pending:
+commit's id read it; otherwise under today's path. That path and today's
+path are each judged at the request, and a refused one returns
+`file_refused`. A rename's `from` is judged too: a file renamed from a
+refused name is answered as the commit made it, `kind: "new"` with its own
+lines and no `from`. A reply still being read is `{type, id, pending:
 true, retry_ms: 500}`. An unknown commit id, or one of a checkout the pane
 may no longer use, returns `commit_unknown`, and a commit Git no longer
 holds returns `commit_gone`.

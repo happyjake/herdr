@@ -238,7 +238,7 @@ pub(super) fn file_log(
         Head::Reftable { .. } => Some("HEAD".to_owned()),
         Head::Unborn => None,
     };
-    let mut commits = match &head {
+    let (mut commits, more) = match &head {
         Some(head) => {
             let count = (HISTORY + 1).to_string();
             let args = [
@@ -253,7 +253,7 @@ pub(super) fn file_log(
                 &query.path,
             )?
         }
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
     if commits.is_empty() {
         // Not committed yet: tracked or not, the file has no history.
@@ -263,7 +263,7 @@ pub(super) fn file_log(
             took_ms: ms(start.elapsed()),
         })));
     }
-    let more = commits.len() > HISTORY;
+    let more = more || commits.len() > HISTORY;
     commits.truncate(HISTORY);
     let unlanded: Option<HashSet<String>> = match (&query.branch, &query.tip, &head) {
         (None, ..) | (_, Head::Unborn, _) => None,
@@ -310,16 +310,24 @@ pub(super) fn file_log(
     })))
 }
 
-/// Reads `RS oid US short US time US subject NUL`, then the file's
-/// `LF status NUL path NUL [path NUL]`, for each commit.
-/// Parses the log's commits, newest first. Git's follow walks on into the
-/// file a copy came from: the commit that made the copy is the last one
-/// read.
-fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBuf)>> {
+/// Reads `RS oid US short US time US subject NUL`, then `LF` and each of
+/// the commit's records, `status NUL path NUL [path NUL]`, for each commit.
+/// Parses the log's commits, newest first, with the path the file had in
+/// each, and whether git listed more commits than the history holds.
+///
+/// The pathspec also matches what lay under the path when it was a folder:
+/// of a commit's records, the file's is the one whose path (the new one of
+/// a rename or a copy) is the path followed, and a commit with records but
+/// none of the file's is another file's. Below a rename the old path is
+/// followed. Git's follow walks on into the file a copy came from: the
+/// commit that made the copy is the last one read.
+fn parse_file_log(output: &[u8], today: &Path) -> io::Result<(Vec<(Commit, PathBuf)>, bool)> {
     let mut commits: Vec<(Commit, PathBuf)> = Vec::new();
+    let mut followed = today.to_path_buf();
+    let mut listed = 0_usize;
     let mut rest = output;
-    let mut copied = false;
     while let Some(record) = rest.strip_prefix(b"\x1e") {
+        listed += 1;
         let header_end = record
             .iter()
             .position(|&byte| byte == 0)
@@ -335,28 +343,35 @@ fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBu
         let subject = cut_subject(&String::from_utf8_lossy(next()?));
         rest = &record[header_end + 1..];
         rest = rest.strip_prefix(b"\n").unwrap_or(rest);
-        let mut path = None;
-        if !rest.starts_with(b"\x1e") && !rest.is_empty() {
+        let mut recorded = false;
+        // The file's record: its status and, for a rename or a copy, the
+        // path it came from.
+        let mut own: Option<(u8, Option<PathBuf>)> = None;
+        while !rest.is_empty() && !rest.starts_with(b"\x1e") {
+            recorded = true;
             let mut fields = rest.splitn(4, |&byte| byte == 0);
             let status = fields.next().ok_or_else(invalid)?;
             let first = fields.next().ok_or_else(invalid)?;
             let mut used = status.len() + first.len() + 2;
-            copied = status.first() == Some(&b'C');
-            let then = if matches!(status.first(), Some(b'R' | b'C')) {
+            let kind = *status.first().ok_or_else(invalid)?;
+            let (then, from) = if matches!(kind, b'R' | b'C') {
                 let second = fields.next().ok_or_else(invalid)?;
                 used += second.len() + 1;
-                second
+                (second, Some(first))
             } else {
-                first
+                (first, None)
             };
-            path = Some(path_from_git(then).ok_or_else(invalid)?);
             rest = rest.get(used..).ok_or_else(invalid)?;
+            if own.is_none() && path_from_git(then).ok_or_else(invalid)? == followed {
+                let from = from
+                    .map(|from| path_from_git(from).ok_or_else(invalid))
+                    .transpose()?;
+                own = Some((kind, from));
+            }
         }
-        // A commit listed without the file's entry keeps the name the newer
-        // commit gave it.
-        let path = path
-            .or_else(|| commits.last().map(|(_, path)| path.clone()))
-            .unwrap_or_else(|| today.to_path_buf());
+        if recorded && own.is_none() {
+            continue;
+        }
         commits.push((
             Commit {
                 oid,
@@ -364,16 +379,18 @@ fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBu
                 subject,
                 at,
             },
-            path,
+            followed.clone(),
         ));
-        if copied {
-            return Ok(commits);
+        match own {
+            Some((b'C', _)) => return Ok((commits, false)),
+            Some((_, Some(from))) => followed = from,
+            _ => {}
         }
     }
     if !rest.is_empty() {
         return Err(invalid());
     }
-    Ok(commits)
+    Ok((commits, listed > HISTORY))
 }
 
 // One file in one commit.
@@ -382,6 +399,9 @@ fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBu
 pub(in crate::api::named_files::changes) struct CommitPatchQuery {
     oid: String,
     path: PathBuf,
+    /// Read without following the path: the file as the commit made it,
+    /// never renamed or copied from another file.
+    alone: bool,
 }
 
 pub(in crate::api::named_files::changes) struct CommitPatch {
@@ -415,7 +435,12 @@ pub(super) fn commit_patch(
             })
         })
     };
-    let shown = match show(Command::CommitPatch) {
+    let first = if query.alone {
+        Command::CommitPatchAlone
+    } else {
+        Command::CommitPatch
+    };
+    let shown = match show(first) {
         // Following the path drew a file the commit added as a copy of
         // another file: it is read again without following it.
         Ok(Some(Shown::Copy)) => show(Command::CommitPatchAlone),
@@ -962,8 +987,19 @@ pub(in crate::api) fn handle_file_history(
         Answer::RepositoryRefused => return no_history(id, ChangeListReason::NoCheckout),
         _ => return pending_history(id),
     };
-    let given: Vec<_> = log
+    let Some(policy) = current.policy.get() else {
+        return pending_history(id);
+    };
+    // The history ends where the file came from a name the rule refuses:
+    // that commit and every older one are left out, judged at this request.
+    let allowed = log
         .commits
+        .iter()
+        .take_while(|(_, then, _)| checkout::allowed(&policy.policy, &repo.root.join(then), false))
+        .count();
+    let rows = &log.commits[..allowed];
+    let more = log.more && allowed == log.commits.len();
+    let given: Vec<_> = rows
         .iter()
         .map(|(commit, then, _)| Given {
             commit,
@@ -975,8 +1011,7 @@ pub(in crate::api) fn handle_file_history(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .give(&repo.root, &given, true);
-    let commits = log
-        .commits
+    let commits = rows
         .iter()
         .zip(ids)
         .map(|((commit, _, landed), id)| HistoryCommit {
@@ -991,7 +1026,7 @@ pub(in crate::api) fn handle_file_history(
         id,
         ResponseResult::PaneFileHistory(PaneFileHistory::Listed {
             commits: Some(commits),
-            more: Some(log.more),
+            more: Some(more),
             partial: false,
             age_ms: if cached {
                 ms(ready.finished.elapsed())
@@ -1108,45 +1143,59 @@ pub(in crate::api) fn handle_commit_change(
         // A file of another repository: the commit did not touch it.
         return commit_change(id, commit, untouched(&path_then));
     }
-    let submission = shared.changes.submit(Work {
-        checkout_id: checkout_id(&repo.root),
-        repo: repo.clone(),
-        query: Query::CommitPatch(Box::new(CommitPatchQuery {
-            oid: entry.oid.clone(),
-            path: path_then.clone(),
-        })),
-        listing: listing.clone(),
-        owner: context.table.clone(),
-        access: shared.access.clone(),
-    });
-    let Some((ready, _)) = wait(submission, deadline) else {
-        return pending_commit(id, commit);
-    };
-    if table.is_retired() {
-        return failure(id, "pane_not_found");
-    }
-    let current = shared.current();
-    if !current.config.enabled {
-        return failure(id, "named_files_off");
-    }
-    if !Arc::ptr_eq(&current, &listing) {
-        return pending_commit(id, commit);
-    }
-    let patch = match ready.answer.as_ref() {
-        Answer::CommitPatch(patch) => patch,
-        Answer::CommitGone | Answer::RepositoryRefused => return failure(id, "commit_gone"),
-        Answer::GitFailed(_) => return failure(id, "git_failed"),
-        _ => return pending_commit(id, commit),
-    };
-    // The name the file came from is judged at this request too.
-    if let Some(from) = &patch.from {
-        let Some(policy) = current.policy.get() else {
+    // A file renamed from a name the rule refuses is read again as the
+    // commit made it: without following, new, with its own lines.
+    let mut alone = false;
+    let ready = loop {
+        let submission = shared.changes.submit(Work {
+            checkout_id: checkout_id(&repo.root),
+            repo: repo.clone(),
+            query: Query::CommitPatch(Box::new(CommitPatchQuery {
+                oid: entry.oid.clone(),
+                path: path_then.clone(),
+                alone,
+            })),
+            listing: listing.clone(),
+            owner: context.table.clone(),
+            access: shared.access.clone(),
+        });
+        let Some((ready, _)) = wait(submission, deadline) else {
             return pending_commit(id, commit);
         };
-        if !checkout::allowed(&policy.policy, &file.repo.root.join(from), false) {
-            return failure(id, "file_refused");
+        if table.is_retired() {
+            return failure(id, "pane_not_found");
         }
-    }
+        let current = shared.current();
+        if !current.config.enabled {
+            return failure(id, "named_files_off");
+        }
+        if !Arc::ptr_eq(&current, &listing) {
+            return pending_commit(id, commit);
+        }
+        let from = match ready.answer.as_ref() {
+            Answer::CommitPatch(patch) => patch.from.as_deref(),
+            Answer::CommitGone | Answer::RepositoryRefused => return failure(id, "commit_gone"),
+            Answer::GitFailed(_) => return failure(id, "git_failed"),
+            _ => return pending_commit(id, commit),
+        };
+        // The name the file came from is judged at this request too.
+        if let Some(from) = from {
+            let Some(policy) = current.policy.get() else {
+                return pending_commit(id, commit);
+            };
+            if !checkout::allowed(&policy.policy, &file.repo.root.join(from), false) {
+                if alone {
+                    return failure(id, "file_refused");
+                }
+                alone = true;
+                continue;
+            }
+        }
+        break ready;
+    };
+    let Answer::CommitPatch(patch) = ready.answer.as_ref() else {
+        return pending_commit(id, commit);
+    };
     commit_change(
         id,
         commit,
@@ -1194,7 +1243,9 @@ mod tests {
              \x1e{two}\x1f2222222\x1f20\x1ftwo\0\nR070\0story.txt\0tale.txt\0\
              \x1e{three}\x1f3333333\x1f10\x1fone\0\nA\0story.txt\0"
         );
-        let commits = parse_file_log(output.as_bytes(), Path::new("tale.txt")).unwrap();
+        let commits = parse_file_log(output.as_bytes(), Path::new("tale.txt"))
+            .unwrap()
+            .0;
         let paths: Vec<_> = commits.iter().map(|(_, path)| path.clone()).collect();
         assert_eq!(
             paths,
@@ -1212,9 +1263,68 @@ mod tests {
             "\x1e{one}\x1f1111111\x1f30\x1fcopy\0\nC090\0conf/.env\0sample.conf\0\
              \x1e{two}\x1f2222222\x1f20\x1fsecret\0\nA\0conf/.env\0"
         );
-        let commits = parse_file_log(copied.as_bytes(), Path::new("sample.conf")).unwrap();
+        let commits = parse_file_log(copied.as_bytes(), Path::new("sample.conf"))
+            .unwrap()
+            .0;
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].1, PathBuf::from("sample.conf"));
+    }
+
+    fn log_paths(output: &str, today: &str) -> Vec<(String, PathBuf)> {
+        parse_file_log(output.as_bytes(), Path::new(today))
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|(commit, path)| (commit.subject, path))
+            .collect()
+    }
+
+    #[test]
+    fn a_file_log_reads_every_record_of_a_commit_and_lists_only_the_files() {
+        let one = "1".repeat(40);
+        let two = "2".repeat(40);
+        let three = "3".repeat(40);
+        // A file where a folder stood: the commit that made it also deleted
+        // the folder's children, and the folder's own commits are not the
+        // file's.
+        let output = format!(
+            "\x1e{one}\x1f1111111\x1f30\x1ffile\0\nD\0gap/.env\0A\0gap\0D\0gap/one\0\
+             \x1e{two}\x1f2222222\x1f20\x1fedit a child\0\nM\0gap/.env\0\
+             \x1e{three}\x1f3333333\x1f10\x1ffolder\0\nA\0gap/.env\0A\0gap/one\0"
+        );
+        assert_eq!(
+            log_paths(&output, "gap"),
+            [("file".to_owned(), PathBuf::from("gap"))]
+        );
+    }
+
+    #[test]
+    fn a_commit_without_a_record_below_a_rename_takes_the_old_name() {
+        let one = "1".repeat(40);
+        let two = "2".repeat(40);
+        let three = "3".repeat(40);
+        let four = "4".repeat(40);
+        let output = format!(
+            "\x1e{one}\x1f1111111\x1f40\x1fedit\0\nM\0tale.txt\0\
+             \x1e{two}\x1f2222222\x1f30\x1frename\0\nR090\0story.txt\0tale.txt\0\
+             \x1e{three}\x1f3333333\x1f20\x1fmerge\0\
+             \x1e{four}\x1f4444444\x1f10\x1fcreate\0\nA\0story.txt\0"
+        );
+        let paths: Vec<PathBuf> = log_paths(&output, "tale.txt")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            ["tale.txt", "tale.txt", "story.txt", "story.txt"].map(PathBuf::from)
+        );
+        // A file deleted and made again keeps both lives.
+        let lives = format!(
+            "\x1e{one}\x1f1111111\x1f30\x1fagain\0\nA\0f.txt\0\
+             \x1e{two}\x1f2222222\x1f20\x1fdelete\0\nD\0f.txt\0\
+             \x1e{three}\x1f3333333\x1f10\x1ffirst\0\nA\0f.txt\0"
+        );
+        assert_eq!(log_paths(&lives, "f.txt").len(), 3);
     }
 
     #[test]
