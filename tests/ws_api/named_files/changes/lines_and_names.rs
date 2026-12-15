@@ -372,6 +372,52 @@ fn history_is_kept_until_head_or_the_default_tip_moves() {
     assert_eq!(landed, [false, true, true], "{moved}");
 }
 
+#[test]
+fn a_merged_side_edit_whose_version_was_not_kept_is_not_landed() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/sides");
+    repo(&root, "main");
+    fs::write(root.join("shared.txt"), "base\n").unwrap();
+    commit_all(&root, "base");
+    git(&root, &["switch", "-q", "-c", "other"]);
+    fs::write(root.join("shared.txt"), "other version\n").unwrap();
+    commit_all(&root, "other edit");
+    git(&root, &["switch", "-q", "main"]);
+    git(&root, &["switch", "-q", "-c", "topic"]);
+    fs::write(root.join("shared.txt"), "topic version\n").unwrap();
+    commit_all(&root, "topic edit");
+    // The topic merges the other side and keeps its own version.
+    git(
+        &root,
+        &["merge", "-q", "-s", "ours", "-m", "merge other", "other"],
+    );
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "shared.txt");
+    let reply = history(fixture, &pane, &id);
+    let landed: Vec<(String, bool)> = reply["result"]["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|commit| {
+            (
+                commit["subject"].as_str().unwrap().to_owned(),
+                commit["landed"] == true,
+            )
+        })
+        .collect();
+    assert!(
+        landed.contains(&("other edit".to_owned(), false)),
+        "{reply}"
+    );
+    assert!(
+        landed.contains(&("topic edit".to_owned(), false)),
+        "{reply}"
+    );
+    assert!(landed.contains(&("base".to_owned(), true)), "{reply}");
+}
+
 fn history_ids(reply: &Value) -> Vec<Value> {
     reply["result"]["commits"]
         .as_array()

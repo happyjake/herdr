@@ -860,8 +860,11 @@ impl Command {
                 "--format=%x1e%H%x1f%h%x1f%ct%x1f%s",
             ],
             // `-n`, the range, `--` and each name the file had follow.
+            // Unsimplified: a merge's side whose version was not kept is
+            // still a commit the default branch does not hold.
             Self::Unlanded => &[
                 "log",
+                "--full-history",
                 "--no-show-signature",
                 "--no-notes",
                 "--no-color",
