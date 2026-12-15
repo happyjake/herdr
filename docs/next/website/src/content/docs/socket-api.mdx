@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.commits`, `pane.commit.card`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.commits`, `pane.commit.card`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1931,6 +1931,110 @@ of a checkout the pane may no longer use returns `commit_unknown`, and a commit 
 `commit_gone`. Each pane keeps up to 2,048 commit ids, dropping the least
 recently used. The card calls also return the pane errors,
 `named_files_off`, `changes_busy`, and `git_failed`.
+
+**A line's last change.** When the pong includes
+`capabilities.named_files.history: true`, call `pane.line.change` with
+`{pane_id, file_id, line, version}`. `file_id` is a file id this pane was
+given; `line` counts from 1 in the working file; `version` is the version of
+the text you show. The `pane_line_change` reply names the commit that last
+changed that line, as Git's own line history of the working file gives it:
+
+```json
+{ "type": "pane_line_change", "line": 212,
+  "commit": { "id": "k_…", "short": "087edee8", "subject": "...",
+              "at": 1797264000, "landed": true },
+  "line_then": 198 }
+```
+
+`line_then` is the line's number in that commit's version of the file.
+The commit's `id` opens with `pane.commit.card` and `pane.commit.change`.
+`landed` is true while the local default branch holds the commit. A line
+changed in the working file or the index, or a line of a new file, is
+`{type, line, uncommitted: true}`. A file Git does not track in a checkout
+the pane reaches, or a file id of a checkout the pane may no longer use, is
+`{type, checkout: null, reason: "no_checkout"}`. A line past the end of the
+file returns `invalid_params`. When the working file is not at `version`,
+before Git runs or after, the call returns `file_changed`: read the file
+again. While Git reads, the reply is `{type, line, pending: true,
+retry_ms: 500}`. Each pane's newest question wins; the server stops an
+older one still running. The subject is the first line of the message.
+
+**A file's history.** With the same capability, call `pane.file.history`
+with `{pane_id, file_id}`. The `pane_file_history` reply lists the commits
+reachable from the checkout's HEAD that changed the file, newest first,
+following it across a rename, up to 50, with `more: true` when older ones
+exist:
+
+```json
+{ "type": "pane_file_history",
+  "commits": [ { "id": "k_…", "short": "…", "subject": "…", "at": 1797264000,
+                 "landed": false } ],
+  "more": false, "partial": false, "age_ms": 0, "took_ms": 35 }
+```
+
+Uncommitted work is not a row. A tracked file with no commits has
+`commits: []`. An untracked file is `checkout: null` with `reason:
+"no_checkout"`, empty `commits`, and zero timings. Before the history is
+known the reply is exactly `{type, partial: true, age_ms: 0, took_ms: 0,
+retry_ms: 500}`. The server keeps a file's history until the checkout's
+HEAD or the default branch's tip moves.
+
+**One file in one commit.** With the same capability, call
+`pane.commit.change` with `{pane_id, id, file_id}`, `id` a commit id this
+pane was given. The `pane_commit_change` reply has the shape of
+`pane.change.open` without `hash`: `id`, `path` (the file's path in that
+commit), `kind`, `from` for a rename, `patch` (Git's unified diff with
+three lines of context, from the commit's first parent to the commit, for
+this file only), `bytes`, `truncated`, and `binary`. The patch is cut at a
+line end at 1,048,576 bytes. A commit that did not touch the file is
+`kind: "none"` without `patch`. The file is looked up under the path it had
+in that commit, as the line or history answer that gave this pane the
+commit's id read it; otherwise under today's path. That path, today's path
+and a rename's `from` are each judged at the request, and a refused one
+returns `file_refused`. A reply still being read is `{type, id, pending:
+true, retry_ms: 500}`. An unknown commit id, or one of a checkout the pane
+may no longer use, returns `commit_unknown`, and a commit Git no longer
+holds returns `commit_gone`.
+
+These three calls also return `file_unknown`, `file_refused`,
+`file_gone`, the pane errors, `named_files_off`, `changes_busy`, and
+`git_failed`.
+
+**Find name.** When the pong includes
+`capabilities.named_files.find_name: true`, call `pane.name.find` with
+`{pane_id, name, file_id}`. The server finds the lines of the working text
+of the tracked files of that file's checkout that hold `name` as fixed
+text and as a whole word (not touching a letter, a digit or `_`), with
+letter case kept. `name` is 2 to 128 bytes of letters, digits, `_` and `$`,
+with `-` and `.` anywhere but first; any other name returns
+`invalid_params`. Files the file policy refuses are never searched,
+binary and untracked files neither. The `pane_name_find` reply:
+
+```json
+{ "type": "pane_name_find", "checkout": { … },
+  "matches": [ { "id": "g_…", "path": "src/view.rs", "printed": "src/view.rs",
+                 "line": 12, "text": "pub fn render(", "definition": true } ],
+  "total": 14, "partial": false, "age_ms": 0, "took_ms": 120 }
+```
+
+A row's `id`, `path` and `printed` are as in a search answer. `text` is
+the line, at most 240 bytes, cut around the name with `…` where anything
+was dropped, with bytes that are not UTF-8 replaced. `definition: true`
+marks a line where the name directly follows one of `function`, `fn`,
+`def`, `class`, `struct`, `enum`, `trait`, `interface`, `type`, `const`,
+`let`, `var`, `static`, `impl`, `func`, `fun`, `object`, `module`, `mod`,
+or `macro_rules!` after spaces, or where the line starts, after spaces and
+any of `export`, `pub`, `async`, `default`, `public`, `private`, and
+`protected`, with the name followed by `(`, `:` or ` =`. Rows come
+definitions first, then the lines of the file `file_id` names, then by path
+bytes, then by line; there are at most 200. `total` counts the lines up to
+10,000; past that it is 10,000 with `total_capped: true`. While the server
+searches, the reply is `matches: []`, `total: 0`, `partial: true`, zero
+timings and `retry_ms: 500`, with `checkout: null` until the checkout is
+known. `checkout: null` with a `reason` follows `pane.changes`. Each pane's
+newest search wins; the server stops an older one still running. The call
+also returns `file_unknown`, `file_refused`, the pane errors,
+`named_files_off`, and `changes_busy`.
 
 **Kitty pictures.** A pong with `capabilities.pane_pictures: true` indicates
 support for picture placement metadata and a separate fetch method. On

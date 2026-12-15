@@ -497,10 +497,29 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
                 "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
             }),
         ),
+        (
+            "pane.file.history",
+            json!({"pane_id":"w1:p1","file_id":"g_test"}),
+            json!({
+                "type":"pane_file_history","partial":true,"age_ms":0,"took_ms":0,
+                "retry_ms":500
+            }),
+        ),
+        (
+            "pane.name.find",
+            json!({"pane_id":"w1:p1","name":"render","file_id":"g_test"}),
+            json!({
+                "type":"pane_name_find","checkout":null,
+                "matches":[{"id":"g_test","path":"src/view.rs","printed":"src/view.rs",
+                    "line":12,"text":"pub fn render(","definition":true}],
+                "total":10000,"total_capped":true,"partial":false,"age_ms":0,"took_ms":7
+            }),
+        ),
     ];
     let names = cases.each_ref().map(|(name, ..)| *name);
-    let is_named_file_method =
-        |name: &&str| *name == "pane.files" || name.starts_with("pane.file.");
+    let is_named_file_method = |name: &&str| {
+        *name == "pane.files" || name.starts_with("pane.file.") || name.starts_with("pane.name.")
+    };
     let operations: Vec<_> = Method::OPERATIONS
         .iter()
         .map(|op| op.name)
@@ -650,12 +669,32 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
                 "issue_base":"https://github.com/o/n/issues/"
             }),
         ),
+        (
+            "pane.commit.change",
+            json!({"pane_id":"w1:p1","id":"k_1","file_id":"g_test"}),
+            json!({
+                "type":"pane_commit_change","id":"k_1","path":"tale.txt","kind":"renamed",
+                "from":"story.txt","patch":"diff --git a/story.txt b/tale.txt\n","bytes":34,
+                "truncated":false
+            }),
+        ),
+        (
+            "pane.line.change",
+            json!({"pane_id":"w1:p1","file_id":"g_test","line":3,"version":"v_test"}),
+            json!({
+                "type":"pane_line_change","line":3,
+                "commit":{"id":"k_1","short":"abc1234","subject":"first","at":1700000000,
+                    "landed":true},
+                "line_then":1
+            }),
+        ),
     ];
     let names = cases.each_ref().map(|(name, ..)| *name);
     let is_change_review_method = |name: &&str| {
         matches!(*name, "pane.changes" | "pane.checkouts" | "pane.commits")
             || name.starts_with("pane.change.")
             || name.starts_with("pane.commit.")
+            || name.starts_with("pane.line.")
     };
     let operations: Vec<_> = Method::OPERATIONS
         .iter()

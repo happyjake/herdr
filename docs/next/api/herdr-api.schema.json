@@ -3043,6 +3043,26 @@
           ],
           "type": "object"
         },
+        "PaneCommitChangeParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "id": {
+              "description": "A commit id this pane was given.",
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "id",
+            "file_id"
+          ],
+          "type": "object"
+        },
         "PaneCommitsParams": {
           "properties": {
             "checkout_id": {
@@ -3231,6 +3251,21 @@
             "end"
           ],
           "type": "string"
+        },
+        "PaneFileHistoryParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id"
+          ],
+          "type": "object"
         },
         "PaneFileOpenParams": {
           "properties": {
@@ -3479,6 +3514,33 @@
           },
           "type": "object"
         },
+        "PaneLineChangeParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "line": {
+              "description": "The line's number in the working file, from 1.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "version": {
+              "description": "The version of the text the client shows.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id",
+            "line",
+            "version"
+          ],
+          "type": "object"
+        },
         "PaneLinkActivateParams": {
           "properties": {
             "col": {
@@ -3640,6 +3702,25 @@
           "required": [
             "pane_id",
             "destination"
+          ],
+          "type": "object"
+        },
+        "PaneNameFindParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "name",
+            "file_id"
           ],
           "type": "object"
         },
@@ -7212,6 +7293,38 @@
         {
           "properties": {
             "method": {
+              "const": "pane.commit.change",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneCommitChangeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.line.change",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneLineChangeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.picture",
               "type": "string"
             },
@@ -7329,6 +7442,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PaneFileRelatedParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.file.history",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileHistoryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.name.find",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneNameFindParams"
             }
           },
           "required": [
@@ -9627,6 +9772,67 @@
           ],
           "type": "object"
         },
+        "CommitChange": {
+          "description": "What one commit did to one file, against its first parent.",
+          "properties": {
+            "binary": {
+              "type": "boolean"
+            },
+            "bytes": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/CommitChangeKind"
+            },
+            "patch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "The file's path in that commit.",
+              "type": "string"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "kind",
+            "bytes",
+            "truncated"
+          ],
+          "type": "object"
+        },
+        "CommitChangeKind": {
+          "oneOf": [
+            {
+              "enum": [
+                "edited",
+                "new",
+                "deleted",
+                "renamed",
+                "submodule"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "description": "The commit did not touch the file.",
+              "type": "string"
+            }
+          ]
+        },
         "ConfigReloadStatus": {
           "enum": [
             "applied",
@@ -10554,6 +10760,37 @@
           ],
           "type": "object"
         },
+        "HistoryCommit": {
+          "description": "A commit as a line's last change or a row of a file's history gives it.",
+          "properties": {
+            "at": {
+              "description": "The committer's time, in seconds since 1970 UTC.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "landed": {
+              "description": "True when the local default branch holds the commit.",
+              "type": "boolean"
+            },
+            "short": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "short",
+            "subject",
+            "at",
+            "landed"
+          ],
+          "type": "object"
+        },
         "IndexedTurn": {
           "properties": {
             "answer": {
@@ -10930,6 +11167,39 @@
             }
           ]
         },
+        "NameMatch": {
+          "properties": {
+            "definition": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "line": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "path": {
+              "type": "string"
+            },
+            "printed": {
+              "type": "string"
+            },
+            "text": {
+              "description": "The line without its line end, at most 240 bytes, cut around the name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "printed",
+            "line",
+            "text"
+          ],
+          "type": "object"
+        },
         "NamedFileLocation": {
           "properties": {
             "col": {
@@ -11049,6 +11319,14 @@
             },
             "files": {
               "description": "The server supports `pane.files`.",
+              "type": "boolean"
+            },
+            "find_name": {
+              "description": "The server supports `pane.name.find`.",
+              "type": "boolean"
+            },
+            "history": {
+              "description": "The server supports `pane.line.change`, `pane.commit.change` and\n`pane.file.history`.",
               "type": "boolean"
             },
             "max_bytes": {
@@ -11387,6 +11665,39 @@
           ],
           "type": "object"
         },
+        "PaneCommitChange": {
+          "anyOf": [
+            {
+              "properties": {
+                "pending": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "pending",
+                "retry_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/CommitChange"
+            }
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
         "PaneCommits": {
           "properties": {
             "age_ms": {
@@ -11554,6 +11865,106 @@
             "tar.gz"
           ],
           "type": "string"
+        },
+        "PaneFileHistory": {
+          "anyOf": [
+            {
+              "description": "The file is not one git tracks in a checkout the pane reaches.",
+              "properties": {
+                "age_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "checkout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "commits": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/HistoryCommit"
+                  },
+                  "type": "array"
+                },
+                "more": {
+                  "type": "boolean"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "reason": {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                "took_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "commits",
+                "more",
+                "partial",
+                "age_ms",
+                "took_ms",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "age_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "commits": {
+                  "description": "Left out, with `more`, while the history is not known yet.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/HistoryCommit"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "more": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "took_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "partial",
+                "age_ms",
+                "took_ms"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "PaneFileImage": {
           "properties": {
@@ -12352,6 +12763,97 @@
           ],
           "type": "object"
         },
+        "PaneLineChange": {
+          "anyOf": [
+            {
+              "properties": {
+                "line": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pending": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "line",
+                "pending",
+                "retry_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The file is not one git tracks in a checkout the pane reaches.",
+              "properties": {
+                "checkout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The line is not committed yet.",
+              "properties": {
+                "line": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "uncommitted": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "line",
+                "uncommitted"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "commit": {
+                  "$ref": "#/schemas/success_response/$defs/HistoryCommit"
+                },
+                "line": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "line_then": {
+                  "description": "The line's number in that commit's version of the file.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "line",
+                "commit",
+                "line_then"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "PaneLinkRegion": {
           "description": "Inclusive display-cell columns on a pane's current viewport.",
           "properties": {
@@ -12480,6 +12982,74 @@
             "pane",
             "target_layout",
             "focused_pane_id"
+          ],
+          "type": "object"
+        },
+        "PaneNameFind": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkout": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "matches": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NameMatch"
+              },
+              "type": "array"
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "description": "Lines that hold the name, counted up to 10,000.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total_capped": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "matches",
+            "total",
+            "partial",
+            "age_ms",
+            "took_ms"
           ],
           "type": "object"
         },
@@ -15099,6 +15669,32 @@
               "type": "object"
             },
             {
+              "$ref": "#/schemas/success_response/$defs/PaneCommitChange",
+              "properties": {
+                "type": {
+                  "const": "pane_commit_change",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneLineChange",
+              "properties": {
+                "type": {
+                  "const": "pane_line_change",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
               "$ref": "#/schemas/success_response/$defs/PaneFileSearch",
               "properties": {
                 "type": {
@@ -15116,6 +15712,32 @@
               "properties": {
                 "type": {
                   "const": "pane_file_related",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneFileHistory",
+              "properties": {
+                "type": {
+                  "const": "pane_file_history",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneNameFind",
+              "properties": {
+                "type": {
+                  "const": "pane_name_find",
                   "type": "string"
                 }
               },

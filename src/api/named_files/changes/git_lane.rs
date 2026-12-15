@@ -29,6 +29,9 @@ const JOB_LIMIT: Duration = Duration::from_secs(30);
 // A failed history read is a file's answer for this long, so a retry does
 // not start the same failing read again at once.
 const FAILED_HISTORY_KEPT: Duration = Duration::from_secs(30);
+// A name search reads working text, which changes without a stamp: its
+// answer serves this long after it was read.
+const FIND_KEPT: Duration = Duration::from_secs(10);
 // The count polls every 15 seconds. Allow three seconds for scheduling.
 const COUNT_LEASE: Duration = Duration::from_secs(18);
 const WAITER_LEASE: Duration = Duration::from_secs(5);
@@ -162,6 +165,15 @@ impl Flight {
         } else {
             waiters.push((work.owner.clone(), deadline));
         }
+    }
+
+    /// Takes `owner`'s lease off this flight. A flight no pane wants stops
+    /// at its next check, and its git with it.
+    fn withdraw(&self, owner: &Weak<PaneFiles>) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(waiter, _)| !waiter.ptr_eq(owner));
     }
 
     fn wanted(&self) -> bool {
@@ -315,6 +327,8 @@ impl Lane {
                             || item.ready.finished.elapsed() < FAILED_HISTORY_KEPT)
                         && (item.query != Query::Worktrees(None)
                             || item.ready.finished.elapsed() < UNSTAMPED_KEPT)
+                        && (!matches!(item.query, Query::Find(_))
+                            || item.ready.finished.elapsed() < FIND_KEPT)
                 })
                 .map(|item| item.ready.clone());
             if let (Some(path), Some(ready), Some(list)) =
@@ -362,6 +376,23 @@ impl Lane {
                     flight: Some(existing.clone()),
                 });
             }
+            let per_pane = work.query.newest_of_pane_wins();
+            if per_pane {
+                // The pane's newest question of this kind wins: its older
+                // ones lose this pane's lease, and other panes keep theirs.
+                for job in entry.running.iter().chain(&entry.waiting) {
+                    if job.work.query.same_kind(&work.query) {
+                        job.withdraw(&work.owner);
+                    }
+                }
+                entry.waiting.retain(|waiting| {
+                    if waiting.work.query.same_kind(&work.query) && !waiting.wanted() {
+                        waiting.abandon();
+                        return false;
+                    }
+                    true
+                });
+            }
             if let Some(running) = &entry.running {
                 if full && !running.work.query.same_kind(&work.query) {
                     return kept.map(|ready| Submission {
@@ -369,16 +400,18 @@ impl Lane {
                         flight: None,
                     });
                 }
-                if running.work.query.same_kind(&work.query) {
-                    running.cancelled.store(true, Ordering::Release);
-                }
-                entry.waiting.retain(|waiting| {
-                    if waiting.work.query.same_kind(&work.query) {
-                        waiting.abandon();
-                        return false;
+                if !per_pane {
+                    if running.work.query.same_kind(&work.query) {
+                        running.cancelled.store(true, Ordering::Release);
                     }
-                    true
-                });
+                    entry.waiting.retain(|waiting| {
+                        if waiting.work.query.same_kind(&work.query) {
+                            waiting.abandon();
+                            return false;
+                        }
+                        true
+                    });
+                }
                 let flight = Arc::new(Flight::new(work));
                 entry.waiting.push_back(flight.clone());
                 return Some(Submission {
@@ -505,7 +538,8 @@ impl CheckoutSlot {
                                 | Answer::Worktrees(_)
                                 | Answer::Landed(_)
                         ) | (Query::Together { .. }, Answer::GitFailed(_))
-                    )
+                    ) || (flight.work.query.kept_bound().is_some()
+                        && !matches!(ready.answer.as_ref(), Answer::Superseded))
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)
                 };
@@ -520,14 +554,18 @@ impl CheckoutSlot {
                     if let Query::Together { head, .. } = &flight.work.query {
                         entry.kept.retain(|item| !matches!(&item.query, Query::Together { head: old, .. } if old != head));
                     }
-                    if matches!(flight.work.query, Query::Together { .. }) {
-                        let mut history = entry
+                    let bound = match flight.work.query {
+                        Query::Together { .. } => Some(HISTORIES_PER_CHECKOUT),
+                        ref query => query.kept_bound(),
+                    };
+                    if let Some(bound) = bound {
+                        let mut same = entry
                             .kept
                             .iter()
                             .enumerate()
-                            .filter(|(_, item)| matches!(item.query, Query::Together { .. }));
-                        if let Some((first, _)) = history.next() {
-                            if history.count() + 1 >= HISTORIES_PER_CHECKOUT {
+                            .filter(|(_, item)| item.query.same_kind(&flight.work.query));
+                        if let Some((first, _)) = same.next() {
+                            if same.count() + 1 >= bound {
                                 entry.kept.remove(first);
                             }
                         }
@@ -619,6 +657,12 @@ pub(super) enum Command {
     Message,
     IsAncestor,
     OriginUrl,
+    Blame,
+    FileLog,
+    Unlanded,
+    Tracked,
+    CommitPatch,
+    Grep,
 }
 
 impl Command {
@@ -775,6 +819,73 @@ impl Command {
                 "--get",
                 "remote.origin.url",
             ],
+            // The line range, `--` and the path follow.
+            Self::Blame => &[
+                "blame",
+                "--porcelain",
+                "--no-progress",
+                "--root",
+                "--no-textconv",
+                "--encoding=none",
+            ],
+            // `-n`, the start, `--` and the path follow.
+            Self::FileLog => &[
+                "log",
+                "--follow",
+                "--find-renames",
+                "--name-status",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-color",
+                "--encoding=none",
+                "-z",
+                "--format=%x1e%H%x1f%h%x1f%ct%x1f%s",
+            ],
+            // `-n`, the range, `--` and each name the file had follow.
+            Self::Unlanded => &[
+                "log",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-color",
+                "--format=%H",
+            ],
+            Self::Tracked => &["ls-files", "--cached", "-z"],
+            // The commit, `--` and the path follow.
+            Self::CommitPatch => &[
+                "show",
+                "--format=",
+                "--raw",
+                "--abbrev=64",
+                "-z",
+                "--patch",
+                "--follow",
+                "--find-renames",
+                "--diff-merges=first-parent",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--no-show-signature",
+                "--no-notes",
+                "-U3",
+            ],
+            // `--`, the name as fixed text, `--` and what is left out follow.
+            Self::Grep => &[
+                "grep",
+                "--no-color",
+                "--no-textconv",
+                "--no-recurse-submodules",
+                "--full-name",
+                "--line-number",
+                "--column",
+                "--null",
+                "-I",
+                "-F",
+                "-w",
+            ],
             Self::History => &[
                 "log",
                 "--full-history",
@@ -852,6 +963,22 @@ impl Git<'_> {
         excludes: Option<&OsStr>,
         read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
     ) -> io::Result<Option<T>> {
+        self.run_until(root, operation, args, excludes, |stdout| {
+            read(stdout).map(|output| (output, false))
+        })
+    }
+
+    /// Runs `operation` while `read` takes its output. When `read` says it
+    /// stopped early, git is stopped and reaped at once and what was read is
+    /// the answer, whatever git's exit.
+    pub(super) fn run_until<T: Send>(
+        &self,
+        root: &Path,
+        operation: Command,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
+        read: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send,
+    ) -> io::Result<Option<T>> {
         let repo = &self.flight.work.repo;
         if root != repo.root {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -865,7 +992,9 @@ impl Git<'_> {
                 .get()
                 .ok_or(io::ErrorKind::PermissionDenied)?;
             let layout = self
-                .run_pinned(Command::Layout, &[], None, read_metadata)?
+                .run_pinned(Command::Layout, &[], None, |stdout| {
+                    read_metadata(stdout).map(|output| (output, false))
+                })?
                 .ok_or(io::ErrorKind::InvalidData)?;
             repo.check_git_layout(&policy.policy, &layout)?;
             self.layout_checked.set(true);
@@ -878,7 +1007,7 @@ impl Git<'_> {
         operation: Command,
         args: &[&OsStr],
         excludes: Option<&OsStr>,
-        read: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
+        read: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
         self.check()?;
         let repo = &self.flight.work.repo;
@@ -901,7 +1030,13 @@ impl Git<'_> {
             .args([
                 "--no-optional-locks",
                 "--no-pager",
-                "--literal-pathspecs",
+                // A search leaves files out by pathspec magic; every pathspec
+                // stays free of wildcards.
+                if matches!(operation, Command::Grep) {
+                    "--noglob-pathspecs"
+                } else {
+                    "--literal-pathspecs"
+                },
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -974,10 +1109,21 @@ impl Git<'_> {
             let reader = std::thread::Builder::new()
                 .name("herdr-git-output".into())
                 .spawn_scoped(scope, move || read(stdout))?;
+            let mut reader = Some(reader);
+            let mut joined = None;
             let status = loop {
                 self.check()?;
                 // A descendant holding stdout open must remain in the killable group.
-                if reader.is_finished() {
+                if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
+                    if let Some(reader) = reader.take() {
+                        joined = Some(reader.join().map_err(|_| io::ErrorKind::Other)??);
+                    }
+                    if matches!(joined, Some((_, true))) {
+                        // Stopped early: dropping the process kills and reaps it.
+                        drop(process);
+                        let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
+                        return Ok(Some(output));
+                    }
                     if let Some(status) = process.child.try_wait()? {
                         process.reaped = true;
                         break status;
@@ -985,9 +1131,13 @@ impl Git<'_> {
                 }
                 std::thread::sleep(POLL);
             };
-            let output = reader.join().map_err(|_| io::ErrorKind::Other)??;
+            let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
             if status.success() {
                 return Ok(Some(output));
+            }
+            if status.code() == Some(128) && matches!(operation, Command::Blame) {
+                // Git knows no such path: the file is not tracked.
+                return Err(io::ErrorKind::NotFound.into());
             }
             if status.code() == Some(1)
                 && matches!(
@@ -998,6 +1148,7 @@ impl Git<'_> {
                         | Command::MergeBase
                         | Command::IsAncestor
                         | Command::OriginUrl
+                        | Command::Grep
                 )
             {
                 return Ok(None);

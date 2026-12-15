@@ -1006,6 +1006,18 @@ fn handle_request(
         Method::PaneCommitCard(params) => {
             super::named_files::handle_commit_card(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneCommitChange(params) => {
+            super::named_files::handle_commit_change(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneLineChange(params) => {
+            super::named_files::handle_line_change(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneFileHistory(params) => {
+            super::named_files::handle_file_history(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneNameFind(params) => {
+            super::named_files::handle_name_find(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
             params,

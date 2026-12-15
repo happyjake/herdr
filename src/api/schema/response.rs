@@ -15,8 +15,9 @@ use super::panes::{
     PromptTrail, PromptTrailReason, TurnIndex,
 };
 use super::panes::{
-    PaneChange, PaneChangeHunks, PaneChangeList, PaneCheckouts, PaneCommit, PaneCommits,
-    PaneFileArchive, PaneFileOriginal, PaneFileRelated, PaneFileSearch, PaneFilesEntry,
+    PaneChange, PaneChangeHunks, PaneChangeList, PaneCheckouts, PaneCommit, PaneCommitChange,
+    PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileOriginal, PaneFileRelated,
+    PaneFileSearch, PaneFilesEntry, PaneLineChange, PaneNameFind,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -282,8 +283,12 @@ pub enum ResponseResult {
     PaneCheckouts(PaneCheckouts),
     PaneCommits(PaneCommits),
     PaneCommit(PaneCommit),
+    PaneCommitChange(PaneCommitChange),
+    PaneLineChange(PaneLineChange),
     PaneFileSearch(PaneFileSearch),
     PaneFileRelated(PaneFileRelated),
+    PaneFileHistory(PaneFileHistory),
+    PaneNameFind(PaneNameFind),
     PanePicture {
         fingerprint: String,
         media_type: PanePictureMediaType,

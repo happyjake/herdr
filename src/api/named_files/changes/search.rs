@@ -1,3 +1,4 @@
+pub(super) mod find;
 pub(super) mod history;
 pub(super) mod index;
 mod ranking;
@@ -15,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::api::{
     schema::{
         ChangeCheckout, ChangeListReason, CheckoutFile, FileSearchMatch, PaneFileRelated,
-        PaneFileRelatedParams, PaneFileSearch, PaneFileSearchParams, RelatedHistoryFile,
-        ResponseResult,
+        PaneFileRelatedParams, PaneFileSearch, PaneFileSearchParams, PaneNameFind,
+        PaneNameFindParams, RelatedHistoryFile, ResponseResult,
     },
     server::error_response_json,
     ApiRequestSender,
@@ -32,7 +33,7 @@ use super::super::{
 use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
 use super::{
-    checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath,
+    checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, Context,
     PrepareError, Repository, HOLD, RETRY_MS,
 };
 
@@ -230,9 +231,37 @@ pub(in crate::api) fn handle_related(
     )
 }
 
+pub(in crate::api) fn handle_name_find(
+    id: String,
+    params: PaneNameFindParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    if !find::valid_name(&params.name) {
+        return error_response_json(
+            id,
+            "invalid_params",
+            "name must be 2 to 128 bytes of letters, digits, _ and $, with - and . not first"
+                .into(),
+        );
+    }
+    handle(
+        id,
+        params.pane_id,
+        Request::Find {
+            name: params.name,
+            file: params.file_id,
+        },
+        None,
+        api_tx,
+        shared,
+    )
+}
+
 enum Request {
     Search(Vec<String>),
     Related(String),
+    Find { name: String, file: String },
 }
 
 struct Prepared {
@@ -290,7 +319,7 @@ fn handle(
     };
     let kind = match &request {
         Request::Search(_) => None,
-        Request::Related(file) => Some(file.clone()),
+        Request::Related(file) | Request::Find { file, .. } => Some(file.clone()),
     };
     let resolver = {
         let shared = shared.clone();
@@ -471,6 +500,22 @@ fn handle(
                 }),
             )
         }
+        Request::Find { name, .. } => {
+            let result = find::FindRequest {
+                prepared: &prepared,
+                listing: &listing,
+                shared,
+                checkout,
+                policy: &policy,
+            }
+            .finish(name, index, &allowed, hold);
+            match result {
+                Ok(response) => reply(id, ResponseResult::PaneNameFind(response)),
+                Err(PrepareError::NoCheckout(reason)) => unavailable(id, &request, reason, 0),
+                Err(PrepareError::Error(code)) => failure(id, code),
+                Err(_) => pending(id, &request, known()),
+            }
+        }
         Request::Related(_) => {
             let result = RelatedRequest {
                 prepared: &prepared,
@@ -520,76 +565,18 @@ fn prepare(
         .upgrade()
         .filter(|table| !table.is_retired())
         .ok_or(PrepareError::Error("pane_not_found"))?;
-    let source = file
-        .as_ref()
-        .map(|id| {
-            table
-                .lookup_for_open(id)
-                .map(|lookup| lookup.file)
-                .ok_or(PrepareError::Error("file_unknown"))
-        })
-        .transpose()?;
-    let policy = listing.policy.get().ok_or(if source.is_some() {
-        PrepareError::Error("file_refused")
-    } else {
-        PrepareError::Pending
-    })?;
-    let policy = &policy.policy;
-    let changed_id = file.as_ref().is_some_and(|id| id.starts_with("g_"));
-    // A changed file's id names its own checkout, settled before the file
-    // is judged: one the pane may not use now answers as no checkout.
-    let changed_checkout = file
-        .as_deref()
-        .filter(|_| changed_id)
-        .and_then(|id| {
-            table
-                .changed_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .lookup(id)
-        })
-        .map(|changed| {
-            let cwd = context.working_folder();
-            checkouts::reached(&table, cwd.as_deref(), &changed.checkout, policy)
-                .map(|repo| (repo, cwd))
-                .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))
-        })
-        .transpose()?;
-    let source = source
-        .map(|source| {
-            // A found file is judged as a row of the change list is. A missing
-            // file is accepted only when no link lies on its path.
-            if changed_id && !checkout::allowed(policy, &source.spelling, false) {
-                return Err(PrepareError::Error("file_refused"));
-            }
-            match policy.judge_open(&source.spelling) {
-                Ok(_) if changed_id => Ok(source.spelling),
-                Ok(judged) => Ok(judged.canonical),
-                Err(rejected)
-                    if matches!(rejected.reason, Refusal::Gone)
-                        && named_file::is_missing_without_links(&source.spelling) =>
-                {
-                    Ok(source.spelling)
-                }
-                Err(_) => Err(PrepareError::Error("file_refused")),
-            }
-        })
-        .transpose()?;
-    let (repo, cwd) = match changed_checkout {
-        Some((repo, cwd)) => {
-            let cwd = cwd.unwrap_or_else(|| repo.root.clone());
-            (repo, cwd)
+    let (repo, cwd, source) = match file.as_deref() {
+        Some(file) => {
+            let file = resolve_file(&context, &table, file, &listing)?;
+            (file.repo, file.cwd, Some(file.path))
         }
-        None => chosen_checkout(&context, &table, checkout.as_deref(), policy)?,
+        None => {
+            let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+            let (repo, cwd) =
+                chosen_checkout(&context, &table, checkout.as_deref(), &policy.policy)?;
+            (repo, cwd, None)
+        }
     };
-    let source = source
-        .map(|source| {
-            source
-                .strip_prefix(&repo.root)
-                .map(Path::to_path_buf)
-                .map_err(|_| PrepareError::NoCheckout(ChangeListReason::NoCheckout))
-        })
-        .transpose()?;
     if cancelled.is_some_and(|token| token.load(Ordering::Acquire)) {
         return Err(PrepareError::Pending);
     }
@@ -638,6 +625,79 @@ fn prepare(
         submission,
         identify,
     })
+}
+
+/// A file id of a pane's table with its checkout and its path there.
+pub(super) struct ResolvedFile {
+    pub(super) repo: Repository,
+    pub(super) cwd: PathBuf,
+    pub(super) path: PathBuf,
+}
+
+/// Resolves a file id of the pane's table. A changed file's id names its
+/// own checkout, settled through the reach judgment before the file is
+/// looked at: one the pane may not use now answers as no checkout. A named
+/// file is taken in the pane's own checkout.
+pub(super) fn resolve_file(
+    context: &Context,
+    table: &Arc<PaneFiles>,
+    file: &str,
+    listing: &Listing,
+) -> Result<ResolvedFile, PrepareError> {
+    let source = table
+        .lookup_for_open(file)
+        .map(|lookup| lookup.file)
+        .ok_or(PrepareError::Error("file_unknown"))?;
+    let policy = listing
+        .policy
+        .get()
+        .ok_or(PrepareError::Error("file_refused"))?;
+    let policy = &policy.policy;
+    let changed_id = file.starts_with("g_");
+    let changed_checkout = if changed_id {
+        table
+            .changed_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookup(file)
+            .map(|changed| {
+                let cwd = context.working_folder();
+                checkouts::reached(table, cwd.as_deref(), &changed.checkout, policy)
+                    .map(|repo| (repo, cwd))
+                    .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    // A found file is judged as a row of the change list is. A missing file
+    // is accepted only when no link lies on its path.
+    if changed_id && !checkout::allowed(policy, &source.spelling, false) {
+        return Err(PrepareError::Error("file_refused"));
+    }
+    let source = match policy.judge_open(&source.spelling) {
+        Ok(_) if changed_id => source.spelling,
+        Ok(judged) => judged.canonical,
+        Err(rejected)
+            if matches!(rejected.reason, Refusal::Gone)
+                && named_file::is_missing_without_links(&source.spelling) =>
+        {
+            source.spelling
+        }
+        Err(_) => return Err(PrepareError::Error("file_refused")),
+    };
+    let (repo, cwd) = match changed_checkout {
+        Some((repo, cwd)) => {
+            let cwd = cwd.unwrap_or_else(|| repo.root.clone());
+            (repo, cwd)
+        }
+        None => chosen_checkout(context, table, None, policy)?,
+    };
+    let path = source
+        .strip_prefix(&repo.root)
+        .map(Path::to_path_buf)
+        .map_err(|_| PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
+    Ok(ResolvedFile { repo, cwd, path })
 }
 
 fn changed_paths(changed: Option<&Ready>) -> HashSet<&Path> {
@@ -866,6 +926,17 @@ fn pending(id: String, request: &Request, checkout: Option<ChangeCheckout>) -> S
                 reason: None,
                 truncated: false,
             }),
+            Request::Find { .. } => ResponseResult::PaneNameFind(PaneNameFind {
+                checkout,
+                matches: Vec::new(),
+                total: 0,
+                total_capped: false,
+                partial: true,
+                age_ms: 0,
+                took_ms: 0,
+                retry_ms: Some(RETRY_MS),
+                reason: None,
+            }),
             Request::Related(_) => ResponseResult::PaneFileRelated(PaneFileRelated {
                 checkout,
                 pair: None,
@@ -897,6 +968,17 @@ fn unavailable(id: String, request: &Request, reason: ChangeListReason, took_ms:
                 reason: Some(reason),
                 truncated: false,
             }),
+            Request::Find { .. } => ResponseResult::PaneNameFind(PaneNameFind {
+                checkout: None,
+                matches: Vec::new(),
+                total: 0,
+                total_capped: false,
+                partial: false,
+                age_ms: 0,
+                took_ms,
+                retry_ms: None,
+                reason: Some(reason),
+            }),
             Request::Related(_) => ResponseResult::PaneFileRelated(PaneFileRelated {
                 checkout: None,
                 pair: Some(Vec::new()),
@@ -925,7 +1007,7 @@ fn failure(id: String, code: &str) -> String {
     error_response_json(id, code, message.into())
 }
 
-fn read_record(input: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) fn read_record(input: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
     const RECORD_LIMIT: usize = 16 * 1024;
     record.clear();
     let count = io::Read::take(&mut *input, RECORD_LIMIT as u64).read_until(0, record)?;

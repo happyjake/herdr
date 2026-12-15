@@ -21,7 +21,7 @@ pub(in crate::api::named_files::changes) enum Head {
 }
 
 impl Head {
-    pub(super) fn read(repo: &Repository) -> io::Result<Self> {
+    pub(in crate::api::named_files::changes) fn read(repo: &Repository) -> io::Result<Self> {
         let value = read_ref(&repo.git_dir.join("HEAD"))?.ok_or(io::ErrorKind::NotFound)?;
         Self::follow(repo, value)
     }

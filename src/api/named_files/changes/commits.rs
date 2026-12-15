@@ -30,14 +30,15 @@ const MESSAGE_BYTES: usize = 65_536;
 const COMMITS_PER_PANE: usize = 2_048;
 const KEPT_PER_REPOSITORY: usize = 512;
 const KEPT_REPOSITORIES: usize = 64;
+const PATHS_THEN: usize = 4_096;
 
 // Commit ids are unique across panes, so one pane's id is unknown to another.
 static NEXT_COMMIT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
-struct CommitEntry {
-    root: PathBuf,
-    oid: String,
+pub(super) struct CommitEntry {
+    pub(super) root: PathBuf,
+    pub(super) oid: String,
     short: String,
     subject: String,
     at: i64,
@@ -49,13 +50,40 @@ struct CommitEntry {
 pub(in crate::api::named_files) struct CommitTable {
     ids: HashMap<String, CommitEntry>,
     by_commit: HashMap<(PathBuf, String), String>,
+    // The path a file of a checkout had in a commit, as the line or history
+    // answer that gave the commit's id read it: (id, checkout, today's path).
+    paths_then: HashMap<(String, PathBuf, PathBuf), PathBuf>,
     sequence: u64,
+}
+
+/// A commit the table gives an id to, with the path a file had in it.
+pub(super) struct Given<'a> {
+    pub(super) commit: &'a Commit,
+    pub(super) path_then: Option<(&'a Path, &'a Path)>,
 }
 
 impl CommitTable {
     fn publish(&mut self, root: &Path, commits: &[Commit]) -> Vec<String> {
+        let given: Vec<_> = commits
+            .iter()
+            .map(|commit| Given {
+                commit,
+                path_then: None,
+            })
+            .collect();
+        self.give(root, &given, true)
+    }
+
+    /// Gives each commit its id. `display` replaces the short name and
+    /// subject a held id shows; otherwise a held id keeps them.
+    pub(super) fn give(
+        &mut self,
+        root: &Path,
+        commits: &[Given<'_>],
+        display: bool,
+    ) -> Vec<String> {
         let mut given = Vec::with_capacity(commits.len());
-        for commit in commits {
+        for Given { commit, path_then } in commits {
             self.sequence += 1;
             let key = (root.to_path_buf(), commit.oid.clone());
             let id =
@@ -63,21 +91,52 @@ impl CommitTable {
                     format!("k_{:x}", NEXT_COMMIT.fetch_add(1, Ordering::Relaxed))
                 });
             self.by_commit.insert(key, id.clone());
-            self.ids.insert(
-                id.clone(),
-                CommitEntry {
+            let used = self.sequence;
+            self.ids
+                .entry(id.clone())
+                .and_modify(|entry| {
+                    entry.used = used;
+                    if display {
+                        entry.short.clone_from(&commit.short);
+                        entry.subject.clone_from(&commit.subject);
+                        entry.at = commit.at;
+                    }
+                })
+                .or_insert_with(|| CommitEntry {
                     root: root.to_path_buf(),
                     oid: commit.oid.clone(),
                     short: commit.short.clone(),
                     subject: commit.subject.clone(),
                     at: commit.at,
-                    used: self.sequence,
-                },
-            );
+                    used,
+                });
+            if let Some((today, then)) = path_then {
+                if self.paths_then.len() >= PATHS_THEN {
+                    self.paths_then.clear();
+                }
+                self.paths_then.insert(
+                    (id.clone(), root.to_path_buf(), today.to_path_buf()),
+                    then.to_path_buf(),
+                );
+            }
             given.push(id);
         }
         self.evict(&given.iter().map(String::as_str).collect());
         given
+    }
+
+    /// The path the file at `today` of the checkout at `root` had in the
+    /// commit `id`, when an answer that gave this pane the id read it.
+    pub(super) fn path_then(&self, id: &str, root: &Path, today: &Path) -> Option<PathBuf> {
+        self.paths_then
+            .get(&(id.to_owned(), root.to_path_buf(), today.to_path_buf()))
+            .cloned()
+    }
+
+    /// The short name and subject this pane was shown for a commit.
+    pub(super) fn display(&self, id: &str) -> Option<(String, String, i64)> {
+        let entry = self.ids.get(id)?;
+        Some((entry.short.clone(), entry.subject.clone(), entry.at))
     }
 
     fn evict(&mut self, spared: &HashSet<&str>) {
@@ -92,14 +151,19 @@ impl CommitTable {
             .map(|(id, entry)| (entry.used, id.clone()))
             .collect();
         oldest.sort_unstable();
+        let mut evicted = HashSet::new();
         for (_, id) in oldest.into_iter().take(excess) {
             if let Some(entry) = self.ids.remove(&id) {
                 self.by_commit.remove(&(entry.root, entry.oid));
             }
+            evicted.insert(id);
+        }
+        if !self.paths_then.is_empty() {
+            self.paths_then.retain(|(id, ..), _| !evicted.contains(id));
         }
     }
 
-    fn lookup(&mut self, id: &str) -> Option<CommitEntry> {
+    pub(super) fn lookup(&mut self, id: &str) -> Option<CommitEntry> {
         self.sequence += 1;
         let entry = self.ids.get_mut(id)?;
         entry.used = self.sequence;
@@ -109,10 +173,10 @@ impl CommitTable {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Commit {
-    oid: String,
-    short: String,
-    subject: String,
-    at: i64,
+    pub(super) oid: String,
+    pub(super) short: String,
+    pub(super) subject: String,
+    pub(super) at: i64,
 }
 
 pub(super) struct Landed {
@@ -163,7 +227,7 @@ fn parse_log(output: &[u8]) -> io::Result<Vec<Commit>> {
     Ok(commits)
 }
 
-fn cut_subject(subject: &str) -> String {
+pub(super) fn cut_subject(subject: &str) -> String {
     if subject.chars().count() <= SUBJECT_CHARS {
         return subject.to_owned();
     }
@@ -437,7 +501,7 @@ impl Cards {
 }
 
 /// Learns the checkout's facts, kept or by a job waited for within the hold.
-fn checkout_facts(
+pub(super) fn checkout_facts(
     shared: &SharedNamedFiles,
     listing: &Arc<Listing>,
     context: &Context,
@@ -465,7 +529,7 @@ fn checkout_facts(
     }
 }
 
-fn wait(submission: Option<Submission>, deadline: Instant) -> Option<(Ready, bool)> {
+pub(super) fn wait(submission: Option<Submission>, deadline: Instant) -> Option<(Ready, bool)> {
     let submission = submission?;
     if let Some(kept) = submission.kept {
         return Some((kept, true));

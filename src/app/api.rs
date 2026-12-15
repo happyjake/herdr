@@ -1551,7 +1551,11 @@ impl App {
             | Method::PaneChanges(_)
             | Method::PaneCheckouts(_)
             | Method::PaneCommits(_)
-            | Method::PaneCommitCard(_) => {
+            | Method::PaneCommitCard(_)
+            | Method::PaneCommitChange(_)
+            | Method::PaneLineChange(_)
+            | Method::PaneFileHistory(_)
+            | Method::PaneNameFind(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

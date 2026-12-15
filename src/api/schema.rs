@@ -132,6 +132,8 @@ operations::define_operations! {
     PaneCheckouts(PaneCheckoutsParams) => "pane.checkouts", false, false;
     PaneCommits(PaneCommitsParams) => "pane.commits", false, false;
     PaneCommitCard(PaneCommitCardParams) => "pane.commit.card", false, false;
+    PaneCommitChange(PaneCommitChangeParams) => "pane.commit.change", false, false;
+    PaneLineChange(PaneLineChangeParams) => "pane.line.change", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;
     PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
     PaneFileStat(PaneFileStatParams) => "pane.file.stat", false, false;
@@ -140,6 +142,8 @@ operations::define_operations! {
     PaneFileTicketDrop(PaneFileTicketDropParams) => "pane.file.ticket.drop", false, false;
     PaneFileSearch(PaneFileSearchParams) => "pane.file.search", false, false;
     PaneFileRelated(PaneFileRelatedParams) => "pane.file.related", false, false;
+    PaneFileHistory(PaneFileHistoryParams) => "pane.file.history", false, false;
+    PaneNameFind(PaneNameFindParams) => "pane.name.find", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;

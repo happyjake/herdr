@@ -11,8 +11,8 @@ use crate::platform::named_file;
 use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
-use super::search::{history, index};
-use super::{checkouts, commits};
+use super::search::{find, history, index};
+use super::{checkouts, commits, past};
 
 mod fingerprint;
 mod hunks;
@@ -54,6 +54,15 @@ pub(super) enum Query {
     },
     /// What a commit card still needs.
     Card(Box<commits::CardQuery>),
+    /// The commit that last changed one line of the working file.
+    Line(Box<past::LineQuery>),
+    /// The commits that changed one file, kept while HEAD and the default
+    /// branch's tip hold.
+    FileLog(Box<past::FileLogQuery>),
+    /// What one commit did to one file, against its first parent.
+    CommitPatch(Box<past::CommitPatchQuery>),
+    /// The lines of the checkout's tracked files that hold a name.
+    Find(Box<find::FindQuery>),
 }
 
 impl Query {
@@ -77,7 +86,27 @@ impl Query {
                 | Self::Worktrees(_)
                 | Self::Landed { .. }
                 | Self::Card(_)
+                | Self::Line(_)
+                | Self::FileLog(_)
+                | Self::CommitPatch(_)
+                | Self::Find(_)
         )
+    }
+
+    /// True for the kinds where a pane's newest question stops its older
+    /// ones, and only its own.
+    pub(super) fn newest_of_pane_wins(&self) -> bool {
+        self.kept_bound().is_some()
+    }
+
+    /// How many answers of this kind a checkout keeps, oldest out first.
+    pub(super) fn kept_bound(&self) -> Option<usize> {
+        match self {
+            Self::Line(_) => Some(32),
+            Self::FileLog(_) | Self::CommitPatch(_) => Some(16),
+            Self::Find(_) => Some(4),
+            _ => None,
+        }
     }
 
     pub(super) fn path(&self) -> Option<&Path> {
@@ -160,6 +189,10 @@ pub(super) enum Answer {
     Worktrees(Box<checkouts::Worktrees>),
     Landed(Box<commits::Landed>),
     Card(Box<commits::CardParts>),
+    Blamed(Box<past::Blamed>),
+    FileLog(Box<past::FileLog>),
+    CommitPatch(Box<past::CommitPatch>),
+    Found(Box<find::Found>),
     CommitGone,
     GitFailed(u64),
     Refused,
@@ -241,6 +274,10 @@ impl Work {
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
             Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
             Query::Card(card) => commits::card(git, &self.repo, card),
+            Query::Line(line) => past::line(self, git, policy, line),
+            Query::FileLog(log) => past::file_log(git, &self.repo, log),
+            Query::CommitPatch(patch) => past::commit_patch(git, &self.repo, patch),
+            Query::Find(query) => find::read(git, &self.repo, query, start),
         };
         self.checked_answer(result, policy, start)
     }

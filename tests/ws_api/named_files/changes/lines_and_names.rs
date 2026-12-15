@@ -485,7 +485,17 @@ fn one_file_in_a_merge_against_its_first_parent_a_cut_patch_and_a_binary() {
         "{reply}"
     );
     let big_id = found(fixture, &pane, "big.txt");
-    let reply = commit_change(fixture, &pane, &by_subject("big and binary"), &big_id);
+    // A reply of a megabyte is read over the websocket.
+    let server = fixture.server.as_ref().unwrap();
+    let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+    let big_commit = by_subject("big and binary");
+    let reply = until(|| {
+        let reply = ws.request(&request(
+            "pane.commit.change",
+            json!({"pane_id":pane,"id":big_commit,"file_id":big_id}),
+        ));
+        (reply["result"]["pending"] != true).then_some(reply)
+    });
     let result = &reply["result"];
     assert_eq!(result["kind"], "new", "{reply}");
     assert_eq!(result["truncated"], true, "{reply}");
@@ -1045,7 +1055,7 @@ fn the_panes_own_checkout_in_a_folder_named_token_answers_every_call() {
 fn an_answer_whose_git_work_ends_between_two_asks_is_answered_by_the_next() {
     let _lock = test_lock();
     for delay in ["0.3", "0.45"] {
-        let stand_in = stand_in(&[]);
+        let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
         let fixture = &stand_in.fixture;
         let (root, pane) = renamed_story(fixture);
         let tale = found(fixture, &pane, "tale.txt");

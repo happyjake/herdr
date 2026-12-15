@@ -2,6 +2,7 @@ mod checkout;
 mod checkouts;
 mod commits;
 mod git_lane;
+mod past;
 mod repository;
 mod search;
 
@@ -31,8 +32,9 @@ pub(in crate::api::named_files) use checkouts::{CountFill, Grants};
 pub(in crate::api::named_files) use commits::CommitTable;
 pub(in crate::api) use commits::{handle_commit_card, handle_commits};
 pub(super) use git_lane::Lane;
+pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};
 use repository::{DiscoveryError, Repository};
-pub(in crate::api) use search::{handle_related, handle_search};
+pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 
 const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;
@@ -689,6 +691,11 @@ fn failure(id: String, code: &str) -> String {
         "checkout_unknown" => "unknown checkout",
         "commit_unknown" => "unknown commit",
         "commit_gone" => "commit no longer exists",
+        "file_unknown" => "the file id is unknown for this pane",
+        "file_refused" => "the file is not available for hand-over",
+        "file_gone" => "the file no longer exists",
+        "file_changed" => "the file changed since it was read",
+        "invalid_params" => "the line is not within the file",
         _ => "changed file could not be handed over",
     };
     error_response_json(id, code, message.into())

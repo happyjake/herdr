@@ -1646,6 +1646,169 @@ pub struct CommitCard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneLineChangeParams {
+    pub pane_id: String,
+    pub file_id: String,
+    /// The line's number in the working file, from 1.
+    pub line: u64,
+    /// The version of the text the client shows.
+    pub version: String,
+}
+
+/// A commit as a line's last change or a row of a file's history gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HistoryCommit {
+    pub id: String,
+    pub short: String,
+    pub subject: String,
+    /// The committer's time, in seconds since 1970 UTC.
+    pub at: i64,
+    /// True when the local default branch holds the commit.
+    pub landed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PaneLineChange {
+    Pending {
+        line: u64,
+        pending: bool,
+        retry_ms: u64,
+    },
+    /// The file is not one git tracks in a checkout the pane reaches.
+    Unavailable {
+        checkout: Option<ChangeCheckout>,
+        reason: ChangeListReason,
+    },
+    /// The line is not committed yet.
+    Uncommitted { line: u64, uncommitted: bool },
+    Ready {
+        line: u64,
+        commit: HistoryCommit,
+        /// The line's number in that commit's version of the file.
+        line_then: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommitChangeParams {
+    pub pane_id: String,
+    /// A commit id this pane was given.
+    pub id: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitChangeKind {
+    Edited,
+    New,
+    Deleted,
+    Renamed,
+    Submodule,
+    /// The commit did not touch the file.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneCommitChange {
+    pub id: String,
+    #[serde(flatten)]
+    pub result: CommitChangeResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum CommitChangeResult {
+    Pending { pending: bool, retry_ms: u64 },
+    Ready(Box<CommitChange>),
+}
+
+/// What one commit did to one file, against its first parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitChange {
+    /// The file's path in that commit.
+    pub path: String,
+    pub kind: CommitChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    pub bytes: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileHistoryParams {
+    pub pane_id: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PaneFileHistory {
+    /// The file is not one git tracks in a checkout the pane reaches.
+    Unavailable {
+        checkout: Option<ChangeCheckout>,
+        commits: Vec<HistoryCommit>,
+        more: bool,
+        partial: bool,
+        age_ms: u64,
+        took_ms: u64,
+        reason: ChangeListReason,
+    },
+    Listed {
+        /// Left out, with `more`, while the history is not known yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commits: Option<Vec<HistoryCommit>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        more: Option<bool>,
+        partial: bool,
+        age_ms: u64,
+        took_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneNameFindParams {
+    pub pane_id: String,
+    pub name: String,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NameMatch {
+    #[serde(flatten)]
+    pub file: CheckoutFile,
+    pub line: u64,
+    /// The line without its line end, at most 240 bytes, cut around the name.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub definition: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneNameFind {
+    pub checkout: Option<ChangeCheckout>,
+    pub matches: Vec<NameMatch>,
+    /// Lines that hold the name, counted up to 10,000.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub total_capped: bool,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileRelated {
     pub checkout: Option<ChangeCheckout>,
     #[serde(skip_serializing_if = "Option::is_none")]

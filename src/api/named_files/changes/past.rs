@@ -1,0 +1,1057 @@
+//! A line's last change, a file's history, and what one commit did to one
+//! file.
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+use std::time::Instant;
+
+use crate::api::schema::{
+    ChangeListReason, CommitChange, CommitChangeKind, CommitChangeResult, HistoryCommit,
+    PaneCommitChange, PaneCommitChangeParams, PaneFileHistory, PaneFileHistoryParams,
+    PaneLineChange, PaneLineChangeParams, ResponseResult,
+};
+use crate::api::ApiRequestSender;
+use crate::platform::named_file;
+
+use super::super::policy::Policy;
+use super::super::{PaneFiles, SharedNamedFiles};
+use super::checkout::{self, invalid, ms, required, Answer, Query, Work};
+use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Given};
+use super::git_lane::{path_from_git, Command, Git};
+use super::repository::Repository;
+use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
+use super::{
+    checkout_id, checkouts, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD,
+    RETRY_MS,
+};
+
+const HISTORY: usize = 50;
+const UNLANDED_READ: &str = "1000";
+const PATCH_LIMIT: usize = 1_048_576;
+const CHUNK: usize = 32 * 1024;
+
+// A line's last change.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api::named_files::changes) struct LineQuery {
+    path: PathBuf,
+    line: u64,
+    version: String,
+    head: Head,
+    branch: Option<String>,
+    tip: Head,
+}
+
+pub(in crate::api::named_files::changes) enum Blamed {
+    /// The working file is not the version the request was made for.
+    Changed,
+    NotTracked,
+    Uncommitted,
+    Commit {
+        commit: Commit,
+        line_then: u64,
+        path_then: PathBuf,
+        landed: bool,
+    },
+}
+
+/// Blames one line of the working file, its version checked before and
+/// after git runs, then asks whether the default branch holds the commit.
+pub(super) fn line(
+    work: &Work,
+    git: &Git<'_>,
+    policy: &Policy,
+    query: &LineQuery,
+) -> io::Result<Answer> {
+    let root = &work.repo.root;
+    let working = root.join(&query.path);
+    let unchanged =
+        || work.access.working_version(policy, &working).as_deref() == Some(&query.version);
+    let changed = || Ok(Answer::Blamed(Box::new(Blamed::Changed)));
+    if !unchanged() {
+        return changed();
+    }
+    let range = format!("{0},{0}", query.line);
+    let args = [
+        OsStr::new("-L"),
+        OsStr::new(&range),
+        OsStr::new("--"),
+        query.path.as_os_str(),
+    ];
+    let output = match git.output(root, Command::Blame, &args, None) {
+        Ok(output) => output.ok_or_else(invalid)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Answer::Blamed(Box::new(Blamed::NotTracked)))
+        }
+        Err(error) => return Err(error),
+    };
+    if !unchanged() {
+        return changed();
+    }
+    let blame = parse_blame(&output)?;
+    if blame.oid.bytes().all(|byte| byte == b'0') {
+        return Ok(Answer::Blamed(Box::new(Blamed::Uncommitted)));
+    }
+    let landed = match (&query.branch, &query.tip) {
+        (None, _) | (_, Head::Unborn) => false,
+        (Some(_), Head::Object(tip)) if *tip == blame.oid => true,
+        (Some(branch), tip) => {
+            let target = match tip {
+                Head::Object(tip) => tip.clone(),
+                _ => format!("refs/heads/{branch}"),
+            };
+            let args = [OsStr::new(&blame.oid), OsStr::new(&target)];
+            git.output(root, Command::IsAncestor, &args, None)?
+                .is_some()
+        }
+    };
+    Ok(Answer::Blamed(Box::new(Blamed::Commit {
+        commit: Commit {
+            short: blame.oid[..7].to_owned(),
+            oid: blame.oid,
+            subject: blame.subject,
+            at: blame.at,
+        },
+        line_then: blame.line_then,
+        path_then: blame.path_then,
+        landed,
+    })))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Blame {
+    oid: String,
+    line_then: u64,
+    subject: String,
+    at: i64,
+    path_then: PathBuf,
+}
+
+/// Reads git's porcelain blame of one line.
+fn parse_blame(output: &[u8]) -> io::Result<Blame> {
+    let mut lines = output.split(|&byte| byte == b'\n');
+    let header = lines.next().ok_or_else(invalid)?;
+    let mut fields = header.split(|&byte| byte == b' ');
+    let oid = checkout::oid(fields.next().ok_or_else(invalid)?)?.to_owned();
+    let line_then = std::str::from_utf8(fields.next().ok_or_else(invalid)?)
+        .ok()
+        .and_then(|line| line.parse().ok())
+        .ok_or_else(invalid)?;
+    let mut subject = None;
+    let mut at = None;
+    let mut path_then = None;
+    for line in lines {
+        if line.starts_with(b"\t") {
+            break;
+        }
+        if let Some(text) = line.strip_prefix(b"summary ") {
+            subject = Some(cut_subject(&String::from_utf8_lossy(text)));
+        } else if let Some(time) = line.strip_prefix(b"committer-time ") {
+            at = std::str::from_utf8(time)
+                .ok()
+                .and_then(|time| time.parse().ok());
+        } else if let Some(name) = line.strip_prefix(b"filename ") {
+            path_then = path_from_git(&unquote(name)?);
+        }
+    }
+    Ok(Blame {
+        oid,
+        line_then,
+        subject: subject.unwrap_or_default(),
+        at: at.unwrap_or_default(),
+        path_then: path_then.ok_or_else(invalid)?,
+    })
+}
+
+/// A path as git prints it, with C-style quotes taken off.
+fn unquote(name: &[u8]) -> io::Result<Vec<u8>> {
+    let Some(quoted) = name
+        .strip_prefix(b"\"")
+        .and_then(|name| name.strip_suffix(b"\""))
+    else {
+        return Ok(name.to_vec());
+    };
+    let mut path = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            path.push(byte);
+            continue;
+        }
+        let escaped = bytes.next().ok_or_else(invalid)?;
+        path.push(match escaped {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            b'0'..=b'3' => {
+                let mut value = u32::from(escaped - b'0');
+                for _ in 0..2 {
+                    let digit = bytes
+                        .next()
+                        .filter(u8::is_ascii_digit)
+                        .ok_or_else(invalid)?;
+                    value = value * 8 + u32::from(digit - b'0');
+                }
+                u8::try_from(value).map_err(|_| invalid())?
+            }
+            other => other,
+        });
+    }
+    Ok(path)
+}
+
+// A file's history.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api::named_files::changes) struct FileLogQuery {
+    path: PathBuf,
+    head: Head,
+    branch: Option<String>,
+    tip: Head,
+}
+
+pub(in crate::api::named_files::changes) struct FileLog {
+    commits: Vec<(Commit, PathBuf, bool)>,
+    more: bool,
+    tracked: bool,
+    took_ms: u64,
+}
+
+/// Reads the file's commits from HEAD, following a rename, then which of
+/// them the default branch does not hold: at most two data commands. A file
+/// with no commits is looked up in the index instead.
+pub(super) fn file_log(
+    git: &Git<'_>,
+    repo: &Repository,
+    query: &FileLogQuery,
+) -> io::Result<Answer> {
+    let start = Instant::now();
+    let root = &repo.root;
+    let path = query.path.as_os_str();
+    let head = match &query.head {
+        Head::Object(oid) => Some(oid.clone()),
+        Head::Reftable { .. } => Some("HEAD".to_owned()),
+        Head::Unborn => None,
+    };
+    let mut commits = match &head {
+        Some(head) => {
+            let count = (HISTORY + 1).to_string();
+            let args = [
+                OsStr::new("-n"),
+                OsStr::new(&count),
+                OsStr::new(head),
+                OsStr::new("--"),
+                path,
+            ];
+            parse_file_log(
+                &required(git, root, Command::FileLog, &args, None)?,
+                &query.path,
+            )?
+        }
+        None => Vec::new(),
+    };
+    if commits.is_empty() {
+        let args = [OsStr::new("--"), path];
+        let tracked = !required(git, root, Command::Tracked, &args, None)?.is_empty();
+        return Ok(Answer::FileLog(Box::new(FileLog {
+            commits: Vec::new(),
+            more: false,
+            tracked,
+            took_ms: ms(start.elapsed()),
+        })));
+    }
+    let more = commits.len() > HISTORY;
+    commits.truncate(HISTORY);
+    let unlanded: Option<HashSet<String>> = match (&query.branch, &query.tip, &head) {
+        (None, ..) | (_, Head::Unborn, _) => None,
+        (Some(_), Head::Object(tip), Some(head)) if tip == head => Some(HashSet::new()),
+        (Some(branch), tip, Some(head)) => {
+            let tip = match tip {
+                Head::Object(tip) => tip.clone(),
+                _ => format!("refs/heads/{branch}"),
+            };
+            let range = format!("{tip}..{head}");
+            let mut paths: Vec<&Path> = commits.iter().map(|(_, path)| path.as_path()).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let mut args = vec![
+                OsStr::new("-n"),
+                OsStr::new(UNLANDED_READ),
+                OsStr::new(&range),
+                OsStr::new("--"),
+            ];
+            args.extend(paths.iter().map(|path| path.as_os_str()));
+            let output = required(git, root, Command::Unlanded, &args, None)?;
+            Some(
+                output
+                    .split(|&byte| byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(|line| checkout::oid(line).map(str::to_owned))
+                    .collect::<io::Result<_>>()?,
+            )
+        }
+        (Some(_), _, None) => None,
+    };
+    Ok(Answer::FileLog(Box::new(FileLog {
+        commits: commits
+            .into_iter()
+            .map(|(commit, path)| {
+                let landed = unlanded
+                    .as_ref()
+                    .is_some_and(|unlanded| !unlanded.contains(&commit.oid));
+                (commit, path, landed)
+            })
+            .collect(),
+        more,
+        tracked: true,
+        took_ms: ms(start.elapsed()),
+    })))
+}
+
+/// Reads `RS oid US short US time US subject NUL`, then the file's
+/// `LF status NUL path NUL [path NUL]`, for each commit.
+fn parse_file_log(output: &[u8], today: &Path) -> io::Result<Vec<(Commit, PathBuf)>> {
+    let mut commits: Vec<(Commit, PathBuf)> = Vec::new();
+    let mut rest = output;
+    while let Some(record) = rest.strip_prefix(b"\x1e") {
+        let header_end = record
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(invalid)?;
+        let mut fields = record[..header_end].splitn(4, |&byte| byte == 0x1f);
+        let mut next = || fields.next().ok_or_else(invalid);
+        let oid = checkout::oid(next()?)?.to_owned();
+        let short = String::from_utf8_lossy(next()?).into_owned();
+        let at = std::str::from_utf8(next()?)
+            .ok()
+            .and_then(|at| at.parse().ok())
+            .ok_or_else(invalid)?;
+        let subject = cut_subject(&String::from_utf8_lossy(next()?));
+        rest = &record[header_end + 1..];
+        rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+        let mut path = None;
+        if !rest.starts_with(b"\x1e") && !rest.is_empty() {
+            let mut fields = rest.splitn(4, |&byte| byte == 0);
+            let status = fields.next().ok_or_else(invalid)?;
+            let first = fields.next().ok_or_else(invalid)?;
+            let mut used = status.len() + first.len() + 2;
+            let then = if matches!(status.first(), Some(b'R' | b'C')) {
+                let second = fields.next().ok_or_else(invalid)?;
+                used += second.len() + 1;
+                second
+            } else {
+                first
+            };
+            path = Some(path_from_git(then).ok_or_else(invalid)?);
+            rest = rest.get(used..).ok_or_else(invalid)?;
+        }
+        // A commit listed without the file's entry keeps the name the newer
+        // commit gave it.
+        let path = path
+            .or_else(|| commits.last().map(|(_, path)| path.clone()))
+            .unwrap_or_else(|| today.to_path_buf());
+        commits.push((
+            Commit {
+                oid,
+                short,
+                subject,
+                at,
+            },
+            path,
+        ));
+    }
+    if !rest.is_empty() {
+        return Err(invalid());
+    }
+    Ok(commits)
+}
+
+// One file in one commit.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api::named_files::changes) struct CommitPatchQuery {
+    oid: String,
+    path: PathBuf,
+}
+
+pub(in crate::api::named_files::changes) struct CommitPatch {
+    kind: CommitChangeKind,
+    path: PathBuf,
+    from: Option<PathBuf>,
+    patch: Option<String>,
+    bytes: u64,
+    truncated: bool,
+    binary: bool,
+}
+
+/// Reads what the commit did to the path against its first parent, its raw
+/// line and its patch in one command.
+pub(super) fn commit_patch(
+    git: &Git<'_>,
+    repo: &Repository,
+    query: &CommitPatchQuery,
+) -> io::Result<Answer> {
+    let args = [
+        OsStr::new(&query.oid),
+        OsStr::new("--"),
+        query.path.as_os_str(),
+    ];
+    match git.run(&repo.root, Command::CommitPatch, &args, None, read_show) {
+        Ok(Some(Some(patch))) => Ok(Answer::CommitPatch(Box::new(patch))),
+        Ok(Some(None)) => Ok(Answer::CommitPatch(Box::new(CommitPatch {
+            kind: CommitChangeKind::None,
+            path: query.path.clone(),
+            from: None,
+            patch: None,
+            bytes: 0,
+            truncated: false,
+            binary: false,
+        }))),
+        Ok(None) => Err(invalid()),
+        // Git cannot read the commit: it is gone.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Answer::CommitGone),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_show(stdout: impl Read) -> io::Result<Option<CommitPatch>> {
+    let mut input = BufReader::new(stdout);
+    if input.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut meta = Vec::new();
+    if !read_record(&mut input, &mut meta)? || !meta.starts_with(b":") {
+        return Err(invalid());
+    }
+    let fields: Vec<&[u8]> = meta.split(|&byte| byte == b' ').collect();
+    let [old_mode, new_mode, _, _, status] = fields[..] else {
+        return Err(invalid());
+    };
+    let mut first = Vec::new();
+    if !read_record(&mut input, &mut first)? {
+        return Err(invalid());
+    }
+    let first = path_from_git(&first).ok_or_else(invalid)?;
+    let (kind, path, from) = match status.first() {
+        Some(b'R') => {
+            let mut second = Vec::new();
+            if !read_record(&mut input, &mut second)? {
+                return Err(invalid());
+            }
+            let second = path_from_git(&second).ok_or_else(invalid)?;
+            (CommitChangeKind::Renamed, second, Some(first))
+        }
+        Some(b'C') => {
+            let mut second = Vec::new();
+            if !read_record(&mut input, &mut second)? {
+                return Err(invalid());
+            }
+            let second = path_from_git(&second).ok_or_else(invalid)?;
+            (CommitChangeKind::New, second, None)
+        }
+        Some(b'A') => (CommitChangeKind::New, first, None),
+        Some(b'D') => (CommitChangeKind::Deleted, first, None),
+        _ => (CommitChangeKind::Edited, first, None),
+    };
+    let submodule = old_mode == &b":160000"[..] || new_mode == &b"160000"[..];
+    let kind = if submodule {
+        CommitChangeKind::Submodule
+    } else {
+        kind
+    };
+    // The raw lines end with an empty record; the patch follows.
+    let mut separator = [0; 1];
+    let mut prefix = Vec::new();
+    let mut bytes = 0_u64;
+    if input.read(&mut separator)? == 1 {
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            let size = input.read(&mut chunk)?;
+            if size == 0 {
+                break;
+            }
+            bytes += size as u64;
+            let retained = size.min(PATCH_LIMIT - prefix.len());
+            prefix.extend_from_slice(&chunk[..retained]);
+        }
+    }
+    let binary = prefix
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.starts_with(b"Binary files "));
+    let omitted = binary || submodule;
+    let truncated = !omitted && bytes > prefix.len() as u64;
+    if truncated {
+        let end = prefix
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |offset| offset + 1);
+        prefix.truncate(end);
+    }
+    Ok(Some(CommitPatch {
+        kind,
+        path,
+        from,
+        patch: (!omitted).then(|| String::from_utf8_lossy(&prefix).into_owned()),
+        bytes: if omitted { 0 } else { bytes },
+        truncated,
+        binary,
+    }))
+}
+
+// The requests.
+
+fn no_line_checkout(id: String, reason: ChangeListReason) -> String {
+    reply(
+        id,
+        ResponseResult::PaneLineChange(PaneLineChange::Unavailable {
+            checkout: None,
+            reason,
+        }),
+    )
+}
+
+fn pending_line(id: String, line: u64) -> String {
+    reply(
+        id,
+        ResponseResult::PaneLineChange(PaneLineChange::Pending {
+            line,
+            pending: true,
+            retry_ms: RETRY_MS,
+        }),
+    )
+}
+
+fn table_of(context: &Context) -> Result<Arc<PaneFiles>, PrepareError> {
+    context
+        .table
+        .upgrade()
+        .filter(|table| !table.is_retired())
+        .ok_or(PrepareError::Error("pane_not_found"))
+}
+
+/// The tips a request's answer holds for: HEAD and the default branch's.
+fn tips(repo: &Repository, branch: Option<&str>) -> io::Result<(Head, Head)> {
+    let head = Head::read(repo)?;
+    let tip = match branch {
+        Some(branch) => Head::branch(repo, branch)?,
+        None => Head::Unborn,
+    };
+    Ok((head, tip))
+}
+
+/// Counts the working file's lines up to `line`: true when it has one.
+fn has_line(path: &Path, line: u64) -> io::Result<bool> {
+    if line == 0 {
+        return Ok(false);
+    }
+    let mut file = named_file::open_read(path)?;
+    let mut chunk = vec![0; CHUNK];
+    let mut complete = 0_u64;
+    let mut last = None;
+    loop {
+        let size = file.read(&mut chunk)?;
+        if size == 0 {
+            break;
+        }
+        complete += chunk[..size].iter().filter(|&&byte| byte == b'\n').count() as u64;
+        last = chunk[..size].last().copied();
+        if complete >= line {
+            return Ok(true);
+        }
+    }
+    let unterminated = last.is_some_and(|byte| byte != b'\n');
+    Ok(complete + u64::from(unterminated) >= line)
+}
+
+pub(in crate::api) fn handle_line_change(
+    id: String,
+    params: PaneLineChangeParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let deadline = Instant::now() + HOLD;
+    let listing = shared.current();
+    if !listing.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let line = params.line;
+    let resolver = {
+        let listing = listing.clone();
+        let api_tx = api_tx.clone();
+        let access = shared.access.clone();
+        let id = id.clone();
+        move || {
+            let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let table = table_of(&context)?;
+            let file = resolve_file(&context, &table, &params.file_id, &listing)?;
+            let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+            let working = file.repo.root.join(&file.path);
+            let version = access
+                .working_version(&policy.policy, &working)
+                .ok_or(PrepareError::Error("file_gone"))?;
+            if version != params.version {
+                return Err(PrepareError::Error("file_changed"));
+            }
+            if !has_line(&working, params.line).map_err(|_| PrepareError::Error("file_gone"))? {
+                return Err(PrepareError::Error("invalid_params"));
+            }
+            Ok((context, table, file, version))
+        }
+    };
+    let Some(receiver) = shared.changes.resolve(resolver) else {
+        return failure(id, "changes_busy");
+    };
+    let (context, table, file, version) = match receiver.recv_timeout(remaining(deadline)) {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(PrepareError::NoCheckout(reason))) => return no_line_checkout(id, reason),
+        Ok(Err(PrepareError::RepositoryRefused)) => {
+            return no_line_checkout(id, ChangeListReason::NoCheckout)
+        }
+        Ok(Err(PrepareError::Api(response))) => return response,
+        Ok(Err(PrepareError::Error(code))) => return failure(id, code),
+        Ok(Err(PrepareError::Pending)) | Err(_) => return pending_line(id, line),
+    };
+    let ResolvedFile { repo, path, .. } = file;
+    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
+        return pending_line(id, line);
+    };
+    let Ok((head, tip)) = tips(&repo, checkout.default_branch.as_deref()) else {
+        return failure(id, "git_failed");
+    };
+    let submission = shared.changes.submit(Work {
+        checkout_id: checkout.id.clone(),
+        repo: repo.clone(),
+        query: Query::Line(Box::new(LineQuery {
+            path: path.clone(),
+            line,
+            version,
+            head,
+            branch: checkout.default_branch,
+            tip,
+        })),
+        listing: listing.clone(),
+        owner: context.table.clone(),
+        access: shared.access.clone(),
+    });
+    let Some((ready, _)) = wait(submission, deadline) else {
+        return pending_line(id, line);
+    };
+    if table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    if !shared.current().config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let blamed = match ready.answer.as_ref() {
+        Answer::Blamed(blamed) => blamed,
+        Answer::GitFailed(_) => return failure(id, "git_failed"),
+        Answer::RepositoryRefused => return no_line_checkout(id, ChangeListReason::NoCheckout),
+        _ => return pending_line(id, line),
+    };
+    let result = match blamed.as_ref() {
+        Blamed::Changed => return failure(id, "file_changed"),
+        Blamed::NotTracked => return no_line_checkout(id, ChangeListReason::NoCheckout),
+        Blamed::Uncommitted => PaneLineChange::Uncommitted {
+            line,
+            uncommitted: true,
+        },
+        Blamed::Commit {
+            commit,
+            line_then,
+            path_then,
+            landed,
+        } => {
+            let mut commits = table.commits.lock().unwrap_or_else(PoisonError::into_inner);
+            let given = Given {
+                commit,
+                path_then: Some((&path, path_then)),
+            };
+            let given = commits.give(&repo.root, &[given], false);
+            let Some((commit_id, (short, subject, at))) = given
+                .into_iter()
+                .next()
+                .and_then(|id| Some((id.clone(), commits.display(&id)?)))
+            else {
+                return pending_line(id, line);
+            };
+            PaneLineChange::Ready {
+                line,
+                commit: HistoryCommit {
+                    id: commit_id,
+                    short,
+                    subject,
+                    at,
+                    landed: *landed,
+                },
+                line_then: *line_then,
+            }
+        }
+    };
+    reply(id, ResponseResult::PaneLineChange(result))
+}
+
+fn no_history(id: String, reason: ChangeListReason) -> String {
+    reply(
+        id,
+        ResponseResult::PaneFileHistory(PaneFileHistory::Unavailable {
+            checkout: None,
+            commits: Vec::new(),
+            more: false,
+            partial: false,
+            age_ms: 0,
+            took_ms: 0,
+            reason,
+        }),
+    )
+}
+
+fn pending_history(id: String) -> String {
+    reply(
+        id,
+        ResponseResult::PaneFileHistory(PaneFileHistory::Listed {
+            commits: None,
+            more: None,
+            partial: true,
+            age_ms: 0,
+            took_ms: 0,
+            retry_ms: Some(RETRY_MS),
+        }),
+    )
+}
+
+pub(in crate::api) fn handle_file_history(
+    id: String,
+    params: PaneFileHistoryParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let deadline = Instant::now() + HOLD;
+    let listing = shared.current();
+    if !listing.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let resolver = {
+        let listing = listing.clone();
+        let api_tx = api_tx.clone();
+        let id = id.clone();
+        move || {
+            let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let table = table_of(&context)?;
+            let file = resolve_file(&context, &table, &params.file_id, &listing)?;
+            Ok((context, table, file))
+        }
+    };
+    let Some(receiver) = shared.changes.resolve(resolver) else {
+        return failure(id, "changes_busy");
+    };
+    let (context, table, file) = match receiver.recv_timeout(remaining(deadline)) {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(PrepareError::NoCheckout(reason))) => return no_history(id, reason),
+        Ok(Err(PrepareError::RepositoryRefused)) => {
+            return no_history(id, ChangeListReason::NoCheckout)
+        }
+        Ok(Err(PrepareError::Api(response))) => return response,
+        Ok(Err(PrepareError::Error(code))) => return failure(id, code),
+        Ok(Err(PrepareError::Pending)) | Err(_) => return pending_history(id),
+    };
+    let ResolvedFile { repo, path, .. } = file;
+    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
+        return pending_history(id);
+    };
+    let Ok((head, tip)) = tips(&repo, checkout.default_branch.as_deref()) else {
+        return failure(id, "git_failed");
+    };
+    let submission = shared.changes.submit(Work {
+        checkout_id: checkout.id.clone(),
+        repo: repo.clone(),
+        query: Query::FileLog(Box::new(FileLogQuery {
+            path: path.clone(),
+            head,
+            branch: checkout.default_branch,
+            tip,
+        })),
+        listing: listing.clone(),
+        owner: context.table.clone(),
+        access: shared.access.clone(),
+    });
+    let Some((ready, cached)) = wait(submission, deadline) else {
+        return pending_history(id);
+    };
+    if table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    if !shared.current().config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let log = match ready.answer.as_ref() {
+        Answer::FileLog(log) => log,
+        Answer::GitFailed(_) => return failure(id, "git_failed"),
+        Answer::RepositoryRefused => return no_history(id, ChangeListReason::NoCheckout),
+        _ => return pending_history(id),
+    };
+    if !log.tracked {
+        return no_history(id, ChangeListReason::NoCheckout);
+    }
+    let given: Vec<_> = log
+        .commits
+        .iter()
+        .map(|(commit, then, _)| Given {
+            commit,
+            path_then: Some((path.as_path(), then.as_path())),
+        })
+        .collect();
+    let ids = table
+        .commits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .give(&repo.root, &given, true);
+    let commits = log
+        .commits
+        .iter()
+        .zip(ids)
+        .map(|((commit, _, landed), id)| HistoryCommit {
+            id,
+            short: commit.short.clone(),
+            subject: commit.subject.clone(),
+            at: commit.at,
+            landed: *landed,
+        })
+        .collect();
+    reply(
+        id,
+        ResponseResult::PaneFileHistory(PaneFileHistory::Listed {
+            commits: Some(commits),
+            more: Some(log.more),
+            partial: false,
+            age_ms: if cached {
+                ms(ready.finished.elapsed())
+            } else {
+                0
+            },
+            took_ms: log.took_ms,
+            retry_ms: None,
+        }),
+    )
+}
+
+fn pending_commit(id: String, commit: String) -> String {
+    reply(
+        id,
+        ResponseResult::PaneCommitChange(PaneCommitChange {
+            id: commit,
+            result: CommitChangeResult::Pending {
+                pending: true,
+                retry_ms: RETRY_MS,
+            },
+        }),
+    )
+}
+
+fn commit_change(id: String, commit: String, change: CommitChange) -> String {
+    reply(
+        id,
+        ResponseResult::PaneCommitChange(PaneCommitChange {
+            id: commit,
+            result: CommitChangeResult::Ready(Box::new(change)),
+        }),
+    )
+}
+
+fn untouched(path: &Path) -> CommitChange {
+    CommitChange {
+        path: path.to_string_lossy().into_owned(),
+        kind: CommitChangeKind::None,
+        from: None,
+        patch: None,
+        bytes: 0,
+        truncated: false,
+        binary: false,
+    }
+}
+
+pub(in crate::api) fn handle_commit_change(
+    id: String,
+    params: PaneCommitChangeParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let deadline = Instant::now() + HOLD;
+    let listing = shared.current();
+    if !listing.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let commit = params.id.clone();
+    let resolver = {
+        let listing = listing.clone();
+        let api_tx = api_tx.clone();
+        let id = id.clone();
+        move || {
+            let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let table = table_of(&context)?;
+            // The commit id is settled first, through the reach judgment.
+            let entry: CommitEntry = table
+                .commits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lookup(&params.id)
+                .ok_or(PrepareError::Error("commit_unknown"))?;
+            let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+            let cwd = context.working_folder();
+            let commit_repo =
+                checkouts::reached(&table, cwd.as_deref(), &entry.root, &policy.policy)
+                    .ok_or(PrepareError::Error("commit_unknown"))?;
+            let file =
+                resolve_file(&context, &table, &params.file_id, &listing).map_err(|error| {
+                    match error {
+                        PrepareError::NoCheckout(_) | PrepareError::RepositoryRefused => {
+                            PrepareError::Error("file_unknown")
+                        }
+                        error => error,
+                    }
+                })?;
+            let path_then = table
+                .commits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .path_then(&params.id, &file.repo.root, &file.path)
+                .unwrap_or_else(|| file.path.clone());
+            // The path then and today's path are judged at this request.
+            for path in [&path_then, &file.path] {
+                if !checkout::allowed(&policy.policy, &file.repo.root.join(path), false) {
+                    return Err(PrepareError::Error("file_refused"));
+                }
+            }
+            Ok((context, table, entry, commit_repo, file, path_then))
+        }
+    };
+    let Some(receiver) = shared.changes.resolve(resolver) else {
+        return failure(id, "changes_busy");
+    };
+    let (context, table, entry, repo, file, path_then) =
+        match receiver.recv_timeout(remaining(deadline)) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(PrepareError::Api(response))) => return response,
+            Ok(Err(PrepareError::Error(code))) => return failure(id, code),
+            Ok(Err(_)) | Err(_) => return pending_commit(id, commit),
+        };
+    if file.repo.common_dir != repo.common_dir {
+        // A file of another repository: the commit did not touch it.
+        return commit_change(id, commit, untouched(&path_then));
+    }
+    let submission = shared.changes.submit(Work {
+        checkout_id: checkout_id(&repo.root),
+        repo: repo.clone(),
+        query: Query::CommitPatch(Box::new(CommitPatchQuery {
+            oid: entry.oid.clone(),
+            path: path_then.clone(),
+        })),
+        listing: listing.clone(),
+        owner: context.table.clone(),
+        access: shared.access.clone(),
+    });
+    let Some((ready, _)) = wait(submission, deadline) else {
+        return pending_commit(id, commit);
+    };
+    if table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    let current = shared.current();
+    if !current.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let patch = match ready.answer.as_ref() {
+        Answer::CommitPatch(patch) => patch,
+        Answer::CommitGone | Answer::RepositoryRefused => return failure(id, "commit_gone"),
+        Answer::GitFailed(_) => return failure(id, "git_failed"),
+        _ => return pending_commit(id, commit),
+    };
+    // The name the file came from is judged at this request too.
+    if let Some(from) = &patch.from {
+        let Some(policy) = current.policy.get() else {
+            return pending_commit(id, commit);
+        };
+        if !checkout::allowed(&policy.policy, &file.repo.root.join(from), false) {
+            return failure(id, "file_refused");
+        }
+    }
+    commit_change(
+        id,
+        commit,
+        CommitChange {
+            path: patch.path.to_string_lossy().into_owned(),
+            kind: patch.kind,
+            from: patch
+                .from
+                .as_ref()
+                .map(|from| from.to_string_lossy().into_owned()),
+            patch: patch.patch.clone(),
+            bytes: patch.bytes,
+            truncated: patch.truncated,
+            binary: patch.binary,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_porcelain_blame_of_one_line_parses() {
+        let oid = "a".repeat(40);
+        let output = format!(
+            "{oid} 2 4 1\nauthor A\ncommitter-time 17\nsummary edit beta\nprevious {oid} old.txt\n\
+             filename \"sp\\303\\251cial\\tname\"\n\tBETA\n"
+        );
+        let blame = parse_blame(output.as_bytes()).unwrap();
+        assert_eq!(blame.line_then, 2);
+        assert_eq!(blame.subject, "edit beta");
+        assert_eq!(blame.at, 17);
+        assert_eq!(blame.path_then, PathBuf::from("spécial\tname"));
+        assert!(parse_blame(b"zz 1 1 1\n").is_err());
+    }
+
+    #[test]
+    fn a_file_log_follows_its_names() {
+        let one = "1".repeat(40);
+        let two = "2".repeat(40);
+        let three = "3".repeat(40);
+        let output = format!(
+            "\x1e{one}\x1f1111111\x1f30\x1fthree\0\nM\0tale.txt\0\
+             \x1e{two}\x1f2222222\x1f20\x1ftwo\0\nR070\0story.txt\0tale.txt\0\
+             \x1e{three}\x1f3333333\x1f10\x1fone\0\nA\0story.txt\0"
+        );
+        let commits = parse_file_log(output.as_bytes(), Path::new("tale.txt")).unwrap();
+        let paths: Vec<_> = commits.iter().map(|(_, path)| path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("tale.txt"),
+                PathBuf::from("tale.txt"),
+                PathBuf::from("story.txt")
+            ]
+        );
+        assert_eq!(commits[1].0.subject, "two");
+        assert!(parse_file_log(b"\x1ezz\x1f1\x1f1\x1fs\0", Path::new("a")).is_err());
+    }
+
+    #[test]
+    fn a_commit_patch_reads_its_raw_line_then_its_patch() {
+        let raw = b":100644 100644 aaa bbb R070\0story.txt\0tale.txt\0\0diff --git a/story.txt b/tale.txt\n-beta\n+BETA\n";
+        let patch = read_show(&raw[..]).unwrap().unwrap();
+        assert_eq!(patch.kind, CommitChangeKind::Renamed);
+        assert_eq!(patch.from, Some(PathBuf::from("story.txt")));
+        assert_eq!(patch.path, PathBuf::from("tale.txt"));
+        assert!(patch.patch.unwrap().starts_with("diff --git"));
+        let binary = b":100644 100644 aaa bbb M\0b.bin\0\0diff --git a/b.bin b/b.bin\nBinary files a/b.bin and b/b.bin differ\n";
+        let patch = read_show(&binary[..]).unwrap().unwrap();
+        assert!(patch.binary && patch.patch.is_none() && patch.bytes == 0);
+        assert!(read_show(&b""[..]).unwrap().is_none());
+    }
+}
