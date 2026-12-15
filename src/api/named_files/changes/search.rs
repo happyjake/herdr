@@ -32,6 +32,7 @@ use super::super::{
 };
 use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
+use super::repository::DiscoveryError;
 use super::{
     checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, Context,
     PrepareError, Repository, HOLD, RETRY_MS,
@@ -691,13 +692,43 @@ pub(super) fn resolve_file(
             let cwd = cwd.unwrap_or_else(|| repo.root.clone());
             (repo, cwd)
         }
-        None => chosen_checkout(context, table, None, policy)?,
+        None => lies_in(context, table, &source, policy)?,
     };
     let path = source
         .strip_prefix(&repo.root)
         .map(Path::to_path_buf)
         .map_err(|_| PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
     Ok(ResolvedFile { repo, cwd, path })
+}
+
+/// The checkout a named file lies in: the nearest repository at or above
+/// it. The pane's own checkout answers as it always has; another one only
+/// while the pane reaches it.
+fn lies_in(
+    context: &Context,
+    table: &PaneFiles,
+    source: &Path,
+    policy: &Policy,
+) -> Result<(Repository, PathBuf), PrepareError> {
+    let no_checkout = || PrepareError::NoCheckout(ChangeListReason::NoCheckout);
+    let folder = source.parent().ok_or_else(no_checkout)?;
+    let nearest = Repository::discover(folder, policy).map_err(|error| match error {
+        DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Missing | DiscoveryError::Refused => no_checkout(),
+    })?;
+    let cwd = context.working_folder();
+    let own = cwd
+        .as_deref()
+        .and_then(|cwd| Repository::discover(cwd, policy).ok());
+    if let (Some(own), Some(cwd)) = (own, &cwd) {
+        if own.root == nearest.root {
+            return Ok((own, cwd.clone()));
+        }
+    }
+    let repo =
+        checkouts::reached(table, cwd.as_deref(), &nearest.root, policy).ok_or_else(no_checkout)?;
+    let cwd = cwd.unwrap_or_else(|| repo.root.clone());
+    Ok((repo, cwd))
 }
 
 fn changed_paths(changed: Option<&Ready>) -> HashSet<&Path> {

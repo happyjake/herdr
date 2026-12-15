@@ -893,6 +893,236 @@ fn a_file_that_replaced_a_folder_answers_its_own_lines_and_nothing_of_the_folder
     assert_eq!(reply["result"]["bytes"], patch.len(), "{reply}");
 }
 
+// A named file is read in the checkout it lies in.
+
+/// The id of a file the pane printed.
+fn named_id(fixture: &NamedFileServer, pane: &str, path: &Path) -> Value {
+    name_file(fixture, pane, path);
+    let read = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    );
+    let printed = path.display().to_string();
+    read["result"]["read"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file.to_string().contains(&printed))
+        .unwrap_or_else(|| panic!("{printed}: {read}"))["id"]
+        .clone()
+}
+
+/// A repository at `root` with `file` committed as `subject`; `file` holds
+/// the name `gizmo` once.
+fn gizmo_repository(root: &Path, file: &str, subject: &str) {
+    fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.invalid"]);
+    fs::write(root.join(file), "a gizmo here\n").unwrap();
+    git(root, &["add", file]);
+    git(root, &["commit", "-qm", subject]);
+}
+
+/// The line, history, commit change, Find name and related calls all read
+/// the named file in the checkout named `checkout`.
+fn assert_read_where_it_lies(
+    fixture: &NamedFileServer,
+    pane: &str,
+    id: &Value,
+    file: &str,
+    subject: &str,
+    checkout: &str,
+) {
+    let reply = line_change(fixture, pane, id, 1);
+    assert_eq!(reply["result"]["commit"]["subject"], subject, "{reply}");
+    let reply = history(fixture, pane, id);
+    let commits = reply["result"]["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(commits[0]["subject"], subject, "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, pane, &ids[0], id);
+    assert_eq!(reply["result"]["path"], file, "{reply}");
+    assert!(
+        reply["result"]["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("+a gizmo here\n")),
+        "{reply}"
+    );
+    let reply = find(fixture, pane, "gizmo", id);
+    assert_eq!(rows(&reply), [(file.to_owned(), 1, false)], "{reply}");
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
+    assert_eq!(reply["result"]["checkout"]["name"], checkout, "{reply}");
+    let reply = complete(
+        fixture,
+        "pane.file.related",
+        json!({"pane_id":pane,"file_id":id}),
+    );
+    assert_eq!(reply["result"]["checkout"]["name"], checkout, "{reply}");
+    assert!(reply["result"].get("reason").is_none(), "{reply}");
+}
+
+#[test]
+fn a_named_file_in_a_linked_worktree_is_read_in_that_worktree() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/main");
+    repo(&root, "main");
+    let worktree = fixture.home.join("proj/main-wt");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    fs::write(worktree.join("topic.txt"), "a gizmo here\n").unwrap();
+    git(&worktree, &["add", "topic.txt"]);
+    git(&worktree, &["commit", "-qm", "topic work"]);
+    let pane = fixture.pane_at(&root);
+    let worktree = worktree.canonicalize().unwrap();
+    let id = named_id(fixture, &pane, &worktree.join("topic.txt"));
+    assert_read_where_it_lies(fixture, &pane, &id, "topic.txt", "topic work", "main-wt");
+}
+
+#[test]
+fn a_named_file_in_a_repository_reached_only_through_it_is_read_there() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    let second = fixture.home.join("proj/second");
+    gizmo_repository(&second, "second.txt", "second work");
+    let second = second.canonicalize().unwrap();
+    let id = named_id(fixture, &pane, &second.join("second.txt"));
+    assert_read_where_it_lies(fixture, &pane, &id, "second.txt", "second work", "second");
+}
+
+#[test]
+fn a_named_file_in_a_repository_nested_in_the_panes_checkout_is_read_in_the_nearest() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let outer = fixture.home.join("proj/outer");
+    repo(&outer, "main");
+    let inner = outer.join("inner");
+    gizmo_repository(&inner, "inner.txt", "inner work");
+    let pane = fixture.pane_at(&outer);
+    let inner = inner.canonicalize().unwrap();
+    let id = named_id(fixture, &pane, &inner.join("inner.txt"));
+    assert_read_where_it_lies(fixture, &pane, &id, "inner.txt", "inner work", "inner");
+}
+
+#[test]
+fn a_named_file_in_a_repository_whose_git_folder_is_refused_has_no_checkout() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    let hidden = fixture.home.join("proj/hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::create_dir_all(fixture.home.join(".ssh")).unwrap();
+    let store = fixture.home.join(".ssh/hidden.git");
+    git(
+        &hidden,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            store.to_str().unwrap(),
+        ],
+    );
+    git(&hidden, &["config", "user.name", "Test"]);
+    git(&hidden, &["config", "user.email", "test@example.invalid"]);
+    fs::write(hidden.join("hidden.txt"), "a gizmo here\n").unwrap();
+    git(&hidden, &["add", "hidden.txt"]);
+    git(&hidden, &["commit", "-qm", "hidden work"]);
+    let hidden = hidden.canonicalize().unwrap();
+    let id = named_id(fixture, &pane, &hidden.join("hidden.txt"));
+    let reply = line_change(fixture, &pane, &id, 1);
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","checkout":null,"reason":"no_checkout"}),
+        "{reply}"
+    );
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(reply["result"]["reason"], "no_checkout", "{reply}");
+    assert!(!reply.to_string().contains("hidden work"), "{reply}");
+}
+
+#[test]
+#[ignore = "manual timing sample"]
+fn measure_a_named_file_in_another_checkout_against_one_in_the_panes_own() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/main");
+    gizmo_repository(&root, "own.txt", "own work");
+    let worktree = fixture.home.join("proj/main-wt");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    fs::write(worktree.join("topic.txt"), "a gizmo here\n").unwrap();
+    git(&worktree, &["add", "topic.txt"]);
+    git(&worktree, &["commit", "-qm", "topic work"]);
+    let pane = fixture.pane_at(&root);
+    let root = root.canonicalize().unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+    for (label, path) in [
+        ("own checkout", root.join("own.txt")),
+        ("linked worktree", worktree.join("topic.txt")),
+    ] {
+        let id = named_id(fixture, &pane, &path);
+        let version = version(fixture, &pane, &id);
+        sample(
+            &stand_in,
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":1,"version":version}),
+            &format!("{label} line change cold"),
+        );
+        sample(
+            &stand_in,
+            "pane.file.history",
+            json!({"pane_id":pane,"file_id":id}),
+            &format!("{label} history cold"),
+        );
+        sample(
+            &stand_in,
+            "pane.name.find",
+            json!({"pane_id":pane,"name":"gizmo","file_id":id}),
+            &format!("{label} find name cold"),
+        );
+        sample(
+            &stand_in,
+            "pane.file.related",
+            json!({"pane_id":pane,"file_id":id}),
+            &format!("{label} related cold"),
+        );
+        sample(
+            &stand_in,
+            "pane.file.history",
+            json!({"pane_id":pane,"file_id":id}),
+            &format!("{label} history warm"),
+        );
+    }
+}
+
 // Find name.
 
 /// A checkout with lines that hold `widget` in the ways the ranking tells
