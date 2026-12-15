@@ -10,7 +10,7 @@ const EVERY_CHECKOUT: (&str, &str) = ("CHANGE_TEST_EVERY_CHECKOUT", "1");
 
 /// A stand-in git that logs and stalls the lane's commands in every checkout
 /// of the test's tree, not only in folders named `checkout`.
-fn stand_in(extra_env: &[(&str, &str)]) -> StandIn {
+pub(super) fn stand_in(extra_env: &[(&str, &str)]) -> StandIn {
     let mut env = vec![EVERY_CHECKOUT];
     env.extend_from_slice(extra_env);
     StandIn::with_env(&env)
@@ -20,7 +20,7 @@ fn base(stand_in: &StandIn) -> PathBuf {
     stand_in.log.parent().unwrap().canonicalize().unwrap()
 }
 
-fn lane_calls(stand_in: &StandIn) -> Vec<String> {
+pub(super) fn lane_calls(stand_in: &StandIn) -> Vec<String> {
     stand_in
         .calls()
         .lines()
@@ -30,7 +30,7 @@ fn lane_calls(stand_in: &StandIn) -> Vec<String> {
 }
 
 /// The lane commands that started after `offset`, once the lane is quiet.
-fn settled_calls(stand_in: &StandIn, offset: usize) -> Vec<String> {
+pub(super) fn settled_calls(stand_in: &StandIn, offset: usize) -> Vec<String> {
     let mut seen = lane_calls(stand_in).len();
     loop {
         thread::sleep(Duration::from_millis(300));
@@ -43,7 +43,7 @@ fn settled_calls(stand_in: &StandIn, offset: usize) -> Vec<String> {
 }
 
 /// The data command of each lane call, the lane's own check left out.
-fn data_commands(calls: &[String]) -> Vec<&'static str> {
+pub(super) fn data_commands(calls: &[String]) -> Vec<&'static str> {
     calls
         .iter()
         .filter(|line| !line.contains("--git-common-dir --git-path objects"))
@@ -70,7 +70,7 @@ fn data_commands(calls: &[String]) -> Vec<&'static str> {
 
 /// Asks again every 500 ms while the reply is partial or pending, for at
 /// most 20 s.
-fn complete(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
+pub(super) fn complete(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
     let start = Instant::now();
     loop {
         let reply = fixture.request(method, params.clone());
@@ -92,13 +92,13 @@ fn checkouts(fixture: &NamedFileServer, pane: &str) -> Value {
     reply["result"].clone()
 }
 
-fn commits(fixture: &NamedFileServer, pane: &str) -> Value {
+pub(super) fn commits(fixture: &NamedFileServer, pane: &str) -> Value {
     let reply = complete(fixture, "pane.commits", json!({"pane_id":pane}));
     assert_eq!(reply["result"]["type"], "pane_commits", "{reply}");
     reply["result"].clone()
 }
 
-fn card(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+pub(super) fn card(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
     complete(fixture, "pane.commit.card", json!({"pane_id":pane,"id":id}))
 }
 
@@ -150,7 +150,7 @@ fn without_ids(list: &Value) -> Vec<Value> {
 }
 
 /// Makes the pane name `path`: prints it and reads the pane with named files.
-fn name_file(fixture: &NamedFileServer, pane: &str, path: &Path) {
+pub(super) fn name_file(fixture: &NamedFileServer, pane: &str, path: &Path) {
     static PRINTS: AtomicUsize = AtomicUsize::new(0);
     let marker = format!("printed {} ready", PRINTS.fetch_add(1, Ordering::Relaxed));
     fs::write(
@@ -254,7 +254,7 @@ fn siblings(home: &Path) -> Siblings {
     }
 }
 
-fn code(reply: &Value) -> &str {
+pub(super) fn code(reply: &Value) -> &str {
     reply["error"]["code"]
         .as_str()
         .unwrap_or_else(|| panic!("{reply}"))
@@ -1122,7 +1122,7 @@ fn checkouts_wire_artifacts_capability_and_trace_keep_names_private() {
 
 /// Asks every 500 ms until a reply is neither partial nor pending, for at
 /// most 20 s, and prints the time, the replies and the lane's git processes.
-fn sample(stand_in: &StandIn, method: &str, params: Value, label: &str) -> Value {
+pub(super) fn sample(stand_in: &StandIn, method: &str, params: Value, label: &str) -> Value {
     let fixture = &stand_in.fixture;
     let before = lane_calls(stand_in).len();
     let start = Instant::now();
@@ -1292,7 +1292,7 @@ fn measure_checkouts_commits_and_cards_on_a_big_repository() {
 }
 
 /// Moves the pane's shell to `folder` and waits until it is there.
-fn move_pane(fixture: &NamedFileServer, pane: &str, folder: &Path) {
+pub(super) fn move_pane(fixture: &NamedFileServer, pane: &str, folder: &Path) {
     static MOVES: AtomicUsize = AtomicUsize::new(0);
     let marker = format!("moved {}", MOVES.fetch_add(1, Ordering::Relaxed));
     let sent = fixture.request(
@@ -1317,7 +1317,7 @@ fn move_pane(fixture: &NamedFileServer, pane: &str, folder: &Path) {
 
 /// Makes the pane name each of `paths`, spelled relative to its folder,
 /// four hundred to a read.
-fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
+pub(super) fn name_files(fixture: &NamedFileServer, pane: &str, paths: &[String]) {
     static BATCHES: AtomicUsize = AtomicUsize::new(0);
     for batch in paths.chunks(400) {
         let marker = format!("batch {} ready", BATCHES.fetch_add(1, Ordering::Relaxed));
@@ -1481,7 +1481,7 @@ fn ids_keep_working_while_the_pane_moves_between_worktrees_of_one_repository() {
     assert_answered(fixture, &pane, &change, &commit);
 }
 
-fn changes_of(fixture: &NamedFileServer, pane: &str) -> Value {
+pub(super) fn changes_of(fixture: &NamedFileServer, pane: &str) -> Value {
     complete(fixture, "pane.changes", json!({"pane_id":pane}))["result"].clone()
 }
 
@@ -1672,7 +1672,7 @@ fn most_at_once(stand_in: &StandIn, command: &str) -> usize {
 }
 
 /// Waits until every lane process the stand-in started has ended.
-fn lane_quiet(stand_in: &StandIn) {
+pub(super) fn lane_quiet(stand_in: &StandIn) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let calls = stand_in.calls();

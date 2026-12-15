@@ -6,6 +6,8 @@ use std::process::Command;
 mod checkouts;
 #[path = "changes/fixes.rs"]
 mod fixes;
+#[path = "changes/lines_and_names.rs"]
+mod lines_and_names;
 #[path = "changes/marks.rs"]
 mod marks;
 #[path = "changes/search.rs"]
@@ -140,6 +142,16 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
         export GIT_TRACE2_EVENT
     fi
     case " $* " in
+        *' grep '*)
+            while [ -e "$cwd/.git/stall-grep" ]; do sleep .04; done;;
+        *' blame '*)
+            while [ -e "$cwd/.git/stall-blame" ]; do sleep .04; done
+            if [ -e "$cwd/.git/edit-during-blame" ]; then
+                printf 'written while git ran\n' >> "$cwd/$(cat "$cwd/.git/edit-during-blame")"
+                rm -f "$cwd/.git/edit-during-blame"
+            fi;;
+        *' show '*)
+            while [ -e "$cwd/.git/stall-show" ]; do sleep .04; done;;
         *' ls-files '*)
             while [ -e "$cwd/.git/stall-index" ]; do sleep .04; done
             if [ -e "$cwd/.git/mark-index-exit" ]; then

@@ -1,0 +1,1349 @@
+//! A line's last change, a file's history, one file in one commit, and Find
+//! name.
+use super::checkouts::{
+    card, code, commits, complete, data_commands, lane_calls, lane_quiet, move_pane, name_file,
+    name_files, sample, settled_calls, stand_in,
+};
+use super::*;
+
+/// The id a file search gives the tracked file at `path`.
+fn found(fixture: &NamedFileServer, pane: &str, path: &str) -> Value {
+    let reply = complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":path}),
+    );
+    reply["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == path)
+        .unwrap_or_else(|| panic!("{path} was not found: {reply}"))["id"]
+        .clone()
+}
+
+fn version(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    let reply = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}));
+    let version = reply["result"]["version"].clone();
+    assert!(version.is_string(), "{reply}");
+    version
+}
+
+fn line_change(fixture: &NamedFileServer, pane: &str, id: &Value, line: u64) -> Value {
+    let version = version(fixture, pane, id);
+    complete(
+        fixture,
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":id,"line":line,"version":version}),
+    )
+}
+
+fn history(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    complete(
+        fixture,
+        "pane.file.history",
+        json!({"pane_id":pane,"file_id":id}),
+    )
+}
+
+fn commit_change(fixture: &NamedFileServer, pane: &str, commit: &Value, file: &Value) -> Value {
+    complete(
+        fixture,
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":commit,"file_id":file}),
+    )
+}
+
+fn find(fixture: &NamedFileServer, pane: &str, name: &str, file: &Value) -> Value {
+    complete(
+        fixture,
+        "pane.name.find",
+        json!({"pane_id":pane,"name":name,"file_id":file}),
+    )
+}
+
+fn rev(root: &Path, revision: &str, format: &str) -> String {
+    git(
+        root,
+        &["log", "-1", &format!("--format={format}"), revision],
+    )
+    .trim()
+    .to_owned()
+}
+
+fn commit_all(root: &Path, subject: &str) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", subject]);
+}
+
+/// A checkout on `feature` whose `story.txt` was created on `main`, then had
+/// its second line edited and two lines added above it on `feature`.
+fn story(fixture: &NamedFileServer) -> (PathBuf, String) {
+    let root = fixture.home.join("proj/story");
+    repo(&root, "main");
+    fs::write(root.join("story.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    commit_all(&root, "create story");
+    git(&root, &["switch", "-q", "-c", "feature"]);
+    fs::write(root.join("story.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    commit_all(&root, "edit beta");
+    fs::write(
+        root.join("story.txt"),
+        "top one\ntop two\nalpha\nBETA\ngamma\n",
+    )
+    .unwrap();
+    commit_all(&root, "add a top");
+    let pane = fixture.pane_at(&root);
+    (root.canonicalize().unwrap(), pane)
+}
+
+fn expected_commit(root: &Path, revision: &str, landed: bool) -> Value {
+    json!({
+        "short": rev(root, revision, "%h"),
+        "subject": rev(root, revision, "%s"),
+        "at": rev(root, revision, "%ct").parse::<i64>().unwrap(),
+        "landed": landed,
+    })
+}
+
+fn without_id(commit: &Value) -> Value {
+    let mut commit = commit.clone();
+    let id = commit.as_object_mut().unwrap().remove("id").unwrap();
+    assert!(id.as_str().unwrap().starts_with("k_"), "{id}");
+    commit
+}
+
+#[test]
+fn a_line_names_the_commit_that_last_changed_it_and_its_number_then() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    for (line, revision, line_then, landed) in [
+        // From the first commit, moved down by the two lines added above.
+        (3, "HEAD~2", 1, true),
+        (4, "HEAD~1", 2, false),
+        (1, "HEAD", 1, false),
+        (5, "HEAD~2", 3, true),
+    ] {
+        let reply = line_change(fixture, &pane, &id, line);
+        let result = &reply["result"];
+        assert_eq!(result["type"], "pane_line_change", "{reply}");
+        assert_eq!(result["line"], line, "{reply}");
+        assert_eq!(result["line_then"], line_then, "{reply}");
+        assert_eq!(
+            without_id(&result["commit"]),
+            expected_commit(&root, revision, landed),
+            "{reply}"
+        );
+        assert_eq!(result.as_object().unwrap().len(), 4, "{reply}");
+        // The id is a commit id of the pane's table: its card opens.
+        let opened = card(fixture, &pane, &result["commit"]["id"]);
+        assert_eq!(
+            opened["result"]["subject"], result["commit"]["subject"],
+            "{opened}"
+        );
+        assert_eq!(opened["result"]["landed"], landed, "{opened}");
+    }
+    // A named file's id answers the same.
+    name_file(fixture, &pane, &root.join("story.txt"));
+    let named = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    )["result"]["read"]["files"][0]["id"]
+        .clone();
+    assert!(named.as_str().unwrap().starts_with("f_"), "{named}");
+    let reply = line_change(fixture, &pane, &named, 4);
+    assert_eq!(reply["result"]["line_then"], 2, "{reply}");
+}
+
+#[test]
+fn uncommitted_new_and_untracked_lines_answer_as_the_contract_says() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(
+        root.join("story.txt"),
+        "top one\ntop two\nalpha\nBETA\nGAMMA\n",
+    )
+    .unwrap();
+    fs::write(root.join("staged.txt"), "staged\n").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+    let list = listed(fixture, &pane);
+    let story = file(&list, "story.txt")["id"].clone();
+    let reply = line_change(fixture, &pane, &story, 5);
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","line":5,"uncommitted":true}),
+        "{reply}"
+    );
+    let reply = line_change(fixture, &pane, &story, 4);
+    assert_eq!(reply["result"]["line_then"], 2, "{reply}");
+    let staged = file(&list, "staged.txt")["id"].clone();
+    let reply = line_change(fixture, &pane, &staged, 1);
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","line":1,"uncommitted":true}),
+        "{reply}"
+    );
+    let untracked = file(&list, "untracked.txt")["id"].clone();
+    let reply = line_change(fixture, &pane, &untracked, 1);
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","checkout":null,"reason":"no_checkout"}),
+        "{reply}"
+    );
+    let current = version(fixture, &pane, &story);
+    for line in [0, 6, 99] {
+        let reply = fixture.request(
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":story,"line":line,"version":current}),
+        );
+        assert_eq!(code(&reply), "invalid_params", "line {line}: {reply}");
+    }
+}
+
+#[test]
+fn a_line_of_a_file_written_since_it_was_read_answers_file_changed() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let read = version(fixture, &pane, &id);
+    // Written between the phone's read and the request.
+    fs::write(
+        root.join("story.txt"),
+        "top one\ntop two\nalpha\nBETA\ngamma\nmore\n",
+    )
+    .unwrap();
+    let before = lane_calls(&stand_in).len();
+    let reply = fixture.request(
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":id,"line":3,"version":read}),
+    );
+    assert_eq!(code(&reply), "file_changed", "{reply}");
+    let calls = settled_calls(&stand_in, before);
+    assert!(
+        !calls.iter().any(|line| line.contains(" blame ")),
+        "git ran for a file that changed: {calls:?}"
+    );
+    // Written while git runs.
+    fs::write(root.join(".git/edit-during-blame"), "story.txt").unwrap();
+    let current = version(fixture, &pane, &id);
+    let reply = complete(
+        fixture,
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":id,"line":3,"version":current}),
+    );
+    assert_eq!(code(&reply), "file_changed", "{reply}");
+    assert!(!root.join(".git/edit-during-blame").exists());
+    let reply = line_change(fixture, &pane, &id, 3);
+    assert_eq!(reply["result"]["line_then"], 1, "{reply}");
+}
+
+/// `story` with the file renamed to `tale.txt` in a fourth commit.
+fn renamed_story(fixture: &NamedFileServer) -> (PathBuf, String) {
+    let (root, pane) = story(fixture);
+    git(&root, &["mv", "story.txt", "tale.txt"]);
+    commit_all(&root, "rename story");
+    (root, pane)
+}
+
+#[test]
+fn history_follows_a_rename_newest_first_with_landed_per_commit() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = renamed_story(fixture);
+    let id = found(fixture, &pane, "tale.txt");
+    let reply = history(fixture, &pane, &id);
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_file_history", "{reply}");
+    let commits: Vec<_> = result["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(without_id)
+        .collect();
+    assert_eq!(
+        commits,
+        [
+            expected_commit(&root, "HEAD", false),
+            expected_commit(&root, "HEAD~1", false),
+            expected_commit(&root, "HEAD~2", false),
+            expected_commit(&root, "HEAD~3", true),
+        ],
+        "{reply}"
+    );
+    assert_eq!(result["more"], false, "{reply}");
+    assert_eq!(result["partial"], false, "{reply}");
+    assert!(result.get("checkout").is_none(), "{reply}");
+}
+
+#[test]
+fn history_stops_at_fifty_and_says_there_are_more() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/long");
+    repo(&root, "main");
+    for n in 0..53 {
+        fs::write(root.join("long.txt"), format!("version {n}\n")).unwrap();
+        commit_all(&root, &format!("version {n}"));
+    }
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "long.txt");
+    let reply = history(fixture, &pane, &id);
+    let commits = reply["result"]["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 50, "{reply}");
+    assert_eq!(commits[0]["subject"], "version 52");
+    assert_eq!(commits[49]["subject"], "version 3");
+    assert!(commits.iter().all(|commit| commit["landed"] == true));
+    assert_eq!(reply["result"]["more"], true);
+}
+
+#[test]
+fn a_file_with_no_commits_has_an_empty_history_and_an_untracked_one_none() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(root.join("staged.txt"), "staged\n").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+    let list = listed(fixture, &pane);
+    let reply = history(fixture, &pane, &file(&list, "staged.txt")["id"]);
+    assert_eq!(reply["result"]["commits"], json!([]), "{reply}");
+    assert_eq!(reply["result"]["more"], false, "{reply}");
+    assert!(reply["result"].get("reason").is_none(), "{reply}");
+    let reply = history(fixture, &pane, &file(&list, "untracked.txt")["id"]);
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_file_history","checkout":null,"commits":[],"more":false,
+            "partial":false,"age_ms":0,"took_ms":0,"reason":"no_checkout"
+        }),
+        "{reply}"
+    );
+}
+
+fn command_count(stand_in: &StandIn, offset: usize, word: &str) -> usize {
+    data_commands(&settled_calls(stand_in, offset))
+        .iter()
+        .filter(|command| **command == word)
+        .count()
+}
+
+#[test]
+fn history_is_kept_until_head_or_the_default_tip_moves() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let before = lane_calls(&stand_in).len();
+    let first = history(fixture, &pane, &id);
+    // The file's commits and which of them the default branch holds.
+    assert_eq!(command_count(&stand_in, before, "log"), 2, "{first}");
+    let before = lane_calls(&stand_in).len();
+    let again = history(fixture, &pane, &id);
+    assert_eq!(settled_calls(&stand_in, before), Vec::<String>::new());
+    assert_eq!(again["result"]["commits"], first["result"]["commits"]);
+    // HEAD moves.
+    fs::write(root.join("other.txt"), "other\n").unwrap();
+    commit_all(&root, "other file");
+    let before = lane_calls(&stand_in).len();
+    history(fixture, &pane, &id);
+    assert!(command_count(&stand_in, before, "log") >= 1);
+    // The default branch's tip moves.
+    git(&root, &["branch", "-f", "main", "HEAD~2"]);
+    let before = lane_calls(&stand_in).len();
+    let moved = history(fixture, &pane, &id);
+    assert!(command_count(&stand_in, before, "log") >= 1);
+    let landed: Vec<_> = moved["result"]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["landed"].clone())
+        .collect();
+    assert_eq!(landed, [false, true, true], "{moved}");
+}
+
+fn history_ids(reply: &Value) -> Vec<Value> {
+    reply["result"]["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["id"].clone())
+        .collect()
+}
+
+#[test]
+fn one_file_in_one_commit_edit_creation_rename_and_untouched() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = renamed_story(fixture);
+    let tale = found(fixture, &pane, "tale.txt");
+    let ids = history_ids(&history(fixture, &pane, &tale));
+    let [rename, top, edit, create] = &ids[..] else {
+        panic!("{ids:?}")
+    };
+    let reply = commit_change(fixture, &pane, rename, &tale);
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_commit_change", "{reply}");
+    assert_eq!(result["id"], *rename);
+    assert_eq!(result["kind"], "renamed", "{reply}");
+    assert_eq!(result["path"], "tale.txt", "{reply}");
+    assert_eq!(result["from"], "story.txt", "{reply}");
+    assert!(result.get("hash").is_none(), "{reply}");
+    // Edits before the rename are found under the name the file had then.
+    let reply = commit_change(fixture, &pane, edit, &tale);
+    let result = &reply["result"];
+    assert_eq!(result["kind"], "edited", "{reply}");
+    assert_eq!(result["path"], "story.txt", "{reply}");
+    let patch = result["patch"].as_str().unwrap();
+    assert!(patch.contains("\n-beta\n+BETA\n"), "{reply}");
+    assert_eq!(result["bytes"], patch.len(), "{reply}");
+    assert_eq!(result["truncated"], false, "{reply}");
+    let reply = commit_change(fixture, &pane, top, &tale);
+    assert!(reply["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+top one\n+top two\n"));
+    let reply = commit_change(fixture, &pane, create, &tale);
+    assert_eq!(reply["result"]["kind"], "new", "{reply}");
+    assert!(reply["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+alpha\n+beta\n+gamma\n"));
+    // A commit this pane was given for another file has no path kept for
+    // this one: it is looked up under today's name, where it did nothing.
+    let landed = commits(fixture, &pane)["landed"].clone();
+    let base = landed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|commit| commit["subject"] == "snapshot")
+        .unwrap()["id"]
+        .clone();
+    let reply = commit_change(fixture, &pane, &base, &tale);
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_commit_change","id":base,"path":"tale.txt","kind":"none",
+            "bytes":0,"truncated":false
+        }),
+        "{reply}"
+    );
+}
+
+#[test]
+fn one_file_in_a_merge_against_its_first_parent_a_cut_patch_and_a_binary() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/merged");
+    repo(&root, "main");
+    fs::write(root.join("merged.txt"), "one\ntwo\n").unwrap();
+    commit_all(&root, "add merged");
+    git(&root, &["switch", "-q", "-c", "side"]);
+    fs::write(root.join("merged.txt"), "one\nTWO\n").unwrap();
+    commit_all(&root, "side edit");
+    git(&root, &["switch", "-q", "main"]);
+    fs::write(root.join("main.txt"), "main\n").unwrap();
+    commit_all(&root, "main edit");
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "-m", "merge side", "side"],
+    );
+    let big: String = (0..30_000).map(|n| format!("line {n:040}\n")).collect();
+    assert!(big.len() > 1_048_576);
+    fs::write(root.join("big.txt"), &big).unwrap();
+    fs::write(root.join("blob.bin"), b"\0\x01binary\0").unwrap();
+    commit_all(&root, "big and binary");
+    let pane = fixture.pane_at(&root);
+    let landed = commits(fixture, &pane)["landed"].clone();
+    let by_subject = |subject: &str| {
+        landed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|commit| commit["subject"] == subject)
+            .unwrap_or_else(|| panic!("{subject}: {landed}"))["id"]
+            .clone()
+    };
+    let merged = found(fixture, &pane, "merged.txt");
+    let reply = commit_change(fixture, &pane, &by_subject("merge side"), &merged);
+    let result = &reply["result"];
+    assert_eq!(result["kind"], "edited", "{reply}");
+    assert!(
+        result["patch"].as_str().unwrap().contains("\n-two\n+TWO\n"),
+        "{reply}"
+    );
+    let big_id = found(fixture, &pane, "big.txt");
+    let reply = commit_change(fixture, &pane, &by_subject("big and binary"), &big_id);
+    let result = &reply["result"];
+    assert_eq!(result["kind"], "new", "{reply}");
+    assert_eq!(result["truncated"], true, "{reply}");
+    let patch = result["patch"].as_str().unwrap();
+    assert!(
+        patch.len() <= 1_048_576 && patch.ends_with('\n'),
+        "{}",
+        patch.len()
+    );
+    assert!(result["bytes"].as_u64().unwrap() > big.len() as u64);
+    let blob = found(fixture, &pane, "blob.bin");
+    let reply = commit_change(fixture, &pane, &by_subject("big and binary"), &blob);
+    let result = &reply["result"];
+    assert_eq!(result["binary"], true, "{reply}");
+    assert!(result.get("patch").is_none(), "{reply}");
+}
+
+#[test]
+fn a_path_from_then_or_its_rename_source_refused_now_is_file_refused() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = renamed_story(fixture);
+    let tale = found(fixture, &pane, "tale.txt");
+    let ids = history_ids(&history(fixture, &pane, &tale));
+    fixture.reload("extra_secrets = ['story.txt']");
+    for id in [&ids[0], &ids[2]] {
+        let reply = fixture.request(
+            "pane.commit.change",
+            json!({"pane_id":pane,"id":id,"file_id":tale}),
+        );
+        let reply = if reply["result"]["pending"] == true {
+            commit_change(fixture, &pane, id, &tale)
+        } else {
+            reply
+        };
+        assert_eq!(code(&reply), "file_refused", "{reply}");
+    }
+}
+
+// Find name.
+
+/// A checkout with lines that hold `widget` in the ways the ranking tells
+/// apart. The pane names it in `use.txt`.
+fn widgets(fixture: &NamedFileServer) -> (PathBuf, String) {
+    let root = fixture.home.join("proj/widgets");
+    repo(&root, "main");
+    let keywords = [
+        "function",
+        "fn",
+        "def",
+        "class",
+        "struct",
+        "enum",
+        "trait",
+        "interface",
+        "type",
+        "const",
+        "let",
+        "var",
+        "static",
+        "impl",
+        "func",
+        "fun",
+        "object",
+        "module",
+        "mod",
+        "macro_rules!",
+    ];
+    let mut defs: String = keywords
+        .iter()
+        .map(|keyword| format!("    {keyword}  widget\n"))
+        .collect();
+    defs.push_str("widget(1)\n");
+    defs.push_str("  export widget: number\n");
+    defs.push_str("pub async widget = 1\n");
+    defs.push_str("\tpublic private protected default widget(\n");
+    // Not definitions by the rule.
+    defs.push_str("call widget here\n");
+    defs.push_str("widget=1\n");
+    defs.push_str("export call widget(\n");
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib/defs.txt"), defs).unwrap();
+    fs::write(
+        root.join("use.txt"),
+        "first widget\nnothing\nsecond widget\n",
+    )
+    .unwrap();
+    fs::write(root.join("a.txt"), "(widget)\nwidget.\n").unwrap();
+    // Not whole words or another case.
+    fs::write(
+        root.join("b.txt"),
+        "Widget\nwidgets\nmy_widget\nwidget2\nxwidget\n",
+    )
+    .unwrap();
+    commit_all(&root, "widgets");
+    let pane = fixture.pane_at(&root);
+    (root.canonicalize().unwrap(), pane)
+}
+
+fn rows(reply: &Value) -> Vec<(String, u64, bool)> {
+    reply["result"]["matches"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|row| {
+            (
+                row["path"].as_str().unwrap().to_owned(),
+                row["line"].as_u64().unwrap(),
+                row["definition"] == true,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn find_name_ranks_definitions_then_the_tapped_file_then_path_and_line() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = widgets(fixture);
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "widget", &tapped);
+    let result = &reply["result"];
+    assert_eq!(result["type"], "pane_name_find", "{reply}");
+    assert_eq!(result["checkout"]["name"], "widgets", "{reply}");
+    let mut expected: Vec<_> = (1..=24)
+        .map(|line| ("lib/defs.txt".to_owned(), line, true))
+        .collect();
+    expected.extend([
+        ("use.txt".to_owned(), 1, false),
+        ("use.txt".to_owned(), 3, false),
+        ("a.txt".to_owned(), 1, false),
+        ("a.txt".to_owned(), 2, false),
+        ("lib/defs.txt".to_owned(), 25, false),
+        ("lib/defs.txt".to_owned(), 26, false),
+        ("lib/defs.txt".to_owned(), 27, false),
+    ]);
+    assert_eq!(rows(&reply), expected, "{reply}");
+    assert_eq!(result["total"], expected.len(), "{reply}");
+    assert!(result.get("total_capped").is_none(), "{reply}");
+    assert_eq!(result["partial"], false);
+    let first = &result["matches"][0];
+    assert_eq!(first["text"], "    function  widget", "{reply}");
+    assert!(first["id"].as_str().unwrap().starts_with("g_"), "{first}");
+    assert_eq!(first["printed"], "lib/defs.txt");
+    assert!(result["matches"][24].get("definition").is_none(), "{reply}");
+    // A row opens its file by the id it carries.
+    let opened = fixture.request(
+        "pane.file.stat",
+        json!({"pane_id":pane,"file_id":first["id"]}),
+    );
+    assert_eq!(opened["result"]["type"], "pane_file_stat", "{opened}");
+    // The letter case is kept.
+    let reply = find(fixture, &pane, "Widget", &tapped);
+    assert_eq!(rows(&reply), [("b.txt".to_owned(), 1, false)], "{reply}");
+}
+
+#[test]
+fn find_name_keeps_a_refused_file_out_of_the_search_the_rows_and_the_count() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    fs::create_dir_all(root.join("vault")).unwrap();
+    for n in 0..3 {
+        fs::write(root.join(format!("vault/key{n}.txt")), "widget\n").unwrap();
+    }
+    fs::write(root.join("hidden.txt"), "widget\nwidget\n").unwrap();
+    commit_all(&root, "secrets");
+    fixture.reload("extra_secrets = ['hidden.txt', 'vault']");
+    let tapped = found(fixture, &pane, "use.txt");
+    let before = lane_calls(&stand_in).len();
+    let reply = find(fixture, &pane, "widget", &tapped);
+    assert_eq!(reply["result"]["total"], 31, "{reply}");
+    assert!(
+        rows(&reply)
+            .iter()
+            .all(|(path, ..)| path != "hidden.txt" && !path.starts_with("vault")),
+        "{reply}"
+    );
+    let calls = settled_calls(&stand_in, before);
+    let grep: Vec<_> = calls
+        .iter()
+        .filter(|line| line.contains(" grep "))
+        .collect();
+    assert_eq!(grep.len(), 1, "{calls:?}");
+    // The refused file and the folder whose every file is refused are left
+    // out of what git is asked to search.
+    assert!(grep[0].contains(" :(top,exclude)hidden.txt"), "{grep:?}");
+    assert!(grep[0].contains(" :(top,exclude)vault"), "{grep:?}");
+    assert!(!grep[0].contains("key0"), "{grep:?}");
+    // With no refused file nothing is left out.
+    fixture.reload("");
+    let before = lane_calls(&stand_in).len();
+    let reply = find(fixture, &pane, "widget", &tapped);
+    assert_eq!(reply["result"]["total"], 36, "{reply}");
+    let calls = settled_calls(&stand_in, before);
+    assert!(
+        calls
+            .iter()
+            .any(|line| line.contains(" grep ") && !line.contains("exclude")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn find_name_counts_to_its_bound_and_says_the_count_was_capped() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("HERDR_TEST_FIND_COUNT_LIMIT", "5")]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "widget", &tapped);
+    assert_eq!(reply["result"]["total"], 5, "{reply}");
+    assert_eq!(reply["result"]["total_capped"], true, "{reply}");
+    assert!(rows(&reply).len() <= 5, "{reply}");
+    // A count at the bound is whole.
+    fs::write(root.join("few.txt"), "gadget\n".repeat(5)).unwrap();
+    commit_all(&root, "few");
+    let reply = find(fixture, &pane, "gadget", &tapped);
+    assert_eq!(reply["result"]["total"], 5, "{reply}");
+    assert!(reply["result"].get("total_capped").is_none(), "{reply}");
+}
+
+#[test]
+fn find_name_lists_two_hundred_rows_with_the_true_total() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    fs::write(root.join("many.txt"), "gizmo here\n".repeat(250)).unwrap();
+    commit_all(&root, "many");
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "gizmo", &tapped);
+    assert_eq!(rows(&reply).len(), 200, "{reply}");
+    assert_eq!(reply["result"]["total"], 250);
+    assert!(reply["result"].get("total_capped").is_none());
+}
+
+#[test]
+fn find_name_takes_each_allowed_character_and_refuses_other_shapes() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    fs::write(
+        root.join("names.txt"),
+        "use $el here\nuse a_b here\nuse data-id here\nuse x.y here\nuse xzy here\n\
+         use ab9 here\nuse héllo here\n",
+    )
+    .unwrap();
+    commit_all(&root, "names");
+    let tapped = found(fixture, &pane, "use.txt");
+    for (name, line) in [
+        ("$el", 1),
+        ("a_b", 2),
+        ("data-id", 3),
+        ("x.y", 4),
+        ("ab9", 6),
+        ("héllo", 7),
+    ] {
+        let reply = find(fixture, &pane, name, &tapped);
+        assert_eq!(
+            rows(&reply),
+            [("names.txt".to_owned(), line, false)],
+            "{name}: {reply}"
+        );
+    }
+    let long = "a".repeat(129);
+    for name in [
+        "", "a", &long, "-x", ".x", "a b", "a/b", "a*b", "a(b", "a\"b", "a'b", "a\nb", "a\u{7}b",
+        "a\\b", "a:b",
+    ] {
+        let before = lane_calls(&stand_in).len();
+        let reply = fixture.request(
+            "pane.name.find",
+            json!({"pane_id":pane,"name":name,"file_id":tapped}),
+        );
+        assert_eq!(code(&reply), "invalid_params", "{name:?}: {reply}");
+        assert_eq!(settled_calls(&stand_in, before), Vec::<String>::new());
+    }
+    let exact = "a".repeat(128);
+    let reply = find(fixture, &pane, &exact, &tapped);
+    assert_eq!(reply["result"]["total"], 0, "{reply}");
+}
+
+#[test]
+fn find_name_never_searches_a_binary_or_an_untracked_file() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    fs::write(root.join("blob.bin"), b"\0sprocket\nsprocket\n").unwrap();
+    fs::write(root.join("text.txt"), "sprocket\n").unwrap();
+    commit_all(&root, "blob");
+    fs::write(root.join("loose.txt"), "sprocket\n").unwrap();
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "sprocket", &tapped);
+    assert_eq!(rows(&reply), [("text.txt".to_owned(), 1, false)], "{reply}");
+    assert_eq!(reply["result"]["total"], 1);
+}
+
+#[test]
+fn find_name_cuts_a_long_line_around_the_name_on_a_character() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    let mut line = b"x".repeat(2000);
+    line.extend_from_slice(b" \xff\xfe\xe2\x82 cog \xe9");
+    line.extend_from_slice(&"é".repeat(1000).into_bytes());
+    line.push(b'\n');
+    fs::write(root.join("long.txt"), &line).unwrap();
+    fs::write(root.join("short.txt"), b"a \xff cog\n").unwrap();
+    commit_all(&root, "long");
+    let tapped = found(fixture, &pane, "use.txt");
+    let reply = find(fixture, &pane, "cog", &tapped);
+    let matches = reply["result"]["matches"].as_array().unwrap();
+    let text = matches[0]["text"].as_str().unwrap();
+    assert_eq!(matches[0]["path"], "long.txt", "{reply}");
+    assert!(text.len() <= 240, "{}", text.len());
+    assert!(text.contains(" cog "), "{text}");
+    assert!(text.starts_with('…') && text.ends_with('…'), "{text}");
+    assert!(text.contains('\u{fffd}'), "{text}");
+    let short = matches[1]["text"].as_str().unwrap();
+    assert_eq!(short, "a \u{fffd} cog", "{reply}");
+}
+
+#[test]
+fn the_newest_find_of_a_pane_wins_and_the_older_git_is_gone() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = widgets(fixture);
+    let tapped = found(fixture, &pane, "use.txt");
+    // Learn the checkout and the tracked paths first.
+    find(fixture, &pane, "widget", &tapped);
+    fs::write(root.join(".git/stall-grep"), "").unwrap();
+    let before = lane_calls(&stand_in).len();
+    let first = fixture.request(
+        "pane.name.find",
+        json!({"pane_id":pane,"name":"nothing","file_id":tapped}),
+    );
+    assert_eq!(first["result"]["partial"], true, "{first}");
+    let older = stand_in.child_matching(before, |line| line.contains(" grep "));
+    assert!(alive(older));
+    let second = fixture.request(
+        "pane.name.find",
+        json!({"pane_id":pane,"name":"second","file_id":tapped}),
+    );
+    assert_eq!(second["result"]["partial"], true, "{second}");
+    until(|| (!alive(older)).then_some(()));
+    fs::remove_file(root.join(".git/stall-grep")).unwrap();
+    let reply = find(fixture, &pane, "second", &tapped);
+    assert_eq!(rows(&reply), [("use.txt".to_owned(), 3, false)], "{reply}");
+}
+
+#[test]
+fn the_newest_line_question_of_a_pane_wins_and_the_older_git_is_gone() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    line_change(fixture, &pane, &id, 1);
+    let current = version(fixture, &pane, &id);
+    fs::write(root.join(".git/stall-blame"), "").unwrap();
+    let before = lane_calls(&stand_in).len();
+    let ask = |line: u64| {
+        fixture.request(
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":line,"version":current}),
+        )
+    };
+    assert_eq!(ask(3)["result"]["pending"], true);
+    let older = stand_in.child_matching(before, |line| line.contains(" blame "));
+    assert!(alive(older));
+    assert_eq!(ask(4)["result"]["pending"], true);
+    until(|| (!alive(older)).then_some(()));
+    fs::remove_file(root.join(".git/stall-blame")).unwrap();
+    let reply = line_change(fixture, &pane, &id, 4);
+    assert_eq!(reply["result"]["line_then"], 2, "{reply}");
+}
+
+#[test]
+fn each_pending_and_not_known_yet_reply_is_exact() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = renamed_story(fixture);
+    let tale = found(fixture, &pane, "tale.txt");
+    let ids = history_ids(&history(fixture, &pane, &tale));
+    let current = version(fixture, &pane, &tale);
+    let git_dir = root.join(".git");
+
+    fs::write(git_dir.join("stall-blame"), "").unwrap();
+    let reply = fixture.request(
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":tale,"line":2,"version":current}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","line":2,"pending":true,"retry_ms":500})
+    );
+    fs::remove_file(git_dir.join("stall-blame")).unwrap();
+
+    fs::write(git_dir.join("stall-show"), "").unwrap();
+    let reply = fixture.request(
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":ids[1],"file_id":tale}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_commit_change","id":ids[1],"pending":true,"retry_ms":500})
+    );
+    fs::remove_file(git_dir.join("stall-show")).unwrap();
+
+    fs::write(root.join("moved.txt"), "head moves\n").unwrap();
+    commit_all(&root, "move head");
+    fs::write(git_dir.join("stall-history"), "").unwrap();
+    let reply = fixture.request("pane.file.history", json!({"pane_id":pane,"file_id":tale}));
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_file_history","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500})
+    );
+    fs::remove_file(git_dir.join("stall-history")).unwrap();
+
+    let checkout = history(fixture, &pane, &tale);
+    assert!(checkout["result"]["commits"].is_array());
+    find(fixture, &pane, "alpha", &tale);
+    fs::write(git_dir.join("stall-grep"), "").unwrap();
+    let reply = fixture.request(
+        "pane.name.find",
+        json!({"pane_id":pane,"name":"gamma","file_id":tale}),
+    );
+    let known = reply["result"]["checkout"].clone();
+    assert_eq!(known["name"], "story", "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_name_find","checkout":known,"matches":[],"total":0,
+            "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
+        })
+    );
+    fs::remove_file(git_dir.join("stall-grep")).unwrap();
+
+    // Before the checkout's facts are known.
+    let other = fixture.home.join("proj/fresh");
+    repo(&other, "main");
+    let fresh = fixture.pane_at(&other);
+    let base = found(fixture, &fresh, "base.txt");
+    fs::write(other.join("moved.txt"), "head moves\n").unwrap();
+    commit_all(&other, "move head");
+    fs::write(stand_in.log.parent().unwrap().join("stall-status"), "").unwrap();
+    let reply = fixture.request(
+        "pane.name.find",
+        json!({"pane_id":fresh,"name":"original","file_id":base}),
+    );
+    fs::remove_file(stand_in.log.parent().unwrap().join("stall-status")).unwrap();
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_name_find","checkout":null,"matches":[],"total":0,
+            "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
+        })
+    );
+}
+
+/// The four calls with a file id and a commit id the pane can no longer
+/// use answer as ids never given.
+fn assert_left(fixture: &NamedFileServer, pane: &str, file_id: &Value, commit: &Value) {
+    let reply = fixture.request(
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":file_id,"line":1,"version":"v_none"}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({"type":"pane_line_change","checkout":null,"reason":"no_checkout"}),
+        "{reply}"
+    );
+    let reply = fixture.request(
+        "pane.file.history",
+        json!({"pane_id":pane,"file_id":file_id}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_file_history","checkout":null,"commits":[],"more":false,
+            "partial":false,"age_ms":0,"took_ms":0,"reason":"no_checkout"
+        }),
+        "{reply}"
+    );
+    let reply = fixture.request(
+        "pane.name.find",
+        json!({"pane_id":pane,"name":"alpha","file_id":file_id}),
+    );
+    assert_eq!(
+        reply["result"],
+        json!({
+            "type":"pane_name_find","checkout":null,"matches":[],"total":0,
+            "partial":false,"age_ms":0,"took_ms":0,"reason":"no_checkout"
+        }),
+        "{reply}"
+    );
+    let never = fixture.request(
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":"k_ffffffffffff","file_id":file_id}),
+    );
+    let reply = fixture.request(
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":commit,"file_id":file_id}),
+    );
+    assert_eq!(code(&reply), "commit_unknown", "{reply}");
+    assert_eq!(reply["error"], never["error"], "{reply}");
+}
+
+#[test]
+fn ids_of_a_repository_the_pane_left_answer_as_never_given() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let commit = history_ids(&history(fixture, &pane, &id))[0].clone();
+    let away = fixture.home.join("away");
+    fs::create_dir_all(&away).unwrap();
+    move_pane(fixture, &pane, &away);
+    assert_left(fixture, &pane, &id, &commit);
+}
+
+#[test]
+fn the_panes_own_checkout_in_a_folder_named_token_answers_every_call() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/token");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "original\nsecond\n").unwrap();
+    commit_all(&root, "second line");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "base.txt");
+    let reply = line_change(fixture, &pane, &id, 2);
+    assert_eq!(
+        reply["result"]["commit"]["subject"], "second line",
+        "{reply}"
+    );
+    let ids = history_ids(&history(fixture, &pane, &id));
+    assert_eq!(ids.len(), 2);
+    let reply = commit_change(fixture, &pane, &ids[0], &id);
+    assert_eq!(reply["result"]["kind"], "edited", "{reply}");
+    let reply = find(fixture, &pane, "second", &id);
+    assert_eq!(rows(&reply), [("base.txt".to_owned(), 2, false)], "{reply}");
+}
+
+#[test]
+fn an_answer_whose_git_work_ends_between_two_asks_is_answered_by_the_next() {
+    let _lock = test_lock();
+    for delay in ["0.3", "0.45"] {
+        let stand_in = stand_in(&[]);
+        let fixture = &stand_in.fixture;
+        let (root, pane) = renamed_story(fixture);
+        let tale = found(fixture, &pane, "tale.txt");
+        let current = version(fixture, &pane, &tale);
+        // Learn the checkout's facts before git is slowed.
+        complete(fixture, "pane.commits", json!({"pane_id":pane}));
+        let gate = stand_in.log.parent().unwrap().join("delay-every");
+        fs::write(&gate, delay).unwrap();
+        let ids = history_ids(&history(fixture, &pane, &tale));
+        for (method, params, command) in [
+            (
+                "pane.line.change",
+                json!({"pane_id":pane,"file_id":tale,"line":3,"version":current}),
+                " blame ",
+            ),
+            (
+                "pane.commit.change",
+                json!({"pane_id":pane,"id":ids[2],"file_id":tale}),
+                " show ",
+            ),
+            (
+                "pane.name.find",
+                json!({"pane_id":pane,"name":"alpha","file_id":tale}),
+                " grep ",
+            ),
+        ] {
+            let before = lane_calls(&stand_in).len();
+            let reply = complete(fixture, method, params);
+            assert!(reply.get("result").is_some(), "{reply}");
+            let calls = settled_calls(&stand_in, before);
+            let runs = calls.iter().filter(|line| line.contains(command)).count();
+            assert_eq!(runs, 1, "{delay} {method}: {calls:?}");
+        }
+        fs::write(root.join("moved.txt"), "moved\n").unwrap();
+        commit_all(&root, "move head");
+        let before = lane_calls(&stand_in).len();
+        history(fixture, &pane, &tale);
+        let calls = settled_calls(&stand_in, before);
+        let logs = calls.iter().filter(|line| line.contains(" log ")).count();
+        assert_eq!(logs, 2, "{delay} history: {calls:?}");
+        fs::remove_file(&gate).unwrap();
+        lane_quiet(&stand_in);
+    }
+}
+
+#[test]
+fn the_new_calls_leave_the_index_file_byte_for_byte() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = renamed_story(fixture);
+    let tale = found(fixture, &pane, "tale.txt");
+    fs::File::open(root.join("tale.txt"))
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)))
+        .unwrap();
+    let index = root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    line_change(fixture, &pane, &tale, 3);
+    let ids = history_ids(&history(fixture, &pane, &tale));
+    commit_change(fixture, &pane, &ids[1], &tale);
+    find(fixture, &pane, "alpha", &tale);
+    assert!(
+        fs::read(&index).unwrap() == before,
+        "the index file changed"
+    );
+}
+
+#[test]
+fn the_new_calls_wire_artifacts_capabilities_and_trace_keep_texts_private() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/private-folder-token");
+    repo(&root, "main");
+    fs::write(
+        root.join("private-path-token.txt"),
+        "private-line-token privatenametoken\n",
+    )
+    .unwrap();
+    commit_all(&root, "private-subject-token");
+    let pane = fixture.pane_at(&root);
+    let pong = fixture.request("ping", json!({}));
+    let caps = &pong["result"]["capabilities"]["named_files"];
+    assert_eq!(caps["history"], true, "{pong}");
+    assert_eq!(caps["find_name"], true, "{pong}");
+    assert_eq!(caps["history"], caps["changes"]);
+    let id = found(fixture, &pane, "private-path-token.txt");
+    line_change(fixture, &pane, &id, 1);
+    let ids = history_ids(&history(fixture, &pane, &id));
+    commit_change(fixture, &pane, &ids[0], &id);
+    let reply = find(fixture, &pane, "privatenametoken", &id);
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
+    let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
+    for file in [log.with_file_name("named-files.log"), log] {
+        let log = fs::read_to_string(file).unwrap_or_default();
+        for text in [
+            "private-folder-token",
+            "private-path-token",
+            "private-line-token",
+            "privatenametoken",
+            "private-subject-token",
+        ] {
+            assert!(!log.contains(text), "a text was logged: {text}");
+        }
+    }
+
+    fixture.reload("enabled = false");
+    for (method, params) in [
+        (
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":1,"version":"v"}),
+        ),
+        ("pane.file.history", json!({"pane_id":pane,"file_id":id})),
+        (
+            "pane.commit.change",
+            json!({"pane_id":pane,"id":ids[0],"file_id":id}),
+        ),
+        (
+            "pane.name.find",
+            json!({"pane_id":pane,"name":"widget","file_id":id}),
+        ),
+    ] {
+        assert_eq!(code(&fixture.request(method, params)), "named_files_off");
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(
+        &fs::read(root.join("docs/next/api/herdr-api.schema.json")).unwrap(),
+    )
+    .unwrap();
+    let request = &schema["schemas"]["request"];
+    let params = |method: &str| {
+        let method = request["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["method"]["const"] == method)
+            .unwrap_or_else(|| panic!("{method} is not in the schema"));
+        let target = method["properties"]["params"]["$ref"].as_str().unwrap();
+        schema.pointer(target.strip_prefix('#').unwrap()).unwrap()["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        params("pane.line.change"),
+        ["file_id", "line", "pane_id", "version"]
+    );
+    assert_eq!(params("pane.commit.change"), ["file_id", "id", "pane_id"]);
+    assert_eq!(params("pane.file.history"), ["file_id", "pane_id"]);
+    assert_eq!(params("pane.name.find"), ["file_id", "name", "pane_id"]);
+    let success = &schema["schemas"]["success_response"];
+    for flag in ["history", "find_name"] {
+        assert_eq!(
+            success["$defs"]["NamedFilesCapability"]["properties"][flag]["type"],
+            "boolean"
+        );
+    }
+    for kind in [
+        "pane_line_change",
+        "pane_commit_change",
+        "pane_file_history",
+        "pane_name_find",
+    ] {
+        assert!(
+            success.to_string().contains(&format!("\"{kind}\"")),
+            "missing response type {kind}"
+        );
+    }
+    let doc =
+        fs::read_to_string(root.join("docs/next/website/src/content/docs/socket-api.mdx")).unwrap();
+    for term in [
+        "capabilities.named_files.history",
+        "capabilities.named_files.find_name",
+        "pane.line.change",
+        "pane.commit.change",
+        "pane.file.history",
+        "pane.name.find",
+        "line_then",
+        "total_capped",
+        "file_changed",
+    ] {
+        assert!(
+            doc.contains(term),
+            "socket API documentation is missing {term}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "manual timing sample"]
+fn measure_lines_history_and_find_name_on_a_big_repository() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("big");
+    repo(&root, "main");
+    for n in 0..22_000 {
+        let path = root.join(format!(
+            "pkg/mod_{:02}/sub_{}/component_{n:05}.ts",
+            n / 1000,
+            (n / 100) % 10
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rare = if n % 7_000 == 3 { "rareName();\n" } else { "" };
+        fs::write(path, format!("export const common = {n};\n{rare}")).unwrap();
+    }
+    commit(&root);
+    // A file with 300 commits of history.
+    let mut text = String::new();
+    for n in 0..300 {
+        text.push_str(&format!("line {n}\n"));
+        fs::write(root.join("pkg/busy.ts"), &text).unwrap();
+        commit_all(&root, &format!("busy {n}"));
+    }
+    let pane = fixture.pane_at(&root);
+    let busy = found(fixture, &pane, "pkg/busy.ts");
+    let current = version(fixture, &pane, &busy);
+    for label in ["cold", "warm"] {
+        sample(
+            &stand_in,
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":busy,"line":5,"version":current}),
+            &format!("line change {label}"),
+        );
+    }
+    for label in ["cold", "warm"] {
+        sample(
+            &stand_in,
+            "pane.file.history",
+            json!({"pane_id":pane,"file_id":busy}),
+            &format!("history {label}"),
+        );
+    }
+    for (name, label) in [("rareName", "3 matches"), ("common", "22,000 matches")] {
+        let start = Instant::now();
+        let first = fixture.request(
+            "pane.name.find",
+            json!({"pane_id":pane,"name":name,"file_id":busy}),
+        );
+        eprintln!(
+            "MEASURE find {label}: first reply {} ms partial {}",
+            start.elapsed().as_millis(),
+            first["result"]["partial"]
+        );
+        let whole = sample(
+            &stand_in,
+            "pane.name.find",
+            json!({"pane_id":pane,"name":name,"file_id":busy}),
+            &format!("find {label} until whole"),
+        );
+        eprintln!(
+            "MEASURE find {label}: total {} capped {} rows {}",
+            whole["result"]["total"],
+            whole["result"]["total_capped"],
+            whole["result"]["matches"].as_array().map_or(0, Vec::len)
+        );
+    }
+    // Warm asks with 4,096 named files in the pane's table.
+    let mut paths = Vec::new();
+    for n in 0..4096 {
+        let folder = root.join(format!("named/d{n:04}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("f.txt"), "named\n").unwrap();
+        paths.push(format!("named/d{n:04}/f.txt"));
+    }
+    name_files(fixture, &pane, &paths);
+    let ids = history_ids(&history(fixture, &pane, &busy));
+    for (method, params) in [
+        (
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":busy,"line":5,"version":current}),
+        ),
+        ("pane.file.history", json!({"pane_id":pane,"file_id":busy})),
+        (
+            "pane.commit.change",
+            json!({"pane_id":pane,"id":ids[3],"file_id":busy}),
+        ),
+        (
+            "pane.name.find",
+            json!({"pane_id":pane,"name":"rareName","file_id":busy}),
+        ),
+    ] {
+        complete(fixture, method, params.clone());
+        let start = Instant::now();
+        let reply = fixture.request(method, params);
+        let result = &reply["result"];
+        eprintln!(
+            "MEASURE {method} warm with 4,096 named files: first reply {} ms, {}",
+            start.elapsed().as_millis(),
+            if result["partial"] == true || result["pending"] == true {
+                "NOT complete"
+            } else {
+                "complete"
+            }
+        );
+    }
+}
