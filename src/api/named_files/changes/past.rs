@@ -749,8 +749,13 @@ pub(in crate::api) fn handle_line_change(
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
-    if !shared.current().config.enabled {
+    let current = shared.current();
+    if !current.config.enabled {
         return failure(id, "named_files_off");
+    }
+    // A reload while git ran: the client asks again under the new rules.
+    if !Arc::ptr_eq(&current, &listing) {
+        return pending_line(id, line);
     }
     let blamed = match ready.answer.as_ref() {
         Answer::Blamed(blamed) => blamed,
@@ -889,8 +894,12 @@ pub(in crate::api) fn handle_file_history(
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
-    if !shared.current().config.enabled {
+    let current = shared.current();
+    if !current.config.enabled {
         return failure(id, "named_files_off");
+    }
+    if !Arc::ptr_eq(&current, &listing) {
+        return pending_history(id);
     }
     let log = match ready.answer.as_ref() {
         Answer::FileLog(log) => log,
@@ -1064,6 +1073,9 @@ pub(in crate::api) fn handle_commit_change(
     let current = shared.current();
     if !current.config.enabled {
         return failure(id, "named_files_off");
+    }
+    if !Arc::ptr_eq(&current, &listing) {
+        return pending_commit(id, commit);
     }
     let patch = match ready.answer.as_ref() {
         Answer::CommitPatch(patch) => patch,
