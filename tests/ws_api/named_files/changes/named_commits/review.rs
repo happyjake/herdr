@@ -237,10 +237,10 @@ fn named_commits_stalled_own_batch_yields_to_checkout_requests() {
     let _lock = test_lock();
     let stand = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let f = &stand.fixture;
-    for (method, command) in [
-        ("pane.changes", " status "),
-        ("pane.work", " status "),
-        ("pane.file.search", " ls-files "),
+    for (method, command, response_type) in [
+        ("pane.changes", " status ", "pane_changes"),
+        ("pane.work", " worktree list ", "pane_work"),
+        ("pane.file.search", " ls-files ", "pane_file_search"),
     ] {
         let root = checkout(f, method);
         let pane = f.pane_at(&root);
@@ -260,7 +260,7 @@ fn named_commits_stalled_own_batch_yields_to_checkout_requests() {
                 .any(|call| call.contains(command)),
             "{method} started no Git"
         );
-        assert_eq!(reply["result"]["partial"], false, "{method}: {reply}");
+        assert_eq!(reply["result"]["type"], response_type, "{method}: {reply}");
         fs::remove_file(stand.log.with_file_name("stall-message")).unwrap();
         f.request("pane.close", json!({"pane_id":pane}));
     }
