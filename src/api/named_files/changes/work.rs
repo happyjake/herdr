@@ -23,6 +23,8 @@ use super::{
 pub(super) const SECTION_LIMIT: usize = 12;
 const FILE_LIMIT: usize = 500;
 const SECTION_FILE_LIMIT: usize = 100;
+// Matches the age at which the pane.changes client needs a newer answer.
+const OWN_FRESH_FOR: Duration = Duration::from_secs(2);
 const SECTION_REFRESH_MS: u64 = 15_000;
 const NAMED_REFRESH_MS: u64 = 60_000;
 
@@ -337,7 +339,8 @@ fn refresh_needed(candidate: &Candidate, kept: Option<&Ready>, count_only: bool)
         return true;
     }
     if candidate.own {
-        return true;
+        return matches!(kept.answer.as_ref(), Answer::RepositoryRefused)
+            || kept.finished.elapsed() >= OWN_FRESH_FOR;
     }
     if candidate.started() || candidate.named_in(Some(kept)) {
         let age = read_number("HERDR_TEST_WORK_SECTION_REFRESH_MS", SECTION_REFRESH_MS);
@@ -500,9 +503,12 @@ pub(in crate::api) fn handle_work(
         }
         if !own.flight.as_ref().is_some_and(|flight| {
             flight.work_header().is_some()
-                || flight
-                    .wait(Duration::ZERO)
-                    .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::RepositoryRefused))
+                || flight.wait(Duration::ZERO).is_some_and(|ready| {
+                    matches!(
+                        ready.answer.as_ref(),
+                        Answer::RepositoryRefused | Answer::GitFailed(_)
+                    )
+                })
         }) {
             return not_known(id);
         }
@@ -555,12 +561,17 @@ fn render(
     let mut total = 0;
     let mut hidden = 0;
     let mut partial = resolving;
+    let mut reason = None;
     let mut left = read_number("HERDR_TEST_WORK_FILES_LIMIT", FILE_LIMIT as u64) as usize;
     let per_section = read_number(
         "HERDR_TEST_WORK_SECTION_FILES_LIMIT",
         SECTION_FILE_LIMIT as u64,
     ) as usize;
     for entry in entries {
+        let running = entry
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.wait(Duration::ZERO).is_none());
         let candidate = entry.candidate;
         if !candidate.in_reach {
             more += 1;
@@ -573,8 +584,10 @@ fn render(
         }
         let named = candidate.named_in(held);
         if !candidate.definite() && !named {
-            pending += usize::from(held.is_none());
-            partial |= entry.wants && held.is_none();
+            if held.is_none() {
+                pending += usize::from(running);
+                partial |= entry.wants;
+            }
             continue;
         }
         work += 1;
@@ -591,7 +604,14 @@ fn render(
                     .and_then(|flight| flight.work_header())
             });
         let Some((header, ahead)) = header else {
-            pending += 1;
+            if matches!(answer, Some(Answer::GitFailed(_))) {
+                if candidate.own {
+                    reason = Some(ChangeListReason::GitFailed);
+                }
+            } else {
+                pending += usize::from(running);
+                partial = true;
+            }
             continue;
         };
         let why = [
@@ -649,13 +669,11 @@ fn render(
                 }
             }
             Some(Answer::GitFailed(_)) => section.reason = Some(ChangeListReason::GitFailed),
-            _ => pending += 1,
+            _ => {
+                pending += usize::from(running);
+                partial = true;
+            }
         }
-        partial |= entry.wants
-            && entry
-                .flight
-                .as_ref()
-                .is_none_or(|flight| flight.wait(Duration::ZERO).is_none());
         grants.push((header.checkout.id.clone(), candidate.repo.root));
         sections.push(section);
     }
@@ -665,7 +683,8 @@ fn render(
         .unwrap_or_else(PoisonError::into_inner)
         .grant(&grants);
     partial |= pending > 0;
-    let reason = (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout);
+    let reason = reason
+        .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
     PaneWork {
         sections: Some(sections),
         total: Some(total),

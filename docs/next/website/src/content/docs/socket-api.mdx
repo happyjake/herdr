@@ -1881,14 +1881,18 @@ and `hidden` over the counted sections. `more` counts work checkouts
 beyond the twelve-section limit.
 
 The 250 ms hold applies regardless of the time any checkout takes.
-`pending` counts checkouts awaiting facts or counts, including
-checkouts still being checked for named changes. A checkout awaiting
+`pending` counts checkouts with work running or waiting for facts or
+counts, including checkouts still being checked for named changes. A checkout awaiting
 facts has no section. A section awaiting counts has its header and
 reasons. A counted section includes `total`, `hidden`, `age_ms`, and
 `ahead` when known. A failed count with known checkout facts carries
-`reason: "git_failed"` and contributes nothing to `pending`.
-`partial: true` includes `retry_ms: 500` while work or requested files are
-outstanding. Before the pane's own checkout is known the exact result is
+`reason: "git_failed"`. A failed read has settled and contributes
+nothing to `pending`. If the read failed before its checkout facts were
+known, the section is omitted. For the own checkout this also adds
+`reason: "git_failed"` to the reply alongside any other sections.
+`partial: true` includes `retry_ms: 500` while requested information is
+missing. A refresh behind a usable held answer does not set either field.
+Before the pane's own checkout is known the exact result is
 `{"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}`.
 A pane with no checkout and no qualifying sections gets
 `reason: "no_checkout"` and zero counts.

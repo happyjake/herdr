@@ -1636,15 +1636,18 @@ pub struct PaneWork {
     pub total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<usize>,
+    /// Checkouts still waiting for discovery, facts or counts. Failed reads have settled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub more: Option<usize>,
+    /// The reply is missing requested information. A refresh of a usable answer is independent.
     pub partial: bool,
     pub age_ms: u64,
     pub took_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_ms: Option<u64>,
+    /// `no_checkout` when there is no work, or `git_failed` when reading the own checkout failed before its facts were known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ChangeListReason>,
 }

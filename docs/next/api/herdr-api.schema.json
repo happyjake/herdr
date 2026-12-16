@@ -13586,9 +13586,11 @@
               ]
             },
             "partial": {
+              "description": "The reply is missing requested information. A refresh of a usable answer is independent.",
               "type": "boolean"
             },
             "pending": {
+              "description": "Checkouts still waiting for discovery, facts or counts. Failed reads have settled.",
               "format": "uint",
               "minimum": 0,
               "type": [
@@ -13604,7 +13606,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "`no_checkout` when there is no work, or `git_failed` when reading the own checkout failed before its facts were known."
             },
             "retry_ms": {
               "format": "uint64",

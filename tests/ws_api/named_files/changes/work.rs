@@ -583,6 +583,7 @@ fn work_warm_count_runs_git_for_own_checkout_only() {
     );
     assert_eq!(counted(&stand_in.fixture, &pane, 8)["total"], 8);
     lane_quiet(&stand_in);
+    thread::sleep(Duration::from_millis(2100));
     let offset = lane_calls(&stand_in).len();
     assert_eq!(work(&stand_in.fixture, &pane, true)["total"], 8);
     until(|| (lane_calls(&stand_in).len() > offset).then_some(()));
@@ -649,6 +650,85 @@ fn work_before_the_own_checkout_is_known_has_the_exact_reply() {
         raw(&stand_in.fixture, "pane.work", json!({"pane_id":pane})),
         r#"{"id":"named-file-test","result":{"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}}"#
     );
+}
+
+#[test]
+fn work_healthy_retry_settles_without_restarting_a_fresh_count() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane_at(&checkout(fixture, "healthy"));
+    let first = work(fixture, &pane, true);
+    if first["partial"] == true {
+        assert_eq!(first["retry_ms"], 500);
+    }
+    lane_quiet(&stand_in);
+    let before = lane_calls(&stand_in).len();
+    thread::sleep(Duration::from_millis(500));
+    let second = work(fixture, &pane, true);
+    assert_eq!(second["partial"], false, "{second}");
+    assert!(second.get("retry_ms").is_none(), "{second}");
+    assert_eq!(second["total"], 1, "{second}");
+    lane_quiet(&stand_in);
+    assert!(calls_to(&stand_in, before, "healthy").is_empty());
+}
+
+fn work_after_cold_failure(stand_in: &StandIn, pane: &str) -> Value {
+    let fixture = &stand_in.fixture;
+    let mut reply = work(fixture, pane, true);
+    for _ in 1..3 {
+        if reply["partial"] == false {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+        reply = work(fixture, pane, true);
+    }
+    assert_eq!(
+        reply["partial"], false,
+        "NOT complete within three asks: {reply}"
+    );
+    assert_eq!(reply["pending"], 0, "{reply}");
+    assert!(reply.get("retry_ms").is_none(), "{reply}");
+    lane_quiet(stand_in);
+    let before = lane_calls(stand_in).len();
+    let repeated = work(fixture, pane, true);
+    assert_eq!(repeated["reason"], reply["reason"], "{repeated}");
+    assert_eq!(repeated["partial"], false, "{repeated}");
+    lane_quiet(stand_in);
+    assert!(calls_to(stand_in, before, "broken").is_empty());
+    reply
+}
+
+#[test]
+fn work_started_checkout_failure_before_facts_settles_without_a_section() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane_at(&checkout(fixture, "own"));
+    let by = agent(fixture, &pane);
+    let broken = checkout(fixture, "broken");
+    started(&by, &pane, &broken);
+    fs::write(broken.join(".git/HEAD"), format!("{}\n", "7".repeat(40))).unwrap();
+    let result = work_after_cold_failure(&stand_in, &pane);
+    assert_eq!(names(&result), ["own"]);
+    assert_eq!(result["total"], 1);
+    assert!(result.get("reason").is_none());
+}
+
+#[test]
+fn work_own_failure_before_facts_settles_with_top_level_reason_and_other_work() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let broken = checkout(fixture, "broken");
+    let pane = fixture.pane_at(&broken);
+    let by = agent(fixture, &pane);
+    started(&by, &pane, &checkout(fixture, "started"));
+    fs::write(broken.join(".git/HEAD"), format!("{}\n", "7".repeat(40))).unwrap();
+    let result = work_after_cold_failure(&stand_in, &pane);
+    assert_eq!(result["reason"], "git_failed");
+    assert_eq!(names(&result), ["started"]);
+    assert_eq!(result["total"], 1);
 }
 
 #[test]
@@ -874,6 +954,9 @@ fn measure_work_with_eight_large_checkouts() {
             } else {
                 &["cold", "warm"][..]
             } {
+                if *phase == "warm" {
+                    thread::sleep(Duration::from_millis(2100));
+                }
                 let at = Instant::now();
                 let before = lane_calls(&stand_in).len();
                 let mut first = None;
