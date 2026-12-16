@@ -342,3 +342,6 @@ fn tree_slice_named_checkout_root_omits_its_folder_id() {
     let root = level(&fixture, json!({"pane_id":pane,"folder_id":id}));
     assert_eq!(root["folder"], json!({"path":""}));
 }
+
+#[path = "reach_and_policy/scope_memory.rs"]
+mod scope_memory;
