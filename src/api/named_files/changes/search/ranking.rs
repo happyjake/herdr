@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use super::index::{Entry, Index};
@@ -56,6 +57,26 @@ pub(super) fn search<'a>(
 ) -> io::Result<(Vec<Match<'a>>, usize)> {
     let mut best = BinaryHeap::with_capacity(SEARCH_LIMIT + SURPLUS);
     let mut total = 0;
+    visit_matches(index, allowed, terms, check, |path, rank| {
+        total += 1;
+        let found = Match {
+            path,
+            changed: changed.contains(path),
+            rank,
+        };
+        keep_best(&mut best, SEARCH_LIMIT + SURPLUS, found);
+        Ok(())
+    })?;
+    Ok((best.into_sorted_vec(), total))
+}
+
+fn visit_matches<'a>(
+    index: &'a Index,
+    allowed: &[bool],
+    terms: &[String],
+    check: impl Fn() -> io::Result<()>,
+    mut visit: impl FnMut(&'a Path, u8) -> io::Result<()>,
+) -> io::Result<()> {
     for (position, (entry, &allowed)) in index.entries.iter().zip(allowed).enumerate() {
         if position % 128 == 0 {
             check()?;
@@ -66,15 +87,105 @@ pub(super) fn search<'a>(
         let Some(rank) = rank(entry, terms) else {
             continue;
         };
-        total += 1;
-        let found = Match {
-            path: &entry.path,
-            changed: changed.contains(entry.path.as_ref()),
-            rank,
-        };
-        keep_best(&mut best, SEARCH_LIMIT + SURPLUS, found);
+        visit(&entry.path, rank)?;
     }
-    Ok((best.into_sorted_vec(), total))
+    Ok(())
+}
+
+/// The neutral leaders plus a packed lookup for paths a later change list
+/// can promote. The lookup retains scores without pinning the tracked-path
+/// index or its folded names. Keys are in the index's path byte order.
+#[derive(Default)]
+pub(super) struct NameRanks {
+    leaders: Vec<(Box<Path>, u8)>,
+    paths: Vec<u8>,
+    scores: Vec<PathScore>,
+}
+
+struct PathScore {
+    key: Range<u32>,
+    rank: u8,
+}
+
+impl NameRanks {
+    pub(super) fn read(
+        index: &Index,
+        allowed: &[bool],
+        terms: &[String],
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut answer = Self::default();
+        let mut best = BinaryHeap::with_capacity(SEARCH_LIMIT + SURPLUS);
+        visit_matches(index, allowed, terms, check, |path, rank| {
+            let start = answer.paths.len();
+            answer
+                .paths
+                .extend_from_slice(path.as_os_str().as_encoded_bytes());
+            let end = u32::try_from(answer.paths.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+            answer.scores.push(PathScore {
+                key: start as u32..end,
+                rank,
+            });
+            keep_best(
+                &mut best,
+                SEARCH_LIMIT + SURPLUS,
+                Match {
+                    path,
+                    rank,
+                    changed: false,
+                },
+            );
+            Ok(())
+        })?;
+        answer.leaders = best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|found| (found.path.to_path_buf().into_boxed_path(), found.rank))
+            .collect();
+        Ok(answer)
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.scores.len()
+    }
+
+    fn score(&self, path: &Path) -> Option<u8> {
+        let key = path.as_os_str().as_encoded_bytes();
+        let position = self
+            .scores
+            .binary_search_by(|score| {
+                self.paths[score.key.start as usize..score.key.end as usize].cmp(key)
+            })
+            .ok()?;
+        Some(self.scores[position].rank)
+    }
+
+    pub(super) fn with_changes<'a>(&'a self, mut changed: HashSet<&'a Path>) -> Vec<Match<'a>> {
+        let no_changes = changed.is_empty();
+        let leaders = self.leaders.iter().map(|(path, rank)| Match {
+            path,
+            rank: *rank,
+            changed: changed.remove(path.as_ref()),
+        });
+        if no_changes {
+            return leaders.collect();
+        }
+        let mut best: BinaryHeap<_> = leaders.collect();
+        for path in changed {
+            if let Some(rank) = self.score(path) {
+                keep_best(
+                    &mut best,
+                    SEARCH_LIMIT + SURPLUS,
+                    Match {
+                        path,
+                        rank,
+                        changed: true,
+                    },
+                );
+            }
+        }
+        best.into_sorted_vec()
+    }
 }
 
 fn keep_best<T: Ord>(best: &mut BinaryHeap<T>, limit: usize, candidate: T) {

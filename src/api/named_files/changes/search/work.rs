@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::api::schema::{PaneWorkSearch, PaneWorkSearchParams, WorkCheckout, WorkSearchGroup};
 
-use super::super::git_lane::{Flight, Git};
+use super::super::git_lane::{Flight, Git, Lane};
 use super::super::work::{search_checkouts, SearchCheckout, SearchCheckouts};
 use super::*;
 
@@ -69,15 +69,9 @@ impl PartialEq for RankJob {
 impl Eq for RankJob {}
 
 pub(in crate::api::named_files::changes) struct Ranked {
-    matches: Vec<RankedPath>,
-    total: usize,
+    matches: ranking::NameRanks,
     truncated: bool,
     took_ms: u64,
-}
-
-struct RankedPath {
-    path: PathBuf,
-    changed: bool,
 }
 
 impl RankJob {
@@ -145,27 +139,14 @@ impl RankJob {
                 git.check()
             };
             let allowed = index::judge_in_job(index, &work.repo.root, &policy, git)?;
-            let changed: HashSet<_> = git
-                .full_list()
-                .into_iter()
-                .flat_map(|report| report.rows.iter().map(|row| row.target.path.as_path()))
-                .collect();
             log_ranking();
-            let (matches, total) =
-                ranking::search(index, &allowed, &question.terms, &changed, check)?;
+            let matches = ranking::NameRanks::read(index, &allowed, &question.terms, check)?;
             check()?;
             if index::Stamp::read(&work.repo)? != self.stamp {
                 return Ok(Answer::Superseded);
             }
             Ok(Answer::Ranked(Box::new(Ranked {
-                matches: matches
-                    .into_iter()
-                    .map(|found| RankedPath {
-                        path: found.path.to_owned(),
-                        changed: found.changed,
-                    })
-                    .collect(),
-                total,
+                matches,
                 truncated: index.truncated,
                 took_ms: ms(start.elapsed()),
             })))
@@ -414,6 +395,8 @@ pub(in crate::api) fn handle_work_search(
                 cwd.as_deref(),
                 &policy,
                 &written,
+                &shared.changes,
+                &listing,
                 groups,
                 pending,
                 more,
@@ -457,6 +440,8 @@ fn render(
     cwd: Option<&Path>,
     snapshot: &PolicySnapshot,
     written: &super::super::super::written::View,
+    lane: &Lane,
+    listing: &Arc<Listing>,
     groups: Vec<Group>,
     mut pending: usize,
     more: usize,
@@ -534,27 +519,29 @@ fn render(
                 if Instant::now() < deadline && index::Stamp::read(&repo).ok() == stamp =>
             {
                 let disk = OnDisk::new(policy, &repo.root);
-                let matches = disk.keep(&ranked.matches, |found| &found.path, limit);
+                let changes = lane.changed_list(&repo, listing);
+                let matches = ranked.matches.with_changes(changed_paths(changes.as_ref()));
+                let matches = disk.keep(matches, |found| found.path, limit);
                 let published = Publisher::in_checkout(
                     table,
                     &repo.root,
                     cwd.unwrap_or(&repo.root),
                     policy,
-                    matches.iter().map(|found| found.path.as_path()),
+                    matches.iter().map(|found| found.path),
                 );
                 group.files = Some(
                     matches
                         .into_iter()
                         .filter_map(|found| {
                             Some(FileSearchMatch {
-                                file: published.file(&found.path)?,
+                                file: published.file(found.path)?,
                                 changed: found.changed,
-                                written: written.contains(&repo.root.join(&found.path)),
+                                written: written.contains(&repo.root.join(found.path)),
                             })
                         })
                         .collect(),
                 );
-                group.total = Some(ranked.total);
+                group.total = Some(ranked.matches.total());
                 group.truncated = ranked.truncated;
                 if let Some(ready) = &ready {
                     if ready.finished < start {
