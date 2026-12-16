@@ -1657,6 +1657,7 @@ pub struct WorkSection {
     pub cut: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ChangeListReason>,
+    /// Written rows included in total, including rows beyond the reply's file limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<usize>,
 }

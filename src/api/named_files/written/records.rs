@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -20,13 +21,22 @@ const CHILD_LIMIT: usize = 64;
 const DAYS: usize = 14;
 const HEADERS: usize = 512;
 const AGY_FULL: &str = "transcript_full.jsonl";
+const AGY_PENDING: usize = 256;
+const AGY_RETRY_FOR: Duration = Duration::from_secs(60);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Session(AgentSessionInfo);
 
 impl Session {
     pub(crate) fn new(session: AgentSessionInfo) -> Option<Self> {
         prompt_trail::trail_agent(&session.agent).map(|_| Self(session))
+    }
+
+    pub(super) fn same_conversation(&self, other: &Self) -> bool {
+        self.0.source == other.0.source
+            && self.0.agent == other.0.agent
+            && self.0.kind == other.0.kind
+            && self.0.value == other.0.value
     }
 }
 
@@ -107,6 +117,13 @@ struct Follower {
     index: usize,
     reader: Reader,
     cursor: Cursor,
+    pending: VecDeque<PendingWrite>,
+}
+
+struct PendingWrite {
+    path: PathBuf,
+    ms: u64,
+    read_at: Instant,
 }
 
 impl Follower {
@@ -115,13 +132,38 @@ impl Follower {
             index,
             reader: Reader::new(agent),
             cursor: Cursor::default(),
+            pending: VecDeque::new(),
         }
+    }
+
+    fn retry_pending(&mut self, writes: &mut Writes, audit: &mut Audit) {
+        let now = Instant::now();
+        self.pending.retain(|pending| {
+            if now.duration_since(pending.read_at) >= AGY_RETRY_FOR {
+                return false;
+            }
+            audit.inspect();
+            if pending.path.is_file() {
+                writes.insert(
+                    pending.path.clone(),
+                    self.index,
+                    WriteFact {
+                        ms: pending.ms,
+                        observed: now,
+                    },
+                );
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
 #[derive(Default)]
 pub(super) struct Records {
     main: Option<PathBuf>,
+    record_hint: Option<String>,
     followers: HashMap<PathBuf, Follower>,
     seen: Seen,
     writes: Writes,
@@ -135,23 +177,20 @@ pub(super) struct ReadFacts {
 }
 
 impl Records {
-    pub(super) fn has_main(&self) -> bool {
-        self.main.is_some()
-    }
-
     pub(super) fn read(
         &mut self,
         session: &Session,
         home: Option<&Path>,
         audit: &mut Audit,
         active: impl Fn() -> bool,
+        relocated: impl FnOnce(),
     ) -> io::Result<Option<ReadFacts>> {
         let session = &session.0;
         let agent = prompt_trail::trail_agent(&session.agent).ok_or(io::ErrorKind::InvalidInput)?;
-        let main = self
+        let resolved = self
             .main
             .as_ref()
-            .filter(|path| path.is_file())
+            .filter(|path| self.record_hint == session.record_path && path.is_file())
             .cloned()
             .or_else(|| {
                 let path = prompt_trail::record_path(
@@ -169,11 +208,18 @@ impl Records {
                 }
                 Some(canonical)
             });
-        let Some(main) = main else {
-            *self = Self::default();
+        let found = resolved.is_some();
+        if let Some(main) = resolved {
+            if self.main.as_ref().is_some_and(|previous| previous != &main) {
+                relocated();
+                *self = Self::default();
+            }
+            self.main = Some(main);
+            self.record_hint.clone_from(&session.record_path);
+        }
+        let Some(main) = self.main.clone() else {
             return Ok(None);
         };
-        self.main = Some(main.clone());
         let mut paths = vec![main.clone()];
         if let Some(home) = home {
             let children = match agent {
@@ -206,49 +252,85 @@ impl Records {
             }
             held
         });
-        let now = Instant::now();
+        let mut readable = Vec::new();
         for path in &paths {
             if !active() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let mut file = Record::open(path, audit)?;
-            let follower = self.followers.entry(path.clone()).or_insert_with(|| {
-                self.next_index += 1;
-                Follower::new(agent, self.next_index)
-            });
-            let record = follower.index;
-            let former = if follower.cursor.is_new() || file.continues(&follower.cursor, audit)? {
-                None
-            } else {
-                self.seen.forget(record);
-                *follower = Follower::new(agent, record);
-                Some(self.writes.forget(record))
-            };
-            self.seen.select(record);
-            file.read(&mut follower.cursor, audit, &active, |line, audit| {
-                follower
-                    .reader
-                    .line(line, home, &mut self.seen, |path, ms| {
-                        if agent == PromptTrailAgent::Agy {
-                            audit.inspect();
-                            if !path.is_file() {
-                                return;
-                            }
-                        }
-                        let fact = former
-                            .as_ref()
-                            .and_then(|former| former.get(&path))
-                            .filter(|previous| previous.ms == ms)
-                            .copied()
-                            .unwrap_or(WriteFact { ms, observed: now });
-                        self.writes.insert(path, record, fact);
-                    });
-            })?;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.read_follower(path, agent, home, audit, &active)
+            }));
+            if matches!(result, Ok(Ok(()))) {
+                readable.push(path.clone());
+            } else if let Some(follower) = self.followers.remove(path) {
+                self.seen.forget(follower.index);
+                self.writes.forget(follower.index);
+            }
         }
-        Ok(Some(ReadFacts {
-            paths,
+        Ok((found || !readable.is_empty()).then(|| ReadFacts {
+            paths: readable,
             writes: self.writes.newest().collect(),
         }))
+    }
+
+    fn read_follower(
+        &mut self,
+        path: &Path,
+        agent: PromptTrailAgent,
+        home: Option<&Path>,
+        audit: &mut Audit,
+        active: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let mut file = Record::open(path, audit)?;
+        let follower = self.followers.entry(path.to_owned()).or_insert_with(|| {
+            self.next_index += 1;
+            Follower::new(agent, self.next_index)
+        });
+        let record = follower.index;
+        let former = if follower.cursor.is_new() || file.continues(&follower.cursor, audit)? {
+            None
+        } else {
+            self.seen.forget(record);
+            *follower = Follower::new(agent, record);
+            Some(self.writes.forget(record))
+        };
+        // A failed stream cannot evict another record's paths by emitting
+        // writes before the error. Admit only writes from a completed read.
+        let mut read_writes = Writes::default();
+        follower.retry_pending(&mut read_writes, audit);
+        self.seen.select(record);
+        let now = Instant::now();
+        file.read(&mut follower.cursor, audit, active, |line, audit| {
+            follower
+                .reader
+                .line(line, home, &mut self.seen, |path, ms| {
+                    if agent == PromptTrailAgent::Agy {
+                        audit.inspect();
+                        if !path.is_file() {
+                            if follower.pending.len() == AGY_PENDING {
+                                follower.pending.pop_front();
+                            }
+                            follower.pending.push_back(PendingWrite {
+                                path,
+                                ms,
+                                read_at: Instant::now(),
+                            });
+                            return;
+                        }
+                    }
+                    let fact = former
+                        .as_ref()
+                        .and_then(|former| former.get(&path))
+                        .filter(|previous| previous.ms == ms)
+                        .copied()
+                        .unwrap_or(WriteFact { ms, observed: now });
+                    read_writes.insert(path, record, fact);
+                });
+        })?;
+        for (path, fact) in read_writes.newest() {
+            self.writes.insert(path, record, fact);
+        }
+        Ok(())
     }
 
     fn codex_children(
@@ -260,8 +342,9 @@ impl Records {
     ) -> Vec<PathBuf> {
         let root = home.join(".codex/sessions");
         let first = main.parent().and_then(day_from_path);
-        let today = OffsetDateTime::now_utc()
-            .date()
+        let today = crate::platform::local_datetime()
+            .map(|local| local.date())
+            .unwrap_or_else(|| OffsetDateTime::now_utc().date())
             .max(first.unwrap_or(Date::MIN));
         let days = std::iter::successors(Some(today), |day| day.previous_day())
             .take(DAYS)

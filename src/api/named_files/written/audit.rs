@@ -55,7 +55,9 @@ impl Audit {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 self.paused += start.elapsed();
-                if std::fs::remove_file(path.with_extension("panic-after-open")).is_ok() {
+                if cfg!(debug_assertions)
+                    && std::fs::remove_file(path.with_extension("panic-after-open")).is_ok()
+                {
                     self.note(format_args!("injected panic {worker:?}"));
                     panic!("injected record reader failure");
                 }

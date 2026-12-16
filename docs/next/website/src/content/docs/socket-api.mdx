@@ -1943,8 +1943,9 @@ List replies from `pane.work`, `pane.changes`, and `pane.files` give
 `written: "none"` without a local record, `"reading"` during an initial
 read, or `"ready"` after reading. While `"reading"`, ask again after
 `retry_ms: 500`. This status is independent of checkout `partial`.
-With `"ready"`, each counted work section gives `agent` across the whole
-held change listing.
+With `"ready"`, each counted work section gives `agent`, the number of
+written rows included in `total`. That includes counted rows beyond the
+reply's file limit and excludes stale or withheld rows removed from `total`.
 
 A checkout with a written changed file can have `"written"` in `why`.
 Written repositories fill reach after the pane's own and started

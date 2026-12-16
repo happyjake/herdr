@@ -707,24 +707,26 @@ fn written_files_counts_the_held_listing_beyond_the_reply_limit() {
     let fixture = NamedFileServer::start_with(
         unique_test_dir(),
         "",
-        &[("HERDR_TEST_WORK_FILES_LIMIT", "1")],
+        &[("HERDR_TEST_WORK_FILES_LIMIT", "100")],
     );
     let root = fixture.home.join("checkout");
     let path = edited(&root);
-    let other = root.join("second.txt");
-    fs::write(&other, b"untracked").unwrap();
+    let mut events = claude_write(&path, "first", 1);
+    for idx in 1..300 {
+        let other = root.join(format!("file-{idx:03}.txt"));
+        fs::write(&other, b"untracked").unwrap();
+        events.push_str(&claude_write(&other, &format!("call-{idx}"), idx));
+    }
     let pane = fixture.pane_at(&root);
     let transcript = record(&fixture, "session");
-    write_record(
-        &transcript,
-        &(claude_write(&path, "first", 1) + &claude_write(&other, "second", 2)),
-    );
+    write_record(&transcript, &events);
     report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
     let ready = ready(&fixture, &pane, WORK);
     let section = &sections(&ready)[0];
-    assert_eq!(rows(section).len(), 1);
-    assert_eq!(section["cut"], 1);
-    assert_eq!(section["agent"], 2);
+    assert_eq!(rows(section).len(), 100);
+    assert_eq!(section["cut"], 200);
+    assert_eq!(section["agent"], 300);
+    assert_eq!(section["total"], 300);
 }
 
 #[test]

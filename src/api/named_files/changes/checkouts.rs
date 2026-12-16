@@ -47,16 +47,16 @@ pub(super) struct Reach {
     pub(super) repositories: Vec<Repository>,
 }
 
-/// Works out what the pane reaches from its working folder and the files it
-/// named, on the file system alone: a named file's checkout is the first
-/// folder above it that holds a `.git`, judged as the pane's own is.
+/// Reach starts with the pane, its family and their held written repositories.
+/// Named files fill the remaining places.
 pub(super) fn reach(
     cwd: Option<&Path>,
     family: &[(Repository, FamilyPane)],
     table: &PaneFiles,
     policy: &Policy,
+    written: &super::View,
 ) -> Reach {
-    reach_until(cwd, family, table, policy, None, &super::View::default())
+    reach_until(cwd, family, table, policy, None, written)
 }
 
 /// As [`reach`], stopping once the repository of `wanted` is in reach.
@@ -68,17 +68,24 @@ fn reach_until(
     wanted: Option<&Path>,
     written: &super::View,
 ) -> Reach {
-    let mut reach = family_reach(cwd, family, policy);
-    add_written_reach(
-        &mut reach,
+    let mut reach = independent_reach(
+        cwd,
+        family,
+        policy,
         written.repos().into_iter().map(|candidate| candidate.repo),
     );
     add_named_reach(&mut reach, table, policy, wanted);
     reach
 }
 
-pub(super) fn add_written_reach(reach: &mut Reach, repos: impl IntoIterator<Item = Repository>) {
-    for repo in repos {
+pub(super) fn independent_reach(
+    cwd: Option<&Path>,
+    family: &[(Repository, FamilyPane)],
+    policy: &Policy,
+    written: impl IntoIterator<Item = Repository>,
+) -> Reach {
+    let mut reach = family_reach(cwd, family, policy);
+    for repo in written {
         if reach.repositories.len() >= REPOSITORY_LIMIT {
             break;
         }
@@ -90,6 +97,7 @@ pub(super) fn add_written_reach(reach: &mut Reach, repos: impl IntoIterator<Item
             reach.repositories.push(repo);
         }
     }
+    reach
 }
 
 pub(super) fn family_reach(
@@ -775,14 +783,7 @@ fn prepare(
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
-    let reach = reach_until(
-        cwd.as_deref(),
-        &family,
-        &table,
-        &policy.policy,
-        None,
-        &written,
-    );
+    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
     let work = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories

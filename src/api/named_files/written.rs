@@ -7,6 +7,7 @@ mod records;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -42,7 +43,9 @@ fn lane() -> Option<&'static mpsc::Sender<Job>> {
                         .unwrap_or_else(PoisonError::into_inner)
                         .recv();
                     match next {
-                        Ok(work) => work(),
+                        Ok(work) => {
+                            let _ = catch_unwind(AssertUnwindSafe(work));
+                        }
                         Err(_) => break,
                     }
                 }
@@ -80,10 +83,34 @@ struct State {
     found: bool,
 }
 
+struct ReadCompletion<'a> {
+    pane: &'a PaneWritten,
+    generation: u64,
+}
+
+impl Drop for ReadCompletion<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .pane
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.running = None;
+        state.finished = Some(Instant::now());
+        if self.pane.generation.load(Ordering::Acquire) == self.generation {
+            state.settled = true;
+            if std::thread::panicking() {
+                let abandoned = (state.held.take(), std::mem::take(&mut state.records));
+                drop(state);
+                drop(abandoned);
+            }
+        }
+    }
+}
+
 struct Snapshot {
     config: Weak<Listing>,
     policy: Option<Arc<PolicySnapshot>>,
-    session_generation: u64,
     records: HashSet<PathBuf>,
     paths: HashSet<PathBuf>,
     repos: Vec<WrittenRepo>,
@@ -109,7 +136,16 @@ struct Outside {
 impl PaneWritten {
     pub(super) fn sync(&self, session: Option<Session>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.session != session {
+        let same = match (&state.session, &session) {
+            (None, None) => true,
+            (Some(previous), Some(next)) => previous.same_conversation(next),
+            _ => false,
+        };
+        if same {
+            // The locator checks a changed hint against the current canonical
+            // path on the worker. A redundant hint leaves the held table intact.
+            state.session = session;
+        } else {
             self.generation.fetch_add(1, Ordering::Release);
             let old = std::mem::take(&mut *state);
             state.session = session;
@@ -135,7 +171,11 @@ impl PaneWritten {
         {
             return;
         }
-        let (Some(session), Some(lane)) = (state.session.clone(), lane()) else {
+        let Some(session) = state.session.clone() else {
+            return;
+        };
+        let Some(lane) = lane() else {
+            state.settled = true;
             return;
         };
         let owner = Arc::downgrade(owner);
@@ -149,17 +189,19 @@ impl PaneWritten {
             }))
             .is_ok()
             .then_some(generation);
+        if state.running.is_none() {
+            state.settled = true;
+        }
     }
 
     fn run(owner: Arc<PaneFiles>, listing: Arc<Listing>, session: Session, generation: u64) {
         let pane = &owner.written;
+        let _completion = ReadCompletion { pane, generation };
         let active =
             || !owner.is_retired() && pane.generation.load(Ordering::Acquire) == generation;
         let mut records = {
             let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !active() {
-                state.running = None;
-                state.finished = Some(Instant::now());
                 return;
             }
             std::mem::take(&mut state.records)
@@ -167,12 +209,21 @@ impl PaneWritten {
         let home = crate::worktree::home_dir().and_then(|home| home.canonicalize().ok());
         let mut audit = Audit::new(home.as_deref());
         let start = Instant::now();
-        let result = records.read(&session, home.as_deref(), &mut audit, active);
-        let found = records.has_main();
+        let relocated = || {
+            let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if active() {
+                state.settled = false;
+                let previous = state.held.take();
+                drop(state);
+                drop(previous);
+            }
+        };
+        let result = records.read(&session, home.as_deref(), &mut audit, active, relocated);
+        let found = result.as_ref().is_ok_and(Option::is_some);
         let held = match result {
-            Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
-                facts, &listing, generation, &mut audit,
-            ))),
+            Ok(Some(facts)) if active() => {
+                Some(Arc::new(Snapshot::build(facts, &listing, &mut audit)))
+            }
             Err(_) => {
                 records = records::Records::default();
                 None
@@ -193,8 +244,6 @@ impl PaneWritten {
         };
         let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !active() {
-            state.running = None;
-            state.finished = Some(Instant::now());
             return;
         }
         state.records = records;
@@ -211,11 +260,7 @@ impl PaneWritten {
             for watcher in watchers.into_iter().filter_map(|watcher| watcher.upgrade()) {
                 watcher.written.refresh_outside();
             }
-            state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
         }
-        state.settled = active();
-        state.finished = Some(Instant::now());
-        state.running = None;
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -251,7 +296,7 @@ impl PaneWritten {
             (state.family.clone(), listing, state.version)
         };
         let view = family.view(&listing);
-        let next = Arc::new(OutsideSummary::build(view.held));
+        let next = Arc::new(OutsideSummary::build(&view.held));
         let mut state = self.outside.lock().unwrap_or_else(PoisonError::into_inner);
         if state.version == version {
             state.held = Some(next);
@@ -273,12 +318,7 @@ impl Snapshot {
         self.policy.as_ref().map(|policy| policy.generation)
     }
 
-    fn build(
-        facts: records::ReadFacts,
-        listing: &Arc<Listing>,
-        session_generation: u64,
-        audit: &mut Audit,
-    ) -> Self {
+    fn build(facts: records::ReadFacts, listing: &Arc<Listing>, audit: &mut Audit) -> Self {
         let snapshot = listing.policy.get();
         let policy = snapshot.as_ref().map(|snapshot| &snapshot.policy);
         let mut paths = HashSet::new();
@@ -344,7 +384,6 @@ impl Snapshot {
             outside,
             config: Arc::downgrade(listing),
             policy: snapshot,
-            session_generation,
         }
     }
 }
@@ -413,13 +452,6 @@ impl Family {
                 watchers.push(owner_weak.clone());
             }
         }
-        if let Some(lane) = lane() {
-            let _ = lane.send(Box::new(move || {
-                if let Some(owner) = owner_weak.upgrade().filter(|owner| !owner.is_retired()) {
-                    owner.written.refresh_outside();
-                }
-            }));
-        }
     }
 
     fn same_members(&self, other: &Self) -> bool {
@@ -455,9 +487,7 @@ impl Family {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !state.settled
-                && state.running == Some(pane.written.generation.load(Ordering::Acquire))
-            {
+            if !state.settled && state.session.is_some() {
                 view.reading = true;
             }
             view.found |= state.found;
@@ -538,7 +568,7 @@ impl View {
             [] => return None,
             [(_, held)] => (&held.outside[..], held.outside.len()),
             _ => {
-                cached = self.family_outside(owner)?;
+                cached = self.family_outside(owner);
                 (&cached.rows[..], cached.total)
             }
         };
@@ -575,18 +605,23 @@ impl View {
         })
     }
 
-    fn family_outside(&self, owner: &Arc<PaneFiles>) -> Option<Arc<OutsideSummary>> {
-        let state = owner
-            .written
-            .outside
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = &state.held {
-            if held.matches(self) {
-                return Some(held.clone());
+    fn family_outside(&self, owner: &Arc<PaneFiles>) -> Arc<OutsideSummary> {
+        let summary = &owner.written.outside;
+        let version = {
+            let state = summary.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(held) = state.held.as_ref().filter(|held| held.matches(self)) {
+                return held.clone();
             }
+            state.version
+        };
+        // A change in the family can precede the next reader job.
+        // Its held rows already contain every fact needed for this merge.
+        let next = Arc::new(OutsideSummary::build(&self.held));
+        let mut state = summary.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.version == version {
+            state.held = Some(next.clone());
         }
-        None
+        next
     }
 }
 
@@ -599,17 +634,15 @@ struct FamilyOutside {
 }
 
 struct OutsideSummary {
-    inputs: Vec<(Weak<PaneFiles>, u64)>,
-    config: Weak<Listing>,
-    policy_generation: Option<u64>,
+    inputs: Vec<Weak<Snapshot>>,
     rows: Vec<Outside>,
     total: usize,
 }
 
 impl OutsideSummary {
-    fn build(inputs: Vec<(Weak<PaneFiles>, Arc<Snapshot>)>) -> Self {
+    fn build(inputs: &[(Weak<PaneFiles>, Arc<Snapshot>)]) -> Self {
         let mut rows = HashMap::<&Path, &Outside>::new();
-        for (_, held) in &inputs {
+        for (_, held) in inputs {
             for item in &held.outside {
                 rows.entry(&item.file.canonical)
                     .and_modify(|kept| {
@@ -630,14 +663,8 @@ impl OutsideSummary {
         Self {
             inputs: inputs
                 .iter()
-                .map(|(owner, held)| (owner.clone(), held.session_generation))
+                .map(|(_, held)| Arc::downgrade(held))
                 .collect(),
-            config: inputs
-                .first()
-                .map_or_else(Weak::new, |(_, held)| held.config.clone()),
-            policy_generation: inputs
-                .first()
-                .and_then(|(_, held)| held.policy_generation()),
             rows: rows.into_iter().cloned().collect(),
             total,
         }
@@ -649,12 +676,7 @@ impl OutsideSummary {
                 .inputs
                 .iter()
                 .zip(&view.held)
-                .all(|((input, session), (owner, held))| {
-                    input.ptr_eq(owner)
-                        && *session == held.session_generation
-                        && self.config.ptr_eq(&held.config)
-                        && self.policy_generation == held.policy_generation()
-                })
+                .all(|(input, (_, held))| input.ptr_eq(&Arc::downgrade(held)))
     }
 }
 

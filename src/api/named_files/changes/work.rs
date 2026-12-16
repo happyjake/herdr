@@ -124,11 +124,12 @@ fn candidates(
         Some(deadline) => resolve_family(context, listing, deadline),
         None => (checkouts::resolve_family(context, policy), false),
     };
-    let mut reach = checkouts::family_reach(cwd.as_deref(), &family, policy);
     let written = context.written.view(listing);
     let written_repos = written.repos();
-    checkouts::add_written_reach(
-        &mut reach,
+    let reach = checkouts::independent_reach(
+        cwd.as_deref(),
+        &family,
+        policy,
         written_repos.iter().map(|candidate| candidate.repo.clone()),
     );
     let commons: HashSet<_> = reach
@@ -828,9 +829,14 @@ fn render(
                         } else {
                             left.min(per_section)
                         };
-                        if let Some(judged) =
-                            judge_rows(report, &candidate.repo.root, policy, cap, deadline)
-                        {
+                        if let Some(judged) = judge_rows(
+                            report,
+                            &candidate.repo.root,
+                            policy,
+                            cap,
+                            deadline,
+                            &written,
+                        ) {
                             let files = file_rows_from(
                                 judged.rows.into_iter(),
                                 &candidate.repo.root,
@@ -841,6 +847,9 @@ fn render(
                             );
                             left -= files.len();
                             shown = shown.saturating_sub(judged.hidden + judged.stale);
+                            section.agent = section
+                                .agent
+                                .map(|agent| agent.saturating_sub(judged.rejected_written));
                             withheld += judged.hidden;
                             if judged.stale > 0 {
                                 partial = true;
@@ -898,6 +907,7 @@ struct JudgedRows<'a> {
     rows: Vec<&'a super::checkout::Row>,
     hidden: usize,
     stale: usize,
+    rejected_written: usize,
 }
 
 fn judge_rows<'a>(
@@ -906,6 +916,7 @@ fn judge_rows<'a>(
     policy: &super::policy::Policy,
     cap: usize,
     deadline: Instant,
+    written: &View,
 ) -> Option<JudgedRows<'a>> {
     let mut judged = JudgedRows {
         rows: Vec::with_capacity(cap.min(report.rows.len())),
@@ -930,25 +941,29 @@ fn judge_rows<'a>(
                 .is_some_and(|from| !super::checkout::allowed(policy, &root.join(from), submodule))
         {
             judged.hidden += 1;
-            continue;
-        }
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() && !submodule => judged.stale += 1,
-            Ok(_) => judged.rows.push(row),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                if row.target.kind == ChangeKind::Deleted {
+        } else {
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() && !submodule => judged.stale += 1,
+                Ok(_) => {
                     judged.rows.push(row);
-                } else {
+                    continue;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    if row.target.kind == ChangeKind::Deleted {
+                        judged.rows.push(row);
+                        continue;
+                    }
                     judged.stale += 1;
                 }
+                Err(_) => judged.hidden += 1,
             }
-            Err(_) => judged.hidden += 1,
         }
+        judged.rejected_written += usize::from(written.contains(&path));
     }
     Some(judged)
 }

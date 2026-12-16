@@ -113,6 +113,27 @@ fn written_files_equivalent_record_hints_keep_marks_and_cursor() {
         });
         assert_eq!(bytes, 64, "the equivalent hint must preserve the cursor");
     }
+    let next = record(&fixture, "relocated");
+    write_record(&next, "");
+    let gate = next.with_extension("hold");
+    fs::write(&gate, b"").unwrap();
+    report_session(&fixture, &pane, "claude", "same", Some(&next), 4);
+    eventually(|| {
+        let reply = ask(&fixture, &pane, NAMED);
+        audit(&fixture)
+            .lines()
+            .any(|line| line == "gated record")
+            .then_some(reply)
+    });
+    let during = ask(&fixture, &pane, NAMED);
+    assert_eq!(
+        state(&during),
+        "reading",
+        "a different resolved record is a first read"
+    );
+    assert!(!is_marked(&during));
+    fs::remove_file(gate).unwrap();
+    assert!(!is_marked(&ready(&fixture, &pane, NAMED)));
 }
 
 fn three_children(fixture: &NamedFileServer) -> (String, Vec<String>) {

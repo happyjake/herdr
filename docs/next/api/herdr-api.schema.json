@@ -18070,6 +18070,7 @@
               ]
             },
             "agent": {
+              "description": "Written rows included in total, including rows beyond the reply's file limit.",
               "format": "uint",
               "minimum": 0,
               "type": [
