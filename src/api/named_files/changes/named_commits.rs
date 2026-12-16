@@ -704,21 +704,23 @@ pub(super) fn reached(
     policy: &super::policy::Policy,
 ) -> Option<Repository> {
     let cwd = context.working_folder();
-    reached_at(table, context, cwd.as_deref(), root, policy)
+    if let Some(own) = cwd
+        .as_deref()
+        .and_then(|folder| Repository::discover(folder, policy).ok())
+        .filter(|own| own.root == root)
+    {
+        return Some(own);
+    }
+    reached_given(table, context, cwd.as_deref(), root, policy)
 }
 
-fn reached_at(
+fn reached_given(
     table: &PaneFiles,
     context: &Context,
     cwd: Option<&Path>,
     root: &Path,
     policy: &super::policy::Policy,
 ) -> Option<Repository> {
-    if let Some(own) = cwd.and_then(|folder| Repository::discover(folder, policy).ok()) {
-        if own.root == root {
-            return Some(own);
-        }
-    }
     let repo = checkouts::reached_given(table, context, cwd, root, policy)?;
     main_root(&repo, policy)?;
     Some(repo)
@@ -732,7 +734,19 @@ pub(super) fn reached_commit(
 ) -> Option<Repository> {
     let cwd = context.working_folder();
     let common = &commit.checked_repo.common_dir;
-    reached_at(table, context, cwd.as_deref(), &commit.root, policy)
+    // The same id can be listed from another worktree of the repository.
+    // A file id still names a path in the checkout that issued it.
+    if let Some(own) = cwd
+        .as_deref()
+        .and_then(|folder| Repository::discover(folder, policy).ok())
+        .filter(|own| {
+            (own.root == commit.root && &own.common_dir == common)
+                || own.shares_checked_objects(&commit.checked_repo)
+        })
+    {
+        return Some(own);
+    }
+    reached_given(table, context, cwd.as_deref(), &commit.root, policy)
         .filter(|repo| &repo.common_dir == common)
         .or_else(|| {
             let family = checkouts::resolve_family(context, policy);
