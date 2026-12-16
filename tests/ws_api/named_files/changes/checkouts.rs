@@ -144,6 +144,7 @@ fn without_ids(list: &Value) -> Vec<Value> {
             let mut entry = entry.clone();
             let id = entry.as_object_mut().unwrap().remove("id").unwrap();
             assert!(id.as_str().unwrap().starts_with("c_"), "{id}");
+            entry.as_object_mut().unwrap().remove("work");
             entry
         })
         .collect()

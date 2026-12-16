@@ -1902,9 +1902,81 @@ impl App {
         let probe = terminal
             .and_then(|terminal| self.terminal_runtimes.get(terminal))
             .map(|runtime| runtime.folder_probe());
+        let family = self.capture_work_family(target.ws_idx, target.pane_id);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
-        capture.record(probe, cwd, table);
+        capture.record(probe, cwd, table, family);
         encode_success(id, ResponseResult::Ok {})
+    }
+
+    fn capture_work_family(
+        &self,
+        workspace: usize,
+        target: crate::layout::PaneId,
+    ) -> Vec<crate::api::named_files::FamilyPane> {
+        use crate::api::named_files::FamilyPane;
+        use crate::api::schema::WorkPane;
+        use std::collections::HashMap;
+
+        let Some(root) = self.public_pane_id(workspace, target) else {
+            return Vec::new();
+        };
+        let open = self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .flat_map(|(at, ws)| {
+                ws.tabs.iter().flat_map(move |tab| {
+                    tab.panes
+                        .iter()
+                        .map(move |(&id, pane)| (at, id, &pane.attached_terminal_id))
+                })
+            });
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for (at, id, terminal_id) in open.take(256) {
+            if id == target {
+                continue;
+            }
+            let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                continue;
+            };
+            let Some(parent) = terminal
+                .started_by
+                .as_ref()
+                .and_then(crate::app::auto_close::live_starter)
+            else {
+                continue;
+            };
+            if let Some(public) = self.public_pane_id(at, id) {
+                children
+                    .entry(parent)
+                    .or_default()
+                    .push((id, public, terminal_id, terminal));
+            }
+        }
+        let mut pending = vec![root];
+        let mut family = Vec::new();
+        while let Some(parent) = pending.pop() {
+            for (id, public, terminal_id, terminal) in
+                children.remove(parent.as_str()).into_iter().flatten()
+            {
+                pending.push(public.clone());
+                family.push(FamilyPane {
+                    pane: WorkPane {
+                        id: public,
+                        label: terminal.manual_label.clone(),
+                    },
+                    probe: self
+                        .terminal_runtimes
+                        .get(terminal_id)
+                        .map(|runtime| runtime.folder_probe()),
+                    cwd: terminal.cwd.clone(),
+                    order: id.raw(),
+                });
+            }
+        }
+        family.sort_unstable_by_key(|pane| std::cmp::Reverse(pane.order));
+        family
     }
 
     /// Herdr's own integrations report the agent running in the pane, and
@@ -2978,6 +3050,38 @@ mod tests {
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
         let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
         (app, public_pane_id)
+    }
+
+    #[tokio::test]
+    #[ignore = "manual release-profile sample"]
+    async fn measure_work_family_capture_with_256_open_panes() {
+        let (mut app, public) = app_with_test_workspace();
+        let ws = &mut app.state.workspaces[0];
+        let root = ws.tabs[0].root_pane;
+        for _ in 1..256 {
+            ws.test_add_tab(None);
+        }
+        app.state.ensure_test_terminals();
+        let ws = &app.state.workspaces[0];
+        for tab in ws.tabs.iter().skip(1) {
+            let id = ws.terminal_id(tab.root_pane).unwrap();
+            app.state.terminals.get_mut(id).unwrap().started_by =
+                Some(crate::api::schema::PaneStartedBy::Pane {
+                    pane_id: public.clone(),
+                });
+        }
+        let mut times = Vec::new();
+        for _ in 0..1_000 {
+            let start = std::time::Instant::now();
+            let family = std::hint::black_box(app.capture_work_family(0, root));
+            times.push(start.elapsed().as_nanos());
+            assert_eq!(family.len(), 255);
+        }
+        times.sort_unstable();
+        eprintln!(
+            "MEASURE 256 panes, capture only: p50 {} ns, p95 {} ns",
+            times[500], times[950]
+        );
     }
 
     /// codex's shared app-server daemon descends from the pane whose TUI

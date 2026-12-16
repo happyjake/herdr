@@ -4538,6 +4538,21 @@
           ],
           "type": "object"
         },
+        "PaneWorkParams": {
+          "properties": {
+            "count_only": {
+              "default": false,
+              "type": "boolean"
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id"
+          ],
+          "type": "object"
+        },
         "PaneZoomMode": {
           "enum": [
             "toggle",
@@ -7261,6 +7276,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.work",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneWorkParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.commits",
               "type": "string"
             },
@@ -9554,6 +9585,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "work": {
+              "description": "Sent as true for a settled work checkout of the asking pane.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -11355,6 +11390,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "work": {
+              "description": "The server supports `pane.work` and marks work checkouts in `pane.checkouts`.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -13523,6 +13562,88 @@
           ],
           "type": "object"
         },
+        "PaneWork": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "more": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "pending": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sections": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/WorkSection"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
+          ],
+          "type": "object"
+        },
         "PaneZoomReason": {
           "enum": [
             "single_pane",
@@ -15643,6 +15764,19 @@
               "type": "object"
             },
             {
+              "$ref": "#/schemas/success_response/$defs/PaneWork",
+              "properties": {
+                "type": {
+                  "const": "pane_work",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
               "$ref": "#/schemas/success_response/$defs/PaneCommits",
               "properties": {
                 "type": {
@@ -17470,6 +17604,157 @@
               "type": "string"
             }
           ]
+        },
+        "WorkCheckout": {
+          "properties": {
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "default_branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "on_default": {
+              "type": "boolean"
+            },
+            "repo": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "on_default",
+            "repo"
+          ],
+          "type": "object"
+        },
+        "WorkPane": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "WorkReason": {
+          "enum": [
+            "own",
+            "started",
+            "named"
+          ],
+          "type": "string"
+        },
+        "WorkSection": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "ahead": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "changed_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "checkout": {
+              "$ref": "#/schemas/success_response/$defs/WorkCheckout"
+            },
+            "cut": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "files": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/ChangedFile"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "panes": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/WorkPane"
+              },
+              "type": "array"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "why": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/WorkReason"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "checkout",
+            "why"
+          ],
+          "type": "object"
         },
         "WorkspaceInfo": {
           "properties": {

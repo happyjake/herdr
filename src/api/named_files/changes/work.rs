@@ -1,0 +1,705 @@
+//! A pane's checkout sections and their independent background reads.
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::api::schema::{
+    ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason, WorkSection,
+};
+use crate::api::ApiRequestSender;
+
+use super::super::{Listing, PaneFiles, SharedNamedFiles};
+use super::checkouts::{self, Walk};
+use super::git_lane::{Flight, Lane, Ready};
+use super::repository::Repository;
+use super::{
+    checkout_id, failure, file_rows_with_limit, lookup_pane, ms, remaining, reply, Answer, Context,
+    FamilyPane, PrepareError, Query, Work, HOLD, RETRY_MS,
+};
+
+pub(super) const SECTION_LIMIT: usize = 12;
+const FILE_LIMIT: usize = 500;
+const SECTION_FILE_LIMIT: usize = 100;
+const SECTION_REFRESH_MS: u64 = 15_000;
+const NAMED_REFRESH_MS: u64 = 60_000;
+
+struct Candidate {
+    repo: Repository,
+    own: bool,
+    in_reach: bool,
+    panes: Vec<FamilyPane>,
+    named: Vec<(PathBuf, Instant)>,
+}
+
+impl Candidate {
+    fn new(repo: Repository) -> Self {
+        Self {
+            repo,
+            own: false,
+            in_reach: true,
+            panes: Vec::new(),
+            named: Vec::new(),
+        }
+    }
+
+    fn started(&self) -> bool {
+        !self.panes.is_empty()
+    }
+
+    fn definite(&self) -> bool {
+        self.own || self.started()
+    }
+
+    fn named_in(&self, ready: Option<&Ready>) -> bool {
+        let Some(Answer::Listed(report)) = ready.map(|ready| ready.answer.as_ref()) else {
+            return false;
+        };
+        self.named.iter().any(|(path, _)| {
+            report
+                .work_paths
+                .binary_search_by(|row| row.as_os_str().cmp(path.as_os_str()))
+                .is_ok()
+        })
+    }
+}
+
+struct Prepared {
+    cwd: Option<PathBuf>,
+    table: Arc<PaneFiles>,
+    candidates: BTreeMap<PathBuf, Candidate>,
+    resolving: bool,
+}
+
+fn candidates(
+    context: &Context,
+    listing: &Arc<Listing>,
+    deadline: Option<Instant>,
+) -> Result<Prepared, PrepareError> {
+    let table = context
+        .table
+        .upgrade()
+        .filter(|table| !table.is_retired())
+        .ok_or(PrepareError::Error("pane_not_found"))?;
+    let policy = &listing.policy.get().ok_or(PrepareError::Pending)?.policy;
+    let cwd = context.working_folder();
+    let (family, mut resolving) = match deadline {
+        Some(deadline) => resolve_family(context, listing, deadline),
+        None => (checkouts::resolve_family(context, policy), false),
+    };
+    let reach = checkouts::family_reach(cwd.as_deref(), &family, policy);
+    let commons: HashSet<_> = reach
+        .repositories
+        .iter()
+        .map(|repo| &repo.common_dir)
+        .collect();
+    let mut candidates = BTreeMap::new();
+    if let Some(own) = reach
+        .own
+        .clone()
+        .filter(|own| checkouts::may_give(&own.root, policy).is_ok())
+    {
+        candidates
+            .entry(own.root.clone())
+            .or_insert_with(|| Candidate::new(own))
+            .own = true;
+    }
+    for (repo, pane) in family {
+        let in_reach = commons.contains(&repo.common_dir);
+        let candidate = candidates
+            .entry(repo.root.clone())
+            .or_insert_with(|| Candidate {
+                in_reach,
+                ..Candidate::new(repo)
+            });
+        if candidate.panes.len() < 3 {
+            candidate.panes.push(pane);
+        }
+    }
+    let named = if table.has_named_files() {
+        let table = table.clone();
+        let listing = listing.clone();
+        let resolve = move || collect_named(reach, &table, &listing);
+        match deadline {
+            Some(deadline) => {
+                let (send, receive) = std::sync::mpsc::channel();
+                let limit = (Instant::now() + Duration::from_millis(90)).min(deadline);
+                let job = Box::new(move || {
+                    if Instant::now() < limit {
+                        let _ = send.send(resolve());
+                    }
+                });
+                if folders().try_send(job).is_ok() {
+                    receive.recv_timeout(remaining(limit)).ok()
+                } else {
+                    None
+                }
+            }
+            None => Some(resolve()),
+        }
+    } else {
+        Some(BTreeMap::new())
+    };
+    if let Some(named) = named {
+        for (root, additional) in named {
+            if let Some(candidate) = candidates.get_mut(&root) {
+                candidate.in_reach = true;
+                candidate.named = additional.named;
+            } else {
+                candidates.insert(root, additional);
+            }
+        }
+    } else {
+        resolving = true;
+    }
+    Ok(Prepared {
+        cwd,
+        table,
+        candidates,
+        resolving,
+    })
+}
+
+fn collect_named(
+    mut reach: checkouts::Reach,
+    table: &PaneFiles,
+    listing: &Listing,
+) -> BTreeMap<PathBuf, Candidate> {
+    let Some(policy) = listing.policy.get() else {
+        return BTreeMap::new();
+    };
+    let policy = &policy.policy;
+    checkouts::add_named_reach(&mut reach, table, policy, None);
+    let commons: HashSet<_> = reach
+        .repositories
+        .iter()
+        .map(|repo| &repo.common_dir)
+        .collect();
+    let mut candidates = BTreeMap::new();
+    let mut walk = Walk::new(policy);
+    let mut repos = BTreeMap::new();
+    for entry in table.named_entries() {
+        let Some(Some(file)) = entry.judged(policy) else {
+            continue;
+        };
+        let Some(root) = file
+            .canonical
+            .parent()
+            .and_then(|folder| walk.root_of(folder))
+        else {
+            continue;
+        };
+        let repo = repos.entry(root.clone()).or_insert_with(|| {
+            checkouts::may_give(&root, policy)
+                .ok()
+                .filter(|repo| commons.contains(&repo.common_dir))
+        });
+        let Some(repo) = repo else { continue };
+        let Ok(path) = file.canonical.strip_prefix(&repo.root) else {
+            continue;
+        };
+        candidates
+            .entry(root)
+            .or_insert_with(|| Candidate::new(repo.clone()))
+            .named
+            .push((path.to_path_buf(), entry.named_at));
+    }
+    candidates
+}
+
+type ResolveFolder = Box<dyn FnOnce() + Send>;
+
+fn folders() -> &'static std::sync::mpsc::SyncSender<ResolveFolder> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::SyncSender<ResolveFolder>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<ResolveFolder>(256);
+        let receive = Arc::new(std::sync::Mutex::new(receive));
+        for _ in 0..4 {
+            let receive = receive.clone();
+            let _ = crate::thread_spawn::spawn_named("herdr-work-folder", move || loop {
+                let next = receive
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv();
+                match next {
+                    Ok(probe) => probe(),
+                    Err(_) => break,
+                }
+            });
+        }
+        send
+    })
+}
+
+fn resolve_family(
+    context: &Context,
+    listing: &Arc<Listing>,
+    deadline: Instant,
+) -> (Vec<(Repository, FamilyPane)>, bool) {
+    let (send, receive) = std::sync::mpsc::channel();
+    let limit = (Instant::now() + Duration::from_millis(100)).min(deadline);
+    let mut incomplete = 0;
+    for pane in &context.family {
+        let pane = pane.clone();
+        let listing = listing.clone();
+        let send = send.clone();
+        let task = Box::new(move || {
+            if Instant::now() >= limit {
+                return;
+            }
+            let resolved = (|| {
+                let policy = &listing.policy.get()?.policy;
+                let cwd = super::working_folder(pane.probe.as_ref(), Some(&pane.cwd))?;
+                let repo = Repository::discover(&cwd, policy).ok()?;
+                let repo = checkouts::may_give(&repo.root, policy).ok()?;
+                Some((repo, pane))
+            })();
+            let _ = send.send(resolved);
+        });
+        if folders().try_send(task).is_ok() {
+            incomplete += 1;
+        }
+    }
+    let dropped = incomplete != context.family.len();
+    drop(send);
+    let mut family = Vec::new();
+    while incomplete != 0 {
+        let Ok(entry) = receive.recv_timeout(remaining(limit)) else {
+            break;
+        };
+        family.extend(entry);
+        incomplete -= 1;
+    }
+    family.sort_unstable_by_key(|(_, pane)| Reverse(pane.order));
+    (family, dropped || incomplete != 0)
+}
+
+pub(super) fn marks(context: &Context, listing: &Arc<Listing>, lane: &Lane) -> HashSet<PathBuf> {
+    let Ok(prepared) = candidates(context, listing, None) else {
+        return HashSet::new();
+    };
+    let mut entries: Vec<_> = prepared
+        .candidates
+        .into_values()
+        .filter(|candidate| candidate.in_reach)
+        .filter_map(|candidate| {
+            let kept = lane.kept_count(&candidate.repo, listing);
+            (candidate.definite() || candidate.named_in(kept.as_ref())).then_some(Entry {
+                candidate,
+                kept,
+                flight: None,
+                wants: false,
+            })
+        })
+        .collect();
+    entries.sort_unstable_by_key(order);
+    entries
+        .into_iter()
+        .take(section_limit())
+        .map(|entry| entry.candidate.repo.root)
+        .collect()
+}
+
+struct Entry {
+    candidate: Candidate,
+    kept: Option<Ready>,
+    flight: Option<Arc<Flight>>,
+    wants: bool,
+}
+
+struct Queued {
+    cwd: Option<PathBuf>,
+    table: Arc<PaneFiles>,
+    entries: Vec<Entry>,
+    resolving: bool,
+}
+
+fn read_number(var: &str, default: u64) -> u64 {
+    if cfg!(debug_assertions) {
+        if let Some(value) = std::env::var_os(var).and_then(|val| val.to_str()?.parse::<u64>().ok())
+        {
+            return value.clamp(1, default);
+        }
+    }
+    default
+}
+
+fn section_limit() -> usize {
+    read_number("HERDR_TEST_WORK_SECTION_LIMIT", SECTION_LIMIT as u64) as usize
+}
+
+fn refresh_needed(candidate: &Candidate, kept: Option<&Ready>, count_only: bool) -> bool {
+    let Some(kept) = kept else { return true };
+    if !count_only && kept.count_only && matches!(kept.answer.as_ref(), Answer::Listed(_)) {
+        return true;
+    }
+    if candidate.own {
+        return true;
+    }
+    if candidate.started() || candidate.named_in(Some(kept)) {
+        let age = read_number("HERDR_TEST_WORK_SECTION_REFRESH_MS", SECTION_REFRESH_MS);
+        kept.finished.elapsed() >= Duration::from_millis(age)
+    } else {
+        let age = read_number("HERDR_TEST_WORK_NAMED_REFRESH_MS", NAMED_REFRESH_MS);
+        kept.finished.elapsed() >= Duration::from_millis(age)
+            || candidate.named.iter().any(|(_, at)| *at > kept.finished)
+    }
+}
+
+fn queue(
+    prepared: Prepared,
+    count_only: bool,
+    shared: &SharedNamedFiles,
+    listing: &Arc<Listing>,
+) -> Queued {
+    let mut entries: Vec<_> = prepared
+        .candidates
+        .into_values()
+        .map(|candidate| {
+            let kept = shared
+                .changes
+                .kept_work(&candidate.repo, listing, !count_only)
+                .or_else(|| shared.changes.kept_work(&candidate.repo, listing, false));
+            Entry {
+                candidate,
+                kept,
+                flight: None,
+                wants: false,
+            }
+        })
+        .collect();
+    entries.sort_unstable_by_key(order);
+    let mut work = 0;
+    for entry in &mut entries {
+        let candidate = &entry.candidate;
+        if !candidate.in_reach {
+            continue;
+        }
+        let section = candidate.definite() || candidate.named_in(entry.kept.as_ref());
+        if section {
+            work += 1;
+            if work > section_limit() {
+                continue;
+            }
+        }
+        if refresh_needed(candidate, entry.kept.as_ref(), count_only || !section) {
+            entry.wants = true;
+            entry.flight = shared.changes.queue_work(Work {
+                checkout_id: checkout_id(&candidate.repo.root),
+                repo: candidate.repo.clone(),
+                query: Query::WorkList {
+                    count_only: count_only || !section,
+                },
+                listing: listing.clone(),
+                owner: Arc::downgrade(&prepared.table),
+                access: shared.access.clone(),
+            });
+        }
+    }
+    Queued {
+        cwd: prepared.cwd,
+        table: prepared.table,
+        entries,
+        resolving: prepared.resolving,
+    }
+}
+
+fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>, String) {
+    let answer = entry.kept.as_ref().map(|ready| ready.answer.as_ref());
+    let changed = match answer {
+        Some(Answer::Listed(report)) => report.changed_ms,
+        _ => None,
+    };
+    let counted = matches!(answer, Some(Answer::Listed(_) | Answer::GitFailed(_)));
+    (
+        !entry.candidate.own,
+        !counted,
+        Reverse(changed),
+        !counted && !entry.candidate.started(),
+        Reverse(if counted {
+            0
+        } else {
+            entry.candidate.panes.first().map_or(0, |pane| pane.order)
+        }),
+        checkout_id(&entry.candidate.repo.root),
+    )
+}
+
+fn not_known(id: String) -> String {
+    reply(
+        id,
+        ResponseResult::PaneWork(PaneWork {
+            sections: None,
+            total: None,
+            hidden: None,
+            pending: None,
+            more: None,
+            partial: true,
+            age_ms: 0,
+            took_ms: 0,
+            retry_ms: Some(RETRY_MS),
+            reason: None,
+        }),
+    )
+}
+
+pub(in crate::api) fn handle_work(
+    id: String,
+    params: PaneWorkParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    let start = Instant::now();
+    let deadline = start + HOLD;
+    let listing = shared.current();
+    if !listing.config.enabled {
+        return failure(id, "named_files_off");
+    }
+    let shared_copy = shared.clone();
+    let snapshot = listing.clone();
+    let request_id = id.clone();
+    let api_tx = api_tx.clone();
+    let count_only = params.count_only;
+    let Some(receiver) = shared.changes.resolve(move || {
+        let context = lookup_pane(request_id, params.pane_id, &api_tx)?;
+        let prepared = candidates(
+            &context,
+            &snapshot,
+            Some(deadline - Duration::from_millis(20)),
+        )?;
+        Ok(queue(prepared, count_only, &shared_copy, &snapshot))
+    }) else {
+        return failure(id, "changes_busy");
+    };
+    let Queued {
+        cwd,
+        table,
+        mut entries,
+        resolving,
+    } = match receiver.recv_timeout(remaining(deadline)) {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(PrepareError::Api(response))) => return response,
+        Ok(Err(PrepareError::Error(code))) => return failure(id, code),
+        _ => return not_known(id),
+    };
+    let work_start = Instant::now();
+    // An existing own answer can be served immediately. On a cold request
+    // let the lane publish its header while independent jobs make progress.
+    if let Some(own) = entries
+        .iter()
+        .find(|entry| entry.candidate.own && entry.kept.is_none())
+    {
+        while own.flight.as_ref().is_some_and(|flight| {
+            flight.work_header().is_none() && flight.wait(Duration::ZERO).is_none()
+        }) && remaining(deadline) > Duration::from_millis(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !own.flight.as_ref().is_some_and(|flight| {
+            flight.work_header().is_some()
+                || flight
+                    .wait(Duration::ZERO)
+                    .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::RepositoryRefused))
+        }) {
+            return not_known(id);
+        }
+    }
+    let own_wait = work_start.elapsed();
+    if table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    if !Arc::ptr_eq(&listing, &shared.current()) {
+        return if shared.enabled() {
+            not_known(id)
+        } else {
+            failure(id, "named_files_off")
+        };
+    }
+    for entry in &mut entries {
+        if entry.kept.is_none() {
+            entry.kept = entry
+                .flight
+                .as_ref()
+                .and_then(|flight| flight.wait(Duration::ZERO));
+        }
+    }
+    entries.sort_unstable_by_key(order);
+    let mut result = render(
+        entries,
+        cwd.as_deref(),
+        &table,
+        &listing,
+        count_only,
+        resolving,
+    );
+    result.took_ms = ms(start.elapsed().saturating_sub(own_wait));
+    reply(id, ResponseResult::PaneWork(result))
+}
+
+fn render(
+    entries: Vec<Entry>,
+    cwd: Option<&Path>,
+    table: &PaneFiles,
+    listing: &Listing,
+    count_only: bool,
+    resolving: bool,
+) -> PaneWork {
+    let mut sections = Vec::new();
+    let mut grants = Vec::new();
+    let mut pending = 0;
+    let mut more = 0;
+    let mut work = 0;
+    let mut total = 0;
+    let mut hidden = 0;
+    let mut partial = resolving;
+    let mut left = read_number("HERDR_TEST_WORK_FILES_LIMIT", FILE_LIMIT as u64) as usize;
+    let per_section = read_number(
+        "HERDR_TEST_WORK_SECTION_FILES_LIMIT",
+        SECTION_FILE_LIMIT as u64,
+    ) as usize;
+    for entry in entries {
+        let candidate = entry.candidate;
+        if !candidate.in_reach {
+            more += 1;
+            continue;
+        }
+        let held = entry.kept.as_ref();
+        let answer = held.map(|ready| ready.answer.as_ref());
+        if matches!(answer, Some(Answer::RepositoryRefused)) {
+            continue;
+        }
+        let named = candidate.named_in(held);
+        if !candidate.definite() && !named {
+            pending += usize::from(held.is_none());
+            partial |= entry.wants && held.is_none();
+            continue;
+        }
+        work += 1;
+        if work > section_limit() {
+            more += 1;
+            continue;
+        }
+        let header = held
+            .and_then(|ready| ready.work_header.as_ref())
+            .or_else(|| {
+                entry
+                    .flight
+                    .as_ref()
+                    .and_then(|flight| flight.work_header())
+            });
+        let Some((header, ahead)) = header else {
+            pending += 1;
+            continue;
+        };
+        let why = [
+            (candidate.own, WorkReason::Own),
+            (candidate.started(), WorkReason::Started),
+            (named, WorkReason::Named),
+        ]
+        .into_iter()
+        .filter_map(|(yes, why)| yes.then_some(why))
+        .collect();
+        let mut section = WorkSection {
+            checkout: header.clone(),
+            why,
+            panes: candidate.panes.into_iter().map(|pane| pane.pane).collect(),
+            total: None,
+            hidden: None,
+            ahead: None,
+            changed_ms: None,
+            age_ms: None,
+            files: None,
+            cut: None,
+            reason: None,
+        };
+        match answer {
+            Some(Answer::Listed(report)) => {
+                total += report.total;
+                hidden += report.hidden;
+                section.total = Some(report.total);
+                section.hidden = Some(report.hidden);
+                section.ahead = *ahead;
+                section.changed_ms = report.changed_ms;
+                section.age_ms = held.map(|ready| ms(ready.finished.elapsed()));
+                if !count_only {
+                    if held.is_some_and(|ready| ready.count_only) {
+                        partial = true;
+                    } else {
+                        let cap = if candidate.own {
+                            left
+                        } else {
+                            left.min(per_section)
+                        };
+                        let files = file_rows_with_limit(
+                            report,
+                            &candidate.repo.root,
+                            cwd,
+                            table,
+                            listing,
+                            cap,
+                        );
+                        left -= files.len();
+                        let cut = report.total.saturating_sub(files.len());
+                        section.cut = (cut > 0).then_some(cut);
+                        section.files = Some(files);
+                    }
+                }
+            }
+            Some(Answer::GitFailed(_)) => section.reason = Some(ChangeListReason::GitFailed),
+            _ => pending += 1,
+        }
+        partial |= entry.wants
+            && entry
+                .flight
+                .as_ref()
+                .is_none_or(|flight| flight.wait(Duration::ZERO).is_none());
+        grants.push((header.checkout.id.clone(), candidate.repo.root));
+        sections.push(section);
+    }
+    table
+        .checkouts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .grant(&grants);
+    partial |= pending > 0;
+    let reason = (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout);
+    PaneWork {
+        sections: Some(sections),
+        total: Some(total),
+        hidden: Some(hidden),
+        pending: Some(pending),
+        more: Some(more),
+        partial,
+        age_ms: 0,
+        took_ms: 0,
+        retry_ms: partial.then_some(RETRY_MS),
+        reason,
+    }
+}
+
+pub(super) fn epoch_ms(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH).ok().map(ms)
+}
+
+pub(super) fn head_moved_ms(repo: &Repository) -> Option<u64> {
+    // The per-worktree HEAD reflog records checkouts and ref updates,
+    // including a detached HEAD and the original clone.
+    let path = repo.git_dir.join("logs/HEAD");
+    let mut log = crate::platform::named_file::open_read(&path).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    (&mut log).take(64 * 1024).read_to_end(&mut tail).ok()?;
+    let line = tail.trim_ascii_end().rsplit(|&ch| ch == b'\n').next()?;
+    let identity = line.split(|&ch| ch == b'\t').next()?;
+    let seconds = identity.rsplit(|&ch| ch == b' ').nth(1)?;
+    std::str::from_utf8(seconds)
+        .ok()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)
+}

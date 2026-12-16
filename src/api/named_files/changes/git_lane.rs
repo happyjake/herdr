@@ -16,7 +16,7 @@ use super::checkout::{Answer, CheckoutFactsStamp, Query, Work};
 use super::commits::Cards;
 use super::repository::Repository;
 use super::search::Searches;
-use crate::api::schema::ChangeCheckout;
+use crate::api::schema::{ChangeCheckout, WorkCheckout};
 
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
@@ -50,6 +50,8 @@ pub(in crate::api::named_files) struct Lane {
 struct State {
     running: usize,
     checkouts: HashMap<PathBuf, Checkout>,
+    work_queue: VecDeque<Arc<Flight>>,
+    foreground_queue: VecDeque<Arc<Flight>>,
 }
 
 #[derive(Default)]
@@ -82,7 +84,8 @@ impl Checkout {
         self.kept.iter().rev().find_map(|entry| {
             (entry.repo == work.repo
                 && Arc::ptr_eq(&entry.listing, &work.listing)
-                && matches!(entry.query, Query::List { count_only: false })
+                && entry.query.is_list()
+                && !entry.query.count_only()
                 && matches!(entry.ready.answer.as_ref(), Answer::Listed(_)))
             .then_some(&entry.ready)
         })
@@ -100,6 +103,8 @@ struct Kept {
 pub(super) struct Ready {
     pub(super) answer: Arc<Answer>,
     pub(super) finished: Instant,
+    pub(super) work_header: Option<(WorkCheckout, Option<u64>)>,
+    pub(super) count_only: bool,
 }
 
 pub(super) struct Submission {
@@ -114,6 +119,7 @@ pub(super) struct Flight {
     waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
     ready: Condvar,
     checkout: OnceLock<ChangeCheckout>,
+    work_header: OnceLock<(WorkCheckout, Option<u64>)>,
 }
 
 impl Flight {
@@ -126,6 +132,7 @@ impl Flight {
             waiters,
             ready: Condvar::new(),
             checkout: OnceLock::new(),
+            work_header: OnceLock::new(),
         }
     }
 
@@ -138,11 +145,13 @@ impl Flight {
         self.finish(Ready {
             answer: Arc::new(Answer::Superseded),
             finished: Instant::now(),
+            work_header: None,
+            count_only: self.work.query.count_only(),
         });
     }
 
     fn lease_end(query: &Query) -> Instant {
-        let lease = if matches!(query, Query::List { count_only: true }) {
+        let lease = if query.count_only() {
             COUNT_LEASE
         } else {
             WAITER_LEASE
@@ -202,6 +211,10 @@ impl Flight {
     pub(super) fn checkout(&self) -> Option<&ChangeCheckout> {
         self.checkout.get()
     }
+
+    pub(super) fn work_header(&self) -> Option<&(WorkCheckout, Option<u64>)> {
+        self.work_header.get()
+    }
 }
 
 struct ResolverSlot(Arc<AtomicUsize>);
@@ -234,7 +247,8 @@ impl Lane {
             .find_map(|item| {
                 (item.repo == *repo
                     && Arc::ptr_eq(listing, &item.listing)
-                    && matches!(item.query, Query::List { count_only: false })
+                    && item.query.is_list()
+                    && !item.query.count_only()
                     && matches!(item.ready.answer.as_ref(), Answer::Listed(_)))
                 .then(|| item.ready.clone())
             })
@@ -251,11 +265,95 @@ impl Lane {
             .iter()
             .rev()
             .find_map(|item| {
+                (item.repo == *repo && Arc::ptr_eq(listing, &item.listing) && item.query.is_list())
+                    .then(|| item.ready.clone())
+            })
+    }
+
+    pub(super) fn kept_work(
+        &self,
+        repo: &Repository,
+        listing: &Arc<Listing>,
+        want_files: bool,
+    ) -> Option<Ready> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)?
+            .kept
+            .iter()
+            .rev()
+            .find_map(|item| {
                 (item.repo == *repo
                     && Arc::ptr_eq(listing, &item.listing)
-                    && matches!(item.query, Query::List { .. }))
+                    && matches!(item.query, Query::WorkList { .. })
+                    && (!want_files || !item.query.count_only()))
                 .then(|| item.ready.clone())
             })
+    }
+
+    pub(super) fn queue_work(&self, work: Work) -> Option<Arc<Flight>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.work_queue.retain(|flight| flight.wanted());
+        let current = state
+            .checkouts
+            .get(&work.repo.root)
+            .and_then(|slot| slot.running.as_ref());
+        if let Some(existing) = current
+            .into_iter()
+            .chain(&state.work_queue)
+            .find(|job| job.wanted() && job.work.covers(&work))
+        {
+            existing.renew(&work);
+            return Some(existing.clone());
+        }
+        if state.work_queue.len() >= 256 {
+            return None;
+        }
+        let flight = Arc::new(Flight::new(work));
+        state.work_queue.push_back(flight.clone());
+        drop(state);
+        self.start_queued();
+        Some(flight)
+    }
+
+    fn start_queued(&self) {
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.running >= JOBS {
+                return;
+            }
+            let spare = state.running + super::checkouts::COUNT_RESERVE < JOBS;
+            state.foreground_queue.retain(|flight| flight.wanted());
+            state.work_queue.retain(|flight| flight.wanted());
+            let idle = |flight: &Arc<Flight>| {
+                state
+                    .checkouts
+                    .get(&flight.work.repo.root)
+                    .is_none_or(|slot| slot.running.is_none())
+            };
+            let foreground = state.foreground_queue.iter().position(idle);
+            let work = spare
+                .then(|| state.work_queue.iter().position(idle))
+                .flatten();
+            let next = foreground
+                .and_then(|index| state.foreground_queue.remove(index))
+                .or_else(|| work.and_then(|index| state.work_queue.remove(index)));
+            let Some(flight) = next else {
+                return;
+            };
+            let root = flight.work.repo.root.clone();
+            state.make_room(&root);
+            state.checkouts.entry(root.clone()).or_default().running = Some(flight);
+            state.running += 1;
+            drop(state);
+            let slot = CheckoutSlot {
+                lane: self.clone(),
+                root,
+                armed: true,
+            };
+            let _ = crate::thread_spawn::spawn_named("herdr-git-changes", move || slot.run());
+        }
     }
 
     /// The checkout's kept facts, when the inputs they were read from have
@@ -306,6 +404,16 @@ impl Lane {
         let root = work.repo.root.clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running + reserve >= JOBS;
+        let spare_job = (full && reserve == 0)
+            .then(|| {
+                state
+                    .checkouts
+                    .values()
+                    .filter_map(|slot| slot.running.as_ref())
+                    .find(|job| matches!(job.work.query, Query::WorkList { .. }) && job.wanted())
+                    .cloned()
+            })
+            .flatten();
         let mut kept = None;
         if let Some(entry) = state.checkouts.get_mut(&root) {
             entry.used = Some(Instant::now());
@@ -394,11 +502,14 @@ impl Lane {
                 });
             }
             if let Some(running) = &entry.running {
-                if full && !running.work.query.same_kind(&work.query) {
+                if full && spare_job.is_none() && !running.work.query.same_kind(&work.query) {
                     return kept.map(|ready| Submission {
                         kept: Some(ready),
                         flight: None,
                     });
+                }
+                if full && reserve == 0 && matches!(running.work.query, Query::WorkList { .. }) {
+                    running.cancelled.store(true, Ordering::Release);
                 }
                 if !per_pane {
                     if running.work.query.same_kind(&work.query) {
@@ -420,23 +531,35 @@ impl Lane {
                 });
             }
         }
+        if let Some(existing) = state
+            .foreground_queue
+            .iter()
+            .find(|job| job.wanted() && job.work.covers(&work))
+        {
+            existing.renew(&work);
+            return Some(Submission {
+                kept,
+                flight: Some(existing.clone()),
+            });
+        }
         if full {
+            if let Some(spare_job) = spare_job {
+                // A foreground request can claim a slot held by a work read.
+                // It can return pending while the lane stops that read.
+                spare_job.cancelled.store(true, Ordering::Release);
+                let flight = Arc::new(Flight::new(work));
+                state.foreground_queue.push_back(flight.clone());
+                return Some(Submission {
+                    kept,
+                    flight: Some(flight),
+                });
+            }
             return kept.map(|ready| Submission {
                 kept: Some(ready),
                 flight: None,
             });
         }
-        if state.checkouts.len() >= CHECKOUTS && !state.checkouts.contains_key(&root) {
-            let oldest = state
-                .checkouts
-                .iter()
-                .filter(|(_, entry)| entry.running.is_none())
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(path, _)| path.clone());
-            if let Some(oldest) = oldest {
-                state.checkouts.remove(&oldest);
-            }
-        }
+        state.make_room(&root);
         let flight = Arc::new(Flight::new(work));
         state.checkouts.entry(root.clone()).or_default().running = Some(flight.clone());
         state.running += 1;
@@ -457,6 +580,22 @@ impl Lane {
             kept,
             flight: Some(flight),
         })
+    }
+}
+
+impl State {
+    fn make_room(&mut self, root: &Path) {
+        if self.checkouts.len() >= CHECKOUTS && !self.checkouts.contains_key(root) {
+            let oldest = self
+                .checkouts
+                .iter()
+                .filter(|(_, entry)| entry.running.is_none())
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                self.checkouts.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -525,6 +664,8 @@ impl CheckoutSlot {
                 let ready = Ready {
                     answer: Arc::new(answer),
                     finished,
+                    work_header: flight.work_header().cloned(),
+                    count_only: flight.work.query.count_only(),
                 };
                 entry.used = Some(finished);
                 let catalog = flight.work.query.is_catalog();
@@ -584,6 +725,8 @@ impl CheckoutSlot {
                 state.running -= 1;
                 trim_indexes(&mut state);
                 self.armed = false;
+                drop(state);
+                self.lane.start_queued();
                 return;
             }
             trim_indexes(&mut state);
@@ -961,6 +1104,11 @@ impl Git<'_> {
 
     pub(super) fn publish_checkout(&self, checkout: ChangeCheckout) {
         let _ = self.flight.checkout.set(checkout);
+    }
+
+    pub(super) fn publish_work_header(&self, facts: (WorkCheckout, Option<u64>)) {
+        self.publish_checkout(facts.0.checkout.clone());
+        let _ = self.flight.work_header.set(facts);
     }
 
     /// The checkout's facts held by the lane when this job started, still

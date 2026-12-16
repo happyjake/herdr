@@ -24,7 +24,8 @@ use super::git_lane::{Command, Git, Lane, Ready};
 use super::repository::{DiscoveryError, Repository};
 use super::search::{history, index};
 use super::{
-    checkout_id, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
+    checkout_id, failure, lookup_pane, remaining, reply, working_folder, Context, FamilyPane,
+    PrepareError, HOLD, RETRY_MS,
 };
 
 const CHECKOUT_LIMIT: usize = 40;
@@ -33,7 +34,7 @@ const GRANTS_PER_PANE: usize = 256;
 // A kept count older than the chip's poll is shown and refreshed behind it.
 const COUNT_REFRESH: Duration = Duration::from_secs(15);
 // Count jobs a list starts leave this many of the lane's slots to others.
-const COUNT_RESERVE: usize = 2;
+pub(super) const COUNT_RESERVE: usize = 2;
 const WORKTREE_ENTRIES: usize = 256;
 
 /// The repositories a pane reaches.
@@ -48,16 +49,32 @@ pub(super) struct Reach {
 /// Works out what the pane reaches from its working folder and the files it
 /// named, on the file system alone: a named file's checkout is the first
 /// folder above it that holds a `.git`, judged as the pane's own is.
-pub(super) fn reach(cwd: Option<&Path>, table: &PaneFiles, policy: &Policy) -> Reach {
-    reach_until(cwd, table, policy, None)
+pub(super) fn reach(
+    cwd: Option<&Path>,
+    family: &[(Repository, FamilyPane)],
+    table: &PaneFiles,
+    policy: &Policy,
+) -> Reach {
+    reach_until(cwd, family, table, policy, None)
 }
 
 /// As [`reach`], stopping once the repository of `wanted` is in reach.
 fn reach_until(
     cwd: Option<&Path>,
+    family: &[(Repository, FamilyPane)],
     table: &PaneFiles,
     policy: &Policy,
     wanted: Option<&Path>,
+) -> Reach {
+    let mut reach = family_reach(cwd, family, policy);
+    add_named_reach(&mut reach, table, policy, wanted);
+    reach
+}
+
+pub(super) fn family_reach(
+    cwd: Option<&Path>,
+    family: &[(Repository, FamilyPane)],
+    policy: &Policy,
 ) -> Reach {
     let own = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok());
     let mut repositories = Vec::new();
@@ -66,6 +83,30 @@ fn reach_until(
         commons.insert(own.common_dir.clone());
         repositories.push(own.clone());
     }
+    let mut family_roots: HashSet<_> = own.iter().map(|repo| &repo.root).collect();
+    for (repo, _) in family {
+        if family_roots.len() == super::work::SECTION_LIMIT && !family_roots.contains(&repo.root) {
+            continue;
+        }
+        family_roots.insert(&repo.root);
+        if commons.insert(repo.common_dir.clone()) {
+            repositories.push(repo.clone());
+        }
+    }
+    Reach { own, repositories }
+}
+
+pub(super) fn add_named_reach(
+    reach: &mut Reach,
+    table: &PaneFiles,
+    policy: &Policy,
+    wanted: Option<&Path>,
+) {
+    let repositories = &mut reach.repositories;
+    let mut commons: HashSet<_> = repositories
+        .iter()
+        .map(|repo| repo.common_dir.clone())
+        .collect();
     let mut walk = Walk::new(policy);
     for entry in table.named_entries() {
         if repositories.len() >= REPOSITORY_LIMIT
@@ -99,12 +140,27 @@ fn reach_until(
             repositories.push(repo);
         }
     }
-    Reach { own, repositories }
+}
+
+pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Repository, FamilyPane)> {
+    let mut repos = HashMap::new();
+    context
+        .family
+        .iter()
+        .filter_map(|pane| {
+            let cwd = working_folder(pane.probe.as_ref(), Some(&pane.cwd))?;
+            let repo = repos.entry(cwd.clone()).or_insert_with(|| {
+                let repo = Repository::discover(&cwd, policy).ok()?;
+                may_give(&repo.root, policy).ok()
+            });
+            Some((repo.clone()?, pane.clone()))
+        })
+        .collect()
 }
 
 /// One request's walk over the named files' folders: each folder is looked
 /// at once and each checkout resolved once.
-struct Walk<'a> {
+pub(super) struct Walk<'a> {
     policy: &'a Policy,
     /// The checkout root each folder visited leads to, or none.
     leads: HashMap<PathBuf, Option<PathBuf>>,
@@ -112,7 +168,7 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(policy: &'a Policy) -> Self {
+    pub(super) fn new(policy: &'a Policy) -> Self {
         Self {
             policy,
             leads: HashMap::new(),
@@ -123,7 +179,7 @@ impl<'a> Walk<'a> {
     /// The first folder at or above `folder` that holds a `.git`, as
     /// discovery finds it. A walk that meets a folder already visited stops
     /// there: every folder below it was looked at for a `.git` of its own.
-    fn root_of(&mut self, folder: &Path) -> Option<PathBuf> {
+    pub(super) fn root_of(&mut self, folder: &Path) -> Option<PathBuf> {
         let mut visited = Vec::new();
         let mut found = None;
         for ancestor in folder.ancestors() {
@@ -174,6 +230,7 @@ pub(super) fn may_give(root: &Path, policy: &Policy) -> Result<Repository, Disco
 /// pane may not use that checkout, whatever the reason.
 pub(super) fn reached(
     table: &PaneFiles,
+    context: &Context,
     cwd: Option<&Path>,
     root: &Path,
     policy: &Policy,
@@ -183,13 +240,14 @@ pub(super) fn reached(
             return Some(own);
         }
     }
-    reached_given(table, cwd, root, policy)
+    reached_given(table, context, cwd, root, policy)
 }
 
 /// The checkout at `root` when this pane may be given it and reaches its
 /// repository.
 fn reached_given(
     table: &PaneFiles,
+    context: &Context,
     cwd: Option<&Path>,
     root: &Path,
     policy: &Policy,
@@ -197,7 +255,8 @@ fn reached_given(
     let repo = may_give(root, policy)
         .ok()
         .filter(|repo| repo.root == root)?;
-    reach_until(cwd, table, policy, Some(&repo.common_dir))
+    let family = resolve_family(context, policy);
+    reach_until(cwd, &family, table, policy, Some(&repo.common_dir))
         .repositories
         .iter()
         .any(|reached| reached.common_dir == repo.common_dir)
@@ -217,7 +276,7 @@ pub(in crate::api::named_files) struct Grants {
 }
 
 impl Grants {
-    fn grant(&mut self, given: &[(String, PathBuf)]) {
+    pub(super) fn grant(&mut self, given: &[(String, PathBuf)]) {
         for (id, root) in given {
             self.sequence += 1;
             self.roots.insert(id.clone(), (root.clone(), self.sequence));
@@ -249,6 +308,7 @@ impl Grants {
 /// allows, of a repository the pane reaches.
 pub(super) fn granted(
     table: &PaneFiles,
+    context: &Context,
     cwd: Option<&Path>,
     id: &str,
     policy: &Policy,
@@ -258,7 +318,7 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = reached_given(table, cwd, &root, policy)?;
+    let repo = reached_given(table, context, cwd, &root, policy)?;
     (checkout_id(&repo.root) == id).then_some(repo)
 }
 
@@ -321,6 +381,41 @@ pub(super) struct Worktrees {
     checkouts: Vec<Worktree>,
     default_branch: Option<String>,
     pub(super) took_ms: u64,
+}
+
+impl Worktrees {
+    fn main_allowed(&self, policy: &Policy) -> bool {
+        if self.main_bare {
+            policy.judge_place(&self.main_root).is_ok()
+        } else {
+            may_give(&self.main_root, policy).is_ok()
+        }
+    }
+
+    pub(super) fn work_header(
+        &self,
+        repo: &Repository,
+        policy: &Policy,
+    ) -> Option<(crate::api::schema::WorkCheckout, Option<u64>)> {
+        let row = self.checkouts.iter().find(|row| row.root == repo.root)?;
+        if !self.main_allowed(policy) {
+            return None;
+        }
+        let checkout = crate::api::schema::ChangeCheckout {
+            id: checkout_id(&repo.root),
+            name: folder_name(&repo.root),
+            branch: row.branch.clone(),
+            on_default: self.default_branch.is_some() && self.default_branch == row.branch,
+            default_branch: self.default_branch.clone(),
+        };
+        Some((
+            crate::api::schema::WorkCheckout {
+                checkout,
+                repo: self.repo.clone(),
+            },
+            row.ahead,
+        ))
+    }
 }
 
 struct Worktree {
@@ -590,6 +685,7 @@ struct Prepared {
     table: Arc<PaneFiles>,
     own: Option<Repository>,
     jobs: Vec<Job>,
+    work: HashSet<PathBuf>,
 }
 
 fn prepare(
@@ -605,7 +701,9 @@ fn prepare(
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     let cwd = context.working_folder();
-    let reach = reach(cwd.as_deref(), &table, &policy.policy);
+    let family = resolve_family(&context, &policy.policy);
+    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy);
+    let work = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories
         .into_iter()
@@ -628,6 +726,7 @@ fn prepare(
         table,
         own: reach.own,
         jobs,
+        work,
     })
 }
 
@@ -712,12 +811,7 @@ pub(in crate::api) fn handle_checkouts(
         }
         // A repository whose main checkout the rule refuses is left out
         // whole: its name and place are that checkout's.
-        let main_allowed = if worktrees.main_bare {
-            policy.policy.judge_place(&worktrees.main_root).is_ok()
-        } else {
-            may_give(&worktrees.main_root, &policy.policy).is_ok()
-        };
-        if !main_allowed {
+        if !worktrees.main_allowed(&policy.policy) {
             continue;
         }
         let own_repo = prepared
@@ -755,6 +849,7 @@ pub(in crate::api) fn handle_checkouts(
                     on_default,
                     own,
                     main: worktree.main,
+                    work: false,
                     ahead: worktree.ahead,
                     total: None,
                     hidden: None,
@@ -790,6 +885,7 @@ pub(in crate::api) fn handle_checkouts(
             Some((ready, Answer::Listed(report))) => {
                 row.entry.total = Some(report.total);
                 row.entry.hidden = Some(report.hidden);
+                row.entry.work = prepared.work.contains(&row.repo.root);
                 if old(ready) {
                     wanted.push((Some(ready.finished), at));
                 }
@@ -797,6 +893,8 @@ pub(in crate::api) fn handle_checkouts(
             // A count that failed keeps its total left out, and is tried
             // again only once it is as old as a count that is refreshed.
             Some((ready, Answer::GitFailed(_) | Answer::RepositoryRefused)) => {
+                row.entry.work =
+                    ready.work_header.is_some() && prepared.work.contains(&row.repo.root);
                 if old(ready) {
                     wanted.push((Some(ready.finished), at));
                 }

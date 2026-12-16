@@ -183,6 +183,7 @@ mod tests {
                         file,
                         printed: printed.into(),
                         seq,
+                        named_at: Instant::now(),
                     },
                 )
             })

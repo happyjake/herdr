@@ -1550,6 +1550,7 @@ impl App {
             Method::PaneFiles(_)
             | Method::PaneChanges(_)
             | Method::PaneCheckouts(_)
+            | Method::PaneWork(_)
             | Method::PaneCommits(_)
             | Method::PaneCommitCard(_)
             | Method::PaneCommitChange(_)

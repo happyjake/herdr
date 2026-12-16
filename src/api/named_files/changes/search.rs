@@ -663,7 +663,7 @@ pub(super) fn resolve_file(
             .lookup(file)
             .map(|changed| {
                 let cwd = context.working_folder();
-                checkouts::reached(table, cwd.as_deref(), &changed.checkout, policy)
+                checkouts::reached(table, context, cwd.as_deref(), &changed.checkout, policy)
                     .map(|repo| (repo, cwd))
                     .ok_or(PrepareError::NoCheckout(ChangeListReason::NoCheckout))
             })
@@ -725,8 +725,8 @@ fn lies_in(
             return Ok((own, cwd.clone()));
         }
     }
-    let repo =
-        checkouts::reached(table, cwd.as_deref(), &nearest.root, policy).ok_or_else(no_checkout)?;
+    let repo = checkouts::reached(table, context, cwd.as_deref(), &nearest.root, policy)
+        .ok_or_else(no_checkout)?;
     let cwd = cwd.unwrap_or_else(|| repo.root.clone());
     Ok((repo, cwd))
 }

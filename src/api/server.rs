@@ -1000,6 +1000,9 @@ fn handle_request(
         Method::PaneCheckouts(params) => {
             super::named_files::handle_checkouts(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneWork(params) => {
+            super::named_files::handle_work(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneCommits(params) => {
             super::named_files::handle_commits(request.id, params, api_tx, &live.named_files)
         }

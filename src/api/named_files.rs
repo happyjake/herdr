@@ -24,11 +24,11 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
-pub(crate) use changes::PaneChangesCapture;
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
-pub(super) use changes::{handle_checkouts, handle_commit_card, handle_commits};
+pub(super) use changes::{handle_checkouts, handle_commit_card, handle_commits, handle_work};
 pub(super) use changes::{handle_commit_change, handle_file_history, handle_line_change};
 pub(super) use changes::{handle_name_find, handle_related, handle_search};
+pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
@@ -57,6 +57,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         change_marks: cfg!(unix),
         file_search: cfg!(unix),
         checkouts: cfg!(unix),
+        work: cfg!(unix),
         history: cfg!(unix),
         find_name: cfg!(unix),
         preview: Some(2),
@@ -732,6 +733,15 @@ impl PaneFiles {
             .collect()
     }
 
+    fn has_named_files(&self) -> bool {
+        !self
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_id
+            .is_empty()
+    }
+
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {
         self.ids
             .lock()
@@ -763,6 +773,7 @@ struct IdEntry {
     original: Arc<ListedFile>,
     printed: Arc<str>,
     seq: u64,
+    named_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -778,6 +789,7 @@ impl IdTable {
         if let Some(id) = self.by_path.get(&file.canonical) {
             if let Some(stored) = self.by_id.get_mut(id) {
                 stored.file = file;
+                stored.named_at = Instant::now();
             }
             return Some(id.clone());
         }
@@ -799,6 +811,7 @@ impl IdTable {
                 file,
                 printed,
                 seq: self.seq,
+                named_at: Instant::now(),
             },
         );
         Some(id)

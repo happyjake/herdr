@@ -392,6 +392,9 @@ pub struct NamedFilesCapability {
     /// and `checkout_id` in `pane.changes` and `pane.file.search`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkouts: bool,
+    /// The server supports `pane.work` and marks work checkouts in `pane.checkouts`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work: bool,
     /// The server supports `pane.line.change`, `pane.commit.change` and
     /// `pane.file.history`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

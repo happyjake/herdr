@@ -741,8 +741,14 @@ pub(in crate::api) fn handle_commit_card(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
-            let repo = checkouts::reached(&table, cwd.as_deref(), &entry.root, &policy.policy)
-                .ok_or(PrepareError::Error("commit_unknown"))?;
+            let repo = checkouts::reached(
+                &table,
+                &context,
+                cwd.as_deref(),
+                &entry.root,
+                &policy.policy,
+            )
+            .ok_or(PrepareError::Error("commit_unknown"))?;
             Ok((context, table, entry, repo))
         }
     };

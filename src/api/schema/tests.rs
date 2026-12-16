@@ -651,6 +651,11 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.work",
+            json!({"pane_id":"w1:p1","count_only":true}),
+            json!({"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}),
+        ),
+        (
             "pane.commits",
             json!({"pane_id":"w1:p1","checkout_id":"c_test"}),
             json!({
@@ -691,8 +696,10 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
     ];
     let names = cases.each_ref().map(|(name, ..)| *name);
     let is_change_review_method = |name: &&str| {
-        matches!(*name, "pane.changes" | "pane.checkouts" | "pane.commits")
-            || name.starts_with("pane.change.")
+        matches!(
+            *name,
+            "pane.changes" | "pane.checkouts" | "pane.work" | "pane.commits"
+        ) || name.starts_with("pane.change.")
             || name.starts_with("pane.commit.")
             || name.starts_with("pane.line.")
     };

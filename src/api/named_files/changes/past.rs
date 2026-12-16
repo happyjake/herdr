@@ -1102,9 +1102,14 @@ pub(in crate::api) fn handle_commit_change(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
-            let commit_repo =
-                checkouts::reached(&table, cwd.as_deref(), &entry.root, &policy.policy)
-                    .ok_or(PrepareError::Error("commit_unknown"))?;
+            let commit_repo = checkouts::reached(
+                &table,
+                &context,
+                cwd.as_deref(),
+                &entry.root,
+                &policy.policy,
+            )
+            .ok_or(PrepareError::Error("commit_unknown"))?;
             let file =
                 resolve_file(&context, &table, &params.file_id, &listing).map_err(|error| {
                     match error {

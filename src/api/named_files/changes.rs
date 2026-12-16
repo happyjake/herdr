@@ -5,6 +5,7 @@ mod git_lane;
 mod past;
 mod repository;
 mod search;
+mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ pub(super) use git_lane::Lane;
 pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};
 use repository::{DiscoveryError, Repository};
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
+pub(in crate::api) use work::handle_work;
 
 const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;
@@ -47,16 +49,28 @@ struct Context {
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     table: Weak<PaneFiles>,
+    family: Vec<FamilyPane>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FamilyPane {
+    pub(crate) pane: crate::api::schema::WorkPane,
+    pub(crate) probe: Option<PaneProcessProbe>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) order: u32,
+}
+
+fn working_folder(probe: Option<&PaneProcessProbe>, cwd: Option<&Path>) -> Option<PathBuf> {
+    probe
+        .and_then(PaneProcessProbe::working_folder)
+        .or_else(|| cwd.map(Path::to_path_buf))
+        .and_then(|folder| folder.canonicalize().ok())
 }
 
 impl Context {
     /// The pane's working folder, canonical.
     fn working_folder(&self) -> Option<PathBuf> {
-        self.probe
-            .as_ref()
-            .and_then(PaneProcessProbe::working_folder)
-            .or_else(|| self.cwd.clone())
-            .and_then(|cwd| cwd.canonicalize().ok())
+        working_folder(self.probe.as_ref(), self.cwd.as_deref())
     }
 }
 
@@ -71,7 +85,7 @@ fn chosen_checkout(
 ) -> Result<(Repository, PathBuf), PrepareError> {
     let cwd = context.working_folder();
     if let Some(checkout) = checkout {
-        let repo = checkouts::granted(table, cwd.as_deref(), checkout, policy)
+        let repo = checkouts::granted(table, context, cwd.as_deref(), checkout, policy)
             .ok_or(PrepareError::Error("checkout_unknown"))?;
         let cwd = cwd.unwrap_or_else(|| repo.root.clone());
         return Ok((repo, cwd));
@@ -99,11 +113,13 @@ impl PaneChangesCapture {
         probe: Option<PaneProcessProbe>,
         cwd: Option<PathBuf>,
         table: &Arc<PaneFiles>,
+        family: Vec<FamilyPane>,
     ) {
         let _ = self.0.set(Context {
             probe,
             cwd,
             table: Arc::downgrade(table),
+            family,
         });
     }
 }
@@ -459,8 +475,14 @@ fn prepare(
     let (repo, cwd) = match (&listed, &params) {
         (Some(listed), _) => {
             let cwd = context.working_folder();
-            let repo = checkouts::reached(&table, cwd.as_deref(), &listed.checkout, &policy.policy)
-                .ok_or(PrepareError::Error("change_unknown"))?;
+            let repo = checkouts::reached(
+                &table,
+                &context,
+                cwd.as_deref(),
+                &listed.checkout,
+                &policy.policy,
+            )
+            .ok_or(PrepareError::Error("change_unknown"))?;
             let cwd = cwd.unwrap_or_else(|| repo.root.clone());
             (repo, cwd)
         }
@@ -570,6 +592,17 @@ fn file_rows(
     table: &PaneFiles,
     listing: &Listing,
 ) -> Vec<ChangedFile> {
+    file_rows_with_limit(report, root, Some(cwd), table, listing, usize::MAX)
+}
+
+fn file_rows_with_limit(
+    report: &checkout::Report,
+    root: &Path,
+    cwd: Option<&Path>,
+    table: &PaneFiles,
+    listing: &Listing,
+    limit: usize,
+) -> Vec<ChangedFile> {
     let mut table = table
         .changed_ids
         .lock()
@@ -578,13 +611,14 @@ fn file_rows(
     let files: Vec<_> = report
         .rows
         .iter()
+        .take(limit)
         .filter_map(|row| {
             let target = &row.target;
             let path = target.path.to_string_lossy().into_owned();
             let full = root.join(&target.path);
-            let printed = match full.strip_prefix(cwd) {
-                Ok(relative) => relative.to_string_lossy().into_owned(),
-                Err(_) => policy.as_ref()?.policy.display_path(&full),
+            let printed = match cwd.and_then(|cwd| full.strip_prefix(cwd).ok()) {
+                Some(relative) => relative.to_string_lossy().into_owned(),
+                None => policy.as_ref()?.policy.display_path(&full),
             };
             let id = table.remember(ChangedPath {
                 checkout: root.to_path_buf(),

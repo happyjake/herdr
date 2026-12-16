@@ -34,6 +34,9 @@ pub(super) enum Query {
     List {
         count_only: bool,
     },
+    WorkList {
+        count_only: bool,
+    },
     Open(PathBuf),
     Hunks(PathBuf),
     Index(index::Stamp),
@@ -66,6 +69,16 @@ pub(super) enum Query {
 }
 
 impl Query {
+    pub(super) fn count_only(&self) -> bool {
+        matches!(
+            self,
+            Self::List { count_only: true } | Self::WorkList { count_only: true }
+        )
+    }
+
+    pub(super) fn is_list(&self) -> bool {
+        matches!(self, Self::List { .. } | Self::WorkList { .. })
+    }
     pub(super) fn replaces_kind(&self) -> bool {
         matches!(
             self,
@@ -128,6 +141,10 @@ impl Query {
                     Self::List { count_only: false },
                     Self::List { count_only: true }
                 ) | (Self::List { .. }, Self::Identify)
+                    | (
+                        Self::WorkList { count_only: false },
+                        Self::WorkList { count_only: true }
+                    )
             )
     }
 }
@@ -225,6 +242,8 @@ pub(super) struct Report {
     pub(super) total: usize,
     pub(super) hidden: usize,
     pub(super) took_ms: u64,
+    pub(super) work_paths: Vec<PathBuf>,
+    pub(super) changed_ms: Option<u64>,
     base: String,
     comparison: Option<ComparisonStamp>,
     conversion: Option<ConversionStamp>,
@@ -261,6 +280,25 @@ impl Work {
                         report.took_ms = ms(start.elapsed());
                         Answer::Listed(Box::new(report))
                     })
+            }
+            Query::WorkList { count_only } => {
+                let result = (|| {
+                    let catalog = checkouts::read(git, &self.repo)?;
+                    let facts = catalog
+                        .work_header(&self.repo, policy)
+                        .ok_or(io::ErrorKind::PermissionDenied)?;
+                    let ahead = facts.1;
+                    git.publish_work_header(facts);
+                    let mut report = self.describe(git, root, policy, *count_only)?;
+                    if ahead.is_some_and(|count| count > 0) {
+                        report.changed_ms = report
+                            .changed_ms
+                            .max(super::work::head_moved_ms(&self.repo));
+                    }
+                    report.took_ms = ms(start.elapsed());
+                    Ok(Answer::Listed(Box::new(report)))
+                })();
+                return self.checked_answer(result, policy, start);
             }
             Query::Open(path) | Query::Hunks(path) => {
                 return self.read_change(git, root, policy, path, start);
@@ -439,6 +477,8 @@ impl Work {
             total: 0,
             hidden: 0,
             took_ms: 0,
+            work_paths: Vec::new(),
+            changed_ms: None,
             base: base.clone(),
             comparison: None,
             conversion,
@@ -482,15 +522,29 @@ impl Work {
                 continue;
             }
             report.total += 1;
-            if count_only || report.rows.len() >= FILE_LIMIT {
-                continue;
-            }
             row.uncommitted |= status.dirty.contains(&row.target.path)
                 || row
                     .target
                     .from
                     .as_ref()
                     .is_some_and(|from| status.dirty.contains(from));
+            report.work_paths.push(row.target.path.clone());
+            if matches!(self.query, Query::WorkList { .. })
+                && report.total <= 200
+                && row.uncommitted
+            {
+                let path = root.join(&row.target.path);
+                let modified = path
+                    .symlink_metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok());
+                report.changed_ms = report
+                    .changed_ms
+                    .max(modified.and_then(super::work::epoch_ms));
+            }
+            if count_only || report.rows.len() >= FILE_LIMIT {
+                continue;
+            }
             if row.target.untracked {
                 match patch::untracked_summary(git, root, &row.target) {
                     Ok((binary, counts, hash)) => {

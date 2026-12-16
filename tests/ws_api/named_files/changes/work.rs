@@ -166,7 +166,12 @@ fn stall_with_seven_counted(flag: &str, size: usize) -> Value {
         result = work(&stand_in.fixture, &pane, true);
     }
     eprintln!(
-        "first reply {first:?}, seven counted by {:?}",
+        "test result timing ({}): first reply {first:?}, seven counted by {:?}",
+        if size == 8 {
+            "header known"
+        } else {
+            "header pending"
+        },
         start.elapsed()
     );
     assert_eq!(sections(&result).len(), size, "{result}");
@@ -202,6 +207,30 @@ fn work_fill_reserves_lane_space_for_changes() {
         .fixture
         .request("pane.changes", json!({"pane_id":pane}));
     assert_eq!(reply["result"]["type"], "pane_changes", "{reply}");
+}
+
+#[test]
+fn work_yields_a_slot_when_reserved_places_are_already_in_use() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let pane = eight(fixture);
+    let foreground: Vec<_> = (0..3)
+        .map(|index| fixture.pane_at(&checkout(fixture, &format!("foreground-{index}"))))
+        .collect();
+    fs::write(base(&stand_in).join("stall-status"), "").unwrap();
+    work(fixture, &pane, true);
+    until(|| (most_at_once(&stand_in, "status") == 2).then_some(()));
+    for id in &foreground[..2] {
+        let answer = fixture.request("pane.changes", json!({"pane_id":id,"count_only":true}));
+        assert_eq!(answer["result"]["type"], "pane_changes", "{answer}");
+    }
+    until(|| (most_at_once(&stand_in, "status") == 4).then_some(()));
+    let answer = fixture.request(
+        "pane.changes",
+        json!({"pane_id":foreground[2],"count_only":true}),
+    );
+    assert_eq!(answer["result"]["type"], "pane_changes", "{answer}");
 }
 
 // 4. Both live and closed links can lead to the asker; only live panes sit somewhere.
@@ -745,4 +774,81 @@ fn work_prints_changed_paths_relative_to_the_asking_pane() {
         file(section(&result, "child"), "base.txt")["printed"],
         "child/base.txt"
     );
+}
+
+#[test]
+#[ignore = "manual release-profile sample"]
+fn measure_work_with_eight_large_checkouts() {
+    let _lock = test_lock();
+    let seed = unique_test_dir();
+    repo(&seed, "main");
+    untracked(&seed, 21_999);
+    commit(&seed);
+    for count_only in [true, false] {
+        for stalled in [false, true] {
+            let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+            let fixture = &stand_in.fixture;
+            let mut folders = Vec::new();
+            for index in 0..8 {
+                let root = fixture.home.join(format!("large-{index}"));
+                git(
+                    &fixture.home,
+                    &[
+                        "clone",
+                        "-q",
+                        seed.to_str().unwrap(),
+                        root.to_str().unwrap(),
+                    ],
+                );
+                fs::write(root.join("base.txt"), "changed\n").unwrap();
+                folders.push(root);
+            }
+            let pane = fixture.pane_at(&folders[0]);
+            let by = agent(fixture, &pane);
+            for folder in &folders[1..] {
+                started(&by, &pane, folder);
+            }
+            by.stop();
+            let flag = base(&stand_in).join("stall-status-large-1");
+            if stalled {
+                fs::write(&flag, "").unwrap();
+            }
+            for phase in if stalled {
+                &["cold"][..]
+            } else {
+                &["cold", "warm"][..]
+            } {
+                let at = Instant::now();
+                let before = lane_calls(&stand_in).len();
+                let mut first = None;
+                let wanted = if stalled { 7 } else { 8 };
+                let settled = loop {
+                    let sent = Instant::now();
+                    let result = work(fixture, &pane, count_only);
+                    first.get_or_insert_with(|| sent.elapsed().as_millis());
+                    let ready = sections(&result)
+                        .iter()
+                        .filter(|row| {
+                            row["total"].is_u64() && (count_only || row["files"].is_array())
+                        })
+                        .count();
+                    if ready == wanted && result["pending"] == usize::from(stalled) {
+                        break format!("{} counted after {} ms", wanted, at.elapsed().as_millis());
+                    }
+                    if at.elapsed() >= Duration::from_secs(20) {
+                        break format!("NOT complete after 20 s ({ready}/{wanted} counted)");
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                };
+                if !stalled {
+                    lane_quiet(&stand_in);
+                }
+                eprintln!(
+                    "MEASURE {phase} count_only={count_only} stalled={stalled}: first {} ms, {settled}, {} Git processes",
+                    first.unwrap(), lane_calls(&stand_in).len() - before,
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(seed).unwrap();
 }

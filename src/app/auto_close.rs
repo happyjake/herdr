@@ -725,9 +725,9 @@ fn pane_ended(terminal: &crate::terminal::TerminalState, live: bool) -> bool {
         || (!live && terminal.restore_error.is_some() && terminal.ended_at.is_some())
 }
 
-fn live_starter(link: &PaneStartedBy) -> Option<String> {
+pub(super) fn live_starter(link: &PaneStartedBy) -> Option<&str> {
     match link {
-        PaneStartedBy::Pane { pane_id } => Some(pane_id.clone()),
+        PaneStartedBy::Pane { pane_id } => Some(pane_id),
         PaneStartedBy::Closed { closed } => closed.started_by.as_ref().and_then(live_starter),
     }
 }
@@ -1103,7 +1103,11 @@ impl App {
                         group_members: group_members.clone(),
                         bare_prompt: facts.is_some_and(|facts| facts.bare_prompt),
                         restore_failed: runtime.is_none() && terminal.restore_error.is_some(),
-                        starter: terminal.started_by.as_ref().and_then(live_starter),
+                        starter: terminal
+                            .started_by
+                            .as_ref()
+                            .and_then(live_starter)
+                            .map(str::to_owned),
                         session: self.state.logbook_key(id).map(|key| CloseSession {
                             agent: key.agent,
                             id: key.value,
