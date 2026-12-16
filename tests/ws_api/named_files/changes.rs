@@ -14,6 +14,8 @@ mod marks;
 mod named_commits;
 #[path = "changes/search.rs"]
 mod search;
+#[path = "changes/tree.rs"]
+mod tree;
 #[path = "changes/work.rs"]
 mod work;
 #[path = "changes/written_files.rs"]

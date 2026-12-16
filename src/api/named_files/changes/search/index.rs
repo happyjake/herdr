@@ -289,3 +289,100 @@ fn path_limit() -> usize {
     }
     PATH_LIMIT
 }
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn index(paths: &[&Path], truncated: bool) -> Index {
+        Index {
+            entries: paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).into(),
+                    folded: "".into(),
+                })
+                .collect(),
+            truncated,
+            took_ms: 0,
+            verdicts: Verdicts::default(),
+        }
+    }
+
+    // Replaced by the production level cutter once the proof is in place.
+    fn cut(
+        _index: &Index,
+        _folder: &Path,
+        _allowed: &[bool],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, bool) {
+        panic!("tracked level cutter is unavailable")
+    }
+
+    #[test]
+    fn tree_slice_range_distinguishes_slash_from_adjacent_bytes_and_shared_prefixes() {
+        let list = index(
+            &[
+                "a",
+                "a-",
+                "a./leaf",
+                "a/child/leaf",
+                "a/entry",
+                "a0",
+                "ab/leaf",
+            ]
+            .map(Path::new),
+            false,
+        );
+        assert_eq!(
+            cut(&list, Path::new("a"), &[true; 7]),
+            (vec!["child".into()], vec!["entry".into()], 0, false)
+        );
+        assert_eq!(
+            cut(&list, Path::new(""), &[true; 7]),
+            (
+                vec!["a".into(), "a.".into(), "ab".into()],
+                vec!["a".into(), "a-".into(), "a0".into()],
+                0,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn tree_slice_range_keeps_a_cut_bound_and_counts_a_hidden_folder_once() {
+        let list = index(
+            &["a/first", "a/second", "b/first", "b/second", "c"].map(Path::new),
+            true,
+        );
+        assert_eq!(
+            cut(&list, Path::new(""), &[false, false, false, true, true]),
+            (vec!["b".into()], vec!["c".into()], 1, true)
+        );
+        assert_eq!(
+            cut(&list, Path::new("b"), &[false, false, false, true, true]),
+            (vec![], vec!["second".into()], 1, true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_slice_range_preserves_non_utf8_name_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let paths = [b"a/\x80.txt".as_slice(), b"a/\xff.txt", b"ab/file"];
+        let paths = paths.map(|path| Path::new(OsStr::from_bytes(path)));
+        let list = index(&paths, false);
+        assert_eq!(
+            cut(&list, Path::new("a"), &[true; 3]),
+            (
+                vec![],
+                paths[..2]
+                    .iter()
+                    .map(|path| path.file_name().unwrap().into())
+                    .collect(),
+                0,
+                false
+            )
+        );
+    }
+}

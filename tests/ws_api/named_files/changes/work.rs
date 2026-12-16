@@ -57,7 +57,7 @@ pub(super) fn started(by: &InPaneReporter, parent: &str, cwd: &Path) -> String {
     pane["pane_id"].as_str().unwrap().to_owned()
 }
 
-fn close(fixture: &NamedFileServer, pane: &str) {
+pub(super) fn close(fixture: &NamedFileServer, pane: &str) {
     let reply = fixture.request("pane.close", json!({"pane_id":pane}));
     assert!(reply.get("error").is_none(), "{reply}");
 }

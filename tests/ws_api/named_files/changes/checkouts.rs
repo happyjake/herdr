@@ -117,7 +117,7 @@ fn entries(list: &Value) -> &[Value] {
     list["checkouts"].as_array().unwrap()
 }
 
-fn entry<'a>(list: &'a Value, name: &str) -> &'a Value {
+pub(super) fn entry<'a>(list: &'a Value, name: &str) -> &'a Value {
     entries(list)
         .iter()
         .find(|entry| entry["name"] == name)

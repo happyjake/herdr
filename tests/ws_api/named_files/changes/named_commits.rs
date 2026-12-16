@@ -17,7 +17,7 @@ fn tip(root: &Path) -> String {
     git(root, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
-fn print(fixture: &NamedFileServer, pane: &str, text: &str) {
+pub(super) fn print(fixture: &NamedFileServer, pane: &str, text: &str) {
     static NEXT_PRINT: AtomicUsize = AtomicUsize::new(0);
     let marker = format!(
         "printed {} ready",

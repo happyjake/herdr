@@ -1,0 +1,547 @@
+use super::checkouts::{checkouts, code, complete, entry, lane_calls, settled_calls, stand_in};
+use super::named_commits::print;
+use super::work::{agent, close, started};
+use super::*;
+use std::os::unix::fs::symlink;
+use std::time::UNIX_EPOCH;
+
+fn checkout(fixture: &NamedFileServer, name: &str) -> PathBuf {
+    let root = fixture.home.join(name);
+    repo(&root, "main");
+    root
+}
+
+fn write(root: &Path, relative: &str, contents: &str) -> PathBuf {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+fn ask(fixture: &NamedFileServer, params: Value) -> Value {
+    let start = Instant::now();
+    let reply = fixture.request("pane.tree", params);
+    let elapsed = start.elapsed();
+    eprintln!("tree reply {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+    if reply.get("error").is_none() {
+        assert_eq!(reply["result"]["type"], "pane_tree", "{reply}");
+        let result = &reply["result"];
+        if result["partial"] == true {
+            assert_eq!(result["retry_ms"], 500, "{reply}");
+            assert!(result.get("entries").is_none(), "{reply}");
+        } else {
+            assert!(result.get("retry_ms").is_none(), "{reply}");
+        }
+    }
+    reply
+}
+
+fn level(fixture: &NamedFileServer, params: Value) -> Value {
+    until(|| {
+        let reply = ask(fixture, params.clone());
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        (result["partial"] == false).then(|| result.clone())
+    })
+}
+
+fn root_level(fixture: &NamedFileServer, pane: &str) -> Value {
+    level(fixture, json!({"pane_id":pane}))
+}
+
+fn rows(level: &Value, key: &str) -> Vec<String> {
+    level[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing {key}: {level}"))
+        .iter()
+        .map(|row| row["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn read(fixture: &NamedFileServer, pane: &str, folders: bool, lines: usize) -> Value {
+    let reply = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","named_files":true,"named_folders":folders,"lines":lines}),
+    );
+    assert_eq!(reply["result"]["type"], "pane_read", "{reply}");
+    reply["result"]["read"].clone()
+}
+
+fn mark(read: &Value, key: &str, text: &str) -> Value {
+    let marks = read[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing {key}: {read}"));
+    marks
+        .iter()
+        .find(|mark| {
+            let printed: String = mark["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|part| part["text"].as_str().unwrap())
+                .collect();
+            printed == text
+        })
+        .unwrap_or_else(|| panic!("missing mark {text}: {marks:?}"))["id"]
+        .clone()
+}
+
+fn name_folder(fixture: &NamedFileServer, pane: &str, text: &str) -> Value {
+    print(fixture, pane, text);
+    mark(&read(fixture, pane, true, 24), "folders", text)
+}
+
+fn file_open(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    until(|| {
+        let reply = fixture.request("pane.file.open", json!({"pane_id":pane,"file_id":id}));
+        (reply["error"]["code"] != "file_busy").then_some(reply)
+    })
+}
+
+#[test]
+fn tree_slice_caps_a_level_and_orders_folders_before_files() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    for n in 0..499 {
+        write(&root, &format!("file-{n:03}.txt"), "tracked");
+    }
+    write(&root, "z-folder/leaf.txt", "tracked");
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let result = root_level(&fixture, &pane);
+    assert_eq!(result["kind"], "tree");
+    assert_eq!(result["folder"], json!({"path":""}));
+    assert_eq!(result["total"], 501);
+    assert_eq!(result["more"], 1);
+    assert_eq!(result["hidden"], 0);
+    assert_eq!(result["entries"][0]["kind"], "folder");
+    let mut expected = vec!["z-folder".to_owned(), "base.txt".to_owned()];
+    expected.extend((0..498).map(|n| format!("file-{n:03}.txt")));
+    assert_eq!(rows(&result, "entries"), expected);
+}
+
+#[test]
+fn tree_slice_reuses_changed_ids_and_counts_changed_descendants() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    write(&root, "src/main.rs", "original\n");
+    commit(&root);
+    write(&root, "src/main.rs", "original\nmore\n");
+    let pane = fixture.pane_at(&root);
+    let changed = listed(&fixture, &pane);
+    let result = root_level(&fixture, &pane);
+    let folder = &result["entries"][0];
+    assert_eq!(folder["changed"], 1);
+    let sub = level(&fixture, json!({"pane_id":pane,"folder_id":folder["id"]}));
+    let row = &sub["entries"][0];
+    assert_eq!(row["name"], "main.rs");
+    let expected = file(&changed, "src/main.rs");
+    assert_eq!(row["id"], expected["id"]);
+    assert_eq!(
+        row["change"],
+        json!({"kind":expected["kind"],"added":1,"removed":0})
+    );
+}
+
+#[test]
+fn tree_slice_excludes_paths_that_git_does_not_track() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    write(&root, ".gitignore", "ignored/\n");
+    commit(&root);
+    write(&root, "ignored/ignored.txt", "ignored");
+    write(&root, "untracked.txt", "untracked");
+    write(&fixture.home, "outside/outside.txt", "outside");
+    let pane = fixture.pane_at(&root);
+    assert_eq!(
+        rows(&root_level(&fixture, &pane), "entries"),
+        [".gitignore", "base.txt"]
+    );
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"folder_id":"d_unissued"})
+        )),
+        "folder_unknown"
+    );
+    assert_eq!(
+        code(&ask(&fixture, json!({"pane_id":pane,"path":"../outside"}))),
+        "invalid_params"
+    );
+    let id = name_folder(&fixture, &pane, "./ignored/");
+    let result = level(&fixture, json!({"pane_id":pane,"folder_id":id}));
+    assert_eq!(result["kind"], "tree");
+    assert_eq!(result["total"], 0);
+    assert_eq!(result["entries"], json!([]));
+}
+
+#[test]
+fn tree_slice_refuses_a_folder_replaced_by_a_link_and_never_follows_a_tracked_link() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    let outside = write(&fixture.home, "outside/leaf.txt", "outside\n");
+    write(&root, "folder/leaf.txt", "inside\n");
+    symlink(&outside, root.join("link.txt")).unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let initial = root_level(&fixture, &pane);
+    assert_eq!(
+        rows(&initial, "entries"),
+        ["folder", "base.txt", "link.txt"]
+    );
+    assert_eq!(initial["entries"][2]["kind"], "file");
+    let reply = file_open(&fixture, &pane, &initial["entries"][2]["id"]);
+    assert!(reply.get("error").is_some(), "{reply}");
+    fs::remove_dir_all(root.join("folder")).unwrap();
+    symlink(outside.parent().unwrap(), root.join("folder")).unwrap();
+    assert_eq!(
+        rows(&root_level(&fixture, &pane), "entries"),
+        ["base.txt", "link.txt"]
+    );
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"folder_id":initial["entries"][0]["id"]})
+        )),
+        "folder_unknown"
+    );
+}
+
+#[test]
+fn tree_slice_counts_secret_rows_without_naming_them() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    write(&root, ".env", "secret\n");
+    write(&root, "private/.env", "secret\n");
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let result = root_level(&fixture, &pane);
+    assert_eq!(result["hidden"], 2);
+    assert_eq!(result["total"], 1);
+    assert_eq!(rows(&result, "entries"), ["base.txt"]);
+    assert!(!result.to_string().contains(".env"));
+}
+
+#[test]
+fn tree_slice_replies_during_a_stalled_index_and_shares_it_with_search() {
+    let _lock = test_lock();
+    let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &probe.fixture;
+    let root = checkout(fixture, "checkout");
+    write(&root, "nested/leaf.txt", "inside");
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let stall = write(&root, ".git/stall-index", "");
+    let first = ask(fixture, json!({"pane_id":pane}));
+    assert_eq!(first["result"]["partial"], true, "{first}");
+    until(|| {
+        lane_calls(&probe)
+            .iter()
+            .any(|s| s.contains(" ls-files "))
+            .then_some(())
+    });
+    let second = ask(fixture, json!({"pane_id":pane}));
+    assert_eq!(second["result"]["partial"], true);
+    fs::remove_file(stall).unwrap();
+    let result = root_level(fixture, &pane);
+    let folder = &result["entries"][0]["id"];
+    let offset = lane_calls(&probe).len();
+    let sub = level(fixture, json!({"pane_id":pane,"folder_id":folder}));
+    let search = complete(
+        fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"leaf"}),
+    );
+    assert_eq!(sub["entries"][0]["id"], search["result"]["files"][0]["id"]);
+    root_level(fixture, &pane);
+    assert!(
+        settled_calls(&probe, offset).is_empty(),
+        "{}",
+        probe.calls()
+    );
+    assert_eq!(
+        lane_calls(&probe)
+            .iter()
+            .filter(|s| s.contains(" ls-files "))
+            .count(),
+        1
+    );
+    assert!(!lane_calls(&probe).iter().any(|s| s.contains(" status ")));
+}
+
+#[test]
+fn tree_slice_checks_pane_ownership_and_live_reach_before_using_a_kept_level() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let other = checkout(&fixture, "other");
+    write(&other, "folder/leaf.txt", "inside");
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+    let reporter = agent(&fixture, &pane);
+    let child = started(&reporter, &pane, &other);
+    let checkout = entry(&checkouts(&fixture, &pane), "other")["id"].clone();
+    let result = level(&fixture, json!({"pane_id":pane,"checkout_id":checkout}));
+    let folder = &result["entries"][0]["id"];
+    level(&fixture, json!({"pane_id":pane,"folder_id":folder}));
+    assert_eq!(
+        code(&ask(&fixture, json!({"pane_id":child,"folder_id":folder}))),
+        "folder_unknown"
+    );
+    assert_eq!(code(&file_open(&fixture, &pane, folder)), "file_unknown");
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"folder_id":result["entries"][1]["id"]})
+        )),
+        "folder_unknown"
+    );
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"checkout_id":checkout,"folder_id":folder})
+        )),
+        "invalid_params"
+    );
+    close(&fixture, &child);
+    for params in [
+        json!({"pane_id":pane,"checkout_id":checkout}),
+        json!({"pane_id":pane,"folder_id":folder}),
+    ] {
+        assert_eq!(code(&ask(&fixture, params)), "checkout_unknown");
+    }
+}
+
+#[test]
+fn tree_slice_opens_a_named_checkout_folder_and_adds_reach() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let other = checkout(&fixture, "other");
+    write(&other, "folder/leaf.txt", "tracked\n");
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+    assert_eq!(
+        checkouts(&fixture, &pane)["checkouts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let text = "~/other/folder/";
+    let id = name_folder(&fixture, &pane, text);
+    assert!(read(&fixture, &pane, false, 24).get("folders").is_none());
+    let result = level(&fixture, json!({"pane_id":pane,"folder_id":id}));
+    assert_eq!(result["kind"], "tree");
+    assert_eq!(result["folder"], json!({"id":id,"path":"folder"}));
+    assert_eq!(rows(&result, "entries"), ["leaf.txt"]);
+    let checkout = entry(&checkouts(&fixture, &pane), "other")["id"].clone();
+    assert_eq!(result["checkout"]["id"], checkout);
+    assert_eq!(
+        level(&fixture, json!({"pane_id":pane,"checkout_id":checkout}))["folder"]["path"],
+        ""
+    );
+    assert_eq!(
+        fixture.request("pane.files", json!({"pane_id":pane}))["result"]["files"],
+        json!([])
+    );
+}
+
+#[test]
+fn tree_slice_lists_the_newest_flat_files_without_entering_links_or_repositories() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let flat = fixture.home.join("notes");
+    for n in 0..300 {
+        let path = write(&flat, &format!("nested/log-{n:03}.txt"), "document\n");
+        fs::File::open(path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1000 + n)),
+            )
+            .unwrap();
+    }
+    write(&flat, ".env", "secret");
+    write(&flat, ".ssh/private.txt", "secret");
+    repo(&flat.join("repo"), "main");
+    let outside = write(&fixture.home, "elsewhere/outside.txt", "outside");
+    symlink(&outside, flat.join("link.txt")).unwrap();
+    symlink(outside.parent().unwrap(), flat.join("escape")).unwrap();
+    let pane = fixture.pane();
+    let id = name_folder(&fixture, &pane, "~/notes/");
+    let result = level(&fixture, json!({"pane_id":pane,"folder_id":id}));
+    assert_eq!(result["kind"], "flat");
+    assert_eq!(result["folder"], json!({"id":id,"path":"~/notes"}));
+    assert_eq!(result["total"], 300);
+    assert_eq!(result["more"], 100);
+    let expected: Vec<_> = (100..300)
+        .rev()
+        .map(|n| format!("log-{n:03}.txt"))
+        .collect();
+    assert_eq!(rows(&result, "files"), expected);
+    let first = &result["files"][0];
+    assert_eq!(first["folder"], "nested");
+    assert_eq!(first["modified_ms"], 1_299_000);
+    assert_eq!(first["size"], 9);
+    assert_eq!(
+        file_open(&fixture, &pane, &first["id"])["result"]["text"]["content"],
+        "document\n"
+    );
+    assert_eq!(
+        fixture.request("pane.files", json!({"pane_id":pane}))["result"]["files"],
+        json!([])
+    );
+    let second = fixture.pane();
+    assert_eq!(
+        code(&file_open(&fixture, &second, &first["id"])),
+        "file_unknown"
+    );
+    fs::remove_file(flat.join("nested/log-299.txt")).unwrap();
+    symlink(&outside, flat.join("nested/log-299.txt")).unwrap();
+    let reply = file_open(&fixture, &pane, &first["id"]);
+    assert!(reply.get("error").is_some(), "{reply}");
+}
+
+#[test]
+fn tree_slice_never_marks_home_slash_or_an_allowed_root() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let base = fixture.home.parent().unwrap();
+    let allowed = base.join("allowed");
+    fs::create_dir_all(allowed.join("sub")).unwrap();
+    fs::create_dir_all(fixture.home.join("sub")).unwrap();
+    fixture.reload(&format!("extra_roots = [{}]", json!(allowed)));
+    let pane = fixture.pane();
+    print(
+        &fixture,
+        &pane,
+        &format!(
+            "~\n~/\n/\n~/sub/../\n{}/\n{}/sub/../\n~/sub/",
+            allowed.display(),
+            allowed.display()
+        ),
+    );
+    let result = read(&fixture, &pane, true, 24);
+    assert_eq!(
+        result["folders"].as_array().map(Vec::len),
+        Some(1),
+        "{result}"
+    );
+    mark(&result, "folders", "~/sub/");
+}
+
+#[test]
+fn tree_slice_tries_relative_paths_in_started_checkout_order_after_the_pane() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let older = checkout(&fixture, "older");
+    let newer = checkout(&fixture, "newer");
+    for (root, text) in [(&older, "older\n"), (&newer, "newer\n")] {
+        write(root, "relative.txt", text);
+        write(root, "local.txt", text);
+        commit(root);
+    }
+    write(&own, "local.txt", "own\n");
+    let pane = fixture.pane_at(&own);
+    let reporter = agent(&fixture, &pane);
+    started(&reporter, &pane, &older);
+    started(&reporter, &pane, &newer);
+    checkouts(&fixture, &pane);
+    print(&fixture, &pane, "relative.txt\nlocal.txt");
+    let result = read(&fixture, &pane, true, 24);
+    for (path, expected) in [("relative.txt", "newer\n"), ("local.txt", "own\n")] {
+        let id = mark(&result, "files", path);
+        let opened = file_open(&fixture, &pane, &id);
+        assert_eq!(opened["result"]["text"]["content"], expected, "{opened}");
+    }
+}
+
+#[test]
+fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let counts = base.join("read-counts");
+    let probe = stand_in(&[
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+        ("HERDR_TEST_NAMED_READ_COUNTS", counts.to_str().unwrap()),
+    ]);
+    let fixture = &probe.fixture;
+    let root = checkout(fixture, "checkout");
+    let other = checkout(fixture, "other");
+    let pane = fixture.pane_at(&root);
+    let reporter = agent(fixture, &pane);
+    started(&reporter, &pane, &other);
+    checkouts(fixture, &pane);
+    let mut window = Vec::new();
+    for n in 0..40 {
+        let path = format!("folder-{n:02}");
+        fs::create_dir(root.join(&path)).unwrap();
+        window.push(format!("./{path}/"));
+        let path = format!("relative-{n:02}.txt");
+        write(&other, &path, "fallback");
+        window.push(path);
+    }
+    print(fixture, &pane, &window.join("\n"));
+    let stall = write(&root, ".git/stall", "");
+    let offset = lane_calls(&probe).len();
+    let start = Instant::now();
+    let result = read(fixture, &pane, true, 110);
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert_eq!(result["folders"].as_array().map(Vec::len), Some(40));
+    assert_eq!(result["files"].as_array().map(Vec::len), Some(40));
+    let count: usize = fs::read_to_string(&counts)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(count, 120, "40 local folders plus 40 two-root files");
+    assert!(
+        settled_calls(&probe, offset).is_empty(),
+        "{}",
+        probe.calls()
+    );
+    fs::remove_file(stall).unwrap();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn tree_slice_file_open_names_the_checkout_from_memory() {
+    let _lock = test_lock();
+    let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &probe.fixture;
+    let own = checkout(fixture, "own");
+    let other = checkout(fixture, "other");
+    let outside = write(&fixture.home, "outside.txt", "outside\n");
+    let pane = fixture.pane_at(&own);
+    print(fixture, &pane, "~/other/base.txt\n~/outside.txt");
+    let names = read(fixture, &pane, false, 24);
+    let inside = mark(&names, "files", "~/other/base.txt");
+    let outside = mark(&names, "files", "~/outside.txt");
+    let held = checkouts(fixture, &pane);
+    let checkout = entry(&held, "other");
+    let offset = lane_calls(&probe).len();
+    let reply = file_open(fixture, &pane, &inside);
+    assert_eq!(
+        reply["result"]["checkout"],
+        json!({"id":checkout["id"],"name":"other","branch":"main"}),
+        "{reply}"
+    );
+    let reply = file_open(fixture, &pane, &outside);
+    assert_eq!(reply["result"]["text"]["content"], "outside\n");
+    assert!(reply["result"].get("checkout").is_none(), "{reply}");
+    assert!(
+        settled_calls(&probe, offset).is_empty(),
+        "{}",
+        probe.calls()
+    );
+}
