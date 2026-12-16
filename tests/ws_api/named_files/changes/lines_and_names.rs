@@ -2066,12 +2066,13 @@ fn each_pending_and_not_known_yet_reply_is_exact() {
     let base = found(fixture, &fresh, "base.txt");
     fs::write(other.join("moved.txt"), "head moves\n").unwrap();
     commit_all(&other, "move head");
-    fs::write(stand_in.log.parent().unwrap().join("stall-status"), "").unwrap();
+    let stall = other.join(".git/stall");
+    fs::write(&stall, "").unwrap();
     let reply = fixture.request(
         "pane.name.find",
         json!({"pane_id":fresh,"name":"original","file_id":base}),
     );
-    fs::remove_file(stand_in.log.parent().unwrap().join("stall-status")).unwrap();
+    fs::remove_file(stall).unwrap();
     assert_eq!(
         reply["result"],
         json!({
@@ -2079,6 +2080,9 @@ fn each_pending_and_not_known_yet_reply_is_exact() {
             "partial":true,"age_ms":0,"took_ms":0,"retry_ms":500
         })
     );
+    let ready = find(fixture, &fresh, "original", &base);
+    assert_eq!(ready["result"]["checkout"]["name"], "fresh", "{ready}");
+    assert_eq!(ready["result"]["total"], 1, "{ready}");
 }
 
 /// The four calls with a file id and a commit id the pane can no longer
