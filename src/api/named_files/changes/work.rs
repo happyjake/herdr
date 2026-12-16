@@ -657,12 +657,12 @@ fn render(
             more += 1;
             continue;
         }
-        let header = entry.evidence.header.as_ref().or_else(|| {
+        let header = entry.evidence.display_header(
             entry
                 .flight
                 .as_ref()
-                .and_then(|flight| flight.work_header())
-        });
+                .and_then(|flight| flight.work_header()),
+        );
         let Some((header, ahead)) = header else {
             if matches!(answer, Some(Answer::GitFailed(_))) {
                 if candidate.own {
@@ -682,8 +682,9 @@ fn render(
         .into_iter()
         .filter_map(|(yes, why)| yes.then_some(why))
         .collect();
+        let checkout_id = header.checkout.id.clone();
         let mut section = WorkSection {
-            checkout: header.clone(),
+            checkout: header,
             why,
             panes: candidate.panes.into_iter().map(|pane| pane.pane).collect(),
             total: None,
@@ -704,7 +705,7 @@ fn render(
                 hidden += report.hidden;
                 section.total = Some(report.total);
                 section.hidden = Some(report.hidden);
-                section.ahead = *ahead;
+                section.ahead = ahead;
                 section.changed_ms = report.changed_ms;
                 section.age_ms = held.map(|ready| ms(ready.finished.elapsed()));
                 if !count_only {
@@ -742,7 +743,7 @@ fn render(
                 partial = true;
             }
         }
-        grants.push((header.checkout.id.clone(), candidate.repo.root));
+        grants.push((checkout_id, candidate.repo.root));
         sections.push(section);
     }
     table

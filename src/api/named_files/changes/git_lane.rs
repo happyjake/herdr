@@ -115,6 +115,47 @@ pub(super) struct WorkEvidence {
     pub(super) header: Option<(WorkCheckout, Option<u64>)>,
 }
 
+impl WorkEvidence {
+    pub(super) fn display_header(
+        &self,
+        in_flight: Option<&(WorkCheckout, Option<u64>)>,
+    ) -> Option<(WorkCheckout, Option<u64>)> {
+        let latest = self.latest.as_ref();
+        let read_header = latest.and_then(|ready| ready.work_header.as_ref());
+        let held = read_header.or(self.header.as_ref()).or(in_flight)?;
+        let listing = latest
+            .filter(|ready| matches!(ready.answer.as_ref(), Answer::Listed(_)))
+            .or_else(|| {
+                if read_header.is_none() {
+                    self.listed.as_ref()
+                } else {
+                    None
+                }
+            });
+        let Some(listing) = listing else {
+            return Some(held.clone());
+        };
+        let Answer::Listed(report) = listing.answer.as_ref() else {
+            return Some(held.clone());
+        };
+        // The repository label identifies the layout. The branch fields and
+        // ahead count describe the particular read supplying the numbers.
+        let ahead = listing
+            .work_header
+            .as_ref()
+            .filter(|(work, _)| work.checkout == report.checkout)
+            .and_then(|(_, ahead)| *ahead)
+            .or_else(|| report.checkout.on_default.then_some(0));
+        Some((
+            WorkCheckout {
+                repo: held.0.repo.clone(),
+                checkout: report.checkout.clone(),
+            },
+            ahead,
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Ready {
     pub(super) answer: Arc<Answer>,
