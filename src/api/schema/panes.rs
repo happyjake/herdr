@@ -2206,7 +2206,7 @@ pub enum PaneFileEdge {
 pub struct PaneFileInfo {
     #[serde(skip)]
     #[schemars(skip)]
-    pub(crate) checkout: Option<FileCheckout>,
+    pub(crate) checkout: Option<Box<FileCheckout>>,
     pub name: String,
     pub path: String,
     pub size: u64,

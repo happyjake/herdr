@@ -342,7 +342,7 @@ impl OpenState {
     ) -> Result<String, Failure> {
         let prefix = opened.sniff_prefix()?;
         let mut file = self.file_info(path, policy, opened.facts)?;
-        file.checkout = checkout;
+        file.checkout = checkout.map(Box::new);
 
         let level_two = params.preview == Some(2);
         let kind = if level_two {
@@ -825,7 +825,7 @@ fn encode_with(
     encode_result(
         id,
         ResponseResult::PaneFile {
-            checkout: file.checkout.take(),
+            checkout: file.checkout.take().map(|checkout| *checkout),
             file,
             text,
             image,

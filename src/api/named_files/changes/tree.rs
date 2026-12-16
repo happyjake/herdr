@@ -55,19 +55,34 @@ struct Selected {
 }
 
 enum Location {
-    Checkout {
-        repo: Repository,
-        folder: TreeFolder,
-        relative: PathBuf,
-        tracked_id: bool,
-        directory: Facts,
-        known: Option<ChangeCheckout>,
-        submission: Option<Submission>,
-    },
-    Flat {
-        root: PathBuf,
-        folder: TreeFolder,
-    },
+    Checkout(Box<CheckoutTarget>),
+    Flat { root: PathBuf, folder: TreeFolder },
+}
+
+struct CheckoutTarget {
+    repo: Repository,
+    folder: TreeFolder,
+    relative: PathBuf,
+    tracked_id: bool,
+    directory: Facts,
+    known: Option<ChangeCheckout>,
+    submission: Option<Submission>,
+}
+
+fn reached(
+    table: &PaneFiles,
+    context: &Context,
+    root: &Path,
+    policy: &Policy,
+) -> Result<Repository, PrepareError> {
+    checkouts::reached(
+        table,
+        context,
+        context.working_folder().as_deref(),
+        root,
+        policy,
+    )
+    .ok_or(PrepareError::Error("checkout_unknown"))
 }
 
 fn prepare(
@@ -110,14 +125,7 @@ fn prepare(
             if !table.tree.lock().opened(id) {
                 return Err(PrepareError::Error("folder_unknown"));
             }
-            let repo = checkouts::reached(
-                &table,
-                &context,
-                context.working_folder().as_deref(),
-                &repo.root,
-                rules,
-            )
-            .ok_or(PrepareError::Error("checkout_unknown"))?;
+            let repo = reached(&table, &context, &repo.root, rules)?;
             let relative = root
                 .strip_prefix(&repo.root)
                 .map_err(|_| PrepareError::Error("folder_unknown"))?
@@ -130,14 +138,7 @@ fn prepare(
                 .unwrap_or_else(PoisonError::into_inner)
                 .folder(id)
                 .ok_or(PrepareError::Error("folder_unknown"))?;
-            let repo = checkouts::reached(
-                &table,
-                &context,
-                context.working_folder().as_deref(),
-                &path.checkout,
-                rules,
-            )
-            .ok_or(PrepareError::Error("checkout_unknown"))?;
+            let repo = reached(&table, &context, &path.checkout, rules)?;
             tracked_id = true;
             (repo, path.path)
         }
@@ -149,15 +150,11 @@ fn prepare(
                 .unwrap_or_else(PoisonError::into_inner)
                 .root(id)
                 .ok_or(PrepareError::Error("checkout_unknown"))?;
-            checkouts::reached(
-                &table,
-                &context,
-                context.working_folder().as_deref(),
-                &root,
-                rules,
-            )
-            .filter(|repo| checkout_id(&repo.root) == *id)
-            .ok_or(PrepareError::Error("checkout_unknown"))?
+            let repo = reached(&table, &context, &root, rules)?;
+            if checkout_id(&repo.root) != *id {
+                return Err(PrepareError::Error("checkout_unknown"));
+            }
+            repo
         } else {
             chosen_checkout(&context, &table, None, rules)?.0
         };
@@ -196,7 +193,7 @@ fn prepare(
     Ok(Selected {
         table,
         policy,
-        location: Location::Checkout {
+        location: Location::Checkout(Box::new(CheckoutTarget {
             repo,
             folder,
             relative,
@@ -204,7 +201,7 @@ fn prepare(
             directory,
             known,
             submission,
-        },
+        })),
     })
 }
 
@@ -257,15 +254,16 @@ pub(in crate::api) fn handle_tree(
         None | Some(Err(PrepareError::Pending)) => return tree_reply(id, result, start),
     };
     let rendered = match location {
-        Location::Checkout {
-            repo,
-            folder,
-            relative,
-            tracked_id,
-            directory,
-            known,
-            submission,
-        } => {
+        Location::Checkout(target) => {
+            let CheckoutTarget {
+                repo,
+                folder,
+                relative,
+                tracked_id,
+                directory,
+                known,
+                submission,
+            } = *target;
             result.checkout = known;
             let query = CheckoutLevel {
                 repo,
@@ -679,7 +677,10 @@ pub(in crate::api::named_files) fn flat_file_allowed(
     path: &Path,
 ) -> bool {
     path.starts_with(root)
-        && policy.allows_canonical(path)
+        && path
+            .ancestors()
+            .take_while(|path| path.starts_with(root))
+            .all(|path| policy.allows_canonical(path))
         && path.parent().is_some_and(outside_repositories)
 }
 
