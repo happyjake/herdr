@@ -354,21 +354,21 @@ pub(super) fn preview(
     bytes: Arc<Bytes>,
 ) -> Result<String, &'static str> {
     #[cfg(debug_assertions)]
-    if let Some(delay) = std::env::var("HERDR_TEST_COMMIT_PREVIEW_MS")
-        .ok()
-        .and_then(|delay| delay.parse().ok())
+    if let Some(log) = std::env::var_os("CHANGE_TEST_LOG")
+        .filter(|_| std::env::var_os("HERDR_TEST_COMMIT_STALL_PREVIEW").is_some())
     {
-        if let Some(log) = std::env::var_os("CHANGE_TEST_LOG") {
-            let path = PathBuf::from(log).with_file_name("preview-renders");
-            if let Ok(mut log) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(log, "render");
-            }
+        let log = PathBuf::from(log);
+        if let Ok(mut count) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.with_file_name("preview-renders"))
+        {
+            let _ = writeln!(count, "render");
         }
-        std::thread::sleep(std::time::Duration::from_millis(delay));
+        let stall = log.with_file_name("stall-preview");
+        while stall.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     let path = entry.root.join(&entry.row.target.path);
     let file = PaneFileInfo {

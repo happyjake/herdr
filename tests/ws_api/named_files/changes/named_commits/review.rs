@@ -253,7 +253,8 @@ fn named_commits_stalled_own_batch_yields_to_checkout_requests() {
             _ => json!({"pane_id":pane,"count_only":true}),
         };
         let (reply, _, micros) = socket(f, method, args);
-        assert!(micros < 250_000, "{method} took {micros} us");
+        // Include the socket and scheduler allowance used by the hold proofs.
+        assert!(micros < 300_000, "{method} took {micros} us");
         assert!(
             lane_calls(&stand)[before..]
                 .iter()
@@ -370,18 +371,20 @@ fn named_commits_log_rows_keep_every_confirmed_mark() {
 #[cfg(debug_assertions)]
 fn named_commits_slow_preview_is_rendered_once_across_retries() {
     let _lock = test_lock();
-    let stand = stand_in(&[("HERDR_TEST_COMMIT_PREVIEW_MS", "750")]);
+    let stand = stand_in(&[("HERDR_TEST_COMMIT_STALL_PREVIEW", "1")]);
     let f = &stand.fixture;
     let root = checkout(f, "own");
     let pane = f.pane_at(&root);
     let id = show(f, &pane, &tip(&root));
     let list = files(f, &pane, &id);
     let params = json!({"pane_id":pane,"file_id":file(&list,"base.txt")["id"]});
-    let (first, _, micros) = socket(f, "pane.file.open", params.clone());
+    let stall = stand.log.with_file_name("stall-preview");
+    fs::write(&stall, "").unwrap();
+    let (first, _, _) = socket(f, "pane.file.open", params.clone());
     assert_eq!(code(&first), "file_busy");
-    assert!(micros < 300_000);
     let (second, _, _) = socket(f, "pane.file.open", params.clone());
     assert_eq!(code(&second), "file_busy");
+    fs::remove_file(stall).unwrap();
     assert!(
         until_time(Duration::from_secs(3), || {
             let (reply, _, _) = socket(f, "pane.file.open", params.clone());
