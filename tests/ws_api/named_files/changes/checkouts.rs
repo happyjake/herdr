@@ -16,7 +16,7 @@ pub(super) fn stand_in(extra_env: &[(&str, &str)]) -> StandIn {
     StandIn::with_env(&env)
 }
 
-fn base(stand_in: &StandIn) -> PathBuf {
+pub(super) fn base(stand_in: &StandIn) -> PathBuf {
     stand_in.log.parent().unwrap().canonicalize().unwrap()
 }
 
@@ -86,7 +86,7 @@ pub(super) fn complete(fixture: &NamedFileServer, method: &str, params: Value) -
     }
 }
 
-fn checkouts(fixture: &NamedFileServer, pane: &str) -> Value {
+pub(super) fn checkouts(fixture: &NamedFileServer, pane: &str) -> Value {
     let reply = complete(fixture, "pane.checkouts", json!({"pane_id":pane}));
     assert_eq!(reply["result"]["type"], "pane_checkouts", "{reply}");
     reply["result"].clone()
@@ -102,7 +102,7 @@ pub(super) fn card(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
     complete(fixture, "pane.commit.card", json!({"pane_id":pane,"id":id}))
 }
 
-fn raw(fixture: &NamedFileServer, method: &str, params: Value) -> String {
+pub(super) fn raw(fixture: &NamedFileServer, method: &str, params: Value) -> String {
     let mut socket = UnixStream::connect(&fixture.server.as_ref().unwrap().socket_path).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1655,7 +1655,7 @@ fn a_file_in_a_nested_repository_reaches_the_inner_one_in_either_order() {
 
 /// The lane processes of `command` that ran at once, at most, from the
 /// stand-in's log of starts and ends.
-fn most_at_once(stand_in: &StandIn, command: &str) -> usize {
+pub(super) fn most_at_once(stand_in: &StandIn, command: &str) -> usize {
     let mut running = HashSet::new();
     let mut most = 0;
     for line in stand_in.calls().lines() {
