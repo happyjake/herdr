@@ -64,6 +64,67 @@ fn read_events(log: &Path) -> Vec<String> {
 }
 
 #[test]
+fn work_search_uses_published_headers_while_status_is_stalled() {
+    let _lock = test_lock();
+    let mut observations = Vec::new();
+    for stalled in 0..2 {
+        let stand_in = stand_in(&[]);
+        let fixture = &stand_in.fixture;
+        let (pane, _, _) = family(fixture, &[7, 7]);
+        let stalled_name = format!("repo-{stalled:02}");
+        let healthy_name = format!("repo-{:02}", 1 - stalled);
+        let stall = base(&stand_in).join(format!("stall-status-{stalled_name}"));
+        fs::write(&stall, "").unwrap();
+        let known = work_until(fixture, &pane, true, |reply| {
+            sections(reply).len() == 2
+                && section(reply, &healthy_name)["total"].is_number()
+                && section(reply, &stalled_name).get("total").is_none()
+        });
+        let child = stand_in.child_matching(0, |line| {
+            line.contains(&format!("/{stalled_name} ")) && line.contains(" status ")
+        });
+        let answer = search(fixture, &pane, "needle");
+        let answer = if groups(&answer)
+            .iter()
+            .any(|group| group["checkout"]["name"] == healthy_name && group["total"] == 7)
+        {
+            answer
+        } else {
+            thread::sleep(Duration::from_millis(500));
+            search(fixture, &pane, "needle")
+        };
+        assert!(alive(child));
+        observations.push((stalled_name, healthy_name, known, answer));
+        fs::remove_file(stall).unwrap();
+        let settled = whole(fixture, &pane, "needle");
+        assert_eq!(groups(&settled).len(), 2, "{settled}");
+        for group in groups(&settled) {
+            assert_eq!(group["files"].as_array().unwrap().len(), 5, "{group}");
+        }
+    }
+    let actual: Vec<_> = observations
+        .iter()
+        .map(|(_, healthy, _, answer)| {
+            let rows = groups(answer)
+                .iter()
+                .find(|group| group["checkout"]["name"] == *healthy)
+                .and_then(|group| group["files"].as_array())
+                .map_or(0, Vec::len);
+            (groups(answer).len(), rows)
+        })
+        .collect();
+    assert_eq!(actual, [(2, 5), (2, 5)]);
+    for (stalled, healthy, known, answer) in observations {
+        for name in [&stalled, &healthy] {
+            assert_eq!(
+                group(&answer, name)["checkout"],
+                section(&known, name)["checkout"]
+            );
+        }
+    }
+}
+
+#[test]
 fn each_work_checkout_has_its_own_matches_and_row_limit() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
