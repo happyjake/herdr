@@ -392,6 +392,53 @@ fn written_files_reach_confirms_groups_and_opens_named_commit_files() {
 }
 
 #[test]
+fn written_files_clearing_written_reach_keeps_the_named_commit_group() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let root = fixture.home.join("checkout");
+    let file = edited(&root);
+    let transcript = record(&fixture, "session");
+    write_record(&transcript, &claude_write(&file, "write", 1));
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    let written = ready(&fixture, &pane, WORK);
+    assert!(sections(&written)
+        .iter()
+        .any(|section| section["why"] == json!(["written"])));
+    name_file(&fixture, &pane, &file);
+    let hash = git(&root, &["rev-parse", "HEAD"]);
+    fixture.print(&pane, &format!("{}\nrows ready", hash.trim()));
+    let id = eventually(|| {
+        let result = reply(
+            &fixture,
+            READ,
+            json!({
+                "pane_id":pane,"source":"recent","lines":24,"named_files":true,"named_commits":true
+            }),
+        );
+        result["result"]["read"]["commits"][0]["id"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let has_group = |result: &Value| result["groups"][0]["commits"][0]["id"] == id;
+    eventually(|| has_group(&ask(&fixture, &pane, "pane.commits.named")).then_some(()));
+
+    report_session(&fixture, &pane, "claude", "cleared", None, 2);
+    let named = ask(&fixture, &pane, NAMED);
+    assert_ne!(state(&named), "ready");
+    assert!(rows(&named)
+        .iter()
+        .any(|row| row["name"] == "base.txt" && row["written"] != true));
+    for _ in 0..4 {
+        let result = ask(&fixture, &pane, "pane.commits.named");
+        assert!(
+            has_group(&result),
+            "the Named commit group must stay visible through the clear: {result}"
+        );
+    }
+}
+
+#[test]
 fn written_files_outside_survives_a_child_close_with_both_workers_held() {
     let _lock = test_lock();
     let fixture = fixture();

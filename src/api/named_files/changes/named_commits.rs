@@ -395,13 +395,12 @@ impl Job {
         let cwd = context.working_folder();
         let family = checkouts::resolve_family(&context, policy);
         let written = context.written.view_for_policy(policy);
-        let independent = checkouts::independent_reach(
-            cwd.as_deref(),
-            &family,
-            policy,
+        let independent = checkouts::family_reach(cwd.as_deref(), &family, policy);
+        let mut reach = independent.clone();
+        checkouts::add_written_reach(
+            &mut reach,
             written.repos().into_iter().map(|candidate| candidate.repo),
         );
-        let mut reach = independent.clone();
         checkouts::add_named_reach(&mut reach, table, policy, None);
         let own = reach.own.as_ref().map(|repo| &repo.root);
         let work = super::work::marks(&context, &self.listing, &self.lane);
@@ -429,6 +428,8 @@ impl Job {
                 })
             })
             .collect();
+        // Written reach can disappear between judgments. Keep any Named
+        // witnesses for these repositories as well.
         if repositories.iter().any(|repo| !repo.independent) {
             let mut walk = checkouts::Walk::new(policy);
             for entry in table.named_entries() {

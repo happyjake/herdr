@@ -85,6 +85,11 @@ pub(super) fn independent_reach(
     written: impl IntoIterator<Item = Repository>,
 ) -> Reach {
     let mut reach = family_reach(cwd, family, policy);
+    add_written_reach(&mut reach, written);
+    reach
+}
+
+pub(super) fn add_written_reach(reach: &mut Reach, written: impl IntoIterator<Item = Repository>) {
     for repo in written {
         if reach.repositories.len() >= REPOSITORY_LIMIT {
             break;
@@ -97,7 +102,6 @@ pub(super) fn independent_reach(
             reach.repositories.push(repo);
         }
     }
-    reach
 }
 
 pub(super) fn family_reach(
