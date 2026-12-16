@@ -221,9 +221,9 @@ impl PaneWritten {
         let result = records.read(&session, home.as_deref(), &mut audit, active, relocated);
         let found = result.as_ref().is_ok_and(Option::is_some);
         let held = match result {
-            Ok(Some(facts)) if active() => {
-                Some(Arc::new(Snapshot::build(facts, &listing, &mut audit)))
-            }
+            Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
+                facts, &listing, &mut audit, active,
+            ))),
             Err(_) => {
                 records = records::Records::default();
                 None
@@ -318,7 +318,12 @@ impl Snapshot {
         self.policy.as_ref().map(|policy| policy.generation)
     }
 
-    fn build(facts: records::ReadFacts, listing: &Arc<Listing>, audit: &mut Audit) -> Self {
+    fn build(
+        facts: records::ReadFacts,
+        listing: &Arc<Listing>,
+        audit: &mut Audit,
+        active: impl Fn() -> bool,
+    ) -> Self {
         let snapshot = listing.policy.get();
         let policy = snapshot.as_ref().map(|snapshot| &snapshot.policy);
         let mut paths = HashSet::new();
@@ -326,6 +331,9 @@ impl Snapshot {
         let mut repos = HashMap::<PathBuf, WrittenRepo>::new();
         let mut walk = policy.map(Walk::new);
         for (index, (path, fact)) in facts.writes.into_iter().enumerate() {
+            if !active() {
+                break;
+            }
             paths.insert(path.clone());
             let (Some(walk), Some(policy)) = (&mut walk, policy) else {
                 continue;

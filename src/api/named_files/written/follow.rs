@@ -77,7 +77,7 @@ impl Record {
         let mut skipping = cursor.skipping;
         while active() {
             let before = lines.consumed;
-            let next = lines.next()?;
+            let next = lines.next(&active)?;
             let consumed = lines.consumed;
             match next {
                 Line::Complete => {
@@ -95,6 +95,9 @@ impl Record {
                     break;
                 }
             }
+        }
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         let checkpoint = if offset == cursor.offset {
             cursor.checkpoint
@@ -147,22 +150,22 @@ impl<R: Read> Read for Counted<'_, R> {
     }
 }
 
-pub(super) struct Lines<R> {
+struct Lines<R> {
     reader: BufReader<R>,
-    pub(super) line: Vec<u8>,
+    line: Vec<u8>,
     skipping: bool,
     consumed: u64,
     complete: bool,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) enum Line {
+enum Line {
     Complete,
     End,
 }
 
 impl<R: Read> Lines<R> {
-    pub(super) fn new(reader: R, skipping: bool) -> Self {
+    fn new(reader: R, skipping: bool) -> Self {
         Self {
             reader: BufReader::with_capacity(BUFFER, reader),
             line: Vec::new(),
@@ -172,13 +175,16 @@ impl<R: Read> Lines<R> {
         }
     }
 
-    pub(super) fn next(&mut self) -> io::Result<Line> {
+    fn next(&mut self, active: impl Fn() -> bool) -> io::Result<Line> {
         if self.complete {
             self.line.clear();
             self.skipping = false;
         }
         self.complete = false;
         loop {
+            if !active() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let buffer = match self.reader.fill_buf() {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,

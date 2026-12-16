@@ -76,7 +76,7 @@ const SUMMARY_CHARS: usize = 480;
 const MAX_RECORD_DIRS_SCANNED: usize = 2048;
 
 /// Entries one search reads out of a single directory.
-const MAX_RECORD_ENTRIES_SCANNED: usize = 4096;
+pub(crate) const MAX_RECORD_ENTRIES_SCANNED: usize = 4096;
 
 /// A title the harness writes for every conversation, which therefore says
 /// nothing about this one.

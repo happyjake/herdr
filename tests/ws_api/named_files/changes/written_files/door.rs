@@ -192,6 +192,41 @@ fn written_files_agy_subagent_metadata_uses_buffered_reads() {
 }
 
 #[test]
+fn written_files_agy_caps_metadata_reads_over_the_whole_walk() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let session = |index: usize| format!("00000000-0000-4000-8000-{index:012x}");
+    for index in 0..=65 {
+        let brain = agy_brain(&fixture, &session(index));
+        write_record(&agy_log(&brain), "");
+        if index < 65 {
+            let meta = json!({"conversationId":session(index + 1),"text":MARKER});
+            write_record(
+                &brain.join(".system_generated/subagents/child.json"),
+                &meta.to_string(),
+            );
+        }
+    }
+    let file = fixture.home.join("last.txt");
+    fs::write(&file, "fixture").unwrap();
+    write_record(
+        &agy_log(&agy_brain(&fixture, &session(64))),
+        &agy_write(&file),
+    );
+    report_session(&fixture, &pane, "agy", &session(0), None, 1);
+    outside_id(&ready(&fixture, &pane, WORK), "last.txt");
+    assert_eq!(
+        audit(&fixture)
+            .lines()
+            .filter(|line| *line == "open header worker")
+            .count(),
+        64,
+        "the metadata limit spans the whole walk",
+    );
+}
+
+#[test]
 fn written_files_closed_agy_discovery_releases_both_workers() {
     let _lock = test_lock();
     let fixture = fixture();

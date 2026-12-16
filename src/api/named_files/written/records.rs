@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -10,17 +10,20 @@ use serde_json::value::RawValue;
 use time::{Date, Month, OffsetDateTime};
 
 use crate::api::schema::{AgentSessionInfo, PromptTrailAgent};
-use crate::prompt_trail;
+use crate::platform::named_file::descriptor_facts;
+use crate::prompt_trail::{self, MAX_RECORD_ENTRIES_SCANNED};
 
 use super::audit::Audit;
-use super::follow::{Counted, Cursor, Line, Lines, Record};
+use super::follow::{Counted, Cursor, Record};
 use super::parser::{Reader, Seen};
 
 const PATH_LIMIT: usize = 4096;
 const CHILD_LIMIT: usize = 64;
 const DAYS: usize = 14;
 const HEADERS: usize = 512;
+const HEADER_LINE_LIMIT: usize = 64 * 1024;
 const AGY_FULL: &str = "transcript_full.jsonl";
+const AGY_METADATA_LIMIT: u64 = 1024 * 1024;
 const AGY_PENDING: usize = 256;
 const AGY_RETRY_FOR: Duration = Duration::from_secs(60);
 
@@ -136,9 +139,12 @@ impl Follower {
         }
     }
 
-    fn retry_pending(&mut self, writes: &mut Writes, audit: &mut Audit) {
+    fn retry_pending(&mut self, writes: &mut Writes, audit: &mut Audit, active: impl Fn() -> bool) {
         let now = Instant::now();
         self.pending.retain(|pending| {
+            if !active() {
+                return true;
+            }
             if now.duration_since(pending.read_at) >= AGY_RETRY_FOR {
                 return false;
             }
@@ -223,15 +229,18 @@ impl Records {
         let mut paths = vec![main.clone()];
         if let Some(home) = home {
             let children = match agent {
-                PromptTrailAgent::Claude => claude_children(&main),
-                PromptTrailAgent::Codex => self.codex_children(home, &main, &session.value, audit),
-                PromptTrailAgent::Agy => agy_children(home, &main, audit),
+                PromptTrailAgent::Claude => claude_children(&main, &active),
+                PromptTrailAgent::Codex => {
+                    self.codex_children(home, &main, &session.value, audit, &active)
+                }
+                PromptTrailAgent::Agy => agy_children(home, &main, audit, &active),
                 PromptTrailAgent::Pi => Vec::new(),
             };
             let mut unique = HashSet::from([main]);
             paths.extend(
                 children
                     .into_iter()
+                    .take_while(|_| active())
                     .filter_map(|path| {
                         let path = path.canonicalize().ok()?;
                         if !path.starts_with(home)
@@ -243,6 +252,9 @@ impl Records {
                     })
                     .take(CHILD_LIMIT),
             );
+        }
+        if !active() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         self.followers.retain(|path, follower| {
             let held = paths.contains(path);
@@ -297,7 +309,7 @@ impl Records {
         // A failed stream cannot evict another record's paths by emitting
         // writes before the error. Admit only writes from a completed read.
         let mut read_writes = Writes::default();
-        follower.retry_pending(&mut read_writes, audit);
+        follower.retry_pending(&mut read_writes, audit, &active);
         self.seen.select(record);
         let now = Instant::now();
         file.read(&mut follower.cursor, audit, active, |line, audit| {
@@ -339,6 +351,7 @@ impl Records {
         main: &Path,
         id: &str,
         audit: &mut Audit,
+        active: impl Fn() -> bool,
     ) -> Vec<PathBuf> {
         let root = home.join(".codex/sessions");
         let first = main.parent().and_then(day_from_path);
@@ -351,15 +364,20 @@ impl Records {
             .take_while(|day| first.is_none_or(|first| *day >= first));
         let mut paths = Vec::new();
         for day in days {
+            if !active() {
+                return Vec::new();
+            }
             let folder = root.join(format!(
                 "{}/{:02}/{:02}",
                 day.year(),
                 u8::from(day.month()),
                 day.day()
             ));
-            paths.extend(regular_entries(&folder, |name| {
-                name.starts_with("rollout-") && name.ends_with(".jsonl")
-            }));
+            paths.extend(regular_entries(
+                &folder,
+                |name| name.starts_with("rollout-") && name.ends_with(".jsonl"),
+                &active,
+            ));
         }
         paths.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
         let present: HashSet<_> = paths.iter().map(|(path, _)| path.as_path()).collect();
@@ -367,6 +385,9 @@ impl Records {
             .retain(|path, _| present.contains(path.as_path()));
         let mut opened = 0;
         for (path, _) in &paths {
+            if !active() {
+                return Vec::new();
+            }
             if opened == HEADERS {
                 break;
             }
@@ -380,7 +401,7 @@ impl Records {
                 continue;
             }
             opened += 1;
-            if let Ok(header) = codex_header(&canonical, audit) {
+            if let Ok(header) = codex_header(&canonical, audit, &active) {
                 self.headers.insert(path.clone(), header);
             }
         }
@@ -388,6 +409,9 @@ impl Records {
         loop {
             let before = ancestors.len();
             for header in self.headers.values().filter_map(|header| header.0.as_ref()) {
+                if !active() {
+                    return Vec::new();
+                }
                 if ancestors.contains(header.1.as_str()) {
                     ancestors.insert(header.0.as_str());
                 }
@@ -398,6 +422,7 @@ impl Records {
         }
         paths
             .into_iter()
+            .take_while(|_| active())
             .filter_map(|(path, _)| {
                 let (child, parent) = self.headers.get(&path)?.0.as_ref()?;
                 (child != id && ancestors.contains(parent.as_str())).then_some(path)
@@ -419,80 +444,118 @@ fn day_from_path(path: &Path) -> Option<Date> {
     Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
 }
 
-fn claude_children(main: &Path) -> Vec<PathBuf> {
+fn claude_children(main: &Path, active: impl Fn() -> bool) -> Vec<PathBuf> {
     let Some(stem) = main.file_stem() else {
         return Vec::new();
     };
     let folder = main.with_file_name(stem).join("subagents");
-    newest(regular_entries(&folder, |name| {
-        name.starts_with("agent-") && name.ends_with(".jsonl")
-    }))
+    newest(regular_entries(
+        &folder,
+        |name| name.starts_with("agent-") && name.ends_with(".jsonl"),
+        active,
+    ))
 }
 
-fn agy_children(home: &Path, main: &Path, audit: &mut Audit) -> Vec<PathBuf> {
+fn agy_children(
+    home: &Path,
+    main: &Path,
+    audit: &mut Audit,
+    active: impl Fn() -> bool,
+) -> Vec<PathBuf> {
     let Some(parent) = main.ancestors().nth(3) else {
         return Vec::new();
     };
-    let mut pending = VecDeque::from([parent.to_path_buf()]);
+    let mut pending = BTreeSet::new();
+    queue_agy_metadata(parent, &mut pending, CHILD_LIMIT, &active);
     let mut visited = HashSet::from([parent.to_path_buf()]);
     let mut children = Vec::new();
     let brain = home.join(".gemini/antigravity-cli/brain");
-    while let Some(parent) = pending.pop_front() {
-        let folder = parent.join(".system_generated/subagents");
-        for (path, _) in regular_entries(&folder, |name| name.ends_with(".json")) {
-            let Ok(path) = path.canonicalize() else {
-                continue;
-            };
-            if !path.starts_with(home) {
-                continue;
-            }
-            let Ok(file) = audit.open(&path, true) else {
-                continue;
-            };
-            let bounded = file.take(16 * 1024 * 1024);
-            let Ok(metadata) =
-                serde_json::from_reader::<_, AgyChild>(Counted::header(bounded, audit))
-            else {
-                continue;
-            };
-            if !crate::agent_resume::valid_agy_conversation_id(&metadata.conversation_id) {
-                continue;
-            }
-            let child = brain.join(metadata.conversation_id);
-            if !visited.insert(child.clone()) {
-                continue;
-            }
-            let full = child.join(".system_generated/logs").join(AGY_FULL);
-            if let Ok(file) = full.symlink_metadata() {
-                if file.is_file() {
-                    children.push((full, file.modified().ok()));
-                }
-            }
-            pending.push_back(child);
+    for remaining in (0..CHILD_LIMIT).rev() {
+        if !active() {
+            break;
         }
+        let Some((_, path)) = pending.pop_last() else {
+            break;
+        };
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        if !path.starts_with(home) {
+            continue;
+        }
+        let Ok((file, size)) = open_metadata(&path, audit) else {
+            continue;
+        };
+        if size > AGY_METADATA_LIMIT {
+            continue;
+        }
+        let buffered = BufReader::new(Counted::header(file, audit).take(size));
+        let Ok(metadata) = serde_json::from_reader::<_, AgyChild>(buffered) else {
+            continue;
+        };
+        if !crate::agent_resume::valid_agy_conversation_id(&metadata.conversation_id) {
+            continue;
+        }
+        let child = brain.join(metadata.conversation_id);
+        if !visited.insert(child.clone()) {
+            continue;
+        }
+        let full = child.join(".system_generated/logs").join(AGY_FULL);
+        if let Ok(file) = full.symlink_metadata() {
+            if file.is_file() {
+                children.push((full, file.modified().ok()));
+            }
+        }
+        queue_agy_metadata(&child, &mut pending, remaining, &active);
     }
     newest(children)
+}
+
+fn queue_agy_metadata(
+    parent: &Path,
+    pending: &mut BTreeSet<(Option<SystemTime>, PathBuf)>,
+    remaining: usize,
+    active: impl Fn() -> bool,
+) {
+    if remaining == 0 {
+        return;
+    }
+    let folder = parent.join(".system_generated/subagents");
+    for (path, modified) in regular_entries(&folder, |name| name.ends_with(".json"), active) {
+        pending.insert((modified, path));
+        if pending.len() > remaining {
+            pending.pop_first();
+        }
+    }
 }
 
 fn regular_entries(
     folder: &Path,
     keep: impl Fn(&str) -> bool,
+    active: impl Fn() -> bool,
 ) -> Vec<(PathBuf, Option<SystemTime>)> {
-    let Ok(entries) = fs::read_dir(folder) else {
+    if !active() {
+        return Vec::new();
+    }
+    let Ok(mut entries) =
+        fs::read_dir(folder).map(|entries| entries.take(MAX_RECORD_ENTRIES_SCANNED))
+    else {
         return Vec::new();
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            if !keep(entry.file_name().to_str()?) {
-                return None;
+    let mut regular = Vec::new();
+    while active() {
+        let Some(entry) = entries.next() else { break };
+        let Ok(entry) = entry else { continue };
+        if !entry.file_name().to_str().is_some_and(&keep) {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata() {
+            if metadata.is_file() {
+                regular.push((entry.path(), metadata.modified().ok()));
             }
-            let metadata = entry.metadata().ok()?;
-            metadata
-                .is_file()
-                .then(|| (entry.path(), metadata.modified().ok()))
-        })
-        .collect()
+        }
+    }
+    regular
 }
 
 fn newest(mut entries: Vec<(PathBuf, Option<SystemTime>)>) -> Vec<PathBuf> {
@@ -502,18 +565,21 @@ fn newest(mut entries: Vec<(PathBuf, Option<SystemTime>)>) -> Vec<PathBuf> {
 
 struct Header(Option<(String, String)>);
 
-fn codex_header(path: &Path, audit: &mut Audit) -> io::Result<Header> {
+fn open_metadata(path: &Path, audit: &mut Audit) -> io::Result<(File, u64)> {
     let file = audit.open(path, true)?;
-    let mut lines = Lines::new(Counted::header(file, audit), false);
-    let mut relation = None;
+    let size = descriptor_facts(&file)?.size;
+    Ok((file, size))
+}
+
+fn codex_header(path: &Path, audit: &mut Audit, active: impl Fn() -> bool) -> io::Result<Header> {
+    let (file, _) = open_metadata(path, audit)?;
+    let mut reader = Counted::header(file, audit);
     // A fork can put the parent's session header immediately before its own.
     for _ in 0..2 {
-        if lines.next()? == Line::End {
-            return relation
-                .map(|relation| Header(Some(relation)))
-                .ok_or(io::ErrorKind::UnexpectedEof.into());
-        }
-        let Ok(line) = serde_json::from_slice::<MetaLine<'_>>(&lines.line) else {
+        let Some(line) = read_header_line(&mut reader, &active)? else {
+            break;
+        };
+        let Ok(line) = serde_json::from_slice::<MetaLine<'_>>(&line) else {
             break;
         };
         if line.kind != "session_meta" {
@@ -528,10 +594,30 @@ fn codex_header(path: &Path, audit: &mut Audit) -> io::Result<Header> {
             Some(source.subagent.thread_spawn.parent_thread_id)
         });
         if let Some(parent) = parent {
-            relation = Some((meta.id, parent));
+            return Ok(Header(Some((meta.id, parent))));
         }
     }
-    Ok(Header(relation))
+    Ok(Header(None))
+}
+
+fn read_header_line(
+    reader: &mut impl Read,
+    active: impl Fn() -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    // Read through the newline without prefetching a message from this rollout.
+    let mut line = Vec::new();
+    let mut byte = [0];
+    while active() {
+        reader.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return Ok(Some(line));
+        }
+        if line.len() == HEADER_LINE_LIMIT {
+            return Ok(None);
+        }
+        line.push(byte[0]);
+    }
+    Err(io::ErrorKind::Interrupted.into())
 }
 
 #[derive(Deserialize)]
