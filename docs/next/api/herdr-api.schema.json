@@ -9577,6 +9577,9 @@
             },
             "untracked": {
               "type": "boolean"
+            },
+            "written": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -10878,6 +10881,9 @@
             },
             "printed": {
               "type": "string"
+            },
+            "written": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -11530,6 +11536,10 @@
             "work": {
               "description": "The server supports `pane.work` and marks work checkouts in `pane.checkouts`.",
               "type": "boolean"
+            },
+            "written": {
+              "description": "File listings can mark writes from the pane family's session records.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -11547,6 +11557,65 @@
             "busy"
           ],
           "type": "string"
+        },
+        "OutsideFile": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "written_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "path",
+            "written_ms",
+            "size"
+          ],
+          "type": "object"
+        },
+        "OutsideFiles": {
+          "properties": {
+            "cut": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "files": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/OutsideFile"
+              },
+              "type": "array"
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "total",
+            "files"
+          ],
+          "type": "object"
         },
         "PaneChange": {
           "anyOf": [
@@ -11686,6 +11755,14 @@
               "minimum": 0,
               "type": "integer"
             },
+            "agent": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "checkout": {
               "anyOf": [
                 {
@@ -11740,6 +11817,16 @@
               "format": "uint",
               "minimum": 0,
               "type": "integer"
+            },
+            "written": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WrittenState"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -12539,6 +12626,9 @@
             "printed": {
               "type": "string"
             },
+            "record": {
+              "type": "boolean"
+            },
             "seq": {
               "format": "uint64",
               "minimum": 0,
@@ -12551,6 +12641,9 @@
                 "integer",
                 "null"
               ]
+            },
+            "written": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -13818,6 +13911,16 @@
                 "null"
               ]
             },
+            "outside": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/OutsideFiles"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "partial": {
               "description": "The reply is missing requested information or showing a section whose answer needs a refresh.",
               "type": "boolean"
@@ -13870,6 +13973,16 @@
               "type": [
                 "integer",
                 "null"
+              ]
+            },
+            "written": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WrittenState"
+                },
+                {
+                  "type": "null"
+                }
               ]
             }
           },
@@ -15935,9 +16048,27 @@
                 "more": {
                   "type": "boolean"
                 },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "pane_files",
                   "type": "string"
+                },
+                "written": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/WrittenState"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -17923,7 +18054,8 @@
           "enum": [
             "own",
             "started",
-            "named"
+            "named",
+            "written"
           ],
           "type": "string"
         },
@@ -17931,6 +18063,14 @@
           "properties": {
             "age_ms": {
               "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "agent": {
+              "format": "uint",
               "minimum": 0,
               "type": [
                 "integer",
@@ -18181,6 +18321,14 @@
             "source_checkout_path"
           ],
           "type": "object"
+        },
+        "WrittenState": {
+          "enum": [
+            "none",
+            "reading",
+            "ready"
+          ],
+          "type": "string"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",

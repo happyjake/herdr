@@ -1688,6 +1688,10 @@ It sends no `kind`, reads no file contents, and writes no named-file trace
 line. The request returns `named_files_off` when the operator has disabled
 named files and `pane_not_found` for an unknown pane.
 
+With `capabilities.named_files.written: true`, `pane.files` also carries
+`written` status. An entry can carry `written: true` for a successful
+agent write and `record: true` for a session record the server follows.
+
 **Changes in a pane's checkout.** Servers on macOS and Linux offer this;
 others leave `capabilities.named_files.changes` out of the pong. When the
 pong includes `capabilities.named_files.changes: true`, call `pane.changes`
@@ -1711,6 +1715,10 @@ Renames include `from`. `added` and `removed` count changed lines for text
 files. `binary: true` identifies a binary file. `uncommitted` identifies
 changes in the index or working tree, and `untracked: true` identifies files
 outside the index.
+
+With the Written files capability, the list form includes `written`
+status and marks eligible rows with `written: true`. When the session
+data is ready, `agent` counts written files across the held listing.
 
 `total` counts allowed changes before the 500-entry limit. `hidden` counts
 changes refused by the file policy. For renames, the policy checks both
@@ -1813,6 +1821,8 @@ Terms containing a slash use the two path ranks. The worst term sets the
 file's rank. Ties put files in the checkout's kept change list first,
 followed by shorter paths and then path byte order. Those changed files
 carry `changed: true`.
+With the Written files capability, a matched row can also carry
+`written: true`.
 
 The `pane_file_search` reply includes up to 50 `files` and their true
 match count in `total`. Each file has `id`, `path`, and `printed` as in
@@ -1868,7 +1878,7 @@ in its starter chain, or an allowed changed file the pane has named in a
 reachable checkout. Closed panes can link open descendants back to the
 asking pane. Each section has a `checkout` with the same identity and
 branch fields as `pane.checkouts`, and a `why` list in `own`, `started`,
-`named` order. Started sections include up to three open panes with their
+`named`, `written` order. Started sections include up to three open panes with their
 public ids and labels, newest first.
 
 The own section comes first, followed by counted sections ordered by
@@ -1895,7 +1905,7 @@ missing or a displayed section is older than its freshness period. An
 expired answer is served with its age while Git refreshes it. The own
 section uses the two-second freshness threshold of `pane.changes`
 clients, and other sections use 15 seconds.
-Before the pane's own checkout is known the exact result is
+Before the pane's own checkout is known the base result is
 `{"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}`.
 A pane with no checkout and no qualifying sections gets
 `reason: "no_checkout"` and zero counts.
@@ -1921,6 +1931,34 @@ repository displaced by the limit can appear in a held reply until the
 next discovery finishes. If its checkout or file id is refused, ask
 `pane.work` again once for that refusal.
 `pane.checkouts` adds `work: true` to settled work checkouts.
+
+**Written files.** `capabilities.named_files.written: true` advertises
+marks from the current agent sessions of the asking pane and its open
+descendants. A write-tool outcome contributes a path and a timestamp.
+Two background jobs follow local records, including supported sub-agent
+records. They read complete new lines after the first pass and rescan a
+replaced or rewritten record. Each pane keeps up to 4,096 paths.
+
+List replies from `pane.work`, `pane.changes`, and `pane.files` give
+`written: "none"` without a local record, `"reading"` during an initial
+read, or `"ready"` after reading. While `"reading"`, ask again after
+`retry_ms: 500`. This status is independent of checkout `partial`.
+With `"ready"`, each counted work section gives `agent` across the whole
+held change listing.
+
+A checkout with a written changed file can have `"written"` in `why`.
+Written repositories fill reach after the pane's own and started
+repositories and before Named repositories. For checkouts that hold a
+written file and have no work section, a new write or a 60-second-old
+listing triggers another listing.
+
+When present, the `pane.work` list's `outside` object gives `total`, up
+to 100 regular files outside Git, and `cut` when older rows were left
+out. Each row gives `id`, `name`, `path`, `written_ms` in Unix
+milliseconds, and `size` in bytes. The rows are ordered by newest write.
+These ids work with named-file opens, stats, chunks, and tickets. The
+server rechecks access at use and returns `file_unknown` when the path
+leaves the pane family's written tables.
 
 **Checkouts in reach.** When the pong includes
 `capabilities.named_files.checkouts: true`, call `pane.checkouts` with
