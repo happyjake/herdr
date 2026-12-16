@@ -10,6 +10,8 @@ mod fixes;
 mod lines_and_names;
 #[path = "changes/marks.rs"]
 mod marks;
+#[path = "changes/named_commits.rs"]
+mod named_commits;
 #[path = "changes/search.rs"]
 mod search;
 #[path = "changes/work.rs"]
@@ -146,6 +148,8 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
         export GIT_TRACE2_EVENT
     fi
     case " $* " in
+        *' diff-tree '*)
+            while [ -e "$cwd/.git/stall-diff-tree" ]; do sleep .04; done;;
         *' grep '*)
             while [ -e "$cwd/.git/stall-grep" ]; do sleep .04; done;;
         *' blame '*)

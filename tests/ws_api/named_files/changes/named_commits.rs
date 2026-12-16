@@ -1,0 +1,588 @@
+use super::checkouts::{card, code, commits, complete, lane_calls, name_file, stand_in};
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn checkout(fixture: &NamedFileServer, name: &str) -> PathBuf {
+    let root = fixture.home.join(name);
+    repo(&root, "main");
+    root
+}
+
+fn tip(root: &Path) -> String {
+    git(root, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn print(fixture: &NamedFileServer, pane: &str, text: &str) {
+    static NEXT_PRINT: AtomicUsize = AtomicUsize::new(0);
+    let marker = format!(
+        "printed {} ready",
+        NEXT_PRINT.fetch_add(1, Ordering::Relaxed)
+    );
+    fs::write(fixture.home.join("rows.pty"), format!("{text}\n{marker}\n")).unwrap();
+    let reply = fixture.request(
+        "pane.send_text",
+        json!({"pane_id":pane,"text":"stty -echo; clear; cat \"$HOME/rows.pty\""}),
+    );
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    fixture.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+    let reply = fixture.request(
+        "pane.wait_for_output",
+        json!({"pane_id":pane,"source":"recent","lines":8,"timeout_ms":4000,
+            "match":{"type":"substring","value":marker}}),
+    );
+    assert_eq!(reply["result"]["type"], "output_matched", "{reply}");
+}
+
+fn read(fixture: &NamedFileServer, pane: &str, enabled: bool, lines: usize) -> Value {
+    let reply = fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":lines,
+            "named_files":true,"named_commits":enabled}),
+    );
+    assert_eq!(reply["result"]["type"], "pane_read", "{reply}");
+    reply["result"]["read"].clone()
+}
+
+fn marks(read: &Value) -> &[Value] {
+    read["commits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no commit marks array: {read}"))
+}
+
+fn mark_text(mark: &Value) -> String {
+    mark["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap())
+        .collect()
+}
+
+fn named(fixture: &NamedFileServer, pane: &str) -> Value {
+    let reply = fixture.request("pane.commits.named", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["type"], "pane_named_commits", "{reply}");
+    let result = reply["result"].clone();
+    assert_eq!(
+        result.get("retry_ms").is_some(),
+        result["pending"].as_u64().unwrap() > 0
+    );
+    result
+}
+
+fn poll<T>(mut check: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < end, "NOT complete after 20 s");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn marked(fixture: &NamedFileServer, pane: &str, hash: &str) -> Value {
+    poll(|| {
+        marks(&read(fixture, pane, true, 24))
+            .iter()
+            .find(|mark| mark_text(mark) == hash)
+            .map(|mark| mark["id"].clone())
+    })
+}
+
+fn show(fixture: &NamedFileServer, pane: &str, hash: &str) -> Value {
+    print(fixture, pane, hash);
+    marked(fixture, pane, hash)
+}
+
+fn files(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
+    let reply = complete(
+        fixture,
+        "pane.commit.files",
+        json!({"pane_id":pane,"id":id}),
+    );
+    assert_eq!(reply["result"]["type"], "pane_commit_files", "{reply}");
+    reply["result"].clone()
+}
+
+fn file_read(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
+    poll(|| {
+        let reply = fixture.request(method, params.clone());
+        (reply["error"]["code"] != "file_busy").then_some(reply)
+    })
+}
+
+#[test]
+fn full_and_short_hashes_open_the_same_landed_commit_card() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let hash = tip(&root);
+    let short = &hash[..7];
+    let stall = stand_in.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    print(fixture, &pane, &format!("{hash} {short}"));
+    assert!(read(fixture, &pane, false, 24).get("commits").is_none());
+    assert!(marks(&read(fixture, &pane, true, 24)).is_empty());
+    fs::remove_file(stall).unwrap();
+    let id = marked(fixture, &pane, &hash);
+    assert_eq!(marked(fixture, &pane, short), id);
+    assert_eq!(commits(fixture, &pane)["landed"][0]["id"], id);
+    assert_eq!(card(fixture, &pane, &id)["result"]["subject"], "snapshot");
+}
+
+#[test]
+fn a_second_repository_groups_its_commit_under_its_checkout() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let other = checkout(fixture, "other");
+    fs::write(other.join("other.txt"), "second\n").unwrap();
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+    name_file(fixture, &pane, &other.join("base.txt"));
+    let id = show(fixture, &pane, &tip(&other));
+    let list = poll(|| {
+        let list = named(fixture, &pane);
+        (list["pending"] == 0 && list["groups"][0]["commits"][0]["id"] == id).then_some(list)
+    });
+    assert_eq!(list["groups"][0]["checkout"]["name"], "other", "{list}");
+    assert_eq!(list["groups"][0]["checkout"]["default_branch"], "main");
+}
+
+#[test]
+fn a_settled_unknown_word_stays_plain_on_rereads() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let absent = "b123abc";
+    let control = tip(&root);
+    print(fixture, &pane, &format!("{control} {absent}"));
+    marked(fixture, &pane, &control);
+    assert_eq!(named(fixture, &pane)["pending"], 0);
+    let before = lane_calls(&stand_in).len();
+    let end = Instant::now() + Duration::from_millis(2200);
+    while Instant::now() < end {
+        assert_eq!(marks(&read(fixture, &pane, true, 24)).len(), 1);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(lane_calls(&stand_in).len(), before);
+}
+
+#[test]
+fn an_ambiguous_prefix_stays_plain_even_with_a_confirmed_hash() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let mut pair = Vec::new();
+    for index in [10906, 14771] {
+        let raw = format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+             author Test <test@example.invalid> 1 +0000\n\
+             committer Test <test@example.invalid> 1 +0000\n\nfixture {index}\n"
+        );
+        fs::write(root.join("object"), raw).unwrap();
+        let oid = git(&root, &["hash-object", "-t", "commit", "-w", "object"]);
+        assert!(oid.starts_with("cf1b4ab"), "{oid}");
+        pair.push(oid.trim().to_owned());
+    }
+    assert_eq!(
+        git(&root, &["rev-parse", "--disambiguate=cf1b4ab"])
+            .lines()
+            .count(),
+        2
+    );
+    let pane = fixture.pane_at(&root);
+    print(fixture, &pane, &format!("cf1b4ab {} {}", pair[0], pair[1]));
+    marked(fixture, &pane, &pair[0]);
+    marked(fixture, &pane, &pair[1]);
+    assert_eq!(marks(&read(fixture, &pane, true, 24)).len(), 2);
+}
+
+#[test]
+fn unreached_hashes_and_foreign_commit_ids_are_refused() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let other = checkout(fixture, "other");
+    fs::write(other.join("other.txt"), "other\n").unwrap();
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+    let foreign_pane = fixture.pane_at(&other);
+    let foreign_hash = tip(&other);
+    let foreign_id = show(fixture, &foreign_pane, &foreign_hash);
+    let hash = tip(&own);
+    print(fixture, &pane, &format!("{foreign_hash}\n{hash}"));
+    marked(fixture, &pane, &hash);
+    assert_eq!(marks(&read(fixture, &pane, true, 24)).len(), 1);
+    for id in [&foreign_id, &json!("k_unissued")] {
+        assert_eq!(code(&card(fixture, &pane, id)), "commit_unknown");
+        let reply = fixture.request("pane.commit.files", json!({"pane_id":pane,"id":id}));
+        assert_eq!(code(&reply), "commit_unknown");
+    }
+}
+
+#[test]
+fn stalled_git_keeps_reads_fast_and_preserves_held_marks() {
+    let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let hash = tip(&root);
+    let id = show(fixture, &pane, &hash);
+    let stall = stand_in.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    let before = lane_calls(&stand_in).len();
+    print(fixture, &pane, &format!("{hash}\n789abcd"));
+    read(fixture, &pane, true, 24);
+    let child = poll(|| {
+        read(fixture, &pane, true, 24);
+        lane_calls(&stand_in)
+            .into_iter()
+            .skip(before)
+            .find(|line| line.contains(" cat-file "))
+            .and_then(|line| line.split('\t').next()?.parse().ok())
+    });
+    assert!(alive(child), "confirmation git should still be stalled");
+    let calls = lane_calls(&stand_in).len();
+    let mut control = Vec::new();
+    let mut enabled = Vec::new();
+    for _ in 0..20 {
+        let start = Instant::now();
+        read(fixture, &pane, false, 24);
+        control.push(start.elapsed());
+        let start = Instant::now();
+        assert_eq!(marks(&read(fixture, &pane, true, 24))[0]["id"], id);
+        enabled.push(start.elapsed());
+    }
+    control.sort_unstable();
+    enabled.sort_unstable();
+    assert!(enabled[10] <= control[10] + Duration::from_millis(25));
+    assert!(enabled[18] < Duration::from_millis(250));
+    assert_eq!(lane_calls(&stand_in).len(), calls);
+    fs::remove_file(stall).unwrap();
+}
+
+fn many_commits(root: &Path, count: usize) -> Vec<String> {
+    use std::process::Stdio;
+    let mut child = git_command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for index in 1..=count {
+        let message = format!("fixture commit {index}\n");
+        write!(
+            input,
+            "commit refs/heads/fixtures\ncommitter Test <test@example.invalid> {index} +0000\ndata {}\n{message}\n",
+            message.len(),
+        )
+        .unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    git(root, &["rev-list", "--reverse", "refs/heads/fixtures"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn sixty_four_candidates_across_three_repositories_take_six_processes_at_most() {
+    let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let middle = checkout(fixture, "middle");
+    let last = checkout(fixture, "last");
+    let hashes = many_commits(&last, 64);
+    let pane = fixture.pane_at(&own);
+    name_file(fixture, &pane, &last.join("base.txt"));
+    name_file(fixture, &pane, &middle.join("base.txt"));
+    let before = lane_calls(&stand_in).len();
+    print(fixture, &pane, &hashes.join("\n"));
+    poll(|| {
+        let reply = read(fixture, &pane, true, 80);
+        (marks(&reply).len() == 64).then_some(())
+    });
+    let calls = lane_calls(&stand_in);
+    let batch = &calls[before..];
+    assert!(batch.len() <= 6, "{batch:?}");
+    for repo in [own, middle, last] {
+        assert!(
+            batch
+                .iter()
+                .any(|line| line.contains(repo.to_str().unwrap())),
+            "{batch:?}"
+        );
+    }
+}
+
+#[test]
+fn commit_files_include_renames_binary_deletions_merges_roots_and_the_cap() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let initial = tip(&root);
+    fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+    commit(&root);
+    git(&root, &["checkout", "-qb", "side"]);
+    fs::rename(root.join("base.txt"), root.join("renamed.txt")).unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+    fs::write(root.join("binary.dat"), [0, 1, 0, 2]).unwrap();
+    commit(&root);
+    git(&root, &["checkout", "-q", "main"]);
+    fs::write(
+        root.join("main-only.txt"),
+        "first parent already has this\n",
+    )
+    .unwrap();
+    commit(&root);
+    fs::rename(root.join("base.txt"), root.join("renamed.txt")).unwrap();
+    fs::remove_file(root.join("deleted.txt")).unwrap();
+    fs::write(root.join("binary.dat"), [0, 1, 0, 2]).unwrap();
+    git(&root, &["add", "-A"]);
+    let tree = git(&root, &["write-tree"]);
+    let merge = git(
+        &root,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            "HEAD",
+            "-p",
+            "side",
+            "-m",
+            "merge",
+        ],
+    );
+    let merge = merge.trim();
+    git(&root, &["update-ref", "HEAD", merge]);
+    for index in 0..201 {
+        fs::write(root.join(format!("new-{index:03}.txt")), "added\n").unwrap();
+    }
+    commit(&root);
+    let large = tip(&root);
+    let pane = fixture.pane_at(&root);
+    print(fixture, &pane, &format!("{initial}\n{merge}\n{large}"));
+    let first = files(fixture, &pane, &marked(fixture, &pane, &initial));
+    assert_eq!(first["total"], 1);
+    assert_eq!(file(&first, "base.txt")["kind"], "new");
+    let merged = files(fixture, &pane, &marked(fixture, &pane, merge));
+    assert_eq!(merged["total"], 3, "{merged}");
+    assert_eq!(file(&merged, "renamed.txt")["kind"], "renamed");
+    assert_eq!(file(&merged, "renamed.txt")["from"], "base.txt");
+    assert_eq!(file(&merged, "binary.dat")["binary"], true);
+    assert_eq!(file(&merged, "deleted.txt")["kind"], "deleted");
+    let capped = files(fixture, &pane, &marked(fixture, &pane, &large));
+    assert_eq!(capped["total"], 201);
+    assert_eq!(capped["more"], true);
+    assert_eq!(capped["files"].as_array().unwrap().len(), 200);
+}
+
+#[test]
+fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let parent = tip(&root);
+    fs::write(root.join("base.txt"), "committed\n").unwrap();
+    commit(&root);
+    let hash = tip(&root);
+    let pane = fixture.pane_at(&root);
+    let listed = files(fixture, &pane, &show(fixture, &pane, &hash));
+    let id = &file(&listed, "base.txt")["id"];
+    let args = json!({"pane_id":pane,"file_id":id});
+    let open = || file_read(fixture, "pane.file.open", args.clone());
+    fs::write(root.join("base.txt"), "working text\n").unwrap();
+    let stall = stand_in.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    let before = lane_calls(&stand_in).len();
+    let started = Instant::now();
+    let pending = fixture.request("pane.file.open", args.clone());
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(code(&pending), "file_busy");
+    assert!(alive(
+        stand_in.child_matching(before, |line| line.contains(" cat-file "))
+    ));
+    fs::remove_file(stall).unwrap();
+    let first = open();
+    fs::remove_file(root.join("base.txt")).unwrap();
+    let after = open();
+    let version = &first["result"]["file"]["version"];
+    assert!(version.is_string(), "{first}");
+    assert_eq!(&after["result"]["file"]["version"], version);
+    let chunk = file_read(
+        fixture,
+        "pane.file.chunk",
+        json!({"pane_id":pane,"file_id":id,"version":version,"offset":0}),
+    );
+    let bytes = STANDARD
+        .decode(chunk["result"]["bytes_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, b"committed\n");
+    let hunks = complete(
+        fixture,
+        "pane.change.hunks",
+        json!({"pane_id":pane,"id":id}),
+    );
+    assert_eq!(&hunks["result"]["version"], version);
+    assert_eq!(hunks["result"]["hunks"][0]["removed"], "original\n");
+    let from = hunks["result"]["from_commit"].as_str().unwrap();
+    let to = hunks["result"]["to_commit"].as_str().unwrap();
+    assert!(!from.is_empty() && parent.starts_with(from));
+    assert!(!to.is_empty() && hash.starts_with(to));
+    let patch = complete(fixture, "pane.change.open", json!({"pane_id":pane,"id":id}));
+    assert!(
+        patch["result"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("-original\n+committed\n"),
+        "{patch}"
+    );
+    assert_eq!(patch["result"]["hash"], hunks["result"]["hash"]);
+}
+
+#[test]
+fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let id = show(fixture, &pane, &tip(&root));
+    let stall = root.join(".git/stall-diff-tree");
+    fs::write(&stall, "").unwrap();
+    let before = lane_calls(&stand_in).len();
+    let start = Instant::now();
+    let reply = fixture.request("pane.commit.files", json!({"pane_id":pane,"id":id}));
+    let elapsed = start.elapsed();
+    eprintln!("stalled commit files held for {} ms", elapsed.as_millis());
+    assert!(elapsed < Duration::from_millis(300));
+    assert_eq!(reply["result"]["type"], "pane_commit_files", "{reply}");
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    assert_eq!(reply["result"]["retry_ms"], 500);
+    assert!(alive(
+        stand_in.child_matching(before, |line| line.contains(" diff-tree "))
+    ));
+    fs::remove_file(stall).unwrap();
+    let ready = files(fixture, &pane, &id);
+    let calls = lane_calls(&stand_in).len();
+    assert_eq!(files(fixture, &pane, &id), ready);
+    assert_eq!(lane_calls(&stand_in).len(), calls);
+}
+
+#[test]
+fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let other = checkout(fixture, "other");
+    fs::write(other.join("other.txt"), "other\n").unwrap();
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+    let anchor = other.join("base.txt");
+    name_file(fixture, &pane, &anchor);
+    let id = show(fixture, &pane, &tip(&other));
+    let listed = files(fixture, &pane, &id);
+    let file_id = &file(&listed, "other.txt")["id"];
+    assert_eq!(named(fixture, &pane)["groups"].as_array().unwrap().len(), 1);
+
+    fs::remove_file(anchor).unwrap();
+    let started = Instant::now();
+    let before = lane_calls(&stand_in).len();
+    for (method, args) in [
+        ("pane.commit.files", json!({"pane_id":pane,"id":id})),
+        ("pane.commit.card", json!({"pane_id":pane,"id":id})),
+        (
+            "pane.commit.change",
+            json!({"pane_id":pane,"id":id,"file_id":file_id}),
+        ),
+        ("pane.file.open", json!({"pane_id":pane,"file_id":file_id})),
+        ("pane.change.hunks", json!({"pane_id":pane,"id":file_id})),
+        ("pane.change.open", json!({"pane_id":pane,"id":file_id})),
+    ] {
+        let reply = fixture.request(method, args);
+        assert_eq!(code(&reply), "commit_unknown", "{method}: {reply}");
+    }
+    assert_eq!(named(fixture, &pane)["groups"], json!([]));
+    loop {
+        if marks(&read(fixture, &pane, true, 24)).is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "mark outlived reach"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(lane_calls(&stand_in).len(), before);
+}
+
+#[test]
+fn a_hash_inside_a_named_file_mark_is_excluded() {
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let hash = tip(&root);
+    show(fixture, &pane, &hash);
+    let filename = format!("{hash}.txt");
+    fs::write(root.join(&filename), "file\n").unwrap();
+    print(fixture, &pane, &format!("{filename}\n{hash}"));
+    let reply = read(fixture, &pane, true, 24);
+    assert!(
+        reply["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mark| mark_text(mark) == filename),
+        "{reply}"
+    );
+    assert_eq!(
+        marks(&reply).iter().map(mark_text).collect::<Vec<_>>(),
+        [hash]
+    );
+}
+
+#[test]
+fn windows_take_sixty_four_candidates_and_the_oldest_naming_is_evicted_at_513() {
+    let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let hashes = many_commits(&root, 513);
+    print(fixture, &pane, &hashes[..65].join("\n"));
+    let window = poll(|| {
+        let reply = read(fixture, &pane, true, 80);
+        (marks(&reply).len() == 64).then_some(reply)
+    });
+    assert!(!marks(&window)
+        .iter()
+        .any(|mark| mark_text(mark) == hashes[0]));
+    for batch in hashes[65..].chunks(64) {
+        print(fixture, &pane, &batch.join("\n"));
+        poll(|| {
+            let reply = read(fixture, &pane, true, batch.len() + 3);
+            let count = marks(&reply)
+                .iter()
+                .filter(|mark| batch.contains(&mark_text(mark)))
+                .count();
+            (count == batch.len()).then_some(())
+        });
+    }
+    show(fixture, &pane, &hashes[0]);
+    let stall = stand_in.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    print(fixture, &pane, &hashes[1..65].join("\n"));
+    let reply = read(fixture, &pane, true, 67);
+    assert_eq!(marks(&reply).len(), 63);
+    assert!(!marks(&reply)
+        .iter()
+        .any(|mark| mark_text(mark) == hashes[1]));
+    fs::remove_file(stall).unwrap();
+    let group = &named(fixture, &pane)["groups"][0];
+    assert_eq!(group["commits"].as_array().unwrap().len(), 30);
+    assert_eq!(group["more"], true);
+}
