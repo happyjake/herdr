@@ -98,6 +98,7 @@ fn written_files_outside_ids_are_pane_local_and_expire_with_their_paths() {
     let fixture = fixture();
     let pane = fixture.pane();
     let stranger = fixture.pane();
+    assert_eq!(state(&ask(&fixture, &stranger, NAMED)), "none");
     let original = fixture.home.join("original.txt");
     let retained = fixture.home.join("retained.txt");
     fs::write(&original, "original fixture").unwrap();
