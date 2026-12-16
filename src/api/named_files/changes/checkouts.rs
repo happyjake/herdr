@@ -1119,7 +1119,15 @@ fn prepare(
         written.repos().into_iter().map(|candidate| candidate.repo),
     );
     let cut = walk_named_reach(&mut reach, &table, &policy.policy, None, true);
-    let (work, changed) = super::work::marks(&context, &listing, lane);
+    let (work, changed) = super::work::marks_for_checkouts(
+        family,
+        &reach,
+        &written,
+        &table,
+        &policy.policy,
+        &listing,
+        lane,
+    );
     let jobs = reach
         .repositories
         .iter()

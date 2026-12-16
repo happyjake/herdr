@@ -154,6 +154,10 @@ impl TreeState {
             .collect()
     }
 
+    pub(in crate::api::named_files) fn has_opened_folders(&self) -> bool {
+        !self.lock().opened.is_empty()
+    }
+
     pub(in crate::api::named_files::changes) fn opened_folder(
         &self,
         id: &str,

@@ -137,98 +137,91 @@ fn candidates(
         policy,
         written_repos.iter().map(|candidate| candidate.repo.clone()),
     );
-    let current_reach = strict_reach.then(|| {
-        let mut current = reach.clone();
-        checkouts::add_named_reach(&mut current, &table, policy, None);
-        current
-    });
-    let commons: HashSet<_> = reach
-        .repositories
-        .iter()
-        .map(|repo| repo.common_dir.clone())
-        .collect();
-    let mut candidates = BTreeMap::new();
-    if let Some(own) = reach
-        .own
-        .clone()
-        .filter(|own| checkouts::may_give(&own.root, policy).is_ok())
-    {
-        candidates
-            .entry(own.root.clone())
-            .or_insert_with(|| Candidate::new(own))
-            .own = true;
-    }
-    for (repo, pane) in family {
-        let in_reach = reach.own.as_ref().is_some_and(|own| own.root == repo.root)
-            || reach.family.iter().any(|started| started.root == repo.root);
-        let candidate = candidates
-            .entry(repo.root.clone())
-            .or_insert_with(|| Candidate {
-                in_reach,
-                ..Candidate::new(repo)
-            });
-        if candidate.panes.len() < 3 {
-            candidate.panes.push(pane);
+    let has_names = table.has_named_files() || table.tree.has_opened_folders();
+    let discovered = if !has_names {
+        named::Discovered { found: None, pending: false }
+    } else if deadline.is_some() {
+        table.named_discovery.discover(reach.clone(), &table, listing)
+    } else {
+        named::Discovered {
+            found: Some(Arc::new(collect_named(reach.clone(), &table, listing))),
+            pending: false,
         }
-    }
-    for written in written_repos {
-        if commons.contains(&written.repo.common_dir) {
-            let candidate = candidates
-                .entry(written.repo.root.clone())
-                .or_insert_with(|| Candidate::new(written.repo));
-            candidate.written_at = Some(written.observed);
-        }
-    }
-    let mut discovery_pending = false;
+    };
     let mut named_at = Some(judged_at);
-    if table.has_named_files() || !table.tree.opened_folders().is_empty() {
-        let discovered = if deadline.is_some() {
-            table
-                .named_discovery
-                .discover(reach.clone(), &table, listing)
-        } else {
-            named::Discovered {
-                found: Some(Arc::new(collect_named(reach.clone(), &table, listing))),
-                pending: false,
-            }
-        };
-        discovery_pending = discovered.pending;
+    if strict_reach {
+        // Search checks the current cap even when the Named membership
+        // discovery is still supplying its earlier snapshot.
+        checkouts::add_named_reach(&mut reach, &table, policy, None);
+    } else if has_names {
         named_at = discovered.found.as_ref().and_then(|named| named.judged_at);
-        if let Some(current) = current_reach {
-            reach = current;
-            named_at = Some(judged_at);
-        } else if let Some(named) = &discovered.found {
+        if let Some(named) = &discovered.found {
             checkouts::extend_named_reach(&mut reach, &named.repositories, &table, policy);
         }
-        if let Some(named) = discovered.found {
-            for (root, checkout) in &named.candidates {
-                if !reach
-                    .repositories
-                    .iter()
-                    .any(|repo| repo.common_dir == checkout.repo.common_dir)
-                {
-                    continue;
-                }
-                let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
-                    independently_reached: commons.contains(&checkout.repo.common_dir),
-                    ..Candidate::new(checkout.repo.clone())
-                });
-                candidate.in_reach = true;
-                candidate.named = Some(checkout.clone());
-            }
-        }
     }
+    let candidates = section_candidates(
+        family,
+        &reach,
+        written_repos,
+        discovered.found.as_ref().map(|named| &named.candidates),
+    );
     Ok(Prepared {
         cwd,
         table,
         candidates,
         resolving,
-        discovery_pending,
+        discovery_pending: discovered.pending,
         written,
         reach,
         judged_at,
         named_at,
     })
+}
+
+fn section_candidates(
+    family: Vec<(Repository, FamilyPane)>,
+    reach: &checkouts::Reach,
+    written: Vec<super::super::written::WrittenRepo>,
+    named: Option<&named::Candidates>,
+) -> BTreeMap<PathBuf, Candidate> {
+    let independent: HashSet<_> = reach.own.iter().chain(&reach.family).chain(&reach.written)
+        .map(|repo| &repo.common_dir).collect();
+    let mut candidates = BTreeMap::new();
+    if let Some(own) = reach.own.clone() {
+        candidates.entry(own.root.clone()).or_insert_with(|| Candidate::new(own)).own = true;
+    }
+    for (repo, pane) in family {
+        let in_reach = reach.own.as_ref().is_some_and(|own| own.root == repo.root)
+            || reach.family.iter().any(|started| started.root == repo.root);
+        let candidate = candidates.entry(repo.root.clone()).or_insert_with(|| Candidate {
+            in_reach,
+            ..Candidate::new(repo)
+        });
+        if candidate.panes.len() < 3 {
+            candidate.panes.push(pane);
+        }
+    }
+    for written in written {
+        if independent.contains(&written.repo.common_dir) {
+            let candidate = candidates.entry(written.repo.root.clone())
+                .or_insert_with(|| Candidate::new(written.repo));
+            candidate.written_at = Some(written.observed);
+        }
+    }
+    if let Some(named) = named {
+        for (root, checkout) in named {
+            if !reach.repositories.iter().any(|repo| repo.common_dir == checkout.repo.common_dir) {
+                continue;
+            }
+            let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
+                independently_reached: independent.contains(&checkout.repo.common_dir),
+                ..Candidate::new(checkout.repo.clone())
+            });
+            candidate.in_reach = true;
+            candidate.named = Some(checkout.clone());
+        }
+    }
+    candidates
 }
 
 fn collect_named(
@@ -249,6 +242,18 @@ fn collect_named(
     };
     let policy = &policy.policy;
     checkouts::add_named_reach(&mut reach, table, policy, None);
+    named::Found {
+        candidates: named_members(&reach, table, policy),
+        repositories: reach.named,
+        judged_at: Some(judged_at),
+    }
+}
+
+fn named_members(
+    reach: &checkouts::Reach,
+    table: &PaneFiles,
+    policy: &super::policy::Policy,
+) -> named::Candidates {
     let commons: HashSet<_> = reach
         .repositories
         .iter()
@@ -286,15 +291,10 @@ fn collect_named(
                 entry.named_at,
             );
     }
-    let candidates = candidates
+    candidates
         .into_iter()
         .map(|(root, checkout)| (root, Arc::new(checkout)))
-        .collect();
-    named::Found {
-        candidates,
-        repositories: reach.named,
-        judged_at: Some(judged_at),
-    }
+        .collect()
 }
 
 type ResolveFolder = Box<dyn FnOnce() + Send>;
@@ -376,16 +376,39 @@ pub(super) fn marks(
     let Some(policy) = listing.policy.get() else {
         return (HashSet::new(), Vec::new());
     };
-    let written = prepared.written;
-    let mut entries: Vec<_> = prepared
-        .candidates
+    marked_roots(prepared.candidates, &prepared.written, &prepared.table, &policy.policy, listing, lane)
+}
+
+pub(super) fn marks_for_checkouts(
+    family: Vec<(Repository, FamilyPane)>,
+    reach: &checkouts::Reach,
+    written: &View,
+    table: &PaneFiles,
+    policy: &super::policy::Policy,
+    listing: &Arc<Listing>,
+    lane: &Lane,
+) -> (HashSet<PathBuf>, Vec<PathBuf>) {
+    let named = named_members(reach, table, policy);
+    let candidates = section_candidates(family, reach, written.repos(), Some(&named));
+    marked_roots(candidates, written, table, policy, listing, lane)
+}
+
+fn marked_roots(
+    candidates: BTreeMap<PathBuf, Candidate>,
+    written: &View,
+    table: &PaneFiles,
+    policy: &super::policy::Policy,
+    listing: &Arc<Listing>,
+    lane: &Lane,
+) -> (HashSet<PathBuf>, Vec<PathBuf>) {
+    let mut entries: Vec<_> = candidates
         .into_values()
         .filter(|candidate| candidate.in_reach)
         .filter_map(|candidate| {
             let evidence = lane.work_evidence(&candidate.repo, listing);
             (candidate.definite()
                 || candidate.named_in(evidence.listed.as_ref())
-                || candidate.written_in(evidence.listed.as_ref(), &written))
+                || candidate.written_in(evidence.listed.as_ref(), written))
             .then_some(Entry {
                 candidate,
                 evidence,
@@ -396,7 +419,7 @@ pub(super) fn marks(
         })
         .collect();
     entries.sort_unstable_by_key(order);
-    let changed = changed_roots(&entries, &prepared.table, &policy.policy);
+    let changed = changed_roots(&entries, table, policy);
     let work = entries
         .into_iter()
         .take(section_limit())
