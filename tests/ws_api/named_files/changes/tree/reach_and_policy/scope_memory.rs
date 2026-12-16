@@ -134,6 +134,52 @@ fn tree_slice_work_rejudges_cached_named_witnesses_after_a_policy_reload() {
 }
 
 #[test]
+fn tree_slice_work_keeps_a_surviving_cached_named_witness() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let other = checkout(&fixture, "other");
+    write(&other, "keep.md", "original\n");
+    write(&other, "only-other.md", "other\n");
+    commit(&other);
+    write(&other, "keep.md", "still changed\n");
+    write(&other, "base.txt", "changed\n");
+
+    let pane = fixture.pane_at(&own);
+    print(&fixture, &pane, "~/other/keep.md");
+    let keep = mark(
+        &read(&fixture, &pane, false, 24),
+        "files",
+        "~/other/keep.md",
+    );
+    print(&fixture, &pane, "~/other/base.txt");
+    mark(
+        &read(&fixture, &pane, false, 24),
+        "files",
+        "~/other/base.txt",
+    );
+    work_count(&fixture, &pane, 2);
+
+    std::thread::sleep(Duration::from_millis(650));
+    fs::remove_file(other.join("base.txt")).unwrap();
+    let reply = fixture.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    let sections = reply["result"]["sections"].as_array().unwrap();
+    let opened = file_open(&fixture, &pane, &keep);
+    print(&fixture, &pane, "only-other.md");
+    let relative = read(&fixture, &pane, false, 24);
+    assert_eq!(
+        (
+            sections.len(),
+            opened["result"]["checkout"]["name"].as_str(),
+            relative["files"].as_array().map(Vec::len),
+        ),
+        (2, Some("other"), Some(1)),
+        "{reply} {opened} {relative}"
+    );
+}
+
+#[test]
 fn tree_slice_pending_named_discovery_keeps_established_folder_scope() {
     let _lock = test_lock();
     let probe = stand_in(&[("HERDR_TEST_WORK_NAMED_WALK_DELAY", "1")]);

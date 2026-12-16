@@ -51,14 +51,18 @@ pub(super) fn remember_reach(
         .collect();
     let witnesses: Vec<_> = newer.iter().map(|(_, named)| named.clone()).collect();
     checkouts::extend_named_reach(&mut reach, &witnesses, table, rules);
+    let newer: HashMap<_, _> = newer
+        .iter()
+        .map(|(at, named)| (&named.witness, *at))
+        .collect();
     let named = reach
         .named
         .iter()
         .map(|witness| {
             let at = newer
-                .iter()
-                .find(|(_, old)| old.same_witness(witness))
-                .map_or(judgment.named_at.unwrap_or(judgment.at), |(at, _)| *at);
+                .get(&witness.witness)
+                .copied()
+                .unwrap_or_else(|| judgment.named_at.unwrap_or(judgment.at));
             (at, witness.clone())
         })
         .collect();

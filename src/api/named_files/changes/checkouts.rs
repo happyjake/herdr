@@ -52,11 +52,11 @@ pub(super) struct Reach {
 #[derive(Clone)]
 pub(super) struct NamedReach {
     repo: Repository,
-    witness: NamedWitness,
+    pub(super) witness: NamedWitness,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum NamedWitness {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum NamedWitness {
     File { path: PathBuf, seq: u64 },
     Folder(String),
 }
@@ -189,24 +189,30 @@ pub(super) fn add_named_reach(
     wanted: Option<&Path>,
 ) {
     let repositories = &mut reach.repositories;
-    let mut commons: HashSet<_> = repositories
+    let mut commons: HashMap<_, _> = repositories
         .iter()
-        .map(|repo| repo.common_dir.clone())
+        .map(|repo| (repo.common_dir.clone(), false))
         .collect();
+    // A full judgment remembers alternatives for each repository reached
+    // through Named witnesses. A targeted check needs only one witness.
+    let admits = |repo: &Repository, commons: &HashMap<PathBuf, bool>, count| match commons
+        .get(&repo.common_dir)
+    {
+        Some(named) => *named && wanted.is_none(),
+        None => count < REPOSITORY_LIMIT,
+    };
+    if repositories.len() >= REPOSITORY_LIMIT
+        || wanted.is_some_and(|wanted| commons.contains_key(wanted))
+    {
+        return;
+    }
     let mut walk = Walk::new(policy);
     for entry in table.named_entries() {
-        if repositories.len() >= REPOSITORY_LIMIT
-            || wanted.is_some_and(|wanted| commons.contains(wanted))
-        {
-            break;
-        }
-        // A file whose folder leads to no repository, or to one already in
-        // reach, adds nothing and needs no judgment.
         let Some(folder) = entry.file.canonical.parent() else {
             continue;
         };
         match walk.root_of(folder).and_then(|root| walk.repository(&root)) {
-            Some(repo) if !commons.contains(&repo.common_dir) => {}
+            Some(repo) if admits(&repo, &commons, repositories.len()) => {}
             _ => continue,
         }
         // The file gives reach only while the rule allows it, and only to
@@ -222,31 +228,37 @@ pub(super) fn add_named_reach(
         else {
             continue;
         };
-        if commons.insert(repo.common_dir.clone()) {
-            reach.named.push(NamedReach {
-                repo: repo.clone(),
-                witness: NamedWitness::File {
-                    path: entry.original.canonical.clone(),
-                    seq: entry.seq,
-                },
-            });
+        if !admits(&repo, &commons, repositories.len()) {
+            continue;
+        }
+        reach.named.push(NamedReach {
+            repo: repo.clone(),
+            witness: NamedWitness::File {
+                path: entry.original.canonical.clone(),
+                seq: entry.seq,
+            },
+        });
+        if commons.insert(repo.common_dir.clone(), true).is_none() {
+            let found = wanted == Some(repo.common_dir.as_path());
             repositories.push(repo);
+            if found || (wanted.is_some() && repositories.len() >= REPOSITORY_LIMIT) {
+                return;
+            }
         }
     }
-    if repositories.len() < REPOSITORY_LIMIT
-        && !wanted.is_some_and(|wanted| commons.contains(wanted))
-    {
-        for (id, folder) in table.tree.opened_folders() {
-            let Some(repo) = rules_for_named_folder(&mut walk, policy, &folder) else {
-                continue;
-            };
-            if commons.insert(repo.common_dir.clone()) {
-                let found = wanted == Some(repo.common_dir.as_path());
-                reach.named.push(NamedReach::folder(repo.clone(), id));
-                repositories.push(repo);
-                if found || repositories.len() >= REPOSITORY_LIMIT {
-                    break;
-                }
+    for (id, folder) in table.tree.opened_folders() {
+        let Some(repo) = rules_for_named_folder(&mut walk, policy, &folder) else {
+            continue;
+        };
+        if !admits(&repo, &commons, repositories.len()) {
+            continue;
+        }
+        reach.named.push(NamedReach::folder(repo.clone(), id));
+        if commons.insert(repo.common_dir.clone(), true).is_none() {
+            let found = wanted == Some(repo.common_dir.as_path());
+            repositories.push(repo);
+            if found || (wanted.is_some() && repositories.len() >= REPOSITORY_LIMIT) {
+                break;
             }
         }
     }
@@ -259,21 +271,39 @@ pub(super) fn extend_named_reach(
     policy: &Policy,
 ) {
     let mut walk = Walk::new(policy);
+    let mut witnessed: HashSet<_> = reach
+        .named
+        .iter()
+        .map(|named| named.repo.common_dir.clone())
+        .collect();
+    let mut seen: HashSet<_> = reach.named.iter().map(|named| &named.witness).collect();
+    let mut alternatives = Vec::new();
     for observed in named {
-        if reach.repositories.len() >= REPOSITORY_LIMIT {
-            break;
+        if seen.contains(&observed.witness) {
+            continue;
         }
-        if !reach
-            .repositories
-            .iter()
-            .any(|held| held.common_dir == observed.repo.common_dir)
-        {
-            if let Some(repo) = observed.recheck(&mut walk, table) {
-                reach.repositories.push(repo);
-                reach.named.push(observed.clone());
+        let common = &observed.repo.common_dir;
+        if !witnessed.contains(common) {
+            if reach.repositories.len() >= REPOSITORY_LIMIT
+                || reach
+                    .repositories
+                    .iter()
+                    .any(|held| &held.common_dir == common)
+            {
+                continue;
             }
+            let Some(repo) = observed.recheck(&mut walk, table) else {
+                continue;
+            };
+            witnessed.insert(common.clone());
+            reach.repositories.push(repo);
         }
+        // Keep the bounded alternatives for the next judgment. Once one
+        // witness passes, this judgment does not depend on the rest.
+        seen.insert(&observed.witness);
+        alternatives.push(observed.clone());
     }
+    reach.named.extend(alternatives);
 }
 
 fn rules_for_named_folder(
