@@ -37,41 +37,76 @@ pub(super) struct WriteFact {
 }
 
 #[derive(Default)]
-pub(super) struct Writes {
-    paths: HashMap<PathBuf, WriteFact>,
+struct Writes {
+    // Keep one entry per path across the pane. A shared path has one
+    // timestamp per record so replacing a child can expose a parent's write.
+    paths: HashMap<PathBuf, Vec<(usize, WriteFact)>>,
     ordered: BTreeSet<(u64, PathBuf)>,
 }
 
 impl Writes {
-    fn insert(&mut self, path: PathBuf, fact: WriteFact) {
-        if let Some(old) = self.paths.get(&path) {
-            if old.ms >= fact.ms {
-                return;
-            }
+    fn insert(&mut self, path: PathBuf, record: usize, fact: WriteFact) {
+        let sources = self.paths.entry(path.clone()).or_default();
+        if let Some(old) = newest_fact(sources) {
             self.ordered.remove(&(old.ms, path.clone()));
         }
-        self.ordered.insert((fact.ms, path.clone()));
-        self.paths.insert(path, fact);
-        while self.ordered.len() > PATH_LIMIT {
+        if let Some((_, old)) = sources.iter_mut().find(|(source, _)| *source == record) {
+            old.ms = old.ms.max(fact.ms);
+            old.observed = old.observed.max(fact.observed);
+        } else {
+            sources.push((record, fact));
+        }
+        if let Some(current) = newest_fact(sources) {
+            self.ordered.insert((current.ms, path));
+        }
+        if self.ordered.len() > PATH_LIMIT {
             if let Some((_, oldest)) = self.ordered.pop_first() {
                 self.paths.remove(&oldest);
             }
         }
     }
 
-    pub(super) fn newest(&self) -> impl Iterator<Item = (&Path, WriteFact)> {
+    fn forget(&mut self, record: usize) -> HashMap<PathBuf, WriteFact> {
+        let mut former = HashMap::new();
+        self.paths.retain(|path, sources| {
+            let Some(index) = sources.iter().position(|(source, _)| *source == record) else {
+                return true;
+            };
+            if let Some(previous) = newest_fact(sources) {
+                self.ordered.remove(&(previous.ms, path.clone()));
+            }
+            former.insert(path.clone(), sources.swap_remove(index).1);
+            if let Some(remaining) = newest_fact(sources) {
+                self.ordered.insert((remaining.ms, path.clone()));
+                true
+            } else {
+                false
+            }
+        });
+        former
+    }
+
+    fn newest(&self) -> impl Iterator<Item = (PathBuf, WriteFact)> + '_ {
         self.ordered
             .iter()
             .rev()
-            .map(|(_, path)| (path.as_path(), self.paths[path]))
+            .filter_map(|(_, path)| Some((path.clone(), newest_fact(&self.paths[path])?)))
     }
+}
+
+fn newest_fact(sources: &[(usize, WriteFact)]) -> Option<WriteFact> {
+    let mut facts = sources.iter().map(|(_, fact)| *fact);
+    let first = facts.next()?;
+    Some(facts.fold(first, |held, next| WriteFact {
+        ms: held.ms.max(next.ms),
+        observed: held.observed.max(next.observed),
+    }))
 }
 
 struct Follower {
     index: usize,
     reader: Reader,
     cursor: Cursor,
-    writes: Writes,
 }
 
 impl Follower {
@@ -80,7 +115,6 @@ impl Follower {
             index,
             reader: Reader::new(agent),
             cursor: Cursor::default(),
-            writes: Writes::default(),
         }
     }
 }
@@ -90,13 +124,14 @@ pub(super) struct Records {
     main: Option<PathBuf>,
     followers: HashMap<PathBuf, Follower>,
     seen: Seen,
+    writes: Writes,
     next_index: usize,
     headers: HashMap<PathBuf, Header>,
 }
 
 pub(super) struct ReadFacts {
     pub(super) paths: Vec<PathBuf>,
-    pub(super) writes: Writes,
+    pub(super) writes: Vec<(PathBuf, WriteFact)>,
 }
 
 impl Records {
@@ -167,10 +202,10 @@ impl Records {
             let held = paths.contains(path);
             if !held {
                 self.seen.forget(follower.index);
+                self.writes.forget(follower.index);
             }
             held
         });
-        let mut writes = Writes::default();
         let now = Instant::now();
         for path in &paths {
             if !active() {
@@ -181,14 +216,15 @@ impl Records {
                 self.next_index += 1;
                 Follower::new(agent, self.next_index)
             });
-            let former = if file.continues(&follower.cursor, audit)? {
+            let record = follower.index;
+            let former = if follower.cursor.is_new() || file.continues(&follower.cursor, audit)? {
                 None
             } else {
-                self.seen.forget(follower.index);
-                let next = Follower::new(agent, follower.index);
-                Some(std::mem::replace(follower, next).writes)
+                self.seen.forget(record);
+                *follower = Follower::new(agent, record);
+                Some(self.writes.forget(record))
             };
-            self.seen.select(follower.index);
+            self.seen.select(record);
             file.read(&mut follower.cursor, audit, &active, |line, audit| {
                 follower
                     .reader
@@ -201,18 +237,18 @@ impl Records {
                         }
                         let fact = former
                             .as_ref()
-                            .and_then(|former| former.paths.get(&path))
+                            .and_then(|former| former.get(&path))
                             .filter(|previous| previous.ms == ms)
                             .copied()
                             .unwrap_or(WriteFact { ms, observed: now });
-                        follower.writes.insert(path, fact);
+                        self.writes.insert(path, record, fact);
                     });
             })?;
-            for (path, fact) in follower.writes.newest() {
-                writes.insert(path.to_owned(), fact);
-            }
         }
-        Ok(Some(ReadFacts { paths, writes }))
+        Ok(Some(ReadFacts {
+            paths,
+            writes: self.writes.newest().collect(),
+        }))
     }
 
     fn codex_children(

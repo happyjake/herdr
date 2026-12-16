@@ -10,18 +10,27 @@ pub(super) struct Audit {
     home: Option<PathBuf>,
     inspected: bool,
     paused: Duration,
-    pub(super) bytes: u64,
+    bytes: u64,
+    pace: Option<(PathBuf, Duration)>,
 }
 
 impl Audit {
     pub(super) fn new(home: Option<&Path>) -> Self {
+        let home = home.filter(|_| std::env::var_os("HERDR_TEST_WRITTEN_AUDIT").is_some());
+        let pace = home.map(|home| home.join("written-pace")).and_then(|path| {
+            let ms = std::fs::read_to_string(&path)
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            Some((path, Duration::from_millis(ms.min(100))))
+        });
         Self {
-            home: home
-                .filter(|_| std::env::var_os("HERDR_TEST_WRITTEN_AUDIT").is_some())
-                .map(Path::to_owned),
+            home: home.map(Path::to_owned),
             inspected: false,
             paused: Duration::ZERO,
             bytes: 0,
+            pace,
         }
     }
 
@@ -47,6 +56,18 @@ impl Audit {
         if !self.inspected {
             self.inspected = true;
             self.note(format_args!("inspect file {}", self.site()));
+        }
+    }
+
+    pub(super) fn read(&mut self, count: usize) {
+        const MIB: u64 = 1024 * 1024;
+        let previous = self.bytes;
+        self.bytes += count as u64;
+        if let Some((path, pace)) = &self.pace {
+            if self.bytes / MIB > previous / MIB && path.is_file() {
+                self.note(format_args!("progress {}", self.bytes));
+                std::thread::sleep(*pace);
+            }
         }
     }
 

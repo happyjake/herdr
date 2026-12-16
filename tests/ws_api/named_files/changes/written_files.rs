@@ -458,13 +458,11 @@ fn written_files_subagents_are_read_for_claude_codex_and_agy() {
     let path = fixture.home.join("child.txt");
     fs::write(&path, b"child").unwrap();
     let claude = record(&fixture, "claude-parent");
-    write_record(&claude, "");
-    write_record(
-        &fixture
-            .home
-            .join("claude-parent/subagents/agent-child.jsonl"),
-        &claude_write(&path, "child", 6),
-    );
+    let claude_child = fixture
+        .home
+        .join("claude-parent/subagents/agent-child.jsonl");
+    write_record(&claude, &claude_write(&path, "parent", 3));
+    write_record(&claude_child, &claude_write(&path, "child", 6));
     let codex = rollout(&fixture, "codex-parent");
     let child = rollout(&fixture, "codex-child");
     let nested = rollout(&fixture, "codex-nested");
@@ -498,6 +496,13 @@ fn written_files_subagents_are_read_for_claude_codex_and_agy() {
         assert_eq!(result["outside"]["total"], 1, "{agent}");
         assert_eq!(result["outside"]["files"][0]["name"], "child.txt");
         assert_eq!(result["outside"]["files"][0]["written_ms"], time);
+        if agent == "claude" {
+            write_record(&claude_child, "");
+            eventually(|| {
+                let result = ask(&fixture, &pane, WORK);
+                (result["outside"]["files"][0]["written_ms"] == 1003).then_some(())
+            });
+        }
     }
 }
 
@@ -635,6 +640,7 @@ fn written_files_live_family_marks_disappear_when_the_child_closes() {
         "ok"
     );
     let after = ask(&fixture, &parent, CHANGE);
+    assert!(rows(&after).iter().any(|row| row["path"] == "base.txt"));
     assert!(!marked(&after, "base.txt"));
     assert_eq!(state(&after), "none");
     owner.stop();

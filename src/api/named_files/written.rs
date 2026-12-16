@@ -272,13 +272,13 @@ impl Snapshot {
         let mut outside = HashMap::<PathBuf, Outside>::new();
         let mut repos = HashMap::<PathBuf, WrittenRepo>::new();
         let mut walk = policy.map(Walk::new);
-        for (index, (path, fact)) in facts.writes.newest().enumerate() {
-            paths.insert(path.to_owned());
+        for (index, (path, fact)) in facts.writes.into_iter().enumerate() {
+            paths.insert(path.clone());
             let (Some(walk), Some(policy)) = (&mut walk, policy) else {
                 continue;
             };
             audit.inspect();
-            let Ok(judged) = policy.judge_listing(path) else {
+            let Ok(judged) = policy.judge_listing(&path) else {
                 continue;
             };
             let Some(file) = judged else { continue };
@@ -315,7 +315,7 @@ impl Snapshot {
                         size: file.facts.size,
                         file: ListedFile {
                             canonical: file.canonical,
-                            spelling: path.to_owned(),
+                            spelling: path,
                         },
                     });
             }

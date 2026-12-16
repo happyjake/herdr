@@ -20,6 +20,12 @@ pub(super) struct Cursor {
     skipping: bool,
 }
 
+impl Cursor {
+    pub(super) fn is_new(&self) -> bool {
+        self.identity.is_none()
+    }
+}
+
 pub(super) struct Record {
     file: File,
     size: u64,
@@ -119,7 +125,7 @@ impl<'a, R> Counted<'a, R> {
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buffer)?;
-        self.audit.bytes += n as u64;
+        self.audit.read(n);
         Ok(n)
     }
 }

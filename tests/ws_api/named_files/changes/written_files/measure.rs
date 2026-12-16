@@ -51,6 +51,14 @@ fn ends(fixture: &NamedFileServer) -> Vec<(u64, u64)> {
         .collect()
 }
 
+fn progress(fixture: &NamedFileServer) -> u64 {
+    audit(fixture)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("progress ")?.parse().ok())
+        .unwrap_or(0)
+}
+
 #[test]
 #[ignore = "release timing sample"]
 fn measure_written_files() {
@@ -70,12 +78,12 @@ fn measure_written_files() {
     let gate = hold(&fixture);
     ask(&fixture, &pane, NAMED);
     expect_record_open(&fixture, 0);
-    let longest = sample(&fixture, &pane, "reading");
     let done = AtomicBool::new(false);
     let peak = thread::scope(|scope| {
         let probe = scope.spawn(|| {
             let mut peak = baseline;
-            while !done.load(Ordering::Relaxed) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done.load(Ordering::Relaxed) && Instant::now() < deadline {
                 peak = peak.max(rss_kib(pid));
                 thread::sleep(Duration::from_millis(3));
             }
@@ -92,7 +100,6 @@ fn measure_written_files() {
         peak
     });
     assert!(peak >= baseline);
-    eprintln!("MEASURE longest while reading {longest}us");
     let more = format!(
         "{}\n",
         json!({"type":"response_item","payload":{"content":MARKER.repeat(1750)}})
@@ -116,6 +123,30 @@ fn measure_written_files() {
         append.0,
         append.1
     );
+
+    // Keep a real scan moving throughout the socket sample. Time the
+    // unpaced scan and append separately so instrumentation adds no delay.
+    let paced = rollout(&fixture, "paced");
+    large_record(&paced, &path);
+    let pace = fixture.home.join("written-pace");
+    fs::write(&pace, b"80").unwrap();
+    report_session(&fixture, &pane, "codex", "paced", None, 2);
+    ask(&fixture, &pane, NAMED);
+    let when_started = eventually(|| {
+        let bytes = progress(&fixture);
+        (bytes > 0).then_some(bytes)
+    });
+    let mut longest = sample(&fixture, &pane, "reading");
+    for _ in 0..20 {
+        let start = Instant::now();
+        assert_eq!(state(&ask(&fixture, &pane, CHANGE)), "reading");
+        longest = longest.max(start.elapsed().as_micros());
+    }
+    let when_sampled = progress(&fixture);
+    assert!(when_sampled > when_started);
+    eprintln!("MEASURE longest while reading {longest}us, scan advanced from {when_started} to {when_sampled} bytes");
+    fs::remove_file(pace).unwrap();
+    ready(&fixture, &pane, NAMED);
 
     let parent = fixture.pane_at(&root);
     let owner = work::agent(&fixture, &parent);
