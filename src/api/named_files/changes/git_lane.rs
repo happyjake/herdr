@@ -264,6 +264,7 @@ impl Flight {
     fn wanted(&self) -> bool {
         if self.cancelled.load(Ordering::Acquire)
             || matches!(self.work.query, Query::NamedBatch { deadline, .. } if Instant::now() >= deadline)
+            || matches!(&self.work.query, Query::IssueOrigin(query) if Instant::now() >= query.until)
         {
             return false;
         }
@@ -883,6 +884,7 @@ impl CheckoutSlot {
                 commit_bytes: &self.lane.commit_bytes,
                 deadline: match flight.work.query {
                     Query::NamedBatch { deadline, .. } => deadline,
+                    Query::IssueOrigin(ref query) => query.until,
                     _ => Instant::now() + JOB_LIMIT,
                 },
                 // Commit-file requests have compared the current repository
@@ -931,6 +933,14 @@ impl CheckoutSlot {
             if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, answer.as_ref())
             {
                 self.lane.cards.keep(&flight.work.repo, query, parts);
+            }
+            if let (Query::IssueOrigin(query), Answer::IssueOrigin(origin)) =
+                (&flight.work.query, answer.as_ref())
+            {
+                self.lane
+                    .cards
+                    .origins
+                    .keep(&flight.work.repo, query, origin.clone());
             }
             if let (Query::CommitBlob(query), Answer::CommitBytes(bytes)) =
                 (&flight.work.query, answer.as_ref())
@@ -1018,7 +1028,10 @@ impl CheckoutSlot {
                         ) | (Query::Index(_), Answer::RepositoryRefused)
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
-                } else if matches!(flight.work.query, Query::WorkSearch(_)) {
+                } else if matches!(
+                    flight.work.query,
+                    Query::WorkSearch(_) | Query::IssueOrigin(_)
+                ) {
                     false
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)
@@ -1631,6 +1644,19 @@ impl Git<'_> {
         excludes: Option<&OsStr>,
     ) -> io::Result<Option<Vec<u8>>> {
         self.run(root, operation, args, excludes, read_metadata)
+    }
+
+    /// Local config uses the pinned Git directory and never reads includes,
+    /// objects or paths from the repository.
+    pub(super) fn issue_origin(
+        &self,
+    ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
+        let raw = self.run_pinned(Command::OriginUrl, &[], None, |_, stdout| {
+            read_metadata(stdout).map(|bytes| (bytes, false))
+        })?;
+        Ok(raw
+            .as_deref()
+            .and_then(|url| super::commits::issue_repository(std::str::from_utf8(url).ok()?)))
     }
 
     pub(super) fn run<T: Send>(

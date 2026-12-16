@@ -658,7 +658,7 @@ impl Job {
     }
 }
 
-fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBuf> {
+pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBuf> {
     if bare(repo).ok()? {
         return policy.judge_place(&repo.common_dir).ok();
     }

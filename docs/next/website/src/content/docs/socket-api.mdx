@@ -2104,7 +2104,13 @@ commit id from `pane.commits` for the same pane. The `pane_commit` reply
 has `id`, `short`, `subject`, `message`, `at`, `landed`, and, for an
 origin whose address is on github.com, `issue_base`:
 `https://github.com/OWNER/NAME/issues/`, built from the host, owner and
-name alone. `message` is the whole commit message, cut at a line end to
+name alone. `issue_repos` lists the known GitHub `OWNER/NAME` pairs of
+repositories the pane reaches, including the card's own origin when
+`issue_base` is present. A message that references an issue in another
+repository can trigger origin reads within the card's reply budget.
+Successful reads are kept for ten minutes or until local config changes.
+Credentials and remote addresses never appear in `issue_repos`.
+`message` is the whole commit message, cut at a line end to
 65,536 bytes with `truncated: true`, with bytes that are not UTF-8
 replaced. `landed` is true while the local default branch holds the
 commit. A card still being read is `{type, id, pending: true,

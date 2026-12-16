@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::api::schema::{
     ChangeCheckout, ChangeListReason, CommitCard, CommitCardResult, LandedCommit, PaneCommit,
@@ -31,6 +31,9 @@ const COMMITS_PER_PANE: usize = 2_048;
 const KEPT_PER_REPOSITORY: usize = 512;
 const KEPT_REPOSITORIES: usize = 64;
 const PATHS_THEN: usize = 4_096;
+
+pub(super) mod origins;
+use origins::{IssueRepository, OriginRead, Origins};
 
 // Commit ids are unique across panes, so one pane's id is unknown to another.
 static NEXT_COMMIT: AtomicU64 = AtomicU64::new(1);
@@ -292,18 +295,15 @@ pub(in crate::api::named_files::changes) struct CardQuery {
     oid: String,
     message: bool,
     landed: Option<String>,
-    origin: bool,
     // The inputs the parts read hold for, so the job keeps them when it ends.
     stamp: Option<ObjectStamp>,
     tip: Head,
-    config: Option<Option<Facts>>,
 }
 
 #[derive(Clone)]
 pub(in crate::api::named_files::changes) struct CardParts {
     message: Option<Message>,
     landed: Option<bool>,
-    origin: Option<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -312,7 +312,7 @@ struct Message {
     truncated: bool,
 }
 
-/// Reads what the card still needs, at most three data commands.
+/// Reads the message and its relationship to the default branch.
 pub(super) fn card(git: &Git<'_>, repo: &Repository, query: &CardQuery) -> io::Result<Answer> {
     let root = &repo.root;
     let message = if query.message {
@@ -342,20 +342,7 @@ pub(super) fn card(git: &Git<'_>, repo: &Repository, query: &CardQuery) -> io::R
         }
         None => None,
     };
-    let origin = if query.origin {
-        let url = git.output(root, Command::OriginUrl, &[], None)?;
-        Some(
-            url.as_deref()
-                .and_then(|url| issue_base(std::str::from_utf8(super::checkout::trim(url)).ok()?)),
-        )
-    } else {
-        None
-    };
-    Ok(Answer::Card(Box::new(CardParts {
-        message,
-        landed,
-        origin,
-    })))
+    Ok(Answer::Card(Box::new(CardParts { message, landed })))
 }
 
 /// The message of a commit object: the text after its header, with bytes
@@ -387,9 +374,8 @@ fn message(object: &[u8]) -> Message {
     }
 }
 
-/// The issues address of a github.com origin, from its host, owner and name
-/// only; anything else has none.
-pub(super) fn issue_base(url: &str) -> Option<String> {
+/// The owner and name of a github.com origin.
+pub(super) fn issue_repository(url: &str) -> Option<IssueRepository> {
     let url = url.trim();
     let rest = if let Some((scheme, rest)) = url.split_once("://") {
         let scheme = scheme.to_ascii_lowercase();
@@ -426,28 +412,30 @@ pub(super) fn issue_base(url: &str) -> Option<String> {
     let path = rest.strip_suffix('/').unwrap_or(&rest);
     let (owner, name) = path.split_once('/')?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    let segment = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    };
-    (segment(owner) && segment(name)).then(|| format!("https://github.com/{owner}/{name}/issues/"))
+    (github_segment(owner) && github_segment(name))
+        .then(|| IssueRepository(format!("{owner}/{name}")))
+}
+
+fn github_segment(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// The card answers the server keeps, each with the inputs it holds for.
 #[derive(Default)]
 pub(in crate::api::named_files::changes) struct Cards {
     repositories: Mutex<HashMap<PathBuf, Kept>>,
+    pub(super) origins: Origins,
 }
 
 #[derive(Default)]
 struct Kept {
     messages: HashMap<String, (ObjectStamp, Message)>,
     landed: HashMap<(String, String), bool>,
-    origin: Option<(Option<Facts>, Option<String>)>,
 }
 
 /// The files a commit's object is read from: its loose file and the packs.
@@ -476,7 +464,6 @@ struct Needed {
 impl Cards {
     fn needed(&self, repo: &Repository, oid: &str, branch: Option<&str>, tip: &Head) -> Needed {
         let stamp = ObjectStamp::read(repo, oid);
-        let config = config_facts(repo);
         let repositories = self
             .repositories
             .lock()
@@ -494,10 +481,6 @@ impl Cards {
             // A tip the ref store cannot witness is read again each time.
             (Some(_), _) => None,
         };
-        let origin = kept
-            .and_then(|kept| kept.origin.as_ref())
-            .filter(|(facts, _)| config.is_some() && Some(*facts) == config)
-            .map(|(_, url)| url.clone());
         Needed {
             query: CardQuery {
                 oid: oid.to_owned(),
@@ -506,16 +489,10 @@ impl Cards {
                     .is_none()
                     .then(|| branch.map(str::to_owned))
                     .flatten(),
-                origin: origin.is_none(),
                 stamp,
                 tip: tip.clone(),
-                config,
             },
-            have: CardParts {
-                message,
-                landed,
-                origin,
-            },
+            have: CardParts { message, landed },
         }
     }
 
@@ -525,10 +502,7 @@ impl Cards {
             .repositories
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !repositories.contains_key(&repo.common_dir) && repositories.len() >= KEPT_REPOSITORIES {
-            repositories.clear();
-        }
-        let kept = repositories.entry(repo.common_dir.clone()).or_default();
+        let kept = Self::repository(&mut repositories, repo);
         if let (Some(message), Some(stamp)) = (&parts.message, &query.stamp) {
             if kept.messages.len() >= KEPT_PER_REPOSITORY {
                 kept.messages.clear();
@@ -544,9 +518,16 @@ impl Cards {
             }
             kept.landed.insert((query.oid.clone(), tip.clone()), landed);
         }
-        if let (Some(origin), Some(config)) = (&parts.origin, query.config) {
-            kept.origin = Some((config, origin.clone()));
+    }
+
+    fn repository<'a>(
+        repositories: &'a mut HashMap<PathBuf, Kept>,
+        repo: &Repository,
+    ) -> &'a mut Kept {
+        if !repositories.contains_key(&repo.common_dir) && repositories.len() >= KEPT_REPOSITORIES {
+            repositories.clear();
         }
+        repositories.entry(repo.common_dir.clone()).or_default()
     }
 }
 
@@ -772,6 +753,7 @@ pub(in crate::api) fn handle_commit_card(
         return failure(id, "named_files_off");
     }
     let commit = params.id.clone();
+    let pane = params.pane_id.clone();
     let resolver = {
         let listing = listing.clone();
         let api_tx = api_tx.clone();
@@ -816,15 +798,27 @@ pub(in crate::api) fn handle_commit_card(
     };
     let needed = shared.changes.cards.needed(&repo, &entry.oid, branch, &tip);
     let mut parts = needed.have.clone();
-    if needed.query.message || needed.query.landed.is_some() || needed.query.origin {
-        let submission = shared.changes.submit(Work {
-            checkout_id: checkout_id(&repo.root),
-            repo: repo.clone(),
-            query: Query::Card(Box::new(needed.query.clone())),
-            listing: listing.clone(),
-            owner: context.table.clone(),
-            access: shared.access.clone(),
-        });
+    let needs_git = needed.query.message || needed.query.landed.is_some();
+    let submission = needs_git
+        .then(|| {
+            shared.changes.submit(Work {
+                checkout_id: checkout_id(&repo.root),
+                repo: repo.clone(),
+                query: Query::Card(Box::new(needed.query.clone())),
+                listing: listing.clone(),
+                owner: context.table.clone(),
+                access: shared.access.clone(),
+            })
+        })
+        .flatten();
+    let origin = shared.changes.cards.origins.read(
+        shared,
+        &listing,
+        &table,
+        &repo,
+        Instant::now() + Duration::from_secs(30),
+    );
+    if needs_git {
         let Some((ready, _)) = wait(submission, deadline) else {
             return pending_card(id, commit);
         };
@@ -833,7 +827,6 @@ pub(in crate::api) fn handle_commit_card(
             Answer::Card(read) => {
                 parts.message = parts.message.or_else(|| read.message.clone());
                 parts.landed = parts.landed.or(read.landed);
-                parts.origin = parts.origin.or_else(|| read.origin.clone());
             }
             Answer::CommitGone => return failure(id, "commit_gone"),
             Answer::GitFailed(_) => return failure(id, "git_failed"),
@@ -850,10 +843,72 @@ pub(in crate::api) fn handle_commit_card(
     if !Arc::ptr_eq(&listing, &shared.current()) {
         return pending_card(id, commit);
     }
-    let (Some(message), Some(landed), Some(origin)) = (parts.message, parts.landed, parts.origin)
-    else {
+    let (Some(message), Some(landed)) = (parts.message, parts.landed) else {
         return pending_card(id, commit);
     };
+    let origin = match origin {
+        OriginRead::Held(origin) => origin,
+        OriginRead::Reading(flight) => {
+            let Some(ready) = flight.wait(remaining(deadline)) else {
+                return pending_card(id, commit);
+            };
+            match ready.answer.as_ref() {
+                Answer::IssueOrigin(origin) => origin.clone(),
+                Answer::GitFailed(_) => return failure(id, "git_failed"),
+                Answer::RepositoryRefused => return failure(id, "commit_gone"),
+                _ => return pending_card(id, commit),
+            }
+        }
+        OriginRead::Busy => return pending_card(id, commit),
+    };
+    let wants_reads = origins::want_others(&message.text, origin.as_ref());
+    let mut issue_repos: Vec<_> = origin.iter().map(|origin| origin.0.clone()).collect();
+    if wants_reads || shared.changes.cards.origins.has_others(&repo) {
+        let deadline = deadline - Duration::from_millis(15);
+        let resolver = {
+            let api_tx = api_tx.clone();
+            let listing = listing.clone();
+            let shared = shared.clone();
+            let table = table.clone();
+            let repo = repo.clone();
+            move || {
+                origins::issue_repositories(
+                    pane,
+                    &api_tx,
+                    &table,
+                    &repo,
+                    wants_reads,
+                    &shared,
+                    &listing,
+                    deadline,
+                )
+            }
+        };
+        if let Some(others) = shared
+            .changes
+            .resolve(resolver)
+            .and_then(|receiver| receiver.recv_timeout(remaining(deadline)).ok())
+        {
+            for other in others {
+                if !issue_repos
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&other.0))
+                {
+                    issue_repos.push(other.0);
+                }
+            }
+        }
+    }
+    if table.is_retired() {
+        return failure(id, "pane_not_found");
+    }
+    if !Arc::ptr_eq(&listing, &shared.current()) {
+        return if shared.enabled() {
+            pending_card(id, commit)
+        } else {
+            failure(id, "named_files_off")
+        };
+    }
     reply(
         id,
         ResponseResult::PaneCommit(PaneCommit {
@@ -865,7 +920,8 @@ pub(in crate::api) fn handle_commit_card(
                 truncated: message.truncated,
                 at: entry.at,
                 landed,
-                issue_base: origin,
+                issue_base: origin.as_ref().map(IssueRepository::base),
+                issue_repos,
             })),
         }),
     )
@@ -877,7 +933,7 @@ mod tests {
 
     #[test]
     fn issue_base_is_built_from_a_github_origin_only() {
-        let base = |url| issue_base(url);
+        let base = |url| issue_repository(url).map(|repo| repo.base());
         let expected = Some("https://github.com/o/n/issues/".to_owned());
         for url in [
             "https://github.com/o/n.git",

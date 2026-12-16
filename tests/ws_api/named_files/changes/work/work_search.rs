@@ -401,10 +401,12 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
         !calls.iter().any(|call| call.contains("/outside ")),
         "{calls:#?}"
     );
+    let warm_calls = lane_calls(&stand_in);
     assert_eq!(
         card(fixture, &pane, &id)["result"]["issue_repos"],
         json!(repos)
     );
+    assert_eq!(lane_calls(&stand_in), warm_calls);
     assert_eq!(origin_calls(), calls);
     for forbidden in ["private-user", "private-token"] {
         assert!(!answer.to_string().contains(forbidden));
@@ -415,6 +417,10 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
                 .contains(forbidden));
         }
     }
+    fs::remove_file(other.join("base.txt")).unwrap();
+    let answer = card(fixture, &pane, &id);
+    assert_eq!(answer["result"]["issue_repos"], json!(["Main/Project"]));
+    assert_eq!(origin_calls(), calls);
 
     let slow = checkout(fixture, "slow");
     origin(&slow, "git@github.com:Slow/Project.git");

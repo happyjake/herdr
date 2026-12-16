@@ -1969,6 +1969,9 @@ pub struct CommitCard {
     /// `https://github.com/OWNER/NAME/issues/` for a github.com origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_base: Option<String>,
+    /// GitHub owners and repository names in current reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issue_repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
