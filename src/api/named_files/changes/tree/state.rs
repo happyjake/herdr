@@ -32,6 +32,7 @@ pub(super) struct State {
     names: HashMap<String, Named>,
     by_path: HashMap<(PathBuf, PathBuf), String>,
     oldest: BTreeMap<u64, String>,
+    opened: BTreeMap<(Instant, u64), String>,
     pub(super) flats: FlatLists,
     levels: Vec<(LevelKey, Arc<Job<DiskLevel>>)>,
     reach: Memory,
@@ -43,7 +44,7 @@ pub(super) struct State {
 struct Named {
     file: Arc<ListedFile>,
     sequence: u64,
-    opened: bool,
+    opened_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -107,12 +108,17 @@ impl TreeState {
             Named {
                 file: file.clone(),
                 sequence,
-                opened: false,
+                opened_at: None,
             },
         );
         if let Some(previous) = previous {
             state.oldest.remove(&previous.sequence);
-            state.names.get_mut(&id)?.opened = previous.opened;
+            if let Some(at) = previous.opened_at {
+                state.opened.remove(&(at, previous.sequence));
+                let at = Instant::now();
+                state.names.get_mut(&id)?.opened_at = Some(at);
+                state.opened.insert((at, sequence), id.clone());
+            }
         } else {
             state.by_path.insert(key, id.clone());
         }
@@ -120,6 +126,9 @@ impl TreeState {
         if state.names.len() > NAMED_LIMIT {
             if let Some((_, evicted)) = state.oldest.pop_first() {
                 if let Some(named) = state.names.remove(&evicted) {
+                    if let Some(at) = named.opened_at {
+                        state.opened.remove(&(at, named.sequence));
+                    }
                     state
                         .by_path
                         .remove(&(named.file.canonical.clone(), named.file.spelling.clone()));
@@ -130,15 +139,17 @@ impl TreeState {
         Some(id)
     }
 
-    pub(in crate::api::named_files) fn opened_folders(&self) -> Vec<(String, Arc<ListedFile>)> {
+    pub(in crate::api::named_files) fn opened_folders(
+        &self,
+    ) -> Vec<(Instant, String, Arc<ListedFile>)> {
         let state = self.lock();
         state
-            .oldest
-            .values()
+            .opened
+            .iter()
             .rev()
-            .filter_map(|id| {
+            .filter_map(|((at, _), id)| {
                 let named = state.names.get(id)?;
-                named.opened.then(|| (id.clone(), named.file.clone()))
+                Some((*at, id.clone(), named.file.clone()))
             })
             .collect()
     }
@@ -149,7 +160,7 @@ impl TreeState {
     ) -> Option<Arc<ListedFile>> {
         let state = self.lock();
         let named = state.names.get(id)?;
-        named.opened.then(|| named.file.clone())
+        named.opened_at.map(|_| named.file.clone())
     }
 
     pub(in crate::api::named_files) fn relative_roots(&self, generation: u64) -> Arc<[PathBuf]> {
@@ -362,7 +373,12 @@ impl State {
         let Some(named) = self.names.get_mut(id) else {
             return false;
         };
-        named.opened = true;
+        let sequence = named.sequence;
+        let now = Instant::now();
+        if let Some(at) = named.opened_at.replace(now) {
+            self.opened.remove(&(at, sequence));
+        }
+        self.opened.insert((now, sequence), id.to_owned());
         true
     }
 

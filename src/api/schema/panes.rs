@@ -1704,6 +1704,9 @@ pub struct PaneCheckouts {
     pub checkouts: Option<Vec<CheckoutEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more: Option<usize>,
+    /// Further Named repositories beyond reach. Sixteen means sixteen or more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<usize>,
     pub partial: bool,
     pub age_ms: u64,
     pub took_ms: u64,

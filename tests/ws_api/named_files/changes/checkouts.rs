@@ -463,9 +463,9 @@ fn checkout_ids_are_refused_unless_given_to_this_pane_and_still_reached() {
         accepted["result"]["checkout"]["name"], "other",
         "{accepted}"
     );
-    // Files named in seven newer repositories push it out of the eight in
+    // Files named in fifteen newer repositories push it out of the sixteen in
     // reach, while the checkout itself is still there.
-    for n in 0..7 {
+    for n in 0..15 {
         let newer = fixture.home.join(format!("newer-{n}"));
         repo(&newer, "main");
         name_file(fixture, &pane, &newer.join("base.txt"));
@@ -568,23 +568,24 @@ fn more_checkouts_than_the_cap_are_counted_in_more() {
 }
 
 #[test]
-fn eight_repositories_are_in_reach_the_own_one_and_the_newest_named() {
+fn sixteen_repositories_are_in_reach_the_own_one_and_the_newest_named() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let own = fixture.home.join("own");
     repo(&own, "main");
     let pane = fixture.pane_at(&own);
-    for n in 1..=9 {
-        let root = fixture.home.join(format!("r{n}"));
+    for n in 1..=17 {
+        let root = fixture.home.join(format!("r{n:02}"));
         repo(&root, "main");
         name_file(fixture, &pane, &root.join("base.txt"));
     }
     let list = checkouts(fixture, &pane);
-    assert_eq!(
-        names(&list),
-        ["own/own", "r3/r3", "r4/r4", "r5/r5", "r6/r6", "r7/r7", "r8/r8", "r9/r9"]
-    );
+    let expected: Vec<_> = std::iter::once("own/own".to_owned())
+        .chain((3..=17).map(|n| format!("r{n:02}/r{n:02}")))
+        .collect();
+    assert_eq!(names(&list), expected);
+    assert_eq!(list["cut"], 2);
     assert_eq!(list["more"], 0);
 }
 
@@ -1412,7 +1413,7 @@ fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
 }
 
 #[test]
-fn ids_stop_working_once_their_repository_leaves_the_eight_in_reach() {
+fn ids_stop_working_once_their_repository_leaves_the_sixteen_in_reach() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
@@ -1439,7 +1440,7 @@ fn ids_stop_working_once_their_repository_leaves_the_eight_in_reach() {
     let change = file(&changes["result"], "base.txt")["id"].clone();
     assert_answered(fixture, &pane, &change, &commit);
 
-    for n in 0..7 {
+    for n in 0..15 {
         let newer = fixture.home.join(format!("newer-{n}"));
         repo(&newer, "main");
         name_file(fixture, &pane, &newer.join("base.txt"));

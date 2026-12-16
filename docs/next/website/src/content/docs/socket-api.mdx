@@ -1980,7 +1980,7 @@ Checkout and changed-file ids are pane-local. A started checkout adds
 its repository to reach with its linked worktrees. The server rechecks
 reach at every use. A checkout that loses its work section can keep its
 ids while the asking pane still reaches the repository.
-Work replies use the last completed Named discovery for the eight-repository
+Work replies use the last completed Named discovery for the sixteen-repository
 limit. Each reply still judges the checkouts and files it carries. A
 repository displaced by the limit can appear in a held reply until the
 next discovery finishes. If its checkout or file id is refused, ask
@@ -2028,8 +2028,11 @@ file system from the first folder above it holding `.git`. A file in a
 linked worktree brings in its repository, a file in a submodule brings in
 the submodule's own repository, and a file outside any checkout brings in
 nothing. The pane's own repository and repositories of started sections
-take precedence. Named files fill the remaining places under eight
-repositories, most recently named first.
+take precedence. Named files fill the remaining places under sixteen
+repositories, most recently printed first. Printing a Named file again
+moves its repository forward. When further repositories are cut,
+`pane.checkouts` includes `cut`. It looks at up to 256 more Named files
+and stops counting at sixteen repositories.
 
 Each entry has the `id` that `pane.changes` gives the same checkout, the
 main checkout's folder name as `repo`, the checkout's folder `name`,

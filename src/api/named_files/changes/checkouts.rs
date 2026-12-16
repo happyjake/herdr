@@ -29,7 +29,8 @@ use super::{
 };
 
 const CHECKOUT_LIMIT: usize = 40;
-const REPOSITORY_LIMIT: usize = 8;
+pub(super) const REPOSITORY_LIMIT: usize = 16;
+const CUT_FILES: usize = 256;
 const GRANTS_PER_PANE: usize = 256;
 // A kept count older than the chip's poll is shown and refreshed behind it.
 const COUNT_REFRESH: Duration = Duration::from_secs(15);
@@ -43,7 +44,7 @@ pub(super) struct Reach {
     /// The checkout that holds the pane's working folder.
     pub(super) own: Option<Repository>,
     /// One checkout per repository, ordered by own, family, written and Named
-    /// reach, at most eight.
+    /// reach, at most sixteen.
     pub(super) repositories: Vec<Repository>,
     pub(super) family: Vec<Repository>,
     pub(super) written: Vec<Repository>,
@@ -52,7 +53,7 @@ pub(super) struct Reach {
 
 #[derive(Clone)]
 pub(super) struct NamedReach {
-    repo: Repository,
+    pub(super) repo: Repository,
     pub(super) witness: NamedWitness,
 }
 
@@ -74,7 +75,7 @@ impl NamedReach {
         self.witness == other.witness
     }
 
-    fn recheck(&self, walk: &mut Walk<'_>, table: &PaneFiles) -> Option<Repository> {
+    pub(super) fn recheck(&self, walk: &mut Walk<'_>, table: &PaneFiles) -> Option<Repository> {
         let policy = walk.policy;
         let found = match &self.witness {
             NamedWitness::File { path, seq } => {
@@ -196,81 +197,137 @@ pub(super) fn add_named_reach(
     policy: &Policy,
     wanted: Option<&Path>,
 ) {
-    let repositories = &mut reach.repositories;
-    let written: HashSet<_> = reach.written.iter().map(|repo| &repo.common_dir).collect();
-    let mut commons: HashMap<_, _> = repositories
-        .iter()
-        .map(|repo| (repo.common_dir.clone(), written.contains(&repo.common_dir)))
-        .collect();
-    // A full judgment remembers alternatives for each repository reached
-    // through Named or written witnesses. A targeted check only needs one.
-    let admits = |repo: &Repository, commons: &HashMap<PathBuf, bool>, count| match commons
-        .get(&repo.common_dir)
-    {
-        Some(named) => *named && wanted.is_none(),
-        None => count < REPOSITORY_LIMIT,
-    };
-    if (repositories.len() >= REPOSITORY_LIMIT && (written.is_empty() || wanted.is_some()))
-        || wanted.is_some_and(|wanted| commons.contains_key(wanted))
-    {
-        return;
-    }
+    walk_named_reach(reach, table, policy, wanted, false);
+}
+
+fn walk_named_reach(
+    reach: &mut Reach,
+    table: &PaneFiles,
+    policy: &Policy,
+    wanted: Option<&Path>,
+    count_cut: bool,
+) -> usize {
+    // Keep alternate witnesses for Named and Written reach. Independently
+    // reached roots do not need a Named witness for this judgment.
+    let written: HashSet<_> = reach.written.iter().map(|repo| repo.common_dir.clone()).collect();
+    let mut commons: HashMap<_, _> = reach.repositories.iter().map(|repo| {
+        (repo.common_dir.clone(), written.contains(&repo.common_dir))
+    }).collect();
+    let mut witness_roots: HashSet<_> = reach.written.iter().map(|repo| repo.root.clone()).collect();
     let mut walk = Walk::new(policy);
-    for entry in table.named_entries() {
-        let Some(folder) = entry.file.canonical.parent() else {
-            continue;
-        };
-        match walk.root_of(folder).and_then(|root| walk.repository(&root)) {
-            Some(repo) if admits(&repo, &commons, repositories.len()) => {}
-            _ => continue,
+    let mut cut = HashSet::new();
+    let mut extra_files = 0;
+    let mut lookups = 0;
+
+    for entry in named_in_order(table) {
+        let full = reach.repositories.len() >= REPOSITORY_LIMIT;
+        if wanted.is_some_and(|wanted| full || commons.contains_key(wanted)) {
+            break;
         }
-        // The file gives reach only while the rule allows it, and only to
-        // the repository of the place that judgment returns.
-        let Some(Some(judged)) = entry.judged(policy) else {
-            continue;
-        };
-        let Some(repo) = judged
-            .canonical
-            .parent()
-            .and_then(|folder| walk.root_of(folder))
-            .and_then(|root| walk.repository(&root))
-        else {
-            continue;
-        };
-        if !admits(&repo, &commons, repositories.len()) {
+        let count_this = full && count_cut && entry.is_file()
+            && extra_files < CUT_FILES && cut.len() < REPOSITORY_LIMIT;
+        if count_this {
+            extra_files += 1;
+        }
+        let Some(folder) = entry.folder() else { continue };
+        // After admitting the last repository, only the checkouts admitted
+        // by this judgment can supply more witnesses. The cut scan is the
+        // sole exception that resolves additional repositories.
+        if full && !count_this && !witness_roots.iter().any(|root| folder.starts_with(root)) {
             continue;
         }
-        reach.named.push(NamedReach {
-            repo: repo.clone(),
-            witness: NamedWitness::File {
-                path: entry.original.canonical.clone(),
-                seq: entry.seq,
-            },
-        });
-        if commons.insert(repo.common_dir.clone(), true).is_none() {
-            let found = wanted == Some(repo.common_dir.as_path());
-            repositories.push(repo);
-            if found || (wanted.is_some() && repositories.len() >= REPOSITORY_LIMIT) {
-                return;
+        lookups += 1;
+        let Some(repo) = walk.root_of(folder).and_then(|root| walk.repository(&root)) else {
+            continue;
+        };
+        let accepts = |repo: &Repository| match commons.get(&repo.common_dir) {
+            Some(alternate) => *alternate && wanted.is_none(),
+            None => !full || count_this,
+        };
+        if !accepts(&repo) {
+            continue;
+        }
+        let Some(named) = entry.judge(&mut walk, repo) else { continue };
+        if !accepts(&named.repo) {
+            continue;
+        }
+        let common = named.repo.common_dir.clone();
+        if full && !commons.contains_key(&common) {
+            cut.insert(common);
+            continue;
+        }
+        if commons.insert(common, true).is_none() {
+            reach.repositories.push(named.repo.clone());
+        }
+        witness_roots.insert(named.repo.root.clone());
+        reach.named.push(named);
+    }
+    log_reach_lookups(lookups);
+    cut.len()
+}
+
+enum Naming {
+    File(super::super::IdEntry),
+    Folder(String, Arc<super::ListedFile>),
+}
+
+impl Naming {
+    fn is_file(&self) -> bool {
+        matches!(self, Self::File(_))
+    }
+
+    fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::File(entry) => entry.file.canonical.parent(),
+            Self::Folder(_, folder) => Some(&folder.canonical),
+        }
+    }
+
+    fn judge(self, walk: &mut Walk<'_>, repo: Repository) -> Option<NamedReach> {
+        match self {
+            Self::File(entry) => {
+                // A rejudged file may now lie in another repository.
+                let judged = entry.judged(walk.policy)??;
+                let root = walk.root_of(judged.canonical.parent()?)?;
+                Some(NamedReach {
+                    repo: walk.repository(&root)?,
+                    witness: NamedWitness::File {
+                        path: entry.original.canonical.clone(),
+                        seq: entry.seq,
+                    },
+                })
+            }
+            Self::Folder(id, folder) => {
+                walk.policy.named_folder(&folder).ok()?;
+                Some(NamedReach::folder(repo, id))
             }
         }
     }
-    for (id, folder) in table.tree.opened_folders() {
-        let Some(repo) = rules_for_named_folder(&mut walk, policy, &folder) else {
-            continue;
-        };
-        if !admits(&repo, &commons, repositories.len()) {
-            continue;
-        }
-        reach.named.push(NamedReach::folder(repo.clone(), id));
-        if commons.insert(repo.common_dir.clone(), true).is_none() {
-            let found = wanted == Some(repo.common_dir.as_path());
-            repositories.push(repo);
-            if found || (wanted.is_some() && repositories.len() >= REPOSITORY_LIMIT) {
-                break;
+}
+
+fn named_in_order(table: &PaneFiles) -> impl Iterator<Item = Naming> {
+    let mut files = table.named_entries().into_iter().peekable();
+    let mut folders = table.tree.opened_folders().into_iter().peekable();
+    std::iter::from_fn(move || {
+        if let Some(file) = files.peek() {
+            if folders.peek().is_none_or(|(at, ..)| file.named_at >= *at) {
+                return files.next().map(Naming::File);
             }
         }
+        folders.next().map(|(_, id, folder)| Naming::Folder(id, folder))
+    })
+}
+
+fn log_reach_lookups(lookups: usize) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HERDR_TEST_NAMED_REACH_LOG") {
+        use std::io::Write as _;
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(log, "{lookups}");
+        }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = lookups;
 }
 
 pub(super) fn extend_named_reach(
@@ -990,6 +1047,7 @@ struct Prepared {
     work: HashSet<PathBuf>,
     changed: Vec<PathBuf>,
     judged_at: Instant,
+    cut: usize,
 }
 
 fn prepare(
@@ -1008,7 +1066,13 @@ fn prepare(
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
-    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
+    let mut reach = independent_reach(
+        cwd.as_deref(),
+        &family,
+        &policy.policy,
+        written.repos().into_iter().map(|candidate| candidate.repo),
+    );
+    let cut = walk_named_reach(&mut reach, &table, &policy.policy, None, true);
     let (work, changed) = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories
@@ -1036,6 +1100,7 @@ fn prepare(
         work,
         changed,
         judged_at,
+        cut,
     })
 }
 
@@ -1261,6 +1326,7 @@ pub(in crate::api) fn handle_checkouts(
         ResponseResult::PaneCheckouts(PaneCheckouts {
             checkouts: Some(rows.into_iter().map(|row| row.entry).collect()),
             more: Some(more),
+            cut: (prepared.cut > 0).then_some(prepared.cut),
             partial,
             age_ms: age,
             took_ms: took,
@@ -1275,6 +1341,7 @@ fn not_known(id: String) -> String {
         ResponseResult::PaneCheckouts(PaneCheckouts {
             checkouts: None,
             more: None,
+            cut: None,
             partial: true,
             age_ms: 0,
             took_ms: 0,

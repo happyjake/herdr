@@ -949,8 +949,8 @@ impl PaneFiles {
     fn named_entries(&self) -> Vec<IdEntry> {
         let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         table
-            .oldest_first
-            .iter()
+            .by_printing
+            .values()
             .rev()
             .filter_map(|id| table.by_id.get(id).cloned())
             .collect()
@@ -1023,6 +1023,7 @@ struct IdTable {
     by_id: HashMap<String, IdEntry>,
     by_path: HashMap<PathBuf, String>,
     oldest_first: VecDeque<String>,
+    by_printing: BTreeMap<(Instant, u64), String>,
     seq: u64,
     seen_output: output::Seen,
 }
@@ -1038,7 +1039,10 @@ impl IdTable {
             if let Some(stored) = self.by_id.get_mut(id) {
                 stored.file = file;
                 if newly_printed {
+                    self.by_printing.remove(&(stored.named_at, stored.seq));
                     stored.named_at = Instant::now();
+                    self.by_printing
+                        .insert((stored.named_at, stored.seq), id.clone());
                 }
             }
             return Some(id.clone());
@@ -1054,6 +1058,8 @@ impl IdTable {
         self.by_path.insert(file.canonical.clone(), id.clone());
         self.oldest_first.push_back(id.clone());
         self.seq += 1;
+        let named_at = Instant::now();
+        self.by_printing.insert((named_at, self.seq), id.clone());
         self.by_id.insert(
             id.clone(),
             IdEntry {
@@ -1061,7 +1067,7 @@ impl IdTable {
                 file,
                 printed,
                 seq: self.seq,
-                named_at: Instant::now(),
+                named_at,
             },
         );
         Some(id)
@@ -1079,6 +1085,7 @@ impl IdTable {
             }
             if let Some(entry) = self.by_id.remove(id) {
                 self.by_path.remove(&entry.file.canonical);
+                self.by_printing.remove(&(entry.named_at, entry.seq));
                 excess -= 1;
             }
             false

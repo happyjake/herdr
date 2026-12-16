@@ -15,7 +15,7 @@ use crate::api::schema::{
 };
 use crate::api::ApiRequestSender;
 
-use super::super::{output, IdEntry, Listing, PaneFiles, ReadContext, SharedNamedFiles};
+use super::super::{output, Listing, PaneFiles, ReadContext, SharedNamedFiles};
 use super::checkout::{ms, Answer, Query, Work};
 use super::commits::{Commit, CommitEntry, Given};
 use super::git_lane::{Lane, Ready};
@@ -30,7 +30,6 @@ pub(super) use batch::{read as read_batch, Batch};
 const NAMED_LIMIT: usize = 512;
 const NEGATIVE_LIMIT: usize = 512;
 const PENDING_LIMIT: usize = 512;
-const REPOSITORIES: usize = 8;
 const GROUPS: usize = 12;
 const COMMITS_PER_GROUP: usize = 30;
 const WITNESSES: usize = 8;
@@ -111,8 +110,7 @@ struct Judgment {
 struct Reachable {
     repo: Repository,
     group: Option<GroupCheckout>,
-    independent: bool,
-    witnesses: Vec<IdEntry>,
+    witnesses: Vec<checkouts::NamedReach>,
 }
 
 struct GroupCheckout {
@@ -408,11 +406,11 @@ impl Job {
             own.as_ref()
                 .is_none_or(|own| own.common_dir != repo.common_dir)
         });
-        let mut repositories: Vec<_> = own
+        let repositories: Vec<_> = own
             .iter()
             .cloned()
             .chain(other_repositories)
-            .take(REPOSITORIES)
+            .take(checkouts::REPOSITORY_LIMIT)
             .filter_map(|repo| {
                 let is_own = own.as_ref() == Some(&repo);
                 let group = group_checkout(&repo, policy, is_own, &work);
@@ -426,45 +424,14 @@ impl Job {
                         .repositories
                         .iter()
                         .any(|seen| seen.common_dir == repo.common_dir);
-                Some(Reachable {
-                    repo,
-                    group,
-                    independent,
-                    witnesses: Vec::new(),
-                })
+                // Written reach may disappear before the next judgment.
+                // Keep Named file and opened-folder alternatives together.
+                let witnesses = reach.named.iter()
+                    .filter(|named| !independent && named.repo.common_dir == repo.common_dir)
+                    .take(WITNESSES).cloned().collect();
+                Some(Reachable { repo, group, witnesses })
             })
             .collect();
-        // Written reach can disappear between judgments. Keep any Named
-        // witnesses for these repositories as well.
-        if repositories.iter().any(|repo| !repo.independent) {
-            let mut walk = checkouts::Walk::new(policy);
-            for entry in table.named_entries() {
-                if repositories
-                    .iter()
-                    .all(|repo| repo.independent || repo.witnesses.len() == WITNESSES)
-                {
-                    break;
-                }
-                let Some(repo) = entry
-                    .file
-                    .canonical
-                    .parent()
-                    .and_then(|folder| walk.root_of(folder))
-                    .and_then(|root| walk.repository(&root))
-                else {
-                    continue;
-                };
-                if let Some(reachable) = repositories.iter_mut().find(|reached| {
-                    !reached.independent
-                        && reached.repo.common_dir == repo.common_dir
-                        && reached.witnesses.len() < WITNESSES
-                }) {
-                    if entry.judged(policy).is_some_and(|file| file.is_some()) {
-                        reachable.witnesses.push(entry);
-                    }
-                }
-            }
-        }
         Some(Arc::new(Judgment {
             begun,
             finished: Instant::now(),
@@ -935,6 +902,7 @@ pub(in crate::api) fn handle_named_commits(
                     .iter()
                     .map(|repo| &repo.common_dir)
                     .collect();
+                let mut walk = checkouts::Walk::new(policy);
                 for (repository, mut entries) in candidates {
                     let Some(reachable) = held.entry(&repository) else {
                         continue;
@@ -954,13 +922,7 @@ pub(in crate::api) fn handle_named_commits(
                     };
                     if !independent.contains(&reachable.repo.common_dir)
                         && !reachable.witnesses.iter().any(|witness| {
-                            table
-                                .named_entry(&witness.file.canonical, witness.seq)
-                                .and_then(|entry| entry.judged(policy))
-                                .flatten()
-                                .and_then(|file| {
-                                    Repository::discover(file.canonical.parent()?, policy).ok()
-                                })
+                            witness.recheck(&mut walk, &table)
                                 .is_some_and(|repo| repo.common_dir == reachable.repo.common_dir)
                         })
                     {

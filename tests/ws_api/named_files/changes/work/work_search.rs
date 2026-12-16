@@ -338,7 +338,7 @@ fn only_checkouts_counts_past_sixteen_and_printing_again_moves_reach() {
     let before = read_events(&log).len();
     let reply = fixture.request("pane.changes", json!({"pane_id":pane,"checkout_id":id}));
     assert_eq!(code(&reply), "checkout_unknown", "{reply}");
-    assert_eq!(read_events(&log).len() - before, 15);
+    assert_eq!(&read_events(&log)[before..], ["15"]);
     fs::remove_dir_all(temp).unwrap();
 }
 
