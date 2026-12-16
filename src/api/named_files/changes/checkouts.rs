@@ -173,6 +173,33 @@ pub(super) fn add_named_reach(
             repositories.push(repo);
         }
     }
+    if repositories.len() < REPOSITORY_LIMIT
+        && !wanted.is_some_and(|wanted| commons.contains(wanted))
+    {
+        for folder in table.tree.opened_folders() {
+            let Some(repo) = rules_for_named_folder(&mut walk, policy, &folder) else {
+                continue;
+            };
+            if commons.insert(repo.common_dir.clone()) {
+                let found = wanted == Some(repo.common_dir.as_path());
+                repositories.push(repo);
+                if found || repositories.len() >= REPOSITORY_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn rules_for_named_folder(
+    walk: &mut Walk<'_>,
+    policy: &Policy,
+    folder: &super::ListedFile,
+) -> Option<Repository> {
+    let root = walk.root_of(&folder.canonical)?;
+    let repo = walk.repository(&root)?;
+    policy.named_folder(folder).ok()?;
+    Some(repo)
 }
 
 pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Repository, FamilyPane)> {
@@ -770,6 +797,7 @@ struct Prepared {
     own: Option<Repository>,
     jobs: Vec<Job>,
     work: HashSet<PathBuf>,
+    family: Vec<PathBuf>,
 }
 
 fn prepare(
@@ -788,6 +816,7 @@ fn prepare(
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
     let reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
+    let family = family.into_iter().map(|(repo, _)| repo.root).collect();
     let work = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories
@@ -812,6 +841,7 @@ fn prepare(
         own: reach.own,
         jobs,
         work,
+        family,
     })
 }
 
@@ -878,6 +908,7 @@ pub(in crate::api) fn handle_checkouts(
     let mut age = 0;
     let mut took = 0;
     let mut rows = Vec::new();
+    let mut main = Vec::new();
     for (job, list) in prepared.jobs.iter().zip(&lists) {
         let Some((ready, cached)) = list else {
             return not_known(id);
@@ -912,6 +943,9 @@ pub(in crate::api) fn handle_checkouts(
                 continue;
             }
             let own = prepared.own.as_ref().is_some_and(|own| own.root == root);
+            if worktree.main {
+                main.push(root.clone());
+            }
             let name = folder_name(&root);
             rows.push(Row {
                 order: (
@@ -931,6 +965,25 @@ pub(in crate::api) fn handle_checkouts(
     rows.sort_by(|left, right| left.order.cmp(&right.order));
     let more = rows.len().saturating_sub(limit());
     rows.truncate(limit());
+    prepared.table.tree.remember_checkouts(
+        policy.generation,
+        prepared.family,
+        main,
+        rows.iter()
+            .map(|row| {
+                (
+                    row.repo.root.clone(),
+                    crate::api::schema::ChangeCheckout {
+                        id: row.entry.id.clone(),
+                        name: row.entry.name.clone(),
+                        branch: row.entry.branch.clone(),
+                        default_branch: row.entry.default_branch.clone(),
+                        on_default: row.entry.on_default,
+                    },
+                )
+            })
+            .collect(),
+    );
     let refresh_after = count_refresh();
     // One pass: a count's age is judged as of the moment the pass started,
     // so a count made or failed since then is not started again in it. A

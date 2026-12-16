@@ -713,9 +713,12 @@ fn render(
         discovery_pending,
         written,
     } = queued;
-    let policy = &listing.policy.get()?.policy;
+    let snapshot = listing.policy.get()?;
+    let policy = &snapshot.policy;
     let mut sections = Vec::new();
     let mut grants = Vec::new();
+    let mut relative_family = Vec::new();
+    let mut relative_changed = Vec::new();
     let mut pending = usize::from(discovery_pending);
     let mut more = 0;
     let mut work = 0;
@@ -792,6 +795,15 @@ fn render(
         .filter_map(|(yes, why)| yes.then_some(why))
         .collect();
         let checkout_id = header.checkout.id.clone();
+        if let Some(pane) = candidate.panes.first() {
+            relative_family.push((std::cmp::Reverse(pane.order), candidate.repo.root.clone()));
+        }
+        if named {
+            relative_changed.push(candidate.repo.root.clone());
+        }
+        table
+            .tree
+            .remember_checkout(snapshot.generation, &candidate.repo.root, &header.checkout);
         let mut section = WorkSection {
             checkout: header,
             why,
@@ -882,6 +894,14 @@ fn render(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .grant(&grants);
+    relative_family.sort_unstable();
+    if !resolving {
+        table.tree.remember_changed(
+            snapshot.generation,
+            relative_family.into_iter().map(|(_, root)| root).collect(),
+            relative_changed,
+        );
+    }
     partial |= pending > 0;
     let reason = reason
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
