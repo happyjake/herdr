@@ -140,6 +140,13 @@ impl RankJob {
             };
             let allowed = index::judge_in_job(index, &work.repo.root, &policy, git)?;
             log_ranking();
+            #[cfg(debug_assertions)]
+            if let Some(path) = std::env::var_os("HERDR_TEST_WORK_SEARCH_RANK_BARRIER") {
+                while Path::new(&path).exists() {
+                    check()?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             let matches = ranking::NameRanks::read(index, &allowed, &question.terms, check)?;
             check()?;
             if index::Stamp::read(&work.repo)? != self.stamp {

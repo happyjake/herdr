@@ -593,3 +593,57 @@ fn work_search_reuses_name_ranks_with_the_current_change_list() {
         assert_eq!(row["changed"], true);
     }
 }
+
+#[test]
+fn work_search_keeps_a_finished_index_when_the_query_changes() {
+    let _lock = test_lock();
+    let temp = unique_test_dir();
+    fs::create_dir_all(&temp).unwrap();
+    let rank_log = temp.join("rank.log");
+    let barrier = temp.join("hold-ranking");
+    let stand_in = stand_in(&[
+        (
+            "HERDR_TEST_WORK_SEARCH_RANK_LOG",
+            rank_log.to_str().unwrap(),
+        ),
+        (
+            "HERDR_TEST_WORK_SEARCH_RANK_BARRIER",
+            barrier.to_str().unwrap(),
+        ),
+        ("HERDR_TEST_SEARCH_HOLD_MS", "2000"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    fs::write(root.join("file.txt"), "tracked\n").unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    counted(fixture, &pane, 1);
+
+    fs::write(&barrier, "").unwrap();
+    let address = fixture.server.as_ref().unwrap().ws_addr;
+    let mut old = WsClient::connect(address, TEST_TOKEN);
+    let mut new = WsClient::connect(address, TEST_TOKEN);
+    old.send(&request(
+        "pane.work.search",
+        json!({"pane_id":pane,"query":"f"}),
+    ));
+    until(|| (read_events(&rank_log).len() == 1).then_some(()));
+    assert_eq!(index_starts(&stand_in).len(), 1);
+
+    new.send(&request(
+        "pane.work.search",
+        json!({"pane_id":pane,"query":"fi"}),
+    ));
+    let old = old.read_json(Duration::from_secs(2));
+    assert_eq!(old["result"]["partial"], true, "{old}");
+    fs::remove_file(barrier).unwrap();
+    let first = new.read_json(Duration::from_secs(3));
+    let result = if first["result"]["partial"] == false {
+        first["result"].clone()
+    } else {
+        whole(fixture, &pane, "fi")
+    };
+    assert_eq!(groups(&result)[0]["files"][0]["path"], "file.txt");
+    assert_eq!(index_starts(&stand_in).len(), 1);
+    fs::remove_dir_all(temp).unwrap();
+}
