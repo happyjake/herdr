@@ -185,6 +185,7 @@ fn log_ranking() {
 struct Group {
     checkout: SearchCheckout,
     flight: Option<Arc<Flight>>,
+    stamp: Option<index::Stamp>,
     failed: bool,
 }
 
@@ -213,67 +214,86 @@ fn queue(
     table: &Arc<PaneFiles>,
     policy_generation: u64,
 ) -> Vec<Group> {
-    let mut jobs = question.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-    jobs.retain(|path, _| targets.iter().any(|target| target.repo.root == *path));
-    targets
+    let mut groups: Vec<_> = targets
         .into_iter()
         .map(|checkout| {
-            let mut group = Group {
+            let stamp = index::Stamp::read(&checkout.repo).ok();
+            Group {
                 checkout,
                 flight: None,
-                failed: false,
-            };
-            if question.cancelled() {
-                return group;
-            }
-            let repo = &group.checkout.repo;
-            let Ok(stamp) = index::Stamp::read(repo) else {
-                group.failed = true;
-                return group;
-            };
-            let query = RankJob {
-                question: Arc::downgrade(question),
                 stamp,
-                policy_generation,
-                header: group.checkout.header.clone(),
-            };
-            let work = Work {
-                checkout_id: checkout_id(&repo.root),
-                repo: repo.clone(),
-                query: Query::WorkSearch(query.clone()),
-                listing: listing.clone(),
-                owner: Arc::downgrade(table),
-                access: shared.access.clone(),
-            };
-            let listing_ref = Arc::downgrade(listing);
-            if let Some(job) = jobs.get(&repo.root).filter(|job| {
-                job.query == query
-                    && job.repo == *repo
-                    && job.listing.ptr_eq(&listing_ref)
-                    && !job
-                        .flight
-                        .wait(Duration::ZERO)
-                        .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::Superseded))
-            }) {
-                job.flight.renew(&work);
-                group.flight = Some(job.flight.clone());
-                return group;
+                failed: stamp.is_none(),
             }
-            if let Some(flight) = shared.changes.queue_foreground(work) {
-                group.flight = Some(flight.clone());
-                jobs.insert(
-                    repo.root.clone(),
-                    Job {
-                        repo: repo.clone(),
-                        query,
-                        listing: listing_ref,
-                        flight,
-                    },
-                );
-            }
-            group
         })
-        .collect()
+        .collect();
+    let mut jobs = question.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+    jobs.retain(|path, _| groups.iter().any(|group| group.checkout.repo.root == *path));
+    let mut warm = Vec::new();
+    let mut cold = Vec::new();
+    for group in &mut groups {
+        if question.cancelled() {
+            break;
+        }
+        let repo = &group.checkout.repo;
+        let Some(stamp) = group.stamp else {
+            continue;
+        };
+        let query = RankJob {
+            question: Arc::downgrade(question),
+            stamp,
+            policy_generation,
+            header: group.checkout.header.clone(),
+        };
+        let work = Work {
+            checkout_id: checkout_id(&repo.root),
+            repo: repo.clone(),
+            query: Query::WorkSearch(query.clone()),
+            listing: listing.clone(),
+            owner: Arc::downgrade(table),
+            access: shared.access.clone(),
+        };
+        let listing_ref = Arc::downgrade(listing);
+        if let Some(job) = jobs.get(&repo.root).filter(|job| {
+            job.query == query
+                && job.repo == *repo
+                && job.listing.ptr_eq(&listing_ref)
+                && !job
+                    .flight
+                    .wait(Duration::ZERO)
+                    .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::Superseded))
+        }) {
+            job.flight.renew(&work);
+            group.flight = Some(job.flight.clone());
+            continue;
+        }
+        let scheduled = if shared.changes.holds_paths(repo, stamp) {
+            &mut warm
+        } else {
+            &mut cold
+        };
+        scheduled.push((group, work, query, listing_ref));
+    }
+    // Let jobs with a held index use it before the cold reads can evict it.
+    // Scheduling order has no effect on the order of groups in the reply.
+    for (group, work, query, listing_ref) in warm.into_iter().chain(cold) {
+        if question.cancelled() {
+            break;
+        }
+        let repo = &group.checkout.repo;
+        if let Some(flight) = shared.changes.queue_foreground(work) {
+            group.flight = Some(flight.clone());
+            jobs.insert(
+                repo.root.clone(),
+                Job {
+                    repo: repo.clone(),
+                    query,
+                    listing: listing_ref,
+                    flight,
+                },
+            );
+        }
+    }
+    groups
 }
 
 fn not_known() -> PaneWorkSearch {
@@ -315,6 +335,7 @@ pub(in crate::api) fn handle_work_search(
         let cancelled = request.cancelled.clone();
         move || {
             let context = lookup_pane(id, pane, &api_tx)?;
+            let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let SearchCheckouts {
                 table,
                 cwd,
@@ -323,7 +344,13 @@ pub(in crate::api) fn handle_work_search(
                 pending,
                 more,
             } = search_checkouts(&context, &listing, &shared.changes, deadline)?;
-            let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+            if listing
+                .policy
+                .get()
+                .is_none_or(|current| current.generation != policy.generation)
+            {
+                return Err(PrepareError::Pending);
+            }
             {
                 let mut held = table
                     .work_search
@@ -447,7 +474,7 @@ fn render(
                 return None;
             };
             let grant = checkouts::Grant::check(&group.checkout.repo, policy)?;
-            Some((checkout, group.checkout.repo, ready, failed, group.checkout.own, grant))
+            Some((checkout, group.checkout.repo, ready, failed, group.stamp, group.checkout.own, grant))
         })
         .collect();
     if unavailable {
@@ -459,7 +486,7 @@ fn render(
         GROUP_ROWS
     };
     let mut partial = pending > 0;
-    for (checkout, repo, ready, failed, own, grant) in eligible {
+    for (checkout, repo, ready, failed, stamp, own, grant) in eligible {
         table.tree.remember_checkout(snapshot.generation, start, &grant, &checkout.checkout, own, None);
         grants.push(grant);
         let mut group = WorkSearchGroup {
@@ -470,7 +497,9 @@ fn render(
             reason: None,
         };
         match ready.as_ref().map(|ready| ready.answer.as_ref()) {
-            Some(Answer::Ranked(ranked)) if Instant::now() < deadline => {
+            Some(Answer::Ranked(ranked))
+                if Instant::now() < deadline && index::Stamp::read(&repo).ok() == stamp =>
+            {
                 let disk = OnDisk::new(policy, &repo.root);
                 let matches = disk.keep(&ranked.matches, |found| &found.path, limit);
                 let published = Publisher::in_checkout(

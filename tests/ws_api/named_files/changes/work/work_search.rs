@@ -253,6 +253,7 @@ fn work_search_excludes_secret_rows_and_drops_kept_groups_outside_reach() {
         .collect();
     name_files(fixture, &pane, &newer);
     let answer = search(fixture, &pane, "needle");
+    assert_eq!(group(&answer, "repo-00")["total"], 1, "{answer}");
     assert!(
         !answer.to_string().contains(id.as_str().unwrap()),
         "{answer}"

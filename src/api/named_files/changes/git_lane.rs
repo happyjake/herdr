@@ -87,14 +87,22 @@ impl CheckoutFacts {
 }
 
 impl Checkout {
+    fn kept_paths(&self, repo: &Repository, stamp: index::Stamp) -> Option<&Ready> {
+        self.kept
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.repo == *repo
+                    && entry.query == Query::Index(stamp)
+                    && matches!(entry.ready.answer.as_ref(), Answer::Indexed(_))
+            })
+            .map(|entry| &entry.ready)
+    }
+
     fn paths(&mut self, repo: &Repository, stamp: index::Stamp) -> Option<Ready> {
-        let ready = self.kept.iter().rev().find(|entry| {
-            entry.repo == *repo
-                && entry.query == Query::Index(stamp)
-                && matches!(entry.ready.answer.as_ref(), Answer::Indexed(_))
-        })?;
+        let ready = self.kept_paths(repo, stamp)?.clone();
         self.index_used = Some(Instant::now());
-        Some(ready.ready.clone())
+        Some(ready)
     }
 
     fn full_list(&self, work: &Work) -> Option<&Ready> {
@@ -442,6 +450,15 @@ impl Lane {
         drop(state);
         self.start_queued();
         Some(flight)
+    }
+
+    pub(super) fn holds_paths(&self, repo: &Repository, stamp: index::Stamp) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)
+            .and_then(|entry| entry.kept_paths(repo, stamp))
+            .is_some()
     }
 
     pub(super) fn queue_work(&self, work: Work) -> Option<Arc<Flight>> {
