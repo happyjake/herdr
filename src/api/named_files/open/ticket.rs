@@ -504,6 +504,7 @@ mod tests {
                     spelling: path.to_owned(),
                 }),
                 path.file_name().unwrap().to_string_lossy().as_ref().into(),
+                false,
             )
             .unwrap();
         (pane, id)

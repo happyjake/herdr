@@ -275,7 +275,7 @@ impl Work {
         let root = &self.repo.root;
         let result = match &self.query {
             Query::List { count_only } => {
-                self.describe(git, root, policy, *count_only)
+                self.describe(git, root, policy, *count_only, None)
                     .map(|mut report| {
                         report.took_ms = ms(start.elapsed());
                         Answer::Listed(Box::new(report))
@@ -284,12 +284,21 @@ impl Work {
             Query::WorkList { count_only } => {
                 let result = (|| {
                     let catalog = checkouts::read(git, &self.repo)?;
-                    let facts = catalog
-                        .work_header(&self.repo, policy)
-                        .ok_or(io::ErrorKind::PermissionDenied)?;
-                    let ahead = facts.1;
-                    git.publish_work_header(facts);
-                    let mut report = self.describe(git, root, policy, *count_only)?;
+                    let facts = catalog.work_header(&self.repo, policy)?;
+                    let ahead = facts.ahead;
+                    let fallback = if let Some(checkout) = facts.checkout {
+                        git.publish_work_header((
+                            crate::api::schema::WorkCheckout {
+                                checkout,
+                                repo: facts.repo,
+                            },
+                            ahead,
+                        ));
+                        None
+                    } else {
+                        Some((facts.repo, ahead))
+                    };
+                    let mut report = self.describe(git, root, policy, *count_only, fallback)?;
                     if ahead.is_some_and(|count| count > 0) {
                         report.changed_ms = report
                             .changed_ms
@@ -458,6 +467,7 @@ impl Work {
         root: &Path,
         policy: &Policy,
         count_only: bool,
+        fallback: Option<(String, Option<u64>)>,
     ) -> io::Result<Report> {
         let before_comparison = (!count_only)
             .then(|| ComparisonStamp::read(&self.repo))
@@ -483,6 +493,14 @@ impl Work {
             comparison: None,
             conversion,
         };
+        if let Some((repo, ahead)) = fallback {
+            let checkout = report.checkout.clone();
+            let ahead = checkout
+                .default_branch
+                .as_ref()
+                .and(if checkout.on_default { Some(0) } else { ahead });
+            git.publish_work_header((crate::api::schema::WorkCheckout { checkout, repo }, ahead));
+        }
         let mut rows = raw(
             git,
             root,

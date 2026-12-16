@@ -13,6 +13,8 @@ mod discovery;
 mod evidence;
 #[path = "work/names.rs"]
 mod names;
+#[path = "work/submodules.rs"]
+mod submodules;
 
 fn stand_in(extra: &[(&str, &str)]) -> StandIn {
     let mut env = vec![("CHANGE_TEST_SKIP_NICE_LOG", "1")];

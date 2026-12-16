@@ -21,7 +21,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::schema::{
     Method, NamedFileLocation, NamedFileMark, NamedFilePart, NamedFilesCapability, PaneReadParams,
-    PaneReadResult, ReadFormat, Request, ResponseResult, SuccessResponse,
+    ReadFormat, ReadSource, Request, ResponseResult, SuccessResponse,
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
@@ -225,7 +225,8 @@ pub(super) fn handle_read(
     } else {
         &read.text
     };
-    read.files = Some(listing.list(text, read, context));
+    let source = (read.effective_offset.unwrap_or_default() == 0).then_some(read.source);
+    read.files = Some(listing.list(text, read.format, read.cols, context, source));
     serde_json::to_string(&reply).unwrap_or(response)
 }
 
@@ -236,12 +237,19 @@ struct Listing {
 }
 
 impl Listing {
-    fn list(&self, text: &str, read: &PaneReadResult, context: &ReadContext) -> Vec<NamedFileMark> {
+    fn list(
+        &self,
+        text: &str,
+        format: ReadFormat,
+        cols: Option<u16>,
+        context: &ReadContext,
+        source: Option<ReadSource>,
+    ) -> Vec<NamedFileMark> {
         let Some(policy) = self.policy.get() else {
             return Vec::new();
         };
         let mut answers = None;
-        let found = find_marks(text, read.format, read.cols, |path| {
+        let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
                 let started = Instant::now();
                 let (foreground, pane) = context.folders.read_folders();
@@ -260,8 +268,8 @@ impl Listing {
 
         // Closing a pane can drop the table while the connection is doing I/O.
         context.table.upgrade().map_or_else(Vec::new, |table| {
-            let output = (read.effective_offset.unwrap_or_default() == 0)
-                .then(|| output::Window::new(read.source, read.format, context.revision, text));
+            let output =
+                source.map(|source| output::Window::new(source, format, context.revision, text));
             table.publish_names(found, output)
         })
     }

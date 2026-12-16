@@ -383,6 +383,12 @@ pub(super) struct Worktrees {
     pub(super) took_ms: u64,
 }
 
+pub(super) struct WorkFacts {
+    pub(super) checkout: Option<crate::api::schema::ChangeCheckout>,
+    pub(super) repo: String,
+    pub(super) ahead: Option<u64>,
+}
+
 impl Worktrees {
     fn main_allowed(&self, policy: &Policy) -> bool {
         if self.main_bare {
@@ -392,29 +398,40 @@ impl Worktrees {
         }
     }
 
-    pub(super) fn work_header(
-        &self,
-        repo: &Repository,
-        policy: &Policy,
-    ) -> Option<(crate::api::schema::WorkCheckout, Option<u64>)> {
-        let row = self.checkouts.iter().find(|row| row.root == repo.root)?;
-        if !self.main_allowed(policy) {
-            return None;
+    pub(super) fn work_header(&self, repo: &Repository, policy: &Policy) -> io::Result<WorkFacts> {
+        let row = self.checkouts.iter().find(|row| row.root == repo.root);
+        // Git can list the administrative directory for a checkout with a
+        // separate git directory, as it does for a submodule. The lane has
+        // already checked that directory and the pinned checkout.
+        let administrative_root =
+            row.is_none() && self.main_root == repo.git_dir && repo.git_dir == repo.common_dir;
+        if !administrative_root && !self.main_allowed(policy) {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let checkout = crate::api::schema::ChangeCheckout {
+        let checkout = row.map(|row| crate::api::schema::ChangeCheckout {
             id: checkout_id(&repo.root),
             name: folder_name(&repo.root),
             branch: row.branch.clone(),
             on_default: self.default_branch.is_some() && self.default_branch == row.branch,
             default_branch: self.default_branch.clone(),
+        });
+        let ahead = row
+            .or_else(|| {
+                administrative_root
+                    .then(|| self.checkouts.iter().find(|row| row.root == repo.git_dir))
+                    .flatten()
+            })
+            .and_then(|row| row.ahead);
+        let label = if administrative_root {
+            folder_name(&repo.root)
+        } else {
+            self.repo.clone()
         };
-        Some((
-            crate::api::schema::WorkCheckout {
-                checkout,
-                repo: self.repo.clone(),
-            },
-            row.ahead,
-        ))
+        Ok(WorkFacts {
+            checkout,
+            repo: label,
+            ahead,
+        })
     }
 }
 
