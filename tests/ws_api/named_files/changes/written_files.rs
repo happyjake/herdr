@@ -9,6 +9,8 @@ const WORK: &str = "pane.work";
 const NAMED: &str = "pane.files";
 const READ: &str = "pane.read";
 
+#[path = "written_files/door.rs"]
+mod door;
 #[path = "written_files/measure.rs"]
 mod measure;
 #[path = "written_files/review.rs"]

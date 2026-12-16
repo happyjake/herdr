@@ -11,6 +11,8 @@ pub(super) struct Audit {
     inspected: bool,
     paused: Duration,
     bytes: u64,
+    header_reads: u64,
+    header_bytes: u64,
     pace: Option<(PathBuf, Duration)>,
 }
 
@@ -30,6 +32,8 @@ impl Audit {
             inspected: false,
             paused: Duration::ZERO,
             bytes: 0,
+            header_reads: 0,
+            header_bytes: 0,
             pace,
         }
     }
@@ -85,6 +89,12 @@ impl Audit {
         }
     }
 
+    pub(super) fn read_header(&mut self, count: usize) {
+        self.header_reads += 1;
+        self.header_bytes += count as u64;
+        self.read(count);
+    }
+
     fn site(&self) -> &'static str {
         if std::thread::current().name() == Some(WORKER) {
             "worker"
@@ -94,6 +104,12 @@ impl Audit {
     }
 
     pub(super) fn finish(&self, started: Instant) {
+        if self.header_reads > 0 {
+            self.note(format_args!(
+                "header io {} {}",
+                self.header_reads, self.header_bytes
+            ));
+        }
         self.note(format_args!(
             "end {} {}",
             self.bytes,

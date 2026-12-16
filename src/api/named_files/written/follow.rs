@@ -114,18 +114,35 @@ impl Record {
 pub(super) struct Counted<'a, R> {
     inner: R,
     audit: &'a mut Audit,
+    header: bool,
 }
 
 impl<'a, R> Counted<'a, R> {
     pub(super) fn new(inner: R, audit: &'a mut Audit) -> Self {
-        Self { inner, audit }
+        Self {
+            inner,
+            audit,
+            header: false,
+        }
+    }
+
+    pub(super) fn header(inner: R, audit: &'a mut Audit) -> Self {
+        Self {
+            inner,
+            audit,
+            header: true,
+        }
     }
 }
 
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buffer)?;
-        self.audit.read(n);
+        if self.header {
+            self.audit.read_header(n);
+        } else {
+            self.audit.read(n);
+        }
         Ok(n)
     }
 }

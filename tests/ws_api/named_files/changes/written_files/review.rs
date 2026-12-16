@@ -294,8 +294,13 @@ fn written_files_outside_survives_a_child_close_with_both_workers_held() {
     let _lock = test_lock();
     let fixture = fixture();
     let (parent, children) = three_children(&fixture);
+    for child in &children {
+        ready(&fixture, child, NAMED);
+    }
+    let first = ask(&fixture, &parent, WORK);
+    assert_eq!(state(&first), "ready");
     assert_eq!(
-        outside_names(&ready(&fixture, &parent, WORK)),
+        outside_names(&first),
         ["child-0.txt", "child-1.txt", "child-2.txt"]
     );
     let gate = hold(&fixture);

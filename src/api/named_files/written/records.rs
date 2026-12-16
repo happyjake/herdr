@@ -450,7 +450,8 @@ fn agy_children(home: &Path, main: &Path, audit: &mut Audit) -> Vec<PathBuf> {
                 continue;
             };
             let bounded = file.take(16 * 1024 * 1024);
-            let Ok(metadata) = serde_json::from_reader::<_, AgyChild>(Counted::new(bounded, audit))
+            let Ok(metadata) =
+                serde_json::from_reader::<_, AgyChild>(Counted::header(bounded, audit))
             else {
                 continue;
             };
@@ -503,7 +504,7 @@ struct Header(Option<(String, String)>);
 
 fn codex_header(path: &Path, audit: &mut Audit) -> io::Result<Header> {
     let file = audit.open(path, true)?;
-    let mut lines = Lines::new(Counted::new(file, audit), false);
+    let mut lines = Lines::new(Counted::header(file, audit), false);
     let mut relation = None;
     // A fork can put the parent's session header immediately before its own.
     for _ in 0..2 {
