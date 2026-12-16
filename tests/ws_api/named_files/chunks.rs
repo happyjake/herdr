@@ -204,7 +204,7 @@ fn named_file_chunks_are_stateless_ordered_or_pipelined_over_both_transports() {
     assert_eq!(
         caps["result"]["capabilities"]["named_files"],
         json!({
-            "chunk_bytes":CHUNK_BYTES,"max_bytes":64*1024*1024,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"history":true,"find_name":true,"preview":2,
+            "chunk_bytes":CHUNK_BYTES,"max_bytes":64*1024*1024,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"named_commits":true,"history":true,"find_name":true,"preview":2,
             "ticket_ttl_ms":600000,"stat":true,"byte_places":true
         })
     );
