@@ -50,11 +50,23 @@ fn refreshes_after_edit(count_only: bool, own: bool, poll: Duration) {
 
     thread::sleep(Duration::from_millis(500));
     let refreshed = work(fixture, &pane, count_only);
-    let ordinary = changes();
+    let mut ordinary = changes();
     assert_eq!(section(&refreshed, name)["total"], 1, "{refreshed}");
-    assert_eq!(ordinary["total"], 1, "{ordinary}");
     assert_eq!(refreshed["partial"], false, "{refreshed}");
     assert!(refreshed.get("retry_ms").is_none(), "{refreshed}");
+    // The comparison read was queued behind pane.work on the same checkout.
+    // Sample both at the retry, and let the comparison follow its own retry
+    // if its turn on the lane took longer.
+    let compare_until = Instant::now() + Duration::from_secs(20);
+    while ordinary["total"] != 1 {
+        assert_eq!(ordinary["retry_ms"], 500, "{ordinary}");
+        assert!(
+            Instant::now() < compare_until,
+            "NOT complete after 20 s: {ordinary}"
+        );
+        thread::sleep(Duration::from_millis(500));
+        ordinary = changes();
+    }
     if !count_only {
         assert_eq!(section(&refreshed, name)["files"][0]["path"], "base.txt");
     }
