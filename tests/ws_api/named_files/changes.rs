@@ -118,6 +118,10 @@ impl StandIn {
     }
 
     fn with_env(extra_env: &[(&str, &str)]) -> Self {
+        Self::with_config("", extra_env)
+    }
+
+    fn with_config(config: &str, extra_env: &[(&str, &str)]) -> Self {
         let base = unique_test_dir();
         let bin = base.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -234,7 +238,7 @@ exec /usr/bin/git "$@"
             ("CHANGE_TEST_LOG", log.to_str().unwrap()),
         ];
         env.extend_from_slice(extra_env);
-        let fixture = NamedFileServer::start_with(base.clone(), "", &env);
+        let fixture = NamedFileServer::start_with(base.clone(), config, &env);
         Self { fixture, log }
     }
 

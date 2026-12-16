@@ -2000,16 +2000,21 @@ recently used. The card calls also return the pane errors,
 `capabilities.named_files.named_commits: true`, send `named_commits: true`
 with `named_files: true` to `pane.read`. The reply includes `commits` with
 the confirmed commit marks in the read window. Each mark has a commit
-`id` and file-mark `parts`. The server checks up to 64 distinct lowercase
-hex candidates per window in the background. A mark can remain visible
-until the next reach check finishes. Every use of its id checks reach again.
+`id` and file-mark `parts`. A hex run can span several wrapped rows.
+The server checks up to 64 distinct lowercase hex candidates per window
+in the background. A stalled repository leaves its check unfinished and
+later repositories can still answer. A later read retries an unfinished
+candidate after 30 seconds. A mark can remain visible until the next
+reach check finishes. Every use of its id checks reach again.
 
 Call `pane.commits.named` with `{pane_id}` for the pane's confirmed commits
 grouped by checkout, its own checkout first. Each group has a `checkout`,
 up to 30 `commits` in newest naming order, and `more`. The
 `pane_named_commits` reply includes `age_ms`, `pending`, and
-`retry_ms: 500` while candidates are pending. A commit shares its id with
-the checkout's landed list. Checkout ids can be used with `pane.commits`.
+`retry_ms: 500` while a confirmation is running or scheduled. A commit
+keeps its id while the pane moves among worktrees of the repository. The
+group describes the checkout the pane reaches, using its held facts.
+Checkout ids can be used with `pane.commits`.
 
 Call `pane.commit.files` with `{pane_id, id}` for a commit the pane was
 given. The `pane_commit_files` reply contains up to 200 `files` in Git's
@@ -2022,7 +2027,9 @@ These file ids open the commit's own content with `pane.file.open` and
 `pane.file.chunk`, and its change with `pane.change.open` and
 `pane.change.hunks`. The preview version stays stable. Open and chunk
 use `file_busy` while the blob is being read. Patch and hunks use their
-existing pending replies. The server refuses out-of-reach commits with
+existing pending replies. Binary patches omit `from_commit` and
+`to_commit`. When hunks carry those fields, they identify commits.
+The server refuses out-of-reach commits with
 `commit_unknown`, unissued commit-file ids with `change_unknown`, and
 file paths that fail the hand-over rule with `change_refused`.
 

@@ -4,6 +4,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[path = "preview_jobs.rs"]
+mod preview_jobs;
+pub(super) use preview_jobs::PreviewKey;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::api::schema::{
@@ -98,7 +102,13 @@ impl Drop for Reservation {
 
 #[derive(Default)]
 struct Cache {
-    files: VecDeque<(BlobQuery, Arc<Bytes>)>,
+    files: VecDeque<Held>,
+    previews: Vec<(PreviewKey, Arc<preview_jobs::Flight>)>,
+}
+
+enum Held {
+    Blob(BlobQuery, Arc<Bytes>),
+    Preview(PreviewKey, Arc<preview_jobs::Preview>),
 }
 
 impl BytesCache {
@@ -122,28 +132,35 @@ impl BytesCache {
 
     pub(super) fn get(&self, query: &BlobQuery) -> Option<Arc<Bytes>> {
         let mut cache = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = cache.files.iter().position(|(held, bytes)| {
-            held.oid == query.oid
+        let index = cache.files.iter().position(|entry| {
+            matches!(entry, Held::Blob(held, bytes) if held.oid == query.oid
                 && held.commit == query.commit
                 && held.root == query.root
                 && held.stamp == query.stamp
-                && (held.slice == query.slice || bytes.whole())
+                && (held.slice == query.slice || bytes.whole()))
         })?;
         let entry = cache.files.remove(index)?;
-        let bytes = entry.1.clone();
+        let Held::Blob(_, bytes) = &entry else {
+            return None;
+        };
+        let bytes = bytes.clone();
         cache.files.push_back(entry);
         Some(bytes)
     }
 
     pub(in crate::api::named_files::changes) fn keep(&self, query: &BlobQuery, bytes: Arc<Bytes>) {
         let mut cache = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = cache.files.iter().position(|(held, _)| held == query) {
+        if let Some(index) = cache
+            .files
+            .iter()
+            .position(|entry| matches!(entry, Held::Blob(held, _) if held == query))
+        {
             cache.files.remove(index);
         }
         if cache.files.len() >= 2048 {
             cache.files.pop_front();
         }
-        cache.files.push_back((query.clone(), bytes));
+        cache.files.push_back(Held::Blob(query.clone(), bytes));
     }
 }
 
@@ -335,7 +352,7 @@ pub(super) fn preview(
     params: &PaneFileOpenParams,
     version: String,
     bytes: Arc<Bytes>,
-) -> Result<String, PrepareError> {
+) -> Result<String, &'static str> {
     #[cfg(debug_assertions)]
     if let Some(delay) = std::env::var("HERDR_TEST_COMMIT_PREVIEW_MS")
         .ok()
@@ -357,7 +374,7 @@ pub(super) fn preview(
     let file = PaneFileInfo {
         name: path
             .file_name()
-            .ok_or(PrepareError::Error("change_refused"))?
+            .ok_or("change_refused")?
             .to_string_lossy()
             .into_owned(),
         path: policy.display_path(&path),
@@ -378,7 +395,6 @@ pub(super) fn preview(
         bytes.before_lines,
         BlobData(bytes.clone()),
     )
-    .map_err(PrepareError::Error)
 }
 
 pub(super) fn chunk(

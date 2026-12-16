@@ -79,8 +79,8 @@ pub(super) enum Query {
     /// What a commit card still needs.
     Card(Box<commits::CardQuery>),
     NamedBatch {
-        main: PathBuf,
         words: Vec<String>,
+        deadline: Instant,
     },
     CommitFiles {
         oid: String,
@@ -325,7 +325,7 @@ impl Work {
         let root = &self.repo.root;
         let result = match &self.query {
             Query::List { count_only } => {
-                self.describe(git, root, policy, *count_only, None)
+                self.describe(git, policy, *count_only, None, None)
                     .map(|mut report| {
                         report.took_ms = ms(start.elapsed());
                         Answer::Listed(Box::new(report))
@@ -333,6 +333,10 @@ impl Work {
             }
             Query::WorkList { count_only } => {
                 let result = (|| {
+                    let stamp = git
+                        .reclaimed_confirmation()
+                        .then(|| checkouts::Stamp::read(&self.repo))
+                        .flatten();
                     let catalog = checkouts::read(git, &self.repo)?;
                     let facts = catalog.work_header(&self.repo, policy)?;
                     let ahead = facts.ahead;
@@ -348,7 +352,8 @@ impl Work {
                     } else {
                         Some((facts.repo, ahead))
                     };
-                    let mut report = self.describe(git, root, policy, *count_only, fallback)?;
+                    let saved = stamp.as_ref().map(|stamp| (stamp, &catalog));
+                    let mut report = self.describe(git, policy, *count_only, fallback, saved)?;
                     if ahead.is_some_and(|count| count > 0) {
                         report.changed_ms = report
                             .changed_ms
@@ -371,10 +376,8 @@ impl Work {
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
             Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
             Query::Card(card) => commits::card(git, &self.repo, card),
-            Query::NamedBatch { main, words } => {
-                named_commits::read_batch(git, &self.repo, main, words)
-                    .map(|batch| Answer::NamedBatch(Box::new(batch)))
-            }
+            Query::NamedBatch { words, .. } => named_commits::read_batch(git, words)
+                .map(|batch| Answer::NamedBatch(Box::new(batch))),
             Query::CommitFiles { oid, .. } => commit_files::read_files(git, &self.repo, oid),
             Query::CommitBlob(blob) => commit_files::read_blob(git, blob),
             Query::CommitFilePatch(patch) => commit_files::read_patch(git, &self.repo, patch),
@@ -474,16 +477,27 @@ impl Work {
             default_branch,
             on_default,
             ..
-        } = self.compare(git)?;
+        } = self.compare(git, None)?;
         Ok(self.checkout(status.branch, default_branch, on_default))
     }
 
     /// The whole-checkout comparison. The checkout's facts it yields are
     /// published to the flight and kept by the lane with the inputs they were
     /// read from, so a search can use them for as long as those inputs hold.
-    fn compare(&self, git: &Git<'_>) -> io::Result<Comparison> {
+    fn compare(
+        &self,
+        git: &Git<'_>,
+        saved: Option<(&checkouts::Stamp, &checkouts::Worktrees)>,
+    ) -> io::Result<Comparison> {
         let before = CheckoutFactsStamp::read(&self.repo);
-        let comparison = comparison(git, &self.repo.root, &[])?;
+        let comparison = comparison(git, &self.repo.root, &[], || {
+            if let Some((stamp, catalog)) = saved {
+                if checkouts::Stamp::read(&self.repo).as_ref() == Some(stamp) {
+                    return Ok(catalog.default_ref.clone());
+                }
+            }
+            local_default(git, &self.repo.root)
+        })?;
         let checkout = self.checkout(
             comparison.status.branch.clone(),
             comparison.default_branch.clone(),
@@ -521,11 +535,12 @@ impl Work {
     fn describe(
         &self,
         git: &Git<'_>,
-        root: &Path,
         policy: &Policy,
         count_only: bool,
         fallback: Option<(String, Option<u64>)>,
+        saved: Option<(&checkouts::Stamp, &checkouts::Worktrees)>,
     ) -> io::Result<Report> {
+        let root = &self.repo.root;
         let before_comparison = (!count_only)
             .then(|| ComparisonStamp::read(&self.repo))
             .flatten();
@@ -537,7 +552,7 @@ impl Work {
             default_branch,
             on_default,
             base,
-        } = self.compare(git)?;
+        } = self.compare(git, saved)?;
         let mut report = Report {
             checkout: self.checkout(status.branch.clone(), default_branch, on_default),
             rows: Vec::new(),
@@ -673,7 +688,9 @@ impl Work {
                 }
             }
         }
-        let comparison = comparison(git, root, &[OsStr::new("--"), path.as_os_str()])?;
+        let comparison = comparison(git, root, &[OsStr::new("--"), path.as_os_str()], || {
+            local_default(git, root)
+        })?;
         // Git needs both sides in its input to recognize a rename and name its source.
         let mut current = raw(git, root, &comparison.base, Command::Raw { counts: false })?;
         if let Some(row) = current.remove(path) {
@@ -924,10 +941,15 @@ struct Comparison {
     base: String,
 }
 
-fn comparison(git: &Git<'_>, root: &Path, status_paths: &[&OsStr]) -> io::Result<Comparison> {
+fn comparison(
+    git: &Git<'_>,
+    root: &Path,
+    status_paths: &[&OsStr],
+    default: impl FnOnce() -> io::Result<Option<(String, String)>>,
+) -> io::Result<Comparison> {
     let excludes = excludes(git, root)?;
     let status = status(git, root, status_paths, excludes.as_deref())?;
-    let default = local_default(git, root)?;
+    let default = default()?;
     let on_default = default
         .as_ref()
         .is_some_and(|(branch, _)| Some(branch) == status.branch.as_ref());

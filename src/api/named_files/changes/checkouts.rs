@@ -380,7 +380,7 @@ pub(super) struct Worktrees {
     /// The main record is a bare repository, with no checkout of its own.
     main_bare: bool,
     checkouts: Vec<Worktree>,
-    default_branch: Option<String>,
+    pub(super) default_ref: Option<(String, String)>,
     pub(super) took_ms: u64,
 }
 
@@ -391,6 +391,31 @@ pub(super) struct WorkFacts {
 }
 
 impl Worktrees {
+    fn default_branch(&self) -> Option<&str> {
+        self.default_ref.as_ref().map(|(name, _)| name.as_str())
+    }
+    pub(super) fn held_entry(&self, repo: &Repository) -> Option<CheckoutEntry> {
+        let row = self.checkouts.iter().find(|row| row.root == repo.root)?;
+        Some(self.entry(row, repo, false))
+    }
+
+    fn entry(&self, worktree: &Worktree, repo: &Repository, own: bool) -> CheckoutEntry {
+        CheckoutEntry {
+            id: checkout_id(&repo.root),
+            repo: self.repo.clone(),
+            name: folder_name(&repo.root),
+            branch: worktree.branch.clone(),
+            default_branch: self.default_branch().map(str::to_owned),
+            on_default: self.default_ref.is_some()
+                && worktree.branch.as_deref() == self.default_branch(),
+            own,
+            main: worktree.main,
+            work: false,
+            ahead: worktree.ahead,
+            total: None,
+            hidden: None,
+        }
+    }
     fn main_allowed(&self, policy: &Policy) -> bool {
         if self.main_bare {
             policy.judge_place(&self.main_root).is_ok()
@@ -413,8 +438,9 @@ impl Worktrees {
             id: checkout_id(&repo.root),
             name: folder_name(&repo.root),
             branch: row.branch.clone(),
-            on_default: self.default_branch.is_some() && self.default_branch == row.branch,
-            default_branch: self.default_branch.clone(),
+            on_default: self.default_ref.is_some()
+                && row.branch.as_deref() == self.default_branch(),
+            default_branch: self.default_branch().map(str::to_owned),
         });
         let ahead = row
             .or_else(|| {
@@ -528,7 +554,7 @@ pub(super) fn read(git: &Git<'_>, repo: &Repository) -> io::Result<Worktrees> {
         }
         let mut fields = line.split(|&byte| byte == 0);
         let name = fields.next().ok_or_else(checkout::invalid)?;
-        oid(fields.next().ok_or_else(checkout::invalid)?)?;
+        let tip = oid(fields.next().ok_or_else(checkout::invalid)?)?;
         let symref = fields.next().ok_or_else(checkout::invalid)?;
         let counts = heads
             .iter()
@@ -543,7 +569,7 @@ pub(super) fn read(git: &Git<'_>, repo: &Repository) -> io::Result<Worktrees> {
             .strip_prefix(b"refs/heads/")
             .and_then(|branch| std::str::from_utf8(branch).ok())
         {
-            locals.insert(branch, counts);
+            locals.insert(branch, (tip, counts));
         }
     }
     let origin = origin.unwrap_or(listed_origin);
@@ -556,7 +582,7 @@ pub(super) fn read(git: &Git<'_>, repo: &Repository) -> io::Result<Worktrees> {
             root: worktree.path.clone(),
             branch: worktree.branch.clone(),
             // A head the default branch holds is 0 ahead; so is an unborn one.
-            ahead: default.map(|(_, counts)| match &worktree.head {
+            ahead: default.map(|(_, (_, counts))| match &worktree.head {
                 None => 0,
                 Some(head) => heads
                     .iter()
@@ -571,14 +597,14 @@ pub(super) fn read(git: &Git<'_>, repo: &Repository) -> io::Result<Worktrees> {
         main_root: first.path.clone(),
         main_bare: first.bare,
         checkouts,
-        default_branch: default.map(|(branch, _)| branch.to_owned()),
+        default_ref: default.map(|(branch, (tip, _))| (branch.to_owned(), (*tip).to_owned())),
         took_ms: ms(start.elapsed()),
     })
 }
 
 /// The branch `refs/remotes/origin/HEAD` points at, read from the ref store
 /// on disk; `None` when the store cannot say (a reftable).
-fn origin_head(repo: &Repository) -> Option<Option<String>> {
+pub(super) fn origin_head(repo: &Repository) -> Option<Option<String>> {
     if repo.common_dir.join("reftable").symlink_metadata().is_ok() {
         return None;
     }
@@ -846,8 +872,6 @@ pub(in crate::api) fn handle_checkouts(
             }
             let own = prepared.own.as_ref().is_some_and(|own| own.root == root);
             let name = folder_name(&root);
-            let on_default = worktrees.default_branch.is_some()
-                && worktree.branch.as_ref() == worktrees.default_branch.as_ref();
             rows.push(Row {
                 order: (
                     !own_repo,
@@ -858,20 +882,7 @@ pub(in crate::api) fn handle_checkouts(
                     name.clone(),
                     root.clone(),
                 ),
-                entry: CheckoutEntry {
-                    id: checkout_id(&root),
-                    repo: worktrees.repo.clone(),
-                    name,
-                    branch: worktree.branch.clone(),
-                    default_branch: worktrees.default_branch.clone(),
-                    on_default,
-                    own,
-                    main: worktree.main,
-                    work: false,
-                    ahead: worktree.ahead,
-                    total: None,
-                    hidden: None,
-                },
+                entry: worktrees.entry(worktree, &repo, own),
                 repo,
             });
         }

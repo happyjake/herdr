@@ -708,6 +708,7 @@ impl PartialEq for FileLookup {
 impl PaneFiles {
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+        self.named_commits.retire();
         // What the pane was given goes with it, even while a reply still
         // holds the table.
         *self

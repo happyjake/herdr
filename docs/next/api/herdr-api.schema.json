@@ -11586,6 +11586,7 @@
                   "type": "integer"
                 },
                 "from_commit": {
+                  "description": "The old gitlink commit for a submodule patch, when available.\nOrdinary binary patches omit this field.",
                   "type": [
                     "string",
                     "null"
@@ -11615,6 +11616,7 @@
                   ]
                 },
                 "to_commit": {
+                  "description": "The new gitlink commit for a submodule patch, when available.\nOrdinary binary patches omit this field.",
                   "type": [
                     "string",
                     "null"

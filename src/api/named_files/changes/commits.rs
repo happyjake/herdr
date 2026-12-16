@@ -53,6 +53,7 @@ pub(super) struct CommitEntry {
 pub(in crate::api::named_files) struct CommitTable {
     ids: HashMap<String, CommitEntry>,
     by_commit: HashMap<(PathBuf, String), String>,
+    named_by_repository: HashMap<(PathBuf, String), String>,
     pinned_names: HashSet<String>,
     // The path a file of a checkout had in a commit, as the line or history
     // answer that gave the commit's id read it: (id, checkout, today's path).
@@ -91,17 +92,19 @@ impl CommitTable {
         for Given { commit, path_then } in commits {
             self.sequence += 1;
             let key = (root.to_path_buf(), commit.oid.clone());
-            let id =
-                self.by_commit.get(&key).cloned().unwrap_or_else(|| {
-                    format!("k_{:x}", NEXT_COMMIT.fetch_add(1, Ordering::Relaxed))
-                });
-            self.by_commit.insert(key, id.clone());
+            let id = if let Some(id) = self.known_id(repo, &commit.oid) {
+                id.clone()
+            } else {
+                let id = format!("k_{:x}", NEXT_COMMIT.fetch_add(1, Ordering::Relaxed));
+                self.by_commit.insert(key, id.clone());
+                id
+            };
             let used = self.sequence;
             self.ids
                 .entry(id.clone())
                 .and_modify(|entry| {
                     entry.used = used;
-                    if entry.checked_repo != *repo {
+                    if entry.root == *root && entry.checked_repo != *repo {
                         entry.checked_repo = repo.clone();
                         entry.files = None;
                     }
@@ -166,6 +169,10 @@ impl CommitTable {
         let mut evicted = HashSet::new();
         for (_, id) in oldest.into_iter().take(excess) {
             if let Some(entry) = self.ids.remove(&id) {
+                if entry.named {
+                    self.named_by_repository
+                        .remove(&(entry.checked_repo.common_dir, entry.oid.clone()));
+                }
                 self.by_commit.remove(&(entry.root, entry.oid));
             }
             evicted.insert(id);
@@ -185,6 +192,10 @@ impl CommitTable {
     pub(super) fn remember_named(&mut self, id: &str) {
         if let Some(entry) = self.ids.get_mut(id) {
             entry.named = true;
+            self.named_by_repository.insert(
+                (entry.checked_repo.common_dir.clone(), entry.oid.clone()),
+                id.to_owned(),
+            );
             self.pinned_names.insert(id.to_owned());
         }
     }
@@ -195,17 +206,23 @@ impl CommitTable {
 
     pub(super) fn keep_files(
         &mut self,
-        root: &Path,
+        repo: &Repository,
         oid: &str,
         stamp: Option<ObjectStamp>,
         files: Arc<super::commit_files::Files>,
     ) {
-        let Some(id) = self.by_commit.get(&(root.to_path_buf(), oid.to_owned())) else {
+        let Some(id) = self.known_id(repo, oid).cloned() else {
             return;
         };
-        if let Some(entry) = self.ids.get_mut(id) {
+        if let Some(entry) = self.ids.get_mut(&id) {
             entry.files = Some((stamp, files));
         }
+    }
+
+    fn known_id(&self, repo: &Repository, oid: &str) -> Option<&String> {
+        self.named_by_repository
+            .get(&(repo.common_dir.clone(), oid.to_owned()))
+            .or_else(|| self.by_commit.get(&(repo.root.clone(), oid.to_owned())))
     }
 }
 
@@ -780,7 +797,7 @@ pub(in crate::api) fn handle_commit_card(
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
             let repo = if entry.named {
-                super::named_commits::reached(&table, &context, &entry.root, &policy.policy)
+                super::named_commits::reached_commit(&table, &context, &entry, &policy.policy)
             } else {
                 checkouts::reached(
                     &table,

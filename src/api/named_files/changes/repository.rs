@@ -27,6 +27,11 @@ pub(super) struct Repository {
 }
 
 impl Repository {
+    pub(super) fn shares_checked_objects(&self, checked: &Self) -> bool {
+        self.common_dir == checked.common_dir
+            && self.objects == checked.objects
+            && self.object_stores == checked.object_stores
+    }
     #[cfg(test)]
     pub(super) fn for_test(root: &Path) -> Self {
         let git_dir = root.join(".git");

@@ -173,6 +173,7 @@ pub(super) struct Submission {
 
 pub(super) struct Flight {
     work: Work,
+    pub(super) reclaimed_confirmation: bool,
     cancelled: AtomicBool,
     result: Mutex<Option<Ready>>,
     waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
@@ -186,6 +187,7 @@ impl Flight {
         let waiters = Mutex::new(vec![(work.owner.clone(), Self::lease_end(&work.query))]);
         Self {
             work,
+            reclaimed_confirmation: false,
             cancelled: AtomicBool::new(false),
             result: Mutex::default(),
             waiters,
@@ -245,7 +247,9 @@ impl Flight {
     }
 
     fn wanted(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire)
+            || matches!(self.work.query, Query::NamedBatch { deadline, .. } if Instant::now() >= deadline)
+        {
             return false;
         }
         let now = Instant::now();
@@ -256,6 +260,10 @@ impl Flight {
             .any(|(owner, until)| {
                 *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
             })
+    }
+
+    fn confirms_names(&self) -> bool {
+        matches!(self.work.query, Query::NamedBatch { .. })
     }
 
     pub(super) fn wait(&self, remaining: Duration) -> Option<Ready> {
@@ -276,7 +284,7 @@ impl Flight {
     }
 }
 
-struct ResolverSlot(Arc<AtomicUsize>);
+pub(super) struct ResolverSlot(Arc<AtomicUsize>);
 
 impl Drop for ResolverSlot {
     fn drop(&mut self) {
@@ -285,22 +293,13 @@ impl Drop for ResolverSlot {
 }
 
 impl Lane {
-    pub(super) fn coordinate_confirmation(&self, work: impl FnOnce() + Send + 'static) -> bool {
-        if self
-            .confirming
+    pub(super) fn confirmation_slot(&self) -> Option<ResolverSlot> {
+        self.confirming
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
                 (active < JOBS * 2).then_some(active + 1)
             })
-            .is_err()
-        {
-            return false;
-        }
-        let slot = ResolverSlot(self.confirming.clone());
-        crate::thread_spawn::spawn_named("herdr-confirm-commits", move || {
-            let _slot = slot;
-            work();
-        })
-        .is_ok()
+            .ok()
+            .map(|_| ResolverSlot(self.confirming.clone()))
     }
 
     pub(super) fn discard_hunks_answer(&self, root: &Path, ready: &Ready) {
@@ -344,6 +343,20 @@ impl Lane {
             .find_map(|item| {
                 (item.repo == *repo && Arc::ptr_eq(listing, &item.listing) && item.query.is_list())
                     .then(|| item.ready.clone())
+            })
+    }
+
+    pub(super) fn kept_worktrees(&self, repo: &Repository) -> Option<Ready> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)?
+            .kept
+            .iter()
+            .rev()
+            .find_map(|kept| {
+                (kept.repo == *repo && matches!(kept.query, Query::Worktrees(_)))
+                    .then(|| kept.ready.clone())
             })
     }
 
@@ -391,7 +404,30 @@ impl Lane {
         if state.work_queue.len() >= 256 {
             return None;
         }
-        let flight = Arc::new(Flight::new(work));
+        let reclaimed_confirmation = if matches!(work.query, Query::WorkList { .. }) {
+            let same_checkout = current.filter(|flight| flight.confirms_names());
+            let exhausted = state.running + super::checkouts::COUNT_RESERVE >= JOBS;
+            let reclaim = exhausted
+                .then(|| {
+                    state
+                        .checkouts
+                        .values()
+                        .filter_map(|slot| slot.running.as_ref())
+                        .find(|flight| flight.confirms_names() && flight.wanted())
+                })
+                .flatten();
+            if let Some(flight) = same_checkout.or(reclaim) {
+                flight.cancelled.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let mut flight = Flight::new(work);
+        flight.reclaimed_confirmation = reclaimed_confirmation;
+        let flight = Arc::new(flight);
         state.work_queue.push_back(flight.clone());
         drop(state);
         self.start_queued();
@@ -415,7 +451,13 @@ impl Lane {
             };
             let foreground = state.foreground_queue.iter().position(idle);
             let work = spare
-                .then(|| state.work_queue.iter().position(idle))
+                .then(|| {
+                    state
+                        .work_queue
+                        .iter()
+                        .position(|flight| !flight.confirms_names() && idle(flight))
+                        .or_else(|| state.work_queue.iter().position(idle))
+                })
                 .flatten();
             let next = foreground
                 .and_then(|index| state.foreground_queue.remove(index))
@@ -491,7 +533,11 @@ impl Lane {
                     .checkouts
                     .values()
                     .filter_map(|slot| slot.running.as_ref())
-                    .find(|job| matches!(job.work.query, Query::WorkList { .. }) && job.wanted())
+                    .filter(|job| job.wanted())
+                    .filter(|job| {
+                        job.confirms_names() || matches!(job.work.query, Query::WorkList { .. })
+                    })
+                    .min_by_key(|job| !job.confirms_names())
                     .cloned()
             })
             .flatten();
@@ -586,13 +632,20 @@ impl Lane {
                 if work.query.immutable_file() && entry.waiting.len() >= 256 {
                     return None;
                 }
-                if full && spare_job.is_none() && !running.work.query.same_kind(&work.query) {
+                let replace = reserve == 0
+                    && (running.confirms_names()
+                        || full && matches!(running.work.query, Query::WorkList { .. }));
+                if full
+                    && !replace
+                    && spare_job.is_none()
+                    && !running.work.query.same_kind(&work.query)
+                {
                     return kept.map(|ready| Submission {
                         kept: Some(ready),
                         flight: None,
                     });
                 }
-                if full && reserve == 0 && matches!(running.work.query, Query::WorkList { .. }) {
+                if replace {
                     running.cancelled.store(true, Ordering::Release);
                 }
                 if !per_pane && !work.query.immutable_file() {
@@ -710,7 +763,10 @@ impl CheckoutSlot {
             let git = Git {
                 flight: &flight,
                 commit_bytes: &self.lane.commit_bytes,
-                deadline: Instant::now() + JOB_LIMIT,
+                deadline: match flight.work.query {
+                    Query::NamedBatch { deadline, .. } => deadline,
+                    _ => Instant::now() + JOB_LIMIT,
+                },
                 // Commit-file requests have compared the current repository
                 // with the same layout Git reported when it gave the id.
                 // The spawn still rechecks every pinned location on disk.
@@ -749,7 +805,7 @@ impl CheckoutSlot {
                     pane.commits
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .keep_files(&flight.work.repo.root, oid, stamp.clone(), files.clone());
+                        .keep_files(&flight.work.repo, oid, stamp.clone(), files.clone());
                 }
             }
             let mut state = self
@@ -1294,6 +1350,9 @@ pub(super) struct Git<'a> {
 }
 
 impl Git<'_> {
+    pub(super) fn reclaimed_confirmation(&self) -> bool {
+        self.flight.reclaimed_confirmation
+    }
     pub(super) fn commit_bytes(&self) -> &super::commit_files::BytesCache {
         self.commit_bytes
     }

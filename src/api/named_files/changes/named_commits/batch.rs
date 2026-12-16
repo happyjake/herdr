@@ -1,22 +1,16 @@
 //! Resolve object names without Git's ref-name fallbacks.
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
-
-use crate::api::schema::CheckoutEntry;
-
-use super::super::checkout::{default_rule, invalid, oid};
+use super::super::checkout::{invalid, oid};
 use super::super::commits::{cut_subject, Commit};
 use super::super::git_lane::{Command, Git};
 use super::super::repository::Repository;
-use super::super::{checkout_id, checkouts};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 const MAX_OBJECT_BYTES: usize = 128 * 1024 * 1024;
 const COMMIT_PREFIX: usize = 128 * 1024;
 
 pub(in crate::api::named_files::changes) struct Batch {
-    pub(super) checkout: CheckoutEntry,
     // A missing key means no object matches. A key with no commit means
     // Git found an ambiguous prefix or a unique non-commit.
     pub(super) answers: HashMap<String, Option<Commit>>,
@@ -24,11 +18,8 @@ pub(in crate::api::named_files::changes) struct Batch {
 
 pub(in crate::api::named_files::changes) fn read(
     git: &Git<'_>,
-    repo: &Repository,
-    main: &Path,
     words: &[String],
 ) -> io::Result<Batch> {
-    let configured = local_setting(repo, "land", "default")?;
     let mut prefixes: Vec<_> = words.iter().map(|word| word[..7].to_owned()).collect();
     prefixes.sort_unstable();
     prefixes.dedup();
@@ -36,20 +27,7 @@ pub(in crate::api::named_files::changes) fn read(
         .iter()
         .map(|word| format!("--disambiguate={word}"))
         .collect();
-    let args: Vec<_> = args
-        .iter()
-        .map(OsStr::new)
-        .chain(
-            [
-                "--symbolic-full-name",
-                "--branches",
-                "--revs-only",
-                "refs/remotes/origin/HEAD",
-            ]
-            .into_iter()
-            .map(OsStr::new),
-        )
-        .collect();
+    let args: Vec<_> = args.iter().map(OsStr::new).collect();
     let layout = git.named_layout(&args)?;
     let mut lines = layout.split(|&byte| byte == b'\n');
     let width = match lines.next() {
@@ -59,22 +37,12 @@ pub(in crate::api::named_files::changes) fn read(
     };
 
     let mut candidates: HashMap<&str, HashSet<&str>> = HashMap::new();
-    let mut locals = HashMap::new();
-    let mut origin = None;
     for line in lines.filter(|line| !line.is_empty()) {
-        if let Some(branch) = line.strip_prefix(b"refs/heads/") {
-            if let Ok(branch) = std::str::from_utf8(branch) {
-                locals.insert(branch, ());
-            }
-        } else if let Some(branch) = line.strip_prefix(b"refs/remotes/origin/") {
-            origin = std::str::from_utf8(branch).ok();
-        } else {
-            let object = oid(line)?;
-            if object.len() != width {
-                return Err(invalid());
-            }
-            candidates.entry(&object[..7]).or_default().insert(object);
+        let object = oid(line)?;
+        if object.len() != width {
+            return Err(invalid());
         }
+        candidates.entry(&object[..7]).or_default().insert(object);
     }
 
     let mut unique = HashMap::new();
@@ -147,33 +115,7 @@ pub(in crate::api::named_files::changes) fn read(
         }
     }
 
-    let head = super::super::repository::read_metadata(&repo.git_dir.join("HEAD"))
-        .map_err(|_| invalid())?;
-    let branch = head
-        .trim_ascii_end()
-        .strip_prefix(b"ref: refs/heads/")
-        .and_then(|branch| std::str::from_utf8(branch).ok())
-        .map(str::to_owned);
-    let default_branch =
-        default_rule(configured.as_deref(), origin, &locals).map(|(branch, ())| branch.to_owned());
-    let on_default = default_branch.is_some() && default_branch == branch;
-    Ok(Batch {
-        answers,
-        checkout: CheckoutEntry {
-            id: checkout_id(&repo.root),
-            repo: checkouts::folder_name(main),
-            name: checkouts::folder_name(&repo.root),
-            branch,
-            default_branch,
-            on_default,
-            own: false,
-            main: repo.root == main,
-            work: false,
-            ahead: on_default.then_some(0),
-            total: None,
-            hidden: None,
-        },
-    })
+    Ok(Batch { answers })
 }
 
 pub(in crate::api::named_files::changes) fn header(
@@ -231,8 +173,8 @@ fn display(oid: &str, short: usize, bytes: &[u8]) -> io::Result<Commit> {
 }
 
 // The lane's default-branch command reads the repository's own config
-// without includes. In a confirmation, the layout probe already supplies
-// the refs, so only this local key remains to be read.
+// without includes. A reach judgment can read that same local setting
+// without starting a Git process.
 pub(super) fn local_setting(
     repo: &Repository,
     section: &str,

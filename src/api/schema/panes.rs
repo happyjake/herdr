@@ -1370,8 +1370,12 @@ pub enum ChangeOpenResult {
         hash: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary: bool,
+        /// The old gitlink commit for a submodule patch, when available.
+        /// Ordinary binary patches omit this field.
         #[serde(skip_serializing_if = "Option::is_none")]
         from_commit: Option<String>,
+        /// The new gitlink commit for a submodule patch, when available.
+        /// Ordinary binary patches omit this field.
         #[serde(skip_serializing_if = "Option::is_none")]
         to_commit: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]

@@ -5,7 +5,7 @@ mod marks;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
@@ -16,8 +16,8 @@ use crate::api::ApiRequestSender;
 
 use super::super::{output, IdEntry, Listing, PaneFiles, ReadContext, SharedNamedFiles};
 use super::checkout::{ms, Answer, Query, Work};
-use super::commits::{Commit, Given};
-use super::git_lane::Lane;
+use super::commits::{Commit, CommitEntry, Given};
+use super::git_lane::{Lane, Ready};
 use super::repository::Repository;
 use super::{
     checkouts, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
@@ -39,7 +39,25 @@ const NEGATIVE_AGE: Duration = Duration::from_secs(30);
 const JOB_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
-pub(in crate::api::named_files) struct NamedCommits(Mutex<State>);
+pub(in crate::api::named_files) struct NamedCommits(Mutex<State>, Condvar);
+
+impl NamedCommits {
+    pub(in crate::api::named_files) fn retire(&self) {
+        let _state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        self.1.notify_all();
+    }
+}
+
+fn interval(default: Duration, _test_variable: &str) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(_test_variable)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    default
+}
 
 impl fmt::Debug for NamedCommits {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,6 +75,7 @@ struct State {
     judging: bool,
     confirming: bool,
     started: Option<Instant>,
+    retry_after: Option<Instant>,
     confirmed: Option<Instant>,
     asked: Option<Instant>,
 }
@@ -71,14 +90,13 @@ enum Verdict {
     Confirming,
     Confirmed(String),
     Negative { checked: Instant, printed: u64 },
-    Unavailable { printed: u64 },
+    Unfinished { after: Instant },
 }
 
 #[derive(Clone)]
 struct Named {
     commit: Commit,
-    checkout: CheckoutEntry,
-    root: PathBuf,
+    repository: PathBuf,
     printed: u64,
 }
 
@@ -91,7 +109,9 @@ struct Judgment {
 
 struct Reachable {
     repo: Repository,
-    main: PathBuf,
+    display: Repository,
+    checkout: CheckoutEntry,
+    work: bool,
     independent: bool,
     witnesses: Vec<IdEntry>,
 }
@@ -101,10 +121,10 @@ impl Judgment {
         self.listing.ptr_eq(&Arc::downgrade(listing))
     }
 
-    fn entry(&self, root: &Path) -> Option<&Reachable> {
+    fn entry(&self, repository: &Path) -> Option<&Reachable> {
         self.repositories
             .iter()
-            .find(|entry| entry.repo.root == root)
+            .find(|entry| entry.repo.common_dir == repository)
     }
 }
 
@@ -128,10 +148,7 @@ impl State {
         self.reach = Some(judgment);
         if gained {
             for word in self.words.values_mut() {
-                if matches!(
-                    word.verdict,
-                    Verdict::Negative { .. } | Verdict::Unavailable { .. }
-                ) {
+                if matches!(word.verdict, Verdict::Negative { .. }) {
                     word.verdict = Verdict::Queued;
                 }
             }
@@ -141,21 +158,22 @@ impl State {
     fn prune(&mut self) {
         let mut expired = Vec::new();
         let mut negative = Vec::new();
+        let mut unfinished = Vec::new();
         let mut queued = Vec::new();
         for (text, word) in &self.words {
             match &word.verdict {
                 Verdict::Confirmed(id) if !self.named.contains_key(id) => {
                     expired.push(text.clone())
                 }
-                Verdict::Negative { .. } | Verdict::Unavailable { .. } => {
-                    negative.push((word.printed, text.clone()))
-                }
+                Verdict::Negative { .. } => negative.push((word.printed, text.clone())),
+                Verdict::Unfinished { .. } => unfinished.push((word.printed, text.clone())),
                 Verdict::Queued => queued.push((word.printed, text.clone())),
                 _ => {}
             }
         }
         for (words, limit) in [
             (&mut negative, NEGATIVE_LIMIT),
+            (&mut unfinished, PENDING_LIMIT),
             (&mut queued, PENDING_LIMIT),
         ] {
             if words.len() > limit {
@@ -214,6 +232,12 @@ pub(in crate::api::named_files) fn commit_marks(
                 .parts
                 .iter()
                 .any(|part| rows.get(part.line) == Some(&true));
+            if let Some(word) = state.words.get_mut(&mark.word) {
+                if matches!(word.verdict, Verdict::Unfinished { after } if Instant::now() >= after)
+                {
+                    word.verdict = Verdict::Queued;
+                }
+            }
             if !newly_printed && state.words.contains_key(&mark.word) {
                 continue;
             }
@@ -229,9 +253,6 @@ pub(in crate::api::named_files) fn commit_marks(
                     checked,
                     printed: previous,
                 } if checked.elapsed() >= NEGATIVE_AGE && printed > *previous => {
-                    word.verdict = Verdict::Queued;
-                }
-                Verdict::Unavailable { printed: previous } if printed > *previous => {
                     word.verdict = Verdict::Queued;
                 }
                 Verdict::Confirmed(id) => {
@@ -259,7 +280,7 @@ pub(in crate::api::named_files) fn commit_marks(
                     return None;
                 };
                 let named = state.named.get(id)?;
-                judgment?.entry(&named.root)?;
+                judgment?.entry(&named.repository)?;
                 Some(NamedCommitMark {
                     id: id.clone(),
                     parts: mark.parts,
@@ -292,10 +313,8 @@ fn launch(
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let mut starting = false;
     if !state.confirming
-        && state
-            .started
-            .is_none_or(|start| start.elapsed() >= CONFIRM_INTERVAL)
         && state
             .words
             .values()
@@ -303,17 +322,26 @@ fn launch(
     {
         let job = Job {
             lane: lane.clone(),
-            listing,
-            api_tx,
-            pane,
-            owner,
-            access,
+            listing: listing.clone(),
+            api_tx: api_tx.clone(),
+            pane: pane.clone(),
+            owner: owner.clone(),
+            access: access.clone(),
         };
-        if lane.coordinate_confirmation(move || job.confirm()) {
+        let shared = shared.clone();
+        if crate::thread_spawn::spawn_named("herdr-confirm-commits", move || job.confirm(&shared))
+            .is_ok()
+        {
+            starting = state
+                .started
+                .is_none_or(|start| start.elapsed() >= CONFIRM_INTERVAL)
+                && state
+                    .retry_after
+                    .is_none_or(|after| Instant::now() >= after);
             state.confirming = true;
-            state.started = Some(Instant::now());
         }
-    } else if judge && !state.judging {
+    }
+    if judge && !state.judging && !starting {
         let job = Job {
             lane: lane.clone(),
             listing,
@@ -366,6 +394,8 @@ impl Job {
         let family = checkouts::resolve_family(&context, policy);
         let independent = checkouts::family_reach(cwd.as_deref(), &family, policy);
         let reach = checkouts::reach(cwd.as_deref(), &family, table, policy);
+        let own = reach.own.as_ref().map(|repo| &repo.root);
+        let work = super::work::marks(&context, &self.listing, &self.lane);
         let mut repositories: Vec<_> = reach
             .repositories
             .into_iter()
@@ -373,13 +403,24 @@ impl Job {
             .filter_map(|repo| {
                 let repo = checkouts::may_give(&repo.root, policy).ok()?;
                 let main = main_root(&repo, policy)?;
+                let display = if own == Some(&repo.root) {
+                    repo.clone()
+                } else {
+                    checkouts::may_give(&main, policy)
+                        .ok()
+                        .filter(|main| main.common_dir == repo.common_dir)
+                        .unwrap_or_else(|| repo.clone())
+                };
+                let checkout = checkout_from_disk(&display, &main);
                 let independent = independent
                     .repositories
                     .iter()
                     .any(|seen| seen.common_dir == repo.common_dir);
                 Some(Reachable {
                     repo,
-                    main,
+                    work: work.contains(&display.root),
+                    display,
+                    checkout,
                     independent,
                     witnesses: Vec::new(),
                 })
@@ -422,43 +463,61 @@ impl Job {
         }))
     }
 
-    fn confirm(&self) {
+    fn confirm(mut self, shared: &SharedNamedFiles) {
         let Some(table) = self.owner.upgrade() else {
             return;
         };
+        let (state, wake) = (&table.named_commits.0, &table.named_commits.1);
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            self.confirm_once(&table);
-            loop {
-                let mut state = table
-                    .named_commits
-                    .0
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if table.is_retired()
-                    || !state.asked_recently()
-                    || !state
-                        .words
-                        .values()
-                        .any(|word| matches!(word.verdict, Verdict::Queued))
-                {
-                    state.confirming = false;
-                    return;
-                }
-                let delay = state.started.map_or(Duration::ZERO, |start| {
-                    CONFIRM_INTERVAL.saturating_sub(start.elapsed())
-                });
-                if delay.is_zero() {
-                    state.started = Some(Instant::now());
-                    break;
-                }
-                drop(state);
-                std::thread::sleep(delay.min(Duration::from_millis(100)));
+            if table.is_retired()
+                || !state.asked_recently()
+                || !state
+                    .words
+                    .values()
+                    .any(|word| matches!(word.verdict, Verdict::Queued))
+            {
+                state.confirming = false;
+                return;
             }
+            let now = Instant::now();
+            let due = state
+                .started
+                .map(|at| at + CONFIRM_INTERVAL)
+                .max(state.retry_after);
+            if due.is_none_or(|due| now >= due) {
+                if let Some(slot) = self.lane.confirmation_slot() {
+                    self.listing = shared.current();
+                    state.started = Some(now);
+                    drop(state);
+                    self.confirm_once(&table, now);
+                    drop(slot);
+                    state = table
+                        .named_commits
+                        .0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+            }
+            let delay = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(now));
+            let delay = if delay.is_zero() {
+                Duration::from_millis(100)
+            } else {
+                delay
+            };
+            let lease = state.asked.map_or(Duration::ZERO, |asked| {
+                (asked + REACH_AGE).saturating_duration_since(now)
+            });
+            state = wake
+                .wait_timeout(state, delay.min(lease))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
-    fn confirm_once(&self, table: &PaneFiles) {
-        let until = Instant::now() + JOB_LIMIT;
+    fn confirm_once(&self, table: &PaneFiles, started: Instant) {
+        let until = started + interval(JOB_LIMIT, "HERDR_TEST_COMMIT_JOB_MS");
         let judgment = self.judge(table);
         let mut words: Vec<_> = {
             let mut state = table
@@ -483,51 +542,32 @@ impl Job {
                 .collect()
         };
         words.sort_unstable();
-        let mut definitive = judgment.is_some();
+        let mut all_answered = judgment.is_some();
+        let mut blocked = HashSet::new();
         if let Some(judgment) = judgment {
-            for reachable in &judgment.repositories {
+            for (index, reachable) in judgment.repositories.iter().enumerate() {
                 if words.is_empty() {
                     break;
                 }
+                let deadline = Instant::now()
+                    + remaining(until) / (judgment.repositories.len() - index) as u32;
                 let work = Work {
                     repo: reachable.repo.clone(),
                     query: Query::NamedBatch {
-                        main: reachable.main.clone(),
                         words: words.clone(),
+                        deadline,
                     },
                     listing: self.listing.clone(),
                     checkout_id: super::checkout_id(&reachable.repo.root),
                     owner: self.owner.clone(),
                     access: self.access.clone(),
                 };
-                let Some(flight) = self.lane.queue_work(work.clone()) else {
-                    definitive = false;
-                    break;
-                };
-                let ready = loop {
-                    if let Some(ready) =
-                        flight.wait(remaining(until).min(Duration::from_millis(200)))
-                    {
-                        break Some(ready);
-                    }
-                    let live = !table.is_retired()
-                        && table
-                            .named_commits
-                            .0
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .asked_recently();
-                    if !live || Instant::now() >= until {
-                        flight.withdraw(&self.owner);
-                        break None;
-                    }
-                    flight.renew(&work);
-                };
+                let ready = self.ask(table, work, deadline);
                 let Some(Answer::NamedBatch(batch)) =
                     ready.as_ref().map(|ready| ready.answer.as_ref())
                 else {
-                    definitive = false;
-                    break;
+                    all_answered = false;
+                    continue;
                 };
                 let mut state = table
                     .named_commits
@@ -536,6 +576,9 @@ impl Job {
                     .unwrap_or_else(PoisonError::into_inner);
                 let mut commits = table.commits.lock().unwrap_or_else(PoisonError::into_inner);
                 words.retain(|text| {
+                    if blocked.contains(text) {
+                        return true;
+                    }
                     let Some(answer) = batch.answers.get(text) else {
                         return true;
                     };
@@ -563,17 +606,14 @@ impl Job {
                                 })
                                 .or_insert_with(|| Named {
                                     commit: commit.clone(),
-                                    checkout: batch.checkout.clone(),
-                                    root: reachable.repo.root.clone(),
+                                    repository: reachable.repo.common_dir.clone(),
                                     printed,
                                 });
                             state.confirmed = Some(Instant::now());
                         }
                     } else {
-                        word.verdict = Verdict::Negative {
-                            checked: Instant::now(),
-                            printed,
-                        };
+                        blocked.insert(text.clone());
+                        return true;
                     }
                     false
                 });
@@ -597,21 +637,46 @@ impl Job {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let after = started + interval(NEGATIVE_AGE, "HERDR_TEST_COMMIT_RETRY_MS");
+        state.retry_after = (!all_answered).then_some(after);
         for text in words {
             if let Some(word) = state.words.get_mut(&text) {
-                word.verdict = if definitive {
+                word.verdict = if all_answered {
                     Verdict::Negative {
                         checked: Instant::now(),
                         printed: word.printed,
                     }
                 } else {
-                    Verdict::Unavailable {
-                        printed: word.printed,
-                    }
+                    Verdict::Unfinished { after }
                 };
             }
         }
         state.prune();
+    }
+
+    fn ask(&self, table: &PaneFiles, work: Work, deadline: Instant) -> Option<Ready> {
+        let wanted = || {
+            !table.is_retired()
+                && Instant::now() < deadline
+                && table
+                    .named_commits
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .asked_recently()
+        };
+        if !wanted() {
+            return None;
+        }
+        let flight = self.lane.queue_work(work.clone())?;
+        while wanted() {
+            if let Some(ready) = flight.wait(remaining(deadline).min(Duration::from_millis(100))) {
+                return Some(ready);
+            }
+            flight.renew(&work);
+        }
+        flight.withdraw(&self.owner);
+        None
     }
 }
 
@@ -647,6 +712,83 @@ pub(super) fn reached(
     Some(repo)
 }
 
+pub(super) fn reached_commit(
+    table: &PaneFiles,
+    context: &Context,
+    commit: &CommitEntry,
+    policy: &super::policy::Policy,
+) -> Option<Repository> {
+    let original = reached(table, context, &commit.root, policy);
+    if !commit.named {
+        return original;
+    }
+    let common = &commit.checked_repo.common_dir;
+    original
+        .filter(|repo| &repo.common_dir == common)
+        .or_else(|| {
+            let cwd = context.working_folder();
+            let family = checkouts::resolve_family(context, policy);
+            let reach = checkouts::reach(cwd.as_deref(), &family, table, policy);
+            let repo = reach
+                .repositories
+                .into_iter()
+                .find(|repo| &repo.common_dir == common)?;
+            let given = checkouts::may_give(&repo.root, policy).ok()?;
+            main_root(&given, policy)?;
+            (&given.common_dir == common).then_some(given)
+        })
+}
+
+fn held_checkout(lane: &Lane, reachable: &Reachable, judgment: &Judgment) -> Option<CheckoutEntry> {
+    let kept = lane.kept_worktrees(&reachable.repo)?;
+    let Answer::Worktrees(worktrees) = kept.answer.as_ref() else {
+        return None;
+    };
+    let checkout = worktrees.held_entry(&reachable.display)?;
+    (kept.finished >= judgment.begun
+        || (checkout.branch == reachable.checkout.branch
+            && checkout.default_branch == reachable.checkout.default_branch))
+        .then_some(checkout)
+}
+
+fn checkout_from_disk(repo: &Repository, main: &Path) -> CheckoutEntry {
+    use super::search::history::{read_ref, Head};
+    let branch = read_ref(&repo.git_dir.join("HEAD"))
+        .ok()
+        .flatten()
+        .and_then(|head| head.strip_prefix("ref: refs/heads/").map(str::to_owned));
+    let configured = batch::local_setting(repo, "land", "default")
+        .ok()
+        .flatten()
+        .map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned());
+    let origin = checkouts::origin_head(repo).flatten();
+    let default_branch = [
+        configured.as_deref(),
+        origin.as_deref(),
+        Some("main"),
+        Some("master"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| matches!(Head::branch(repo, name), Ok(Head::Object(_))))
+    .map(str::to_owned);
+    let on_default = branch.is_some() && branch == default_branch;
+    CheckoutEntry {
+        id: super::checkout_id(&repo.root),
+        repo: checkouts::folder_name(main),
+        name: checkouts::folder_name(&repo.root),
+        branch,
+        default_branch,
+        on_default,
+        own: false,
+        main: repo.root == main,
+        work: false,
+        ahead: on_default.then_some(0),
+        total: None,
+        hidden: None,
+    }
+}
+
 pub(in crate::api) fn handle_named_commits(
     id: String,
     params: PaneTarget,
@@ -663,20 +805,29 @@ pub(in crate::api) fn handle_named_commits(
         let id = id.clone();
         let pane = params.pane_id.clone();
         let listing = listing.clone();
+        let shared = shared.clone();
         move || {
-            let context = lookup_pane(id, pane, &api_tx)?;
+            let context = lookup_pane(id, pane.clone(), &api_tx)?;
             let table = context
                 .table
                 .upgrade()
                 .filter(|table| !table.is_retired())
                 .ok_or(PrepareError::Error("pane_not_found"))?;
-            let (held, entries, pending, confirmed) = {
+            {
                 let mut state = table
                     .named_commits
                     .0
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 state.asked = Some(Instant::now());
+            }
+            launch(&shared, &listing, &api_tx, pane, &table, false);
+            let (held, entries, pending, confirmed) = {
+                let state = table
+                    .named_commits
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 (
                     state.reach.clone(),
                     state.named.clone(),
@@ -694,7 +845,7 @@ pub(in crate::api) fn handle_named_commits(
                 let mut candidates: HashMap<_, Vec<_>> = HashMap::new();
                 for (id, named) in entries {
                     candidates
-                        .entry(named.root.clone())
+                        .entry(named.repository.clone())
                         .or_default()
                         .push((id, named));
                 }
@@ -707,14 +858,15 @@ pub(in crate::api) fn handle_named_commits(
                     .iter()
                     .map(|repo| &repo.common_dir)
                     .collect();
-                for (root, mut entries) in candidates {
-                    let Some(reachable) = held.entry(&root) else {
+                for (repository, mut entries) in candidates {
+                    let Some(reachable) = held.entry(&repository) else {
                         continue;
                     };
+                    let root = reachable.display.root.clone();
                     let Ok(given) = checkouts::may_give(&root, policy) else {
                         continue;
                     };
-                    if given != reachable.repo || main_root(&given, policy).is_none() {
+                    if given != reachable.display || main_root(&given, policy).is_none() {
                         continue;
                     }
                     if !independent.contains(&reachable.repo.common_dir)
@@ -733,8 +885,22 @@ pub(in crate::api) fn handle_named_commits(
                     }
                     entries.sort_unstable_by_key(|(_, named)| std::cmp::Reverse(named.printed));
                     let first = &entries[0].1;
-                    let mut checkout = first.checkout.clone();
+                    let mut checkout = held_checkout(&shared.changes, reachable, &held)
+                        .unwrap_or_else(|| reachable.checkout.clone());
                     checkout.own = own == Some(&root);
+                    if let Some(count) = shared.changes.kept_count(&given, &listing) {
+                        match count.answer.as_ref() {
+                            Answer::Listed(report) => {
+                                checkout.total = Some(report.total);
+                                checkout.hidden = Some(report.hidden);
+                                checkout.work = reachable.work;
+                            }
+                            Answer::GitFailed(_) | Answer::RepositoryRefused => {
+                                checkout.work = reachable.work && count.work_header.is_some();
+                            }
+                            _ => {}
+                        }
+                    }
                     let newest = first.printed;
                     let more = entries.len() > COMMITS_PER_GROUP;
                     let commits = entries

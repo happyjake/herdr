@@ -1103,7 +1103,7 @@ pub(in crate::api) fn handle_commit_change(
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
             let commit_repo = if entry.named {
-                super::named_commits::reached(&table, &context, &entry.root, &policy.policy)
+                super::named_commits::reached_commit(&table, &context, &entry, &policy.policy)
             } else {
                 checkouts::reached(
                     &table,

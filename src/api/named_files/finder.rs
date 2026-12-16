@@ -188,6 +188,17 @@ impl RowLayout {
         self.continuation
     }
 
+    pub(super) fn body(self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    pub(super) fn physical_wrap_edge(self, cols: Option<u16>) -> bool {
+        self.width != 0
+            && self
+                .rail_edge
+                .unwrap_or_else(|| Some(self.width) == cols.map(usize::from))
+    }
+
     pub(super) fn continues_suffix_near_edge(self, next: Self, cols: Option<u16>) -> bool {
         // A numeric tail can still belong to a suffix one cell short of
         // the pane edge. Wider gaps still need independent wrap evidence.

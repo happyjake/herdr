@@ -182,13 +182,14 @@ pub(in crate::api::named_files::changes) fn read_patch(
                 to_commit,
             )?)
         } else {
+            let submodule = row.target.kind == ChangeKind::Submodule;
             Diff::Patch(checkout::committed_patch(
                 io::empty(),
                 &row.target,
                 hash,
                 row.binary,
-                row.old.as_deref().and_then(short),
-                row.new.as_deref().and_then(short),
+                row.old.as_deref().filter(|_| submodule).and_then(short),
+                row.new.as_deref().filter(|_| submodule).and_then(short),
             )?)
         })));
     }

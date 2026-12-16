@@ -66,6 +66,7 @@ impl std::fmt::Debug for Visibility {
 struct View {
     listing: Weak<Listing>,
     at: Instant,
+    root: PathBuf,
     visible: Arc<Vec<usize>>,
 }
 
@@ -100,7 +101,7 @@ fn visible_rows(
         let held = state
             .held
             .clone()
-            .filter(|view| view.listing.ptr_eq(&Arc::downgrade(listing)));
+            .filter(|view| view.root == root && view.listing.ptr_eq(&Arc::downgrade(listing)));
         if held.is_none() {
             if state.running {
                 return Err(PrepareError::Pending);
@@ -164,6 +165,7 @@ fn judge_visibility(listing: &Arc<Listing>, files: &Files, root: &Path) -> View 
     let view = View {
         visible: Arc::new(visible),
         at: Instant::now(),
+        root: root.to_owned(),
         listing: Arc::downgrade(listing),
     };
     let mut state = files
@@ -193,6 +195,8 @@ impl CommitFileTable {
         digest.update(entry.commit_id.as_bytes());
         digest.update([0]);
         digest.update(entry.commit.as_bytes());
+        digest.update([0]);
+        digest.update(entry.root.as_os_str().as_encoded_bytes());
         digest.update([0]);
         digest.update(entry.row.target.path.as_os_str().as_encoded_bytes());
         let id = format!("{ID_PREFIX}{:x}", digest.finalize());
@@ -285,8 +289,11 @@ pub(in crate::api) fn handle_commit_files(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let policy = &policy.policy;
-            let repo = named_commits::reached(&table, &context, &commit.root, policy)
-                .filter(|repo| repo == &commit.checked_repo)
+            let repo = named_commits::reached_commit(&table, &context, &commit, policy)
+                .filter(|repo| {
+                    repo == &commit.checked_repo
+                        || commit.named && repo.shares_checked_objects(&commit.checked_repo)
+                })
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let stamp = ObjectStamp::read(&repo, &commit.oid);
             let files = match commit.files {
@@ -297,7 +304,7 @@ pub(in crate::api) fn handle_commit_files(
                         &shared,
                         &listing,
                         &table,
-                        repo,
+                        repo.clone(),
                         Query::CommitFiles {
                             oid: commit.oid.clone(),
                             stamp: stamp.clone(),
@@ -315,9 +322,9 @@ pub(in crate::api) fn handle_commit_files(
                 .commits
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .keep_files(&commit.root, &commit.oid, stamp.clone(), files.clone());
+                .keep_files(&repo, &commit.oid, stamp.clone(), files.clone());
 
-            let (visible, total) = visible_rows(&shared.changes, &listing, &files, &commit.root)?;
+            let (visible, total) = visible_rows(&shared.changes, &listing, &files, &repo.root)?;
             if table.is_retired() {
                 return Err(PrepareError::Error("pane_not_found"));
             }
@@ -333,8 +340,8 @@ pub(in crate::api) fn handle_commit_files(
                 .into_iter()
                 .map(|row| {
                     let id = ids.give(Entry {
-                        root: commit.root.clone(),
-                        checked_repo: commit.checked_repo.clone(),
+                        root: repo.root.clone(),
+                        checked_repo: repo.clone(),
                         commit_id: params.id.clone(),
                         commit: commit.oid.clone(),
                         stamp: stamp.clone(),
@@ -613,38 +620,67 @@ fn handle(
                         stamp,
                         slice,
                     };
-                    let bytes = if let Some(bytes) = shared.changes.commit_bytes.get(&query) {
-                        bytes
-                    } else {
+                    let cache = &shared.changes.commit_bytes;
+                    let read_bytes = || {
+                        if let Some(bytes) = cache.get(&query) {
+                            return Ok(bytes);
+                        }
                         let ready = submit(
                             &shared.changes,
                             &shared,
                             &listing,
                             &table,
                             repo,
-                            Query::CommitBlob(Box::new(query)),
+                            Query::CommitBlob(Box::new(query.clone())),
                             deadline,
                         )
                         .ok_or(PrepareError::Pending)?;
                         match ready.answer.as_ref() {
-                            Answer::CommitBytes(bytes) => bytes.clone(),
-                            answer => return Err(answer_error(answer)),
+                            Answer::CommitBytes(bytes) => Ok(bytes.clone()),
+                            answer => Err(answer_error(answer)),
                         }
                     };
                     match request {
-                        Request::Open(params) => blob::preview(
-                            response_id,
-                            &shared,
-                            policy,
-                            &entry,
-                            &params,
-                            version,
-                            bytes,
-                        )?,
-                        Request::Chunk(params) => reply(
-                            response_id,
-                            blob::chunk(&params, &bytes, shared.access.max_bytes)?,
-                        ),
+                        Request::Open(params) => {
+                            let key = blob::PreviewKey::new(
+                                query.clone(),
+                                entry.row.target.path.clone(),
+                                &listing,
+                                &params,
+                                &response_id,
+                            );
+                            let preview = if let Some(preview) = cache.preview(&key) {
+                                preview
+                            } else {
+                                let bytes = read_bytes()?;
+                                let listing = listing.clone();
+                                let shared = shared.clone();
+                                cache
+                                    .render(key, move |render_id| {
+                                        let policy = listing.policy.get().ok_or("file_busy")?;
+                                        blob::preview(
+                                            render_id,
+                                            &shared,
+                                            &policy.policy,
+                                            &entry,
+                                            &params,
+                                            version,
+                                            bytes,
+                                        )
+                                    })
+                                    .ok_or(PrepareError::Pending)?
+                            };
+                            preview
+                                .reply(&response_id, deadline)
+                                .map_err(PrepareError::Error)?
+                        }
+                        Request::Chunk(params) => {
+                            let bytes = read_bytes()?;
+                            reply(
+                                response_id,
+                                blob::chunk(&params, &bytes, shared.access.max_bytes)?,
+                            )
+                        }
                         Request::Diff { .. } => unreachable!(),
                     }
                 }

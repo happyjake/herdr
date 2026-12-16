@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::api::schema::{NamedFileMark, NamedFilePart, ReadFormat};
@@ -17,48 +17,77 @@ fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-fn candidate(word: &str) -> bool {
-    (7..=40).contains(&word.len())
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        && word.bytes().any(|b| b.is_ascii_digit())
-        && word.bytes().any(|b| matches!(b, b'a'..=b'f'))
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    line: usize,
+    byte: usize,
+    end: usize,
+    text: &'a str,
 }
 
-fn part(line: usize, row: &str, bytes: Range<usize>, base: usize) -> NamedFilePart {
-    let start = base + row[..bytes.start].encode_utf16().count();
-    let word = &row[bytes];
-    NamedFilePart {
-        line,
-        start,
-        end: start + word.encode_utf16().count(),
-        text: word.to_owned(),
+impl Piece<'_> {
+    fn start(self) -> usize {
+        self.end - self.text.len()
+    }
+
+    fn mark(self) -> NamedFilePart {
+        NamedFilePart {
+            line: self.line,
+            start: self.start(),
+            end: self.end,
+            text: self.text.to_owned(),
+        }
     }
 }
 
 struct Scan {
     blocked: HashMap<usize, Vec<Range<usize>>>,
-    words: HashSet<String>,
+    words: HashMap<String, usize>,
     marks: Vec<Mark>,
 }
 
 impl Scan {
-    fn push(&mut self, word: String, parts: Vec<NamedFilePart>) {
-        if !self.words.contains(&word) && self.words.len() == CANDIDATES {
+    fn push(&mut self, pieces: &[Piece<'_>], len: usize) {
+        if !(7..=40).contains(&len) {
             return;
         }
-        if parts.iter().any(|part| {
-            self.blocked.get(&part.line).is_some_and(|ranges| {
-                ranges
-                    .iter()
-                    .any(|range| range.start < part.end && part.start < range.end)
+        let mut joined = [0; 40];
+        let word = if let [one] = pieces {
+            one.text
+        } else {
+            let mut start = 0;
+            for piece in pieces.iter().rev() {
+                let end = start + piece.text.len();
+                joined[start..end].copy_from_slice(piece.text.as_bytes());
+                start = end;
+            }
+            let Ok(word) = std::str::from_utf8(&joined[..len]) else {
+                return;
+            };
+            word
+        };
+        if self
+            .words
+            .get(word)
+            .map_or(self.words.len() == CANDIDATES, |&count| count == MARKS)
+            || !word.bytes().any(|byte| byte.is_ascii_digit())
+            || !word.bytes().any(|byte| byte.is_ascii_lowercase())
+            || word.bytes().any(|byte| byte.is_ascii_uppercase())
+            || pieces.iter().any(|piece| {
+                self.blocked.get(&piece.line).is_some_and(|ranges| {
+                    ranges
+                        .iter()
+                        .any(|range| range.start < piece.end && piece.start() < range.end)
+                })
             })
-        }) {
+        {
             return;
         }
-        self.words.insert(word.clone());
-        self.marks.push(Mark { word, parts });
+        *self.words.entry(word.to_owned()).or_default() += 1;
+        self.marks.push(Mark {
+            word: word.to_owned(),
+            parts: pieces.iter().rev().map(|piece| piece.mark()).collect(),
+        });
     }
 }
 
@@ -76,10 +105,15 @@ pub(super) fn scan(
         .iter()
         .map(|row| finder::RowLayout::new(row))
         .collect();
-    let edges = finder::RowLayout::wrap_edges(&layouts, cols);
+    // Matching row lengths can suggest an edge for a path. A column of
+    // complete hashes has the same shape, so a hex join needs an edge.
+    let edges: Vec<_> = layouts
+        .iter()
+        .map(|layout| layout.physical_wrap_edge(cols))
+        .collect();
     let mut scan = Scan {
         blocked: HashMap::new(),
-        words: HashSet::new(),
+        words: HashMap::new(),
         marks: Vec::new(),
     };
     for part in files.iter().flat_map(|file| &file.parts) {
@@ -88,70 +122,56 @@ pub(super) fn scan(
             .or_default()
             .push(part.start..part.end);
     }
-    // A word split by a wrap is judged as one candidate, including both parts.
-    let mut joined = HashMap::new();
-    for line in 1..plain.len() {
-        if !edges[line - 1] || !layouts[line].can_continue() {
-            continue;
-        }
-        let left = finder::RowBoundary::new(plain[line - 1].clone(), layouts[line - 1]);
-        let right = finder::RowBoundary::new(plain[line].clone(), layouts[line]);
-        let tail = left.tail();
-        let head = &right.head;
-        let start = tail.text.rfind(|ch: char| !is_word(ch)).map_or(0, |index| {
-            index + tail.text[index..].chars().next().map_or(0, char::len_utf8)
-        });
-        let end = head
-            .text
-            .find(|ch: char| !is_word(ch))
-            .unwrap_or(head.text.len());
-        if start == tail.text.len() || end == 0 || tail.text.len() - start + end > 40 {
-            continue;
-        }
-        let word = format!("{}{}", &tail.text[start..], &head.text[..end]);
-        let parts = vec![
-            part(
-                line - 1,
-                &tail.text,
-                start..tail.text.len(),
-                tail.utf16_start,
-            ),
-            part(line, &head.text, 0..end, head.utf16_start),
-        ];
-        joined.insert(line, (word, parts));
-    }
+    // Keep the boundary of even an overlong run, so none of its component
+    // words can be mistaken for an independent candidate.
+    let mut head: Option<Piece<'_>> = None;
+    let mut pieces = Vec::new();
+    let mut len = 0_usize;
     for (line, row) in plain.iter().enumerate().rev() {
-        let mut end = row.len();
-        for (index, delimiter) in row
-            .char_indices()
-            .rev()
-            .filter(|(_, ch)| !is_word(*ch))
-            .chain(std::iter::once((0, '\0')))
-        {
-            let start = if delimiter == '\0' {
-                index
-            } else {
-                index + delimiter.len_utf8()
-            };
-            if let Some(word) = row.get(start..end).filter(|word| candidate(word)) {
-                let part = part(line, row, start..end, 0);
-                let fragment = [line, line + 1].into_iter().any(|line| {
-                    joined
-                        .get(&line)
-                        .is_some_and(|(_, parts)| parts.contains(&part))
-                });
-                if !fragment {
-                    scan.push(word.to_owned(), vec![part]);
+        let mut word: Option<(usize, usize, usize)> = None;
+        let mut position = if row.is_ascii() {
+            row.len()
+        } else {
+            row.encode_utf16().count()
+        };
+        for (byte, ch) in row.char_indices().rev().chain(std::iter::once((0, '\0'))) {
+            if is_word(ch) {
+                word.get_or_insert((byte + ch.len_utf8(), position, byte)).2 = byte;
+            } else if let Some((end, utf16_end, start)) = word.take() {
+                let word = &row[start..end];
+                let hex = word.bytes().all(|byte| byte.is_ascii_hexdigit());
+                let joins = hex
+                    && head.is_some_and(|next| {
+                        next.line == line + 1
+                            && edges[line]
+                            && layouts[next.line].can_continue()
+                            && end == layouts[line].body().end
+                            && next.byte == layouts[next.line].body().start
+                    });
+                if !joins {
+                    scan.push(&pieces, len);
+                    pieces.clear();
+                    len = 0;
+                    head = None;
+                }
+                if hex {
+                    let piece = Piece {
+                        text: word,
+                        line,
+                        byte: start,
+                        end: utf16_end,
+                    };
+                    len = len.saturating_add(word.len());
+                    if len <= 40 {
+                        pieces.push(piece);
+                    }
+                    head = Some(piece);
                 }
             }
-            end = index;
-        }
-        if let Some((word, parts)) = joined.get(&line) {
-            if candidate(word) {
-                scan.push(word.clone(), parts.clone());
-            }
+            position = position.saturating_sub(ch.len_utf16());
         }
     }
+    scan.push(&pieces, len);
     scan.marks
 }
 
@@ -170,6 +190,16 @@ mod tests {
         ] {
             assert_eq!(scan(&text, ReadFormat::Text, Some(119), &[]).len(), 5);
         }
+        assert_eq!(
+            scan(
+                &format!("{HASH}\n").repeat(5),
+                ReadFormat::Text,
+                Some(119),
+                &[]
+            )
+            .len(),
+            5
+        );
     }
 
     #[test]
@@ -207,11 +237,12 @@ mod tests {
         };
         let rows = [row(1000), row(2000)];
         let mut times = [[Duration::ZERO; 5]; 2];
-        for sample in 0..5 {
-            for (index, text) in rows.iter().enumerate() {
+        let [small, large] = &mut times;
+        for (small, large) in small.iter_mut().zip(large) {
+            for (text, elapsed) in rows.iter().zip([small, large]) {
                 let start = Instant::now();
                 std::hint::black_box(scan(text, ReadFormat::Text, None, &[]));
-                times[index][sample] = start.elapsed();
+                *elapsed = start.elapsed();
             }
         }
         times.iter_mut().for_each(|samples| samples.sort_unstable());

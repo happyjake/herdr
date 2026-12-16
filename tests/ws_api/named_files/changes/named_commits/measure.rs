@@ -20,7 +20,13 @@ fn delayed<T>(stall: Option<&Path>, run: impl FnOnce() -> T) -> T {
 #[test]
 #[ignore = "release timing sample"]
 fn measure_named_commits() {
-    let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let stand_in = StandIn::with_config(
+        "[server]\nheadless_rows = 2000\n",
+        &[
+            ("CHANGE_TEST_EVERY_CHECKOUT", "1"),
+            ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+        ],
+    );
     let fixture = &stand_in.fixture;
     let own = checkout(fixture, "own");
     let middle = checkout(fixture, "middle");
@@ -98,9 +104,17 @@ fn measure_named_commits() {
                 let (value, _, elapsed) = socket(
                     fixture,
                     "pane.read",
-                    json!({"pane_id":pane,"source":"recent","lines":2000,"named_files":true,"named_commits":flag}),
+                    json!({"pane_id":pane,"source":"visible","named_files":true,"named_commits":flag}),
                 );
                 assert_eq!(value["result"]["type"], "pane_read");
+                assert_eq!(
+                    value["result"]["read"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    2000
+                );
                 values.push(elapsed);
             }
         }
@@ -116,6 +130,65 @@ fn measure_named_commits() {
             fs::remove_file(&stall).unwrap();
         }
     }
+
+    for count in [1000, 2000] {
+        print(fixture, &pane, &hashes[..count].join(", "));
+        for enabled in [false, true] {
+            let mut times = Vec::new();
+            for _ in 0..200 {
+                let (reply, _, micros) = socket(
+                    fixture,
+                    "pane.read",
+                    json!({
+                        "pane_id":pane,"source":"recent_unwrapped","lines":1000,"named_files":true,
+                        "named_commits":enabled
+                    }),
+                );
+                let text = reply["result"]["read"]["text"].as_str().unwrap();
+                let words = |line: &str| {
+                    line.split(|ch: char| !ch.is_ascii_hexdigit())
+                        .filter(|word| word.len() == 40)
+                        .count()
+                };
+                assert!(
+                    text.lines().map(words).any(|words| words == count),
+                    "expected {count} words on one row, got {} at most",
+                    text.lines().map(words).max().unwrap_or(0)
+                );
+                times.push(micros);
+            }
+            times.sort_unstable();
+            eprintln!(
+                "MEASURE unwrapped={count} named_commits={enabled} p50={}us p95={}us",
+                (times[99] + times[100]) / 2,
+                times[189]
+            );
+        }
+    }
+
+    fixture.request("pane.close", json!({"pane_id":pane}));
+    let stall = stand_in.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    let stalled = checkout(fixture, "stalled");
+    let stalled_pane = fixture.pane_at(&stalled);
+    let pid = super::review::stalled_confirmation(&stand_in, &stalled, &stalled_pane);
+    let other_stalled = checkout(fixture, "also-stalled");
+    let other_pane = fixture.pane_at(&other_stalled);
+    let other_pid = super::review::stalled_confirmation(&stand_in, &other_stalled, &other_pane);
+    assert!(alive(pid));
+    assert!(alive(other_pid));
+    let cold = checkout(fixture, "cold");
+    fs::write(cold.join("base.txt"), "edited\n").unwrap();
+    let changed_pane = fixture.pane_at(&cold);
+    let (work, _, micros) = socket(
+        fixture,
+        "pane.work",
+        json!({"pane_id":changed_pane,"count_only":true}),
+    );
+    assert_eq!(work["result"]["partial"], false, "{work}");
+    assert_eq!(work["result"]["total"], 1, "{work}");
+    eprintln!("MEASURE cold work during stalled confirmation first={micros}us");
+    fs::remove_file(stall).unwrap();
 
     let root = checkout(fixture, "preview");
     let pane = fixture.pane_at(&root);

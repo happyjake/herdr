@@ -579,6 +579,17 @@ fn finish_work(
     listing: &Arc<Listing>,
 ) -> Option<PaneWork> {
     let work_start = Instant::now();
+    // A cold own query that took a confirmation's place can finish its
+    // comparison in this reply. Keep the rendering margin if Git is slow.
+    if let Some(flight) = queued
+        .entries
+        .iter()
+        .find(|entry| entry.candidate.own && entry.evidence.latest.is_none())
+        .and_then(|entry| entry.flight.as_ref())
+        .filter(|flight| flight.reclaimed_confirmation)
+    {
+        let _ = flight.wait(remaining(deadline).saturating_sub(Duration::from_millis(20)));
+    }
     // An existing own answer can be served immediately. On a cold request
     // let the lane publish its header while independent jobs make progress.
     if let Some(own) = queued.entries.iter().find(|entry| {

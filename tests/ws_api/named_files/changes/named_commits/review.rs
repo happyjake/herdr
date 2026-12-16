@@ -46,6 +46,7 @@ fn batch_commands(stand: &StandIn) -> usize {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn named_commits_later_repository_answers_after_a_stall() {
     let _lock = test_lock();
     let stand = stand_in(&[("HERDR_TEST_COMMIT_JOB_MS", "3600")]);
@@ -104,6 +105,7 @@ fn named_commits_later_repositories_answer_after_a_failure() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn named_commits_interrupted_word_retries_on_the_same_text() {
     let _lock = test_lock();
     let stand = stand_in(&[("HERDR_TEST_COMMIT_RETRY_MS", "6500")]);
@@ -133,6 +135,7 @@ fn named_commits_interrupted_word_retries_on_the_same_text() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn named_commits_broken_repository_has_a_retry_interval() {
     let _lock = test_lock();
     let stand = stand_in(&[("HERDR_TEST_COMMIT_RETRY_MS", "3200")]);
@@ -189,7 +192,7 @@ fn named_commits_pending_word_starts_when_only_the_list_is_polled() {
     assert_eq!(batch_commands(&stand), 2);
 }
 
-fn stalled_confirmation(stand: &StandIn, root: &Path, pane: &str) -> i32 {
+pub(super) fn stalled_confirmation(stand: &StandIn, root: &Path, pane: &str) -> i32 {
     let before = lane_calls(stand).len();
     print(&stand.fixture, pane, &tip(root));
     read(&stand.fixture, pane, true, 24);
@@ -218,7 +221,7 @@ fn named_commits_stalled_batches_yield_to_cold_pane_work() {
         "pane.work",
         json!({"pane_id":panes[2],"count_only":true}),
     );
-    assert!(micros < 300_000, "reply took {micros} us");
+    assert!(micros < 250_000, "reply took {micros} us");
     assert!(
         lane_calls(&stand)[before..]
             .iter()
@@ -234,13 +237,12 @@ fn named_commits_stalled_own_batch_yields_to_checkout_requests() {
     let _lock = test_lock();
     let stand = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let f = &stand.fixture;
-    let root = checkout(f, "own");
     for (method, command) in [
         ("pane.changes", " status "),
         ("pane.work", " status "),
         ("pane.file.search", " ls-files "),
     ] {
-        next_commit(&root, method);
+        let root = checkout(f, method);
         let pane = f.pane_at(&root);
         fs::write(stand.log.with_file_name("stall-message"), "").unwrap();
         let pid = stalled_confirmation(&stand, &root, &pane);
@@ -251,7 +253,7 @@ fn named_commits_stalled_own_batch_yields_to_checkout_requests() {
             _ => json!({"pane_id":pane,"count_only":true}),
         };
         let (reply, _, micros) = socket(f, method, args);
-        assert!(micros < 300_000, "{method} took {micros} us");
+        assert!(micros < 250_000, "{method} took {micros} us");
         assert!(
             lane_calls(&stand)[before..]
                 .iter()
@@ -365,6 +367,7 @@ fn named_commits_log_rows_keep_every_confirmed_mark() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn named_commits_slow_preview_is_rendered_once_across_retries() {
     let _lock = test_lock();
     let stand = stand_in(&[("HERDR_TEST_COMMIT_PREVIEW_MS", "750")]);
