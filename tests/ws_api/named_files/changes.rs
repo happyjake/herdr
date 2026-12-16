@@ -132,7 +132,9 @@ for arg do
 done
 case "$cwd" in "$CHANGE_TEST_ROOT"/*) ;; *) exit 75;; esac
 if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
-    printf '%s\t%s\t%s\t%s\n' "$$" "$GIT_OPTIONAL_LOCKS" "$(ps -o nice= -p "$$")" "$*" >> "$CHANGE_TEST_LOG"
+    priority=
+    if [ -z "$CHANGE_TEST_SKIP_NICE_LOG" ]; then priority=$(ps -o nice= -p "$$"); fi
+    printf '%s\t%s\t%s\t%s\n' "$$" "$GIT_OPTIONAL_LOCKS" "$priority" "$*" >> "$CHANGE_TEST_LOG"
     case " $* " in
         *' --no-optional-locks '*) ;;
         *) exec /usr/bin/git "$@";;

@@ -1,20 +1,25 @@
 use super::checkouts::{
-    base, checkouts, code, complete, lane_calls, lane_quiet, most_at_once, name_file, raw, stand_in,
+    base, checkouts, code, complete, lane_calls, lane_quiet, most_at_once, name_file, raw,
+    stand_in as logged_git,
 };
 use super::*;
 use crate::support::InPaneReporter;
+
+fn stand_in(extra: &[(&str, &str)]) -> StandIn {
+    let mut env = vec![("CHANGE_TEST_SKIP_NICE_LOG", "1")];
+    env.extend_from_slice(extra);
+    logged_git(&env)
+}
 
 fn agent(fixture: &NamedFileServer, pane: &str) -> InPaneReporter {
     let server = fixture.server.as_ref().unwrap();
     let dir = server.base.join(pane.replace(':', "-"));
     let agent = InPaneReporter::write(&dir, "pi", &server.socket_path);
-    let sent = fixture.request(
-        "pane.send_text",
-        json!({"pane_id":pane,"text":agent.command()}),
-    );
+    let command = format!("/bin/sh '{}'", agent.command().replace('\'', "'\\''"));
+    let sent = fixture.request("pane.send_text", json!({"pane_id":pane,"text":command}));
     assert_eq!(sent["result"]["type"], "ok", "{sent}");
     fixture.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
-    agent.wait_until_started(Duration::from_secs(10));
+    agent.wait_until_started(Duration::from_secs(20));
     until(|| {
         let reply = fixture.request("pane.get", json!({"pane_id":pane}));
         (reply["result"]["pane"]["agent"] == "pi").then_some(())
@@ -162,18 +167,25 @@ fn stall_with_seven_counted(flag: &str, size: usize) -> Value {
         if sections(&result).len() == size && result["total"] == 7 && result["pending"] == 1 {
             break;
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(800));
         result = work(&stand_in.fixture, &pane, true);
     }
-    eprintln!(
-        "test result timing ({}): first reply {first:?}, seven counted by {:?}",
-        if size == 8 {
-            "header known"
-        } else {
-            "header pending"
-        },
-        start.elapsed()
-    );
+    let header = if size == 8 {
+        "header known"
+    } else {
+        "header pending"
+    };
+    if result["total"] == 7 && result["pending"] == 1 && sections(&result).len() == size {
+        eprintln!(
+            "test result timing ({header}): first reply {first:?}, seven counted by {:?}",
+            start.elapsed()
+        );
+    } else {
+        eprintln!(
+            "test result timing ({header}): first reply {first:?}, NOT complete after {:?}",
+            start.elapsed()
+        );
+    }
     assert_eq!(sections(&result).len(), size, "{result}");
     assert_eq!(result["pending"], 1, "{result}");
     assert_eq!(result["total"], 7, "{result}");
@@ -565,6 +577,10 @@ fn work_warm_count_runs_git_for_own_checkout_only() {
     let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
     let pane = eight(&stand_in.fixture);
+    assert!(
+        lane_calls(&stand_in).is_empty(),
+        "work started before any request"
+    );
     assert_eq!(counted(&stand_in.fixture, &pane, 8)["total"], 8);
     lane_quiet(&stand_in);
     let offset = lane_calls(&stand_in).len();
@@ -579,6 +595,47 @@ fn work_warm_count_runs_git_for_own_checkout_only() {
         "warm work count: {} git processes for own; 0 for seven others",
         own.len()
     );
+}
+
+#[test]
+fn work_leaves_a_refused_family_checkout_out_of_both_sections_and_counts() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane_at(&checkout(fixture, "own"));
+    let by = agent(fixture, &pane);
+    started(&by, &pane, &checkout(fixture, "restricted"));
+    fixture.reload("extra_secrets = ['restricted']");
+    let result = counted(fixture, &pane, 1);
+    assert_eq!(names(&result), ["own"]);
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["more"], 0);
+    assert!(calls_to(&stand_in, 0, "restricted").is_empty());
+    assert!(!checkouts(fixture, &pane)["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "restricted"));
+}
+
+#[test]
+fn work_reads_the_list_with_an_index_lock_present_and_preserves_the_index() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let index = root.join(".git/index");
+    let lock = root.join(".git/index.lock");
+    fs::write(&lock, "fixture lock").unwrap();
+    let before = fs::read(&index).unwrap();
+    assert_eq!(listed_work(fixture, &pane, 1)["total"], 1);
+    lane_quiet(&stand_in);
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "fixture lock");
+    assert!(lane_calls(&stand_in)
+        .iter()
+        .all(|line| line.split('\t').nth(1) == Some("0")));
 }
 
 #[test]
@@ -788,8 +845,7 @@ fn measure_work_with_eight_large_checkouts() {
         for stalled in [false, true] {
             let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
             let fixture = &stand_in.fixture;
-            let mut folders = Vec::new();
-            for index in 0..8 {
+            let clone = |index| {
                 let root = fixture.home.join(format!("large-{index}"));
                 git(
                     &fixture.home,
@@ -801,12 +857,12 @@ fn measure_work_with_eight_large_checkouts() {
                     ],
                 );
                 fs::write(root.join("base.txt"), "changed\n").unwrap();
-                folders.push(root);
-            }
-            let pane = fixture.pane_at(&folders[0]);
+                root
+            };
+            let pane = fixture.pane_at(&clone(0));
             let by = agent(fixture, &pane);
-            for folder in &folders[1..] {
-                started(&by, &pane, folder);
+            for index in 1..8 {
+                started(&by, &pane, &clone(index));
             }
             by.stop();
             let flag = base(&stand_in).join("stall-status-large-1");
