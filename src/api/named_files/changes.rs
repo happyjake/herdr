@@ -113,7 +113,6 @@ fn chosen_checkout(
         DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
         DiscoveryError::Refused => PrepareError::RepositoryRefused,
     })?;
-    checkouts::main_checkout(&repo, policy).map_err(|_| PrepareError::RepositoryRefused)?;
     Ok((repo, cwd))
 }
 

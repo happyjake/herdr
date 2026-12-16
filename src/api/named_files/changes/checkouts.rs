@@ -354,7 +354,6 @@ pub(super) fn reached(
 ) -> Option<Repository> {
     if let Some(own) = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok()) {
         if own.root == root {
-            main_checkout(&own, policy).ok()?;
             return Some(own);
         }
     }
