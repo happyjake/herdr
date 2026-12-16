@@ -450,15 +450,22 @@ impl Lane {
                     .is_none_or(|slot| slot.running.is_none())
             };
             let foreground = state.foreground_queue.iter().position(idle);
-            let work = spare
-                .then(|| {
-                    state
-                        .work_queue
-                        .iter()
-                        .position(|flight| !flight.confirms_names() && idle(flight))
-                        .or_else(|| state.work_queue.iter().position(idle))
+            // A requested work listing can borrow a free slot while the
+            // confirmation it displaced is being reaped. Keep checkout
+            // serialization and the ceiling of four running Git jobs.
+            let work = state
+                .work_queue
+                .iter()
+                .position(|flight| {
+                    !flight.confirms_names()
+                        && idle(flight)
+                        && (spare || flight.reclaimed_confirmation)
                 })
-                .flatten();
+                .or_else(|| {
+                    spare
+                        .then(|| state.work_queue.iter().position(idle))
+                        .flatten()
+                });
             let next = foreground
                 .and_then(|index| state.foreground_queue.remove(index))
                 .or_else(|| work.and_then(|index| state.work_queue.remove(index)));

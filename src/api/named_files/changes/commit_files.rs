@@ -31,8 +31,9 @@ pub(super) use diff::{read_files, read_patch, Diff, Files, PatchQuery};
 const FILES_LIMIT: usize = 200;
 const IDS_LIMIT: usize = 2048;
 const ID_PREFIX: &str = "g_commit_";
-// Leave time in the hold for the connection to serialize and start writing.
-const WAIT: Duration = HOLD.saturating_sub(Duration::from_millis(30));
+// The work survives a pending reply. Leave room in the hold for the
+// connection to wake up, serialize, and start writing under load.
+const WAIT: Duration = HOLD.saturating_sub(Duration::from_millis(80));
 
 pub(in crate::api) fn is_commit_file(id: &str) -> bool {
     id.starts_with(ID_PREFIX) && id.len() != "g_".len() + 22
