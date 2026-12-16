@@ -626,7 +626,7 @@ fn written_files_outside_caps_rows_and_rejudges_file_ids() {
     let latest = fixture.home.join("draft-100.txt");
     fs::remove_file(&latest).unwrap();
     std::os::unix::fs::symlink(&secret, &latest).unwrap();
-    assert_eq!(open()["error"]["code"], "file_refused");
+    assert_eq!(open()["error"]["code"], "file_unknown");
     let next = record(&fixture, "next");
     write_record(&next, "");
     report_session(&fixture, &pane, "claude", "next", Some(&next), 2);

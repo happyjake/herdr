@@ -1958,8 +1958,9 @@ to 100 regular files outside Git, and `cut` when older rows were left
 out. Each row gives `id`, `name`, `path`, `written_ms` in Unix
 milliseconds, and `size` in bytes. The rows are ordered by newest write.
 These ids work with named-file opens, stats, chunks, and tickets. The
-server rechecks access at use and returns `file_unknown` when the path
-leaves the pane family's written tables.
+server rechecks access at use. The id returns `file_unknown` when the
+path leaves the pane family's written tables or resolves to a different
+canonical path.
 
 **Checkouts in reach.** When the pong includes
 `capabilities.named_files.checkouts: true`, call `pane.checkouts` with

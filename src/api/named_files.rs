@@ -701,11 +701,14 @@ pub(crate) struct PaneFiles {
 pub(crate) struct FileLookup {
     file: ListedFile,
     pane: Weak<PaneFiles>,
+    match_canonical: bool,
 }
 
 impl PartialEq for FileLookup {
     fn eq(&self, other: &Self) -> bool {
-        self.file == other.file && Weak::ptr_eq(&self.pane, &other.pane)
+        self.file == other.file
+            && self.match_canonical == other.match_canonical
+            && Weak::ptr_eq(&self.pane, &other.pane)
     }
 }
 
@@ -801,12 +804,13 @@ impl PaneFiles {
     }
 
     pub(crate) fn lookup_for_open(self: &Arc<Self>, file_id: &str) -> Option<FileLookup> {
+        let outside = file_id.starts_with("w_");
         let file = if file_id.starts_with("g_") {
             self.changed_ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .named_file(file_id)?
-        } else if file_id.starts_with("w_") {
+        } else if outside {
             self.written.open(file_id)?
         } else {
             self.lookup(file_id)?
@@ -814,6 +818,7 @@ impl PaneFiles {
         Some(FileLookup {
             file,
             pane: Arc::downgrade(self),
+            match_canonical: outside,
         })
     }
 

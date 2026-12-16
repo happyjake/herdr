@@ -284,9 +284,14 @@ impl OpenState {
         }
         let policy = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &policy.policy;
+        let wrong_place = |path: &Path| listed.match_canonical && path != listed.file.canonical;
         let judged = match policy.judge_open(&listed.file.spelling) {
+            Ok(judged) if wrong_place(&judged.canonical) => return Err(Failure::Unknown),
             Ok(judged) => judged,
             Err(rejected) => {
+                if rejected.canonical.as_deref().is_some_and(wrong_place) {
+                    return Err(Failure::Unknown);
+                }
                 trace.path = rejected.canonical;
                 return Err(match rejected.reason {
                     Refusal::Gone => Failure::Gone,
@@ -982,6 +987,7 @@ mod tests {
                             spelling: "placeholder".into(),
                         },
                         pane: std::sync::Weak::new(),
+                        match_canonical: false,
                     })),
                     &mut OpenFacts::default(),
                     |_, _, _, _, _| panic!("a fifth reader reached the file"),
@@ -1007,6 +1013,7 @@ mod tests {
                     spelling: path.clone(),
                 },
                 pane: std::sync::Weak::new(),
+                match_canonical: false,
             }))
         };
         let mut trace = OpenFacts::default();
