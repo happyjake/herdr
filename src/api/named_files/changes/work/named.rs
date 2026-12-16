@@ -4,12 +4,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use super::{
-    checkouts, collect_named, folders, remaining, Candidate, Listing, PaneFiles, Repository,
-    RETRY_MS,
-};
+use super::{collect_named, folders, remaining, Listing, PaneFiles, RETRY_MS};
 
-pub(super) type Candidates = BTreeMap<PathBuf, Candidate>;
+/// Checkout locations from the walk and the Named entries that led to them.
+/// The caller must judge both again before using them in a reply.
+pub(super) type Candidates = BTreeMap<PathBuf, Vec<u64>>;
 
 #[derive(Default)]
 pub(in crate::api::named_files) struct NamedDiscovery(Mutex<Discovery>);
@@ -24,26 +23,25 @@ impl fmt::Debug for NamedDiscovery {
 
 #[derive(Default)]
 struct Discovery {
-    input: Option<Input>,
     held: Option<Completed>,
     flight: Option<Arc<Flight>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Input {
-    repositories: Vec<Repository>,
     listing: WeakListing,
     version: u64,
 }
 
 #[derive(Clone)]
 struct Completed {
+    input: Input,
     finished: Instant,
     candidates: Arc<Candidates>,
 }
 
-#[derive(Default)]
 struct Flight {
+    input: Input,
     result: Mutex<Option<Completed>>,
     ready: Condvar,
 }
@@ -60,6 +58,7 @@ impl Flight {
 
     fn finish(&self, candidates: Candidates) {
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(Completed {
+            input: self.input.clone(),
             finished: Instant::now(),
             candidates: Arc::new(candidates),
         });
@@ -75,24 +74,16 @@ pub(super) struct Discovered {
 impl NamedDiscovery {
     pub(super) fn discover(
         &self,
-        reach: checkouts::Reach,
         table: &Arc<PaneFiles>,
         listing: &Arc<Listing>,
         version: u64,
         deadline: Instant,
     ) -> Discovered {
         let input = Input {
-            repositories: reach.repositories.clone(),
             listing: WeakListing(Arc::downgrade(listing)),
             version,
         };
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.input.as_ref() != Some(&input) {
-            *state = Discovery {
-                input: Some(input),
-                ..Discovery::default()
-            };
-        }
         if let Some(ready) = state
             .flight
             .as_ref()
@@ -101,14 +92,17 @@ impl NamedDiscovery {
             state.held = Some(ready);
             state.flight = None;
         }
-        let held = state.held.as_ref().map(|ready| ready.candidates.clone());
+        let held = state.held.clone();
         if state.flight.is_none()
-            && state
-                .held
-                .as_ref()
-                .is_none_or(|ready| ready.finished.elapsed() >= Duration::from_millis(RETRY_MS))
+            && held.as_ref().is_none_or(|ready| {
+                ready.input != input || ready.finished.elapsed() >= Duration::from_millis(RETRY_MS)
+            })
         {
-            let next = Arc::new(Flight::default());
+            let next = Arc::new(Flight {
+                input: input.clone(),
+                result: Mutex::default(),
+                ready: Condvar::new(),
+            });
             let job = next.clone();
             let owner = Arc::downgrade(table);
             let listing = listing.clone();
@@ -117,9 +111,7 @@ impl NamedDiscovery {
                     let candidates = owner
                         .upgrade()
                         .filter(|table| !table.is_retired())
-                        .map_or_else(Candidates::new, |table| {
-                            collect_named(reach, &table, &listing)
-                        });
+                        .map_or_else(Candidates::new, |table| collect_named(&table, &listing));
                     job.finish(candidates);
                 }))
                 .is_ok()
@@ -131,14 +123,13 @@ impl NamedDiscovery {
         drop(state);
 
         let limit = (Instant::now() + Duration::from_millis(90)).min(deadline);
-        let candidates = flight
+        let ready = flight
             .as_ref()
             .and_then(|flight| flight.wait(remaining(limit)))
-            .map(|ready| ready.candidates)
             .or(held);
         Discovered {
-            pending: candidates.is_none() && flight.is_some(),
-            candidates,
+            pending: flight.is_some() && ready.as_ref().is_none_or(|ready| ready.input != input),
+            candidates: ready.map(|ready| ready.candidates),
         }
     }
 }
@@ -152,4 +143,5 @@ impl PartialEq for WeakListing {
 impl Eq for WeakListing {}
 
 // Keep the policy snapshot identity without keeping old policy data alive.
+#[derive(Clone)]
 struct WeakListing(Weak<Listing>);

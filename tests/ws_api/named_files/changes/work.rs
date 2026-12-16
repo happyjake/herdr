@@ -5,6 +5,8 @@ use super::checkouts::{
 use super::*;
 use crate::support::InPaneReporter;
 
+#[path = "work/judgment.rs"]
+mod judgment;
 #[path = "work/refresh.rs"]
 mod refresh;
 

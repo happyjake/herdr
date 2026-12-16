@@ -593,26 +593,22 @@ fn file_rows(
     table: &PaneFiles,
     listing: &Listing,
 ) -> Vec<ChangedFile> {
-    file_rows_with_limit(report, root, Some(cwd), table, listing, usize::MAX)
+    file_rows_from(report.rows.iter(), root, Some(cwd), table, listing)
 }
 
-fn file_rows_with_limit(
-    report: &checkout::Report,
+fn file_rows_from<'a>(
+    rows: impl Iterator<Item = &'a checkout::Row>,
     root: &Path,
     cwd: Option<&Path>,
     table: &PaneFiles,
     listing: &Listing,
-    limit: usize,
 ) -> Vec<ChangedFile> {
     let mut table = table
         .changed_ids
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let policy = listing.policy.get();
-    let files: Vec<_> = report
-        .rows
-        .iter()
-        .take(limit)
+    let files: Vec<_> = rows
         .filter_map(|row| {
             let target = &row.target;
             let path = target.path.to_string_lossy().into_owned();
