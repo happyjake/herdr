@@ -377,6 +377,49 @@ fn tree_slice_opens_a_named_checkout_folder_and_adds_reach() {
 }
 
 #[test]
+fn tree_slice_named_checkout_folder_and_child_use_checkout_relative_paths() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let linked_parent = base.join("linked-parent");
+    let fixture = NamedFileServer::start_with(base, "", &[]);
+    let root = checkout(&fixture, "checkout");
+    write(&root, "deep/a/child/leaf.txt", "tracked\n");
+    commit(&root);
+    symlink(&fixture.home, &linked_parent).unwrap();
+
+    let pane = fixture.pane();
+    let printed = linked_parent.join("checkout/deep/a");
+    let printed = printed.to_str().unwrap();
+    let id = name_folder(&fixture, &pane, &format!("{printed}/"));
+    let parent = complete(
+        &fixture,
+        "pane.tree",
+        json!({"pane_id":pane,"folder_id":id}),
+    );
+    assert_eq!(parent["result"]["kind"], "tree", "{parent}");
+    assert_eq!(rows(&parent["result"], "entries"), ["child"]);
+    let child_entry = &parent["result"]["entries"][0];
+    assert_eq!(child_entry["kind"], "folder", "{child_entry}");
+    let child = complete(
+        &fixture,
+        "pane.tree",
+        json!({"pane_id":pane,"folder_id":child_entry["id"]}),
+    );
+    assert_eq!(child["result"]["kind"], "tree", "{child}");
+    assert_eq!(rows(&child["result"], "entries"), ["leaf.txt"]);
+    assert_eq!(
+        [
+            &parent["result"]["folder"]["path"],
+            &child["result"]["folder"]["path"],
+        ],
+        [&json!("deep/a"), &json!("deep/a/child")]
+    );
+    for reply in [&parent, &child] {
+        assert!(!reply.to_string().contains(printed), "{reply}");
+    }
+}
+
+#[test]
 fn tree_slice_lists_the_newest_flat_files_without_entering_links_or_repositories() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
