@@ -1,0 +1,349 @@
+use super::*;
+
+fn fixture() -> NamedFileServer {
+    NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT])
+}
+
+fn outside_names(result: &Value) -> Vec<&str> {
+    let mut names: Vec<_> = rows(&result["outside"])
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn draft(fixture: &NamedFileServer, name: &str) -> PathBuf {
+    let path = fixture.home.join(name);
+    fs::write(&path, "fixture").unwrap();
+    path
+}
+
+#[test]
+fn written_files_reader_panic_settles_and_the_worker_reads_again() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let first = fixture.pane();
+    let second = fixture.pane();
+    let file = draft(&fixture, "draft.txt");
+    let gate = hold(&fixture);
+    for (pane, id) in [(&first, "first"), (&second, "second")] {
+        let transcript = record(&fixture, id);
+        write_record(&transcript, &claude_write(&file, id, 1));
+        fs::write(transcript.with_extension("panic-after-open"), b"").unwrap();
+        report_session(&fixture, pane, "claude", id, Some(&transcript), 1);
+        assert_eq!(state(&ask(&fixture, pane, NAMED)), "reading");
+    }
+    expect_record_open(&fixture, 1);
+    fs::remove_file(gate).unwrap();
+    for pane in [&first, &second] {
+        eventually(|| {
+            let result = ask(&fixture, pane, NAMED);
+            (state(&result) != "reading").then_some(())
+        });
+    }
+    let panics = audit(&fixture);
+    let workers: Vec<_> = panics
+        .lines()
+        .filter_map(|line| line.strip_prefix("injected panic "))
+        .collect();
+    assert_eq!(workers.len(), 2);
+    let third = fixture.pane();
+    for (pane, id, seq) in [(&third, "third", 1), (&first, "replacement", 2)] {
+        let transcript = record(&fixture, id);
+        write_record(&transcript, &claude_write(&file, id, 2));
+        report_session(&fixture, pane, "claude", id, Some(&transcript), seq);
+        assert_eq!(outside_names(&ready(&fixture, pane, WORK)), ["draft.txt"]);
+        let log = audit(&fixture);
+        let worker = log
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("reader "))
+            .unwrap();
+        assert!(workers.contains(&worker));
+    }
+}
+
+#[test]
+fn written_files_unreadable_child_keeps_parent_mark_and_cursor() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let parent = record(&fixture, "parent");
+    let child = fixture.home.join("parent/subagents/agent-child.jsonl");
+    let file = draft(&fixture, "parent.txt");
+    write_record(&parent, &claude_write(&file, "write", 1));
+    write_record(&child, "");
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o000)).unwrap();
+    report_session(&fixture, &pane, "claude", "parent", Some(&parent), 1);
+    assert_eq!(outside_names(&ready(&fixture, &pane, WORK)), ["parent.txt"]);
+    let count = job_bytes(&fixture).len();
+    let bytes = eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        assert_eq!(outside_names(&result), ["parent.txt"]);
+        job_bytes(&fixture).get(count).copied()
+    });
+    assert_eq!(bytes, 64, "only the parent checkpoint is read");
+}
+
+#[test]
+fn written_files_equivalent_record_hints_keep_marks_and_cursor() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let transcript = fixture.home.join(".claude/projects/checkout/same.jsonl");
+    let file = draft(&fixture, "draft.txt");
+    write_record(&transcript, &claude_write(&file, "write", 1));
+    name_file(&fixture, &pane, &file);
+    report_session(&fixture, &pane, "claude", "same", None, 1);
+    let is_marked = |result: &Value| {
+        rows(result)
+            .iter()
+            .any(|row| row["name"] == "draft.txt" && row["written"] == true)
+    };
+    assert!(is_marked(&ready(&fixture, &pane, NAMED)));
+    for (hint, seq) in [(Some(transcript.as_path()), 2), (None, 3)] {
+        let before = job_bytes(&fixture).len();
+        report_session(&fixture, &pane, "claude", "same", hint, seq);
+        let bytes = eventually(|| {
+            let result = ask(&fixture, &pane, NAMED);
+            assert_ne!(state(&result), "none");
+            assert!(is_marked(&result), "the mark must survive the report");
+            job_bytes(&fixture).get(before).copied()
+        });
+        assert_eq!(bytes, 64, "the equivalent hint must preserve the cursor");
+    }
+}
+
+fn three_children(fixture: &NamedFileServer) -> (String, Vec<String>) {
+    let parent = fixture.pane();
+    let by = work::agent(fixture, &parent);
+    let children = (0..3)
+        .map(|idx| {
+            let child = work::started(&by, &parent, &fixture.home);
+            let name = format!("child-{idx}");
+            let transcript = record(fixture, &name);
+            let file = draft(fixture, &format!("{name}.txt"));
+            write_record(&transcript, &claude_write(&file, &name, 1));
+            report_session(fixture, &child, "claude", &name, Some(&transcript), 1);
+            child
+        })
+        .collect();
+    by.stop();
+    (parent, children)
+}
+
+#[test]
+fn written_files_new_family_session_reports_reading_during_cooldown() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let (parent, children) = three_children(&fixture);
+    ready(&fixture, &parent, NAMED);
+    let transcript = record(&fixture, "replacement");
+    write_record(&transcript, "");
+    let gate = transcript.with_extension("hold");
+    fs::write(&gate, b"").unwrap();
+    report_session(
+        &fixture,
+        &children[2],
+        "claude",
+        "replacement",
+        Some(&transcript),
+        2,
+    );
+    eventually(|| {
+        let result = ask(&fixture, &parent, NAMED);
+        assert_eq!(state(&result), "reading");
+        audit(&fixture)
+            .lines()
+            .any(|line| line == "gated record")
+            .then_some(())
+    });
+    fs::remove_file(gate).unwrap();
+    ready(&fixture, &parent, NAMED);
+}
+
+#[test]
+fn written_files_agent_count_excludes_stale_and_withheld_rows() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let root = fixture.home.join("checkout");
+    let stale = edited(&root);
+    let withheld = root.join("ordinary/peer.txt");
+    let secret = root.join(".env");
+    fs::create_dir(root.join("ordinary")).unwrap();
+    fs::create_dir(root.join("secrets")).unwrap();
+    for file in [&withheld, &secret] {
+        fs::write(file, "fixture").unwrap();
+    }
+    fs::write(root.join("secrets/peer.txt"), "fixture").unwrap();
+    let pane = fixture.pane_at(&root);
+    let transcript = record(&fixture, "session");
+    write_record(
+        &transcript,
+        &[
+            claude_write(&stale, "one", 1),
+            claude_write(&withheld, "two", 2),
+            claude_write(&secret, "secret", 3),
+        ]
+        .concat(),
+    );
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    let initial = ready(&fixture, &pane, WORK);
+    let section = &sections(&initial)[0];
+    assert_eq!(section["total"], 2);
+    assert_eq!(section["agent"], 2);
+    assert!(rows(section).iter().all(|row| row["written"] == true));
+    fs::remove_file(&stale).unwrap();
+    fs::remove_file(&withheld).unwrap();
+    fs::remove_dir(root.join("ordinary")).unwrap();
+    std::os::unix::fs::symlink(root.join("secrets"), root.join("ordinary")).unwrap();
+    let after = ask(&fixture, &pane, WORK);
+    let section = &sections(&after)[0];
+    assert_eq!(section["total"], 0);
+    assert_eq!(
+        section["agent"], 0,
+        "stale and withheld rows must leave the agent count"
+    );
+    assert!(rows(section).is_empty());
+}
+
+#[test]
+fn written_files_reach_confirms_groups_and_opens_named_commit_files() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let root = fixture.home.join("checkout");
+    let file = edited(&root);
+    let transcript = record(&fixture, "session");
+    write_record(&transcript, &claude_write(&file, "write", 1));
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        sections(&result)
+            .iter()
+            .any(|section| section["why"] == json!(["written"]))
+            .then_some(())
+    });
+    let hash = git(&root, &["rev-parse", "HEAD"]);
+    fixture.print(&pane, &format!("{}\nrows ready", hash.trim()));
+    let id = eventually(|| {
+        let result = reply(
+            &fixture,
+            READ,
+            json!({
+                "pane_id":pane,"source":"recent","lines":24,"named_files":true,"named_commits":true
+            }),
+        );
+        result["result"]["read"]["commits"][0]["id"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let grouped = eventually(|| {
+        let reply = reply(&fixture, "pane.commits.named", json!({"pane_id":pane}));
+        let group = &reply["result"]["groups"][0];
+        (group["commits"][0]["id"] == id).then(|| group.clone())
+    });
+    assert_eq!(grouped["checkout"]["name"], "checkout");
+    let file = eventually(|| {
+        let result = reply(
+            &fixture,
+            "pane.commit.files",
+            json!({"pane_id":pane,"id":id}),
+        );
+        result["result"]["files"][0]["id"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let data = eventually(|| {
+        let opened = reply(
+            &fixture,
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":file}),
+        );
+        opened["result"]["text"]["content"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    assert_eq!(data, "original\n");
+}
+
+#[test]
+fn written_files_outside_survives_a_child_close_with_both_workers_held() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let (parent, children) = three_children(&fixture);
+    assert_eq!(
+        outside_names(&ready(&fixture, &parent, WORK)),
+        ["child-0.txt", "child-1.txt", "child-2.txt"]
+    );
+    let gate = hold(&fixture);
+    let initial = audit(&fixture)
+        .lines()
+        .filter(|line| *line == "open record worker")
+        .count();
+    for idx in 0..2 {
+        let pane = fixture.pane();
+        let id = format!("blocked-{idx}");
+        let transcript = record(&fixture, &id);
+        write_record(&transcript, "");
+        report_session(&fixture, &pane, "claude", &id, Some(&transcript), 1);
+        ask(&fixture, &pane, NAMED);
+    }
+    expect_record_open(&fixture, initial + 1);
+    assert_eq!(
+        reply(&fixture, "pane.close", json!({"pane_id":children[0]}))["result"]["type"],
+        "ok"
+    );
+    let after = ask(&fixture, &parent, WORK);
+    assert_eq!(state(&after), "ready");
+    assert_eq!(outside_names(&after), ["child-1.txt", "child-2.txt"]);
+    fs::remove_file(gate).unwrap();
+}
+
+#[test]
+fn written_files_agy_rechecks_a_late_creation_without_rereading_the_call() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let session = "12345678-1234-1234-1234-123456789abc";
+    let transcript = agy_log(&agy_brain(&fixture, session));
+    let file = fixture.home.join("late.txt");
+    write_record(&transcript, &agy_write(&file));
+    report_session(&fixture, &pane, "agy", session, Some(&transcript), 1);
+    assert!(outside_names(&ready(&fixture, &pane, WORK)).is_empty());
+    let before = job_bytes(&fixture).len();
+    fs::write(&file, "fixture").unwrap();
+    eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        (outside_names(&result) == ["late.txt"]).then_some(())
+    });
+    assert_eq!(job_bytes(&fixture)[before], 64);
+}
+
+#[test]
+fn written_files_codex_finds_children_in_todays_local_rollout_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT, ("TZ", "UTC-24")]);
+    let pane = fixture.pane();
+    let file = draft(&fixture, "child.txt");
+    let yesterday = time::OffsetDateTime::now_utc().date();
+    let rollout = |day: time::Date, id: &str| {
+        fixture.home.join(format!(
+            ".codex/sessions/{}/{:02}/{:02}/rollout-{day}-{id}.jsonl",
+            day.year(),
+            u8::from(day.month()),
+            day.day()
+        ))
+    };
+    let root = rollout(yesterday, "parent");
+    let child = rollout(yesterday.next_day().unwrap(), "child");
+    write_record(&root, "");
+    let meta = json!({"type":"session_meta","payload":{"id":"child","parent_thread_id":"parent"}});
+    write_record(
+        &child,
+        &format!("{meta}\n{}", codex_write(&file, "child", 1)),
+    );
+    report_session(&fixture, &pane, "codex", "parent", None, 1);
+    assert_eq!(outside_names(&ready(&fixture, &pane, WORK)), ["child.txt"]);
+}

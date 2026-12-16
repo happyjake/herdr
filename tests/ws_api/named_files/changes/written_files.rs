@@ -11,6 +11,8 @@ const READ: &str = "pane.read";
 
 #[path = "written_files/measure.rs"]
 mod measure;
+#[path = "written_files/review.rs"]
+mod review;
 
 fn reply(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
     let answer = fixture.request(method, params);

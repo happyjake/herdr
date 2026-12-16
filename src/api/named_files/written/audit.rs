@@ -41,12 +41,24 @@ impl Audit {
             let kind = if header { "header" } else { "record" };
             self.note(format_args!("open {kind} {site}"));
             if let Some(home) = self.home.as_ref().filter(|_| !header) {
+                let worker = std::thread::current().id();
+                self.note(format_args!("reader {worker:?}"));
                 let start = Instant::now();
                 let gate = home.join("written-hold");
-                while gate.exists() && start.elapsed() < Duration::from_secs(20) {
+                let record_gate = path.with_extension("hold");
+                if record_gate.exists() {
+                    self.note(format_args!("gated record"));
+                }
+                while (gate.exists() || record_gate.exists())
+                    && start.elapsed() < Duration::from_secs(20)
+                {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 self.paused += start.elapsed();
+                if std::fs::remove_file(path.with_extension("panic-after-open")).is_ok() {
+                    self.note(format_args!("injected panic {worker:?}"));
+                    panic!("injected record reader failure");
+                }
             }
         }
         opened
