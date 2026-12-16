@@ -577,3 +577,6 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
 
 #[path = "tree/reach_and_policy.rs"]
 mod reach_and_policy;
+
+#[path = "tree/flat_ids.rs"]
+mod flat_ids;
