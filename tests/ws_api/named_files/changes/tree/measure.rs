@@ -110,12 +110,17 @@ fn measure_tree_levels_and_flat_walk() {
     assert_eq!(level(fixture, flat_params.clone())["total"], 5_000);
     let (cached, elapsed) = timed(fixture, "pane.tree", &flat_params);
     assert_eq!(cached["result"]["total"], 5_000, "{cached}");
-    let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
-    let log = fs::read_to_string(log).unwrap();
-    let duration = log
-        .lines()
-        .find(|line| line.contains("read flat folder"))
-        .unwrap();
+    let config = &fixture.server.as_ref().unwrap().config_home;
+    // The socket harness and the server can have different build profiles.
+    let duration = ["herdr", "herdr-dev"]
+        .into_iter()
+        .filter_map(|app| fs::read_to_string(config.join(app).join("herdr-server.log")).ok())
+        .find_map(|log| {
+            log.lines()
+                .find(|line| line.contains("read flat folder"))
+                .map(str::to_owned)
+        })
+        .expect("flat walk timing was not logged");
     eprintln!(
         "flat job {duration}; cached reply={:.3}ms",
         milliseconds(elapsed)
