@@ -546,3 +546,50 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
         2
     );
 }
+
+#[test]
+fn work_search_reuses_name_ranks_with_the_current_change_list() {
+    let _lock = test_lock();
+    let temp = unique_test_dir();
+    fs::create_dir_all(&temp).unwrap();
+    let rank_log = temp.join("rank.log");
+    let mut first_rows = Vec::new();
+    for count in [7, 80] {
+        let stand_in = stand_in(&[
+            (
+                "HERDR_TEST_WORK_SEARCH_RANK_LOG",
+                rank_log.to_str().unwrap(),
+            ),
+            ("CHANGE_TEST_LOG_ENDS", "1"),
+        ]);
+        let fixture = &stand_in.fixture;
+        let (pane, _, roots) = family(fixture, &[count, 1]);
+        let target = format!("needle-{:03}.txt", count - 1);
+        fs::write(roots[0].join(&target), "edited\n").unwrap();
+        counted(fixture, &pane, 2);
+        lane_quiet(&stand_in);
+        let before = whole(fixture, &pane, "needle");
+        assert_eq!(groups(&before)[0]["files"][0]["path"], "needle-000.txt");
+        let checkout = &groups(&before)[0]["checkout"]["id"];
+        let changes = complete(
+            fixture,
+            "pane.changes",
+            json!({"pane_id":pane,"checkout_id":checkout}),
+        );
+        let id = file(&changes["result"], &target)["id"].clone();
+        lane_quiet(&stand_in);
+        let git_before = lane_calls(&stand_in);
+        let ranks_before = read_events(&rank_log);
+        let after = whole(fixture, &pane, "needle");
+        assert_eq!(groups(&after)[0]["total"], count);
+        assert_eq!(lane_calls(&stand_in), git_before);
+        assert_eq!(read_events(&rank_log), ranks_before);
+        first_rows.push((target, id, groups(&after)[0]["files"][0].clone()));
+    }
+    fs::remove_dir_all(temp).unwrap();
+    for (target, id, row) in first_rows {
+        assert_eq!(row["path"], target, "{row}");
+        assert_eq!(row["id"], id);
+        assert_eq!(row["changed"], true);
+    }
+}
