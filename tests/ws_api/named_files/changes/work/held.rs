@@ -139,8 +139,10 @@ fn work_drops_a_displaced_repository_after_named_discovery_finishes() {
         &pane,
         &oldest.join("base.txt").canonicalize().unwrap(),
     );
-    for index in 0..6 {
-        let root = checkout(fixture, &format!("other-{index}"));
+    // Fill reach without filling the work list, which has its own cap.
+    for index in 0..14 {
+        let root = fixture.home.join(format!("other-{index}"));
+        repo(&root, "main");
         name_file(
             fixture,
             &pane,
@@ -151,7 +153,7 @@ fn work_drops_a_displaced_repository_after_named_discovery_finishes() {
     let file = newest.join("base.txt").canonicalize().unwrap();
     name_file(fixture, &pane, &file);
     fs::remove_file(&file).unwrap();
-    let held = listed_work(fixture, &pane, 8);
+    let held = listed_work(fixture, &pane, 2);
     let id = &section(&held, "oldest")["checkout"]["id"];
     fs::write(fixture.home.join("slow-named-walk"), "").unwrap();
     fs::write(file, "restored work\n").unwrap();
