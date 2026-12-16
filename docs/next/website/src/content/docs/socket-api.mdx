@@ -1906,12 +1906,20 @@ One reply carries up to 500 files. Its own section may use all 500 and
 each other section can use up to 100 of the remaining places. `cut`
 counts the allowed files left out. Ask `pane.changes` with the section's
 `checkout_id` for the rest. In count-only form, sections omit `files`
-and `cut`.
+and `cut`. If a file in a held list has gone or changed into a directory,
+the server omits the row and starts a refresh at once. The reply carries
+`partial: true` and `retry_ms: 500`. The server counts files withheld by
+the hand-over rule in `hidden`.
 
 Checkout and changed-file ids are pane-local. A started checkout adds
 its repository to reach with its linked worktrees. The server rechecks
 reach at every use. A checkout that loses its work section can keep its
 ids while the asking pane still reaches the repository.
+Work replies use the last completed Named discovery for the eight-repository
+limit. Each reply still judges the checkouts and files it carries. A
+repository displaced by the limit can appear in a held reply until the
+next discovery finishes. If its checkout or file id is refused, ask
+`pane.work` again once for that refusal.
 `pane.checkouts` adds `work: true` to settled work checkouts.
 
 **Checkouts in reach.** When the pong includes

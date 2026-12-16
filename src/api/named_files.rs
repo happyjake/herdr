@@ -754,17 +754,19 @@ impl PaneFiles {
             .collect()
     }
 
-    fn named_version(&self) -> Option<u64> {
-        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        (!ids.by_id.is_empty()).then_some(ids.seq)
+    fn has_named_files(&self) -> bool {
+        !self
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_id
+            .is_empty()
     }
 
-    fn named_times(&self) -> HashMap<u64, Instant> {
+    fn named_entry(&self, canonical: &std::path::Path, seq: u64) -> Option<IdEntry> {
         let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        ids.by_id
-            .values()
-            .map(|entry| (entry.seq, entry.named_at))
-            .collect()
+        let entry = ids.by_id.get(ids.by_path.get(canonical)?)?;
+        (entry.seq == seq).then(|| entry.clone())
     }
 
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {

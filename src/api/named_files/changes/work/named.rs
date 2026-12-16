@@ -1,14 +1,102 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{collect_named, folders, remaining, Listing, PaneFiles, RETRY_MS};
+use super::{checkouts, collect_named, folders, Listing, PaneFiles, Repository, RETRY_MS};
 
-/// Checkout locations from the walk and the Named entries that led to them.
-/// The caller must judge both again before using them in a reply.
-pub(super) type Candidates = BTreeMap<PathBuf, Vec<u64>>;
+const WITNESSES: usize = 8;
+
+pub(super) type Candidates = BTreeMap<PathBuf, Arc<Checkout>>;
+
+pub(super) struct Checkout {
+    pub(super) repo: Repository,
+    // Indexed by checkout-relative path so membership reads the changed
+    // listing, without walking the pane's Named table.
+    paths: HashMap<PathBuf, Name>,
+    recent: Vec<PathBuf>,
+    newest_at: Option<Instant>,
+}
+
+struct Name {
+    canonical: PathBuf,
+    seq: u64,
+    named_at: Instant,
+}
+
+impl Checkout {
+    pub(super) fn new(repo: Repository) -> Self {
+        Self {
+            repo,
+            paths: HashMap::new(),
+            recent: Vec::new(),
+            newest_at: None,
+        }
+    }
+
+    pub(super) fn add(&mut self, path: PathBuf, canonical: PathBuf, seq: u64, at: Instant) {
+        self.newest_at = self.newest_at.max(Some(at));
+        if !self.paths.contains_key(&path) && self.recent.len() < WITNESSES {
+            self.recent.push(path.clone());
+        }
+        self.paths.entry(path).or_insert(Name {
+            canonical,
+            seq,
+            named_at: at,
+        });
+    }
+
+    pub(super) fn matches(&self, paths: &[PathBuf]) -> bool {
+        paths.iter().any(|path| self.paths.contains_key(path))
+    }
+
+    pub(super) fn newest_at(&self, table: &PaneFiles) -> Option<Instant> {
+        self.recent
+            .iter()
+            .filter_map(|path| {
+                let name = self.paths.get(path)?;
+                table
+                    .named_entry(&name.canonical, name.seq)
+                    .map(|entry| entry.named_at)
+            })
+            .max()
+            .max(self.newest_at)
+    }
+
+    pub(super) fn still_named(
+        &self,
+        paths: &[PathBuf],
+        table: &PaneFiles,
+        policy: &super::super::policy::Policy,
+        independently_reached: bool,
+    ) -> bool {
+        let mut witnesses = BTreeMap::new();
+        for path in paths {
+            if let Some(name) = self.paths.get(path) {
+                witnesses.insert((name.named_at, name.seq), (path, name));
+                if witnesses.len() > WITNESSES {
+                    witnesses.pop_first();
+                }
+            }
+        }
+        witnesses.into_values().rev().any(|(path, name)| {
+            let Some(entry) = table.named_entry(&name.canonical, name.seq) else {
+                return false;
+            };
+            let canonical = match entry.judged(policy) {
+                Some(Some(file)) => file.canonical,
+                // A deleted Named file can still label work in a repository
+                // the pane already reaches through its own or a family pane.
+                Some(None) if independently_reached => entry.original.canonical.clone(),
+                _ => return false,
+            };
+            canonical
+                .strip_prefix(&self.repo.root)
+                .is_ok_and(|relative| relative == path.as_path())
+        })
+    }
+}
 
 #[derive(Default)]
 pub(in crate::api::named_files) struct NamedDiscovery(Mutex<Discovery>);
@@ -27,42 +115,30 @@ struct Discovery {
     flight: Option<Arc<Flight>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct Input {
-    listing: WeakListing,
-    version: u64,
-}
-
 #[derive(Clone)]
 struct Completed {
-    input: Input,
     finished: Instant,
     candidates: Arc<Candidates>,
 }
 
+#[derive(Default)]
 struct Flight {
-    input: Input,
     result: Mutex<Option<Completed>>,
-    ready: Condvar,
 }
 
 impl Flight {
-    fn wait(&self, duration: Duration) -> Option<Completed> {
-        let result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
-        self.ready
-            .wait_timeout_while(result, duration, |result| result.is_none())
+    fn take(&self) -> Option<Completed> {
+        self.result
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .clone()
+            .take()
     }
 
     fn finish(&self, candidates: Candidates) {
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(Completed {
-            input: self.input.clone(),
             finished: Instant::now(),
             candidates: Arc::new(candidates),
         });
-        self.ready.notify_all();
     }
 }
 
@@ -74,35 +150,22 @@ pub(super) struct Discovered {
 impl NamedDiscovery {
     pub(super) fn discover(
         &self,
+        reach: checkouts::Reach,
         table: &Arc<PaneFiles>,
         listing: &Arc<Listing>,
-        version: u64,
-        deadline: Instant,
     ) -> Discovered {
-        let input = Input {
-            listing: WeakListing(Arc::downgrade(listing)),
-            version,
-        };
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ready) = state
-            .flight
-            .as_ref()
-            .and_then(|flight| flight.wait(Duration::ZERO))
-        {
+        if let Some(ready) = state.flight.as_ref().and_then(|flight| flight.take()) {
             state.held = Some(ready);
             state.flight = None;
         }
         let held = state.held.clone();
         if state.flight.is_none()
-            && held.as_ref().is_none_or(|ready| {
-                ready.input != input || ready.finished.elapsed() >= Duration::from_millis(RETRY_MS)
-            })
+            && held
+                .as_ref()
+                .is_none_or(|ready| ready.finished.elapsed() >= Duration::from_millis(RETRY_MS))
         {
-            let next = Arc::new(Flight {
-                input: input.clone(),
-                result: Mutex::default(),
-                ready: Condvar::new(),
-            });
+            let next = Arc::new(Flight::default());
             let job = next.clone();
             let owner = Arc::downgrade(table);
             let listing = listing.clone();
@@ -111,7 +174,9 @@ impl NamedDiscovery {
                     let candidates = owner
                         .upgrade()
                         .filter(|table| !table.is_retired())
-                        .map_or_else(Candidates::new, |table| collect_named(&table, &listing));
+                        .map_or_else(Candidates::new, |table| {
+                            collect_named(reach, &table, &listing)
+                        });
                     job.finish(candidates);
                 }))
                 .is_ok()
@@ -119,29 +184,9 @@ impl NamedDiscovery {
                 state.flight = Some(next);
             }
         }
-        let flight = state.flight.clone();
-        drop(state);
-
-        let limit = (Instant::now() + Duration::from_millis(90)).min(deadline);
-        let ready = flight
-            .as_ref()
-            .and_then(|flight| flight.wait(remaining(limit)))
-            .or(held);
         Discovered {
-            pending: flight.is_some() && ready.as_ref().is_none_or(|ready| ready.input != input),
-            candidates: ready.map(|ready| ready.candidates),
+            pending: state.flight.is_some() && held.is_none(),
+            candidates: held.map(|ready| ready.candidates),
         }
     }
 }
-
-impl PartialEq for WeakListing {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
-}
-
-impl Eq for WeakListing {}
-
-// Keep the policy snapshot identity without keeping old policy data alive.
-#[derive(Clone)]
-struct WeakListing(Weak<Listing>);

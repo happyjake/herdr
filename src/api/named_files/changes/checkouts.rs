@@ -38,6 +38,7 @@ pub(super) const COUNT_RESERVE: usize = 2;
 const WORKTREE_ENTRIES: usize = 256;
 
 /// The repositories a pane reaches.
+#[derive(Clone)]
 pub(super) struct Reach {
     /// The checkout that holds the pane's working folder.
     pub(super) own: Option<Repository>,

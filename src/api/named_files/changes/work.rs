@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::schema::{
-    ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason, WorkSection,
+    ChangeKind, ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason, WorkSection,
 };
 use crate::api::ApiRequestSender;
 
@@ -35,8 +35,9 @@ struct Candidate {
     repo: Repository,
     own: bool,
     in_reach: bool,
+    independently_reached: bool,
     panes: Vec<FamilyPane>,
-    named: Vec<(PathBuf, u64)>,
+    named: Option<Arc<named::Checkout>>,
 }
 
 impl Candidate {
@@ -45,8 +46,9 @@ impl Candidate {
             repo,
             own: false,
             in_reach: true,
+            independently_reached: true,
             panes: Vec::new(),
-            named: Vec::new(),
+            named: None,
         }
     }
 
@@ -62,11 +64,27 @@ impl Candidate {
         let Some(Answer::Listed(report)) = ready.map(|ready| ready.answer.as_ref()) else {
             return false;
         };
-        self.named.iter().any(|(path, _)| {
-            report
-                .work_paths
-                .binary_search_by(|row| row.as_os_str().cmp(path.as_os_str()))
-                .is_ok()
+        self.named
+            .as_ref()
+            .is_some_and(|named| named.matches(&report.work_paths))
+    }
+
+    fn still_named(
+        &self,
+        ready: Option<&Ready>,
+        table: &PaneFiles,
+        policy: &super::policy::Policy,
+    ) -> bool {
+        let Some(Answer::Listed(report)) = ready.map(|ready| ready.answer.as_ref()) else {
+            return false;
+        };
+        self.named.as_ref().is_some_and(|named| {
+            named.still_named(
+                &report.work_paths,
+                table,
+                policy,
+                self.independently_reached,
+            )
         })
     }
 }
@@ -91,7 +109,7 @@ fn candidates(
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let policy = &listing.policy.get().ok_or(PrepareError::Pending)?.policy;
     let cwd = context.working_folder();
-    let (family, mut resolving) = match deadline {
+    let (family, resolving) = match deadline {
         Some(deadline) => resolve_family(context, listing, deadline),
         None => (checkouts::resolve_family(context, policy), false),
     };
@@ -125,29 +143,27 @@ fn candidates(
         }
     }
     let mut discovery_pending = false;
-    if let Some(version) = table.named_version() {
-        let discovered = if let Some(deadline) = deadline {
+    if table.has_named_files() {
+        let discovered = if deadline.is_some() {
             table
                 .named_discovery
-                .discover(&table, listing, version, deadline)
+                .discover(reach.clone(), &table, listing)
         } else {
             named::Discovered {
-                candidates: Some(Arc::new(collect_named(&table, listing))),
+                candidates: Some(Arc::new(collect_named(reach.clone(), &table, listing))),
                 pending: false,
             }
         };
         discovery_pending = discovered.pending;
         if let Some(named) = discovered.candidates {
-            for (root, additional) in judge_named(reach, &named, &table, policy) {
-                if let Some(candidate) = candidates.get_mut(&root) {
-                    candidate.in_reach = true;
-                    candidate.named = additional.named;
-                } else {
-                    candidates.insert(root, additional);
-                }
+            for (root, checkout) in named.iter() {
+                let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
+                    independently_reached: commons.contains(&checkout.repo.common_dir),
+                    ..Candidate::new(checkout.repo.clone())
+                });
+                candidate.in_reach = true;
+                candidate.named = Some(checkout.clone());
             }
-        } else {
-            resolving = true;
         }
     }
     Ok(Prepared {
@@ -159,7 +175,11 @@ fn candidates(
     })
 }
 
-fn collect_named(table: &PaneFiles, listing: &Listing) -> named::Candidates {
+fn collect_named(
+    mut reach: checkouts::Reach,
+    table: &PaneFiles,
+    listing: &Listing,
+) -> named::Candidates {
     #[cfg(debug_assertions)]
     if std::env::var_os("HERDR_TEST_WORK_NAMED_WALK_DELAY").is_some()
         && std::env::var_os("HOME")
@@ -171,7 +191,14 @@ fn collect_named(table: &PaneFiles, listing: &Listing) -> named::Candidates {
         return BTreeMap::new();
     };
     let policy = &policy.policy;
-    let mut candidates = named::Candidates::new();
+    checkouts::add_named_reach(&mut reach, table, policy, None);
+    let commons: HashSet<_> = reach
+        .repositories
+        .iter()
+        .map(|repo| &repo.common_dir)
+        .collect();
+    let mut candidates = BTreeMap::new();
+    let mut repos = HashMap::new();
     let mut walk = Walk::new(policy);
     for entry in table.named_entries() {
         let Some(judged) = entry.judged(policy) else {
@@ -183,52 +210,29 @@ fn collect_named(table: &PaneFiles, listing: &Listing) -> named::Candidates {
         let Some(root) = canonical.parent().and_then(|folder| walk.root_of(folder)) else {
             continue;
         };
-        candidates.entry(root).or_default().push(entry.seq);
+        let repo = repos.entry(root.clone()).or_insert_with(|| {
+            checkouts::may_give(&root, policy)
+                .ok()
+                .filter(|repo| commons.contains(&repo.common_dir))
+        });
+        let Some(repo) = repo else { continue };
+        let Ok(path) = canonical.strip_prefix(&repo.root) else {
+            continue;
+        };
+        candidates
+            .entry(root)
+            .or_insert_with(|| named::Checkout::new(repo.clone()))
+            .add(
+                path.to_owned(),
+                entry.original.canonical.clone(),
+                entry.seq,
+                entry.named_at,
+            );
     }
     candidates
-}
-
-fn judge_named<'a>(
-    mut reach: checkouts::Reach,
-    named: &'a named::Candidates,
-    table: &PaneFiles,
-    policy: &'a super::policy::Policy,
-) -> impl Iterator<Item = (PathBuf, Candidate)> + 'a {
-    // Apply the same current reach test as a checkout-id request. A path
-    // found by an earlier walk can neither hold reach nor grant a checkout.
-    checkouts::add_named_reach(&mut reach, table, policy, None);
-    let current: HashMap<_, _> = table
-        .named_entries()
         .into_iter()
-        .map(|entry| (entry.seq, entry))
-        .collect();
-    named.iter().filter_map(move |(root, entries)| {
-        let repo = checkouts::may_give(root, policy).ok()?;
-        if repo.root != *root
-            || !reach
-                .repositories
-                .iter()
-                .any(|reachable| reachable.common_dir == repo.common_dir)
-        {
-            return None;
-        }
-        let mut candidate = Candidate::new(repo);
-        for seq in entries {
-            let Some(entry) = current.get(seq) else {
-                continue;
-            };
-            let Some(judged) = entry.judged(policy) else {
-                continue;
-            };
-            let canonical = judged
-                .as_ref()
-                .map_or(&entry.original.canonical, |file| &file.canonical);
-            if let Ok(path) = canonical.strip_prefix(root) {
-                candidate.named.push((path.to_owned(), *seq));
-            }
-        }
-        (!candidate.named.is_empty()).then(|| (root.clone(), candidate))
-    })
+        .map(|(root, checkout)| (root, Arc::new(checkout)))
+        .collect()
 }
 
 type ResolveFolder = Box<dyn FnOnce() + Send>;
@@ -414,7 +418,6 @@ fn queue(
         .collect();
     entries.sort_unstable_by_key(order);
     let mut work = 0;
-    let named_times = prepared.table.named_times();
     for entry in &mut entries {
         let candidate = &entry.candidate;
         if !candidate.in_reach {
@@ -429,22 +432,17 @@ fn queue(
         }
         let named_at = candidate
             .named
-            .iter()
-            .filter_map(|(_, seq)| named_times.get(seq))
-            .max()
-            .copied();
+            .as_ref()
+            .and_then(|named| named.newest_at(&prepared.table));
         if refresh_needed(entry, count_only, section, named_at) {
             entry.wants = true;
-            entry.flight = shared.changes.queue_work(Work {
-                checkout_id: checkout_id(&candidate.repo.root),
-                repo: candidate.repo.clone(),
-                query: Query::WorkList {
-                    count_only: count_only || !section,
-                },
-                listing: listing.clone(),
-                owner: Arc::downgrade(&prepared.table),
-                access: shared.access.clone(),
-            });
+            entry.flight = queue_listing(
+                &candidate.repo,
+                &prepared.table,
+                shared,
+                listing,
+                count_only || !section,
+            );
         }
     }
     Queued {
@@ -454,6 +452,23 @@ fn queue(
         resolving: prepared.resolving,
         discovery_pending: prepared.discovery_pending,
     }
+}
+
+fn queue_listing(
+    repo: &Repository,
+    table: &Arc<PaneFiles>,
+    shared: &SharedNamedFiles,
+    listing: &Arc<Listing>,
+    count_only: bool,
+) -> Option<Arc<Flight>> {
+    shared.changes.queue_work(Work {
+        checkout_id: checkout_id(&repo.root),
+        repo: repo.clone(),
+        query: Query::WorkList { count_only },
+        listing: listing.clone(),
+        owner: Arc::downgrade(table),
+        access: shared.access.clone(),
+    })
 }
 
 fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>, String) {
@@ -596,14 +611,15 @@ fn finish_work(
         entry.evidence = shared.changes.work_evidence(&entry.candidate.repo, listing);
     }
     queued.entries.sort_unstable_by_key(order);
-    let mut result = render(queued, listing, count_only, deadline)?;
+    let mut result = render(queued, shared, listing, count_only, deadline)?;
     result.took_ms = ms(start.elapsed().saturating_sub(own_wait));
     Some(result)
 }
 
 fn render(
     queued: Queued,
-    listing: &Listing,
+    shared: &SharedNamedFiles,
+    listing: &Arc<Listing>,
     count_only: bool,
     deadline: Instant,
 ) -> Option<PaneWork> {
@@ -674,6 +690,16 @@ fn render(
             }
             continue;
         };
+        if !checkouts::may_give(&candidate.repo.root, policy)
+            .is_ok_and(|repo| repo == candidate.repo)
+        {
+            continue;
+        }
+        if !candidate.definite()
+            && !candidate.still_named(entry.evidence.listed.as_ref(), &table, policy)
+        {
+            continue;
+        }
         let why = [
             (candidate.own, WorkReason::Own),
             (candidate.started(), WorkReason::Started),
@@ -701,10 +727,8 @@ fn render(
                 partial |= held.is_some_and(|ready| {
                     ready.finished.elapsed() >= section_fresh_for(candidate.own)
                 });
-                total += report.total;
-                hidden += report.hidden;
-                section.total = Some(report.total);
-                section.hidden = Some(report.hidden);
+                let mut shown = report.total;
+                let mut withheld = report.hidden;
                 section.ahead = ahead;
                 section.changed_ms = report.changed_ms;
                 section.age_ms = held.map(|ready| ms(ready.finished.elapsed()));
@@ -717,18 +741,24 @@ fn render(
                         } else {
                             left.min(per_section)
                         };
-                        if let Some((rows, withheld)) =
+                        if let Some(judged) =
                             judge_rows(report, &candidate.repo.root, policy, cap, deadline)
                         {
                             let files = file_rows_from(
-                                rows.into_iter(),
+                                judged.rows.into_iter(),
                                 &candidate.repo.root,
                                 cwd.as_deref(),
                                 &table,
                                 listing,
                             );
                             left -= files.len();
-                            let cut = report.total.saturating_sub(files.len() + withheld);
+                            shown = shown.saturating_sub(judged.hidden + judged.stale);
+                            withheld += judged.hidden;
+                            if judged.stale > 0 {
+                                partial = true;
+                                queue_listing(&candidate.repo, &table, shared, listing, false);
+                            }
+                            let cut = shown.saturating_sub(files.len());
                             section.cut = (cut > 0).then_some(cut);
                             section.files = Some(files);
                         } else {
@@ -736,6 +766,10 @@ fn render(
                         }
                     }
                 }
+                total += shown;
+                hidden += withheld;
+                section.total = Some(shown);
+                section.hidden = Some(withheld);
             }
             Some(Answer::GitFailed(_)) => section.reason = Some(ChangeListReason::GitFailed),
             _ => {
@@ -768,29 +802,64 @@ fn render(
     })
 }
 
+#[derive(Default)]
+struct JudgedRows<'a> {
+    rows: Vec<&'a super::checkout::Row>,
+    hidden: usize,
+    stale: usize,
+}
+
 fn judge_rows<'a>(
     report: &'a super::checkout::Report,
     root: &Path,
     policy: &super::policy::Policy,
     cap: usize,
     deadline: Instant,
-) -> Option<(Vec<&'a super::checkout::Row>, usize)> {
-    let mut rows = Vec::with_capacity(cap.min(report.rows.len()));
-    let mut withheld = 0;
+) -> Option<JudgedRows<'a>> {
+    let mut judged = JudgedRows {
+        rows: Vec::with_capacity(cap.min(report.rows.len())),
+        ..JudgedRows::default()
+    };
     for row in &report.rows {
-        if rows.len() == cap {
+        if judged.rows.len() == cap {
             break;
         }
         if remaining(deadline) <= Duration::from_millis(5) {
             return None;
         }
-        if row.target.allowed(root, policy) {
-            rows.push(row);
-        } else {
-            withheld += 1;
+        let path = root.join(&row.target.path);
+        let submodule = row.target.kind == ChangeKind::Submodule;
+        // Allow a directory through the permission check so a replaced file
+        // can be distinguished from a location the hand-over rule hides.
+        if !super::checkout::allowed(policy, &path, true)
+            || row
+                .target
+                .from
+                .as_ref()
+                .is_some_and(|from| !super::checkout::allowed(policy, &root.join(from), submodule))
+        {
+            judged.hidden += 1;
+            continue;
+        }
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() && !submodule => judged.stale += 1,
+            Ok(_) => judged.rows.push(row),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                if row.target.kind == ChangeKind::Deleted {
+                    judged.rows.push(row);
+                } else {
+                    judged.stale += 1;
+                }
+            }
+            Err(_) => judged.hidden += 1,
         }
     }
-    Some((rows, withheld))
+    Some(judged)
 }
 
 pub(super) fn epoch_ms(time: SystemTime) -> Option<u64> {
