@@ -5,6 +5,8 @@ use super::checkouts::{
 use super::*;
 use crate::support::InPaneReporter;
 
+#[path = "work/deleted.rs"]
+mod deleted;
 #[path = "work/discovery.rs"]
 mod discovery;
 #[path = "work/evidence.rs"]

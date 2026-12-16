@@ -186,14 +186,13 @@ fn collect_named(
     let mut walk = Walk::new(policy);
     let mut repos = BTreeMap::new();
     for entry in table.named_entries() {
-        let Some(Some(file)) = entry.judged(policy) else {
+        let Some(judged) = entry.judged(policy) else {
             continue;
         };
-        let Some(root) = file
-            .canonical
-            .parent()
-            .and_then(|folder| walk.root_of(folder))
-        else {
+        let canonical = judged
+            .as_ref()
+            .map_or(&entry.original.canonical, |file| &file.canonical);
+        let Some(root) = canonical.parent().and_then(|folder| walk.root_of(folder)) else {
             continue;
         };
         let repo = repos.entry(root.clone()).or_insert_with(|| {
@@ -202,7 +201,7 @@ fn collect_named(
                 .filter(|repo| commons.contains(&repo.common_dir))
         });
         let Some(repo) = repo else { continue };
-        let Ok(path) = file.canonical.strip_prefix(&repo.root) else {
+        let Ok(path) = canonical.strip_prefix(&repo.root) else {
             continue;
         };
         candidates
