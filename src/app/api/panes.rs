@@ -1790,9 +1790,10 @@ impl App {
         };
         // The alternate-screen fact and the window come from one content
         // state, so a client may trust the reply's own fact for its text.
-        let (alternate_screen, window) = pane.read_content_stable(|| {
+        let (alternate_screen, revision, window) = pane.read_content_stable(|| {
             (
                 pane.alternate_screen_active(),
+                pane.content_seq(),
                 super::pane_read_window(
                     pane,
                     params.source,
@@ -1822,7 +1823,7 @@ impl App {
                 .and_then(|terminal| self.state.terminals.get(terminal))
                 .map(|terminal| terminal.cwd.clone());
             let table = self.named_file_panes.entry(pane_id).or_default();
-            capture.record(text.clone(), folders, initial_cwd, table);
+            capture.record(text.clone(), revision, folders, initial_cwd, table);
         }
         let pictures = pictures.and_then(crate::pane::PictureReadSamples::finish);
         let continuity = if super::read_continuity::honored_for(params.format, params.source) {

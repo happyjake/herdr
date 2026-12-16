@@ -9,6 +9,8 @@ use crate::support::InPaneReporter;
 mod discovery;
 #[path = "work/evidence.rs"]
 mod evidence;
+#[path = "work/names.rs"]
+mod names;
 
 fn stand_in(extra: &[(&str, &str)]) -> StandIn {
     let mut env = vec![("CHANGE_TEST_SKIP_NICE_LOG", "1")];

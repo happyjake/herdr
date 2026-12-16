@@ -2,6 +2,7 @@ mod changes;
 mod files;
 mod finder;
 mod open;
+mod output;
 pub(crate) mod policy;
 mod policy_cache;
 
@@ -20,7 +21,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::schema::{
     Method, NamedFileLocation, NamedFileMark, NamedFilePart, NamedFilesCapability, PaneReadParams,
-    ReadFormat, Request, ResponseResult, SuccessResponse,
+    PaneReadResult, ReadFormat, Request, ResponseResult, SuccessResponse,
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
@@ -161,6 +162,7 @@ impl Eq for ReadCapture {}
 #[derive(Debug)]
 struct ReadContext {
     full_text: String,
+    revision: u64,
     folders: PaneProcessProbe,
     initial_cwd: Option<PathBuf>,
     table: Weak<PaneFiles>,
@@ -170,12 +172,14 @@ impl ReadCapture {
     pub(crate) fn record(
         &self,
         full_text: String,
+        revision: u64,
         folders: PaneProcessProbe,
         initial_cwd: Option<PathBuf>,
         table: &Arc<PaneFiles>,
     ) {
         let _ = self.0.set(ReadContext {
             full_text,
+            revision,
             folders,
             initial_cwd,
             table: Arc::downgrade(table),
@@ -221,7 +225,7 @@ pub(super) fn handle_read(
     } else {
         &read.text
     };
-    read.files = Some(listing.list(text, read.format, read.cols, context));
+    read.files = Some(listing.list(text, read, context));
     serde_json::to_string(&reply).unwrap_or(response)
 }
 
@@ -232,19 +236,13 @@ struct Listing {
 }
 
 impl Listing {
-    fn list(
-        &self,
-        text: &str,
-        format: ReadFormat,
-        cols: Option<u16>,
-        context: &ReadContext,
-    ) -> Vec<NamedFileMark> {
+    fn list(&self, text: &str, read: &PaneReadResult, context: &ReadContext) -> Vec<NamedFileMark> {
         let Some(policy) = self.policy.get() else {
             return Vec::new();
         };
-        let mut read = None;
-        let found = find_marks(text, format, cols, |path| {
-            let read = read.get_or_insert_with(|| {
+        let mut answers = None;
+        let found = find_marks(text, read.format, read.cols, |path| {
+            let read = answers.get_or_insert_with(|| {
                 let started = Instant::now();
                 let (foreground, pane) = context.folders.read_folders();
                 let folders = Arc::new(Folders {
@@ -261,10 +259,11 @@ impl Listing {
         });
 
         // Closing a pane can drop the table while the connection is doing I/O.
-        context
-            .table
-            .upgrade()
-            .map_or_else(Vec::new, |table| table.publish(found))
+        context.table.upgrade().map_or_else(Vec::new, |table| {
+            let output = (read.effective_offset.unwrap_or_default() == 0)
+                .then(|| output::Window::new(read.source, read.format, context.revision, text));
+            table.publish_names(found, output)
+        })
     }
 }
 
@@ -699,8 +698,18 @@ impl PaneFiles {
         self.retired.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
+        self.publish_names(found, None)
+    }
+
+    fn publish_names(
+        &self,
+        found: Vec<ConfirmedMark>,
+        output: Option<output::Window>,
+    ) -> Vec<NamedFileMark> {
         let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let new_rows = output.map_or_else(Vec::new, |output| table.seen_output.observe(output));
         let marks: Vec<_> = found
             .into_iter()
             .filter_map(
@@ -710,8 +719,11 @@ impl PaneFiles {
                      at,
                      printed,
                  }| {
+                    let newly_printed = parts
+                        .iter()
+                        .any(|part| new_rows.get(part.line) == Some(&true));
                     Some(NamedFileMark {
-                        id: table.remember(file, printed)?,
+                        id: table.remember(file, printed, newly_printed)?,
                         parts,
                         at,
                     })
@@ -787,14 +799,22 @@ struct IdTable {
     by_path: HashMap<PathBuf, String>,
     oldest_first: VecDeque<String>,
     seq: u64,
+    seen_output: output::Seen,
 }
 
 impl IdTable {
-    fn remember(&mut self, file: Arc<ListedFile>, printed: Arc<str>) -> Option<String> {
+    fn remember(
+        &mut self,
+        file: Arc<ListedFile>,
+        printed: Arc<str>,
+        newly_printed: bool,
+    ) -> Option<String> {
         if let Some(id) = self.by_path.get(&file.canonical) {
             if let Some(stored) = self.by_id.get_mut(id) {
                 stored.file = file;
-                stored.named_at = Instant::now();
+                if newly_printed {
+                    stored.named_at = Instant::now();
+                }
             }
             return Some(id.clone());
         }
@@ -1996,7 +2016,7 @@ mod tests {
 
         let remember = |table: &mut IdTable, index| {
             table
-                .remember(file(index), format!("alias-{index}.md").into())
+                .remember(file(index), format!("alias-{index}.md").into(), false)
                 .unwrap()
         };
         let id = remember(&mut table.ids.lock().unwrap(), 0);
