@@ -336,6 +336,23 @@ pub(super) fn preview(
     version: String,
     bytes: Arc<Bytes>,
 ) -> Result<String, PrepareError> {
+    #[cfg(debug_assertions)]
+    if let Some(delay) = std::env::var("HERDR_TEST_COMMIT_PREVIEW_MS")
+        .ok()
+        .and_then(|delay| delay.parse().ok())
+    {
+        if let Some(log) = std::env::var_os("CHANGE_TEST_LOG") {
+            let path = PathBuf::from(log).with_file_name("preview-renders");
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(log, "render");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
     let path = entry.root.join(&entry.row.target.path);
     let file = PaneFileInfo {
         name: path

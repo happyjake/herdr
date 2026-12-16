@@ -154,3 +154,72 @@ pub(super) fn scan(
     }
     scan.marks
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const HASH: &str = "abcd1234abcdef00112233445566778899aabbcc";
+
+    #[test]
+    fn named_commits_scan_keeps_independent_log_words() {
+        for text in [
+            format!("{}done", "commit landed abcd1234\n".repeat(5)),
+            "abcd1234 completed task\n".repeat(5),
+        ] {
+            assert_eq!(scan(&text, ReadFormat::Text, Some(119), &[]).len(), 5);
+        }
+    }
+
+    #[test]
+    fn named_commits_scan_validates_the_whole_wrapped_run() {
+        let too_long = format!("{} {HASH}\n{}", "x".repeat(78), "a1".repeat(12));
+        assert!(scan(&too_long, ReadFormat::Text, Some(119), &[]).is_empty());
+    }
+
+    #[test]
+    fn named_commits_scan_joins_three_wrapped_rows() {
+        let text = format!(
+            "{} {}\n{}\n{}",
+            "x".repeat(14),
+            &HASH[..9],
+            &HASH[9..33],
+            &HASH[33..]
+        );
+        let marks = scan(&text, ReadFormat::Text, Some(24), &[]);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].word, HASH);
+        let parts: Vec<_> = marks[0]
+            .parts
+            .iter()
+            .map(|part| (part.line, part.start, part.end))
+            .collect();
+        assert_eq!(parts, [(0, 15, 24), (1, 0, 24), (2, 0, 7)]);
+    }
+
+    #[test]
+    fn named_commits_scan_scales_linearly_on_a_long_unwrapped_row() {
+        let row = |n| {
+            (0..n)
+                .map(|i| format!("abcdef{i:034x} "))
+                .collect::<String>()
+        };
+        let rows = [row(1000), row(2000)];
+        let mut times = [[Duration::ZERO; 5]; 2];
+        for sample in 0..5 {
+            for (index, text) in rows.iter().enumerate() {
+                let start = Instant::now();
+                std::hint::black_box(scan(text, ReadFormat::Text, None, &[]));
+                times[index][sample] = start.elapsed();
+            }
+        }
+        times.iter_mut().for_each(|samples| samples.sort_unstable());
+        assert!(
+            times[1][2] < times[0][2] * 3,
+            "medians: {:?}, {:?}",
+            times[0][2],
+            times[1][2]
+        );
+    }
+}

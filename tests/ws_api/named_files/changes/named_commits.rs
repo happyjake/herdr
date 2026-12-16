@@ -719,3 +719,6 @@ fn windows_take_sixty_four_candidates_and_the_oldest_naming_is_evicted_at_513() 
     assert_eq!(group["commits"].as_array().unwrap().len(), 30);
     assert_eq!(group["more"], true);
 }
+
+#[path = "named_commits/review.rs"]
+mod review;
