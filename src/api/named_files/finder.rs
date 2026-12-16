@@ -855,7 +855,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Duration;
 
-        let hostile = |quotes| format!("{}/", "“x ".repeat(quotes));
+        let hostile = |quotes| format!("{}/..", "“x ".repeat(quotes));
         let small = hostile(144);
         let large = hostile(720);
         // CPU time, not wall time: on a busy machine the longer run loses more
