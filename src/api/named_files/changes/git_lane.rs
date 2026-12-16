@@ -1036,7 +1036,9 @@ impl CheckoutSlot {
                 });
             }
             let mut index_inserted = false;
-            if let Some((stamp, indexed)) = fetched.filter(|_| flight.wanted()) {
+            // A completed, stamp-checked index belongs to the checkout even
+            // if a newer question withdrew the rank that requested it.
+            if let Some((stamp, indexed)) = fetched {
                 let finished = Instant::now();
                 entry
                     .kept
