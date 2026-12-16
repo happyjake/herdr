@@ -20,7 +20,8 @@ use crate::api::schema::{ChangeCheckout, WorkCheckout};
 
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
-const INDEX_CHECKOUTS: usize = 8;
+const INDEX_CHECKOUTS: usize = 16;
+const INDEX_PATHS: usize = 1_600_000;
 const HISTORIES_PER_CHECKOUT: usize = 16;
 // A list of worktrees read where the ref store has no witness on disk is
 // used for this long.
@@ -62,6 +63,7 @@ struct Checkout {
     waiting: VecDeque<Arc<Flight>>,
     kept: VecDeque<Kept>,
     used: Option<Instant>,
+    index_used: Option<Instant>,
     facts: Option<CheckoutFacts>,
     last_listed: Option<Kept>,
     work_header: Option<KeptWorkHeader>,
@@ -627,6 +629,9 @@ impl Lane {
                 return Some(Submission { kept, flight: None });
             }
             if work.query.is_catalog() && kept.is_some() {
+                if matches!(work.query, Query::Index(_)) {
+                    entry.index_used = Some(Instant::now());
+                }
                 return Some(Submission { kept, flight: None });
             }
             if let Some(existing) = entry
@@ -853,6 +858,7 @@ impl CheckoutSlot {
                     checkout,
                 });
             }
+            let mut index_inserted = false;
             if !flight.wanted() {
                 flight.abandon();
             } else {
@@ -921,6 +927,10 @@ impl CheckoutSlot {
                     if matches!(ready.answer.as_ref(), Answer::Listed(_)) {
                         entry.last_listed = Some(kept.clone());
                     }
+                    if matches!(ready.answer.as_ref(), Answer::Indexed(_)) {
+                        entry.index_used = Some(finished);
+                        index_inserted = true;
+                    }
                     if let Some(value) = ready
                         .work_header
                         .as_ref()
@@ -937,34 +947,51 @@ impl CheckoutSlot {
                 flight.finish(ready);
             }
             entry.running = entry.waiting.pop_front();
-            if entry.running.is_none() {
-                state.running -= 1;
+            let idle = entry.running.is_none();
+            if index_inserted {
                 trim_indexes(&mut state);
+            }
+            if idle {
+                state.running -= 1;
                 self.armed = false;
                 drop(state);
                 self.lane.start_queued();
                 return;
             }
-            trim_indexes(&mut state);
         }
     }
 }
 
 fn trim_indexes(state: &mut State) {
-    let indexed = state.checkouts.iter().filter(|(_, entry)| {
-        entry
-            .kept
-            .iter()
-            .any(|kept| matches!(kept.query, Query::Index(_)))
-    });
-    if indexed.clone().count() <= INDEX_CHECKOUTS {
-        return;
-    }
-    let oldest = indexed
-        .min_by_key(|(_, entry)| entry.used)
-        .map(|(root, _)| root.clone());
-    if let Some(entry) = oldest.and_then(|root| state.checkouts.get_mut(&root)) {
-        entry.kept.retain(|kept| !kept.query.is_catalog());
+    let mut indexed: Vec<_> = state
+        .checkouts
+        .iter_mut()
+        .filter_map(|(_, entry)| {
+            let paths = entry
+                .kept
+                .iter()
+                .find_map(|kept| match kept.ready.answer.as_ref() {
+                    Answer::Indexed(index) => Some(index.path_count()),
+                    _ => None,
+                })?;
+            Some((entry, paths))
+        })
+        .collect();
+    let mut paths: usize = indexed.iter().map(|(_, paths)| *paths).sum();
+    let mut lists = indexed.len();
+    if paths > INDEX_PATHS || lists > INDEX_CHECKOUTS {
+        indexed.sort_unstable_by_key(|(entry, _)| entry.index_used);
+        for (entry, size) in indexed {
+            if paths <= INDEX_PATHS && lists <= INDEX_CHECKOUTS {
+                break;
+            }
+            entry
+                .kept
+                .retain(|kept| !matches!(kept.query, Query::Index(_)));
+            entry.index_used = None;
+            paths -= size;
+            lists -= 1;
+        }
     }
 }
 

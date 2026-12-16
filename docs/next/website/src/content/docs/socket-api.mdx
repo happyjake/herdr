@@ -1889,7 +1889,8 @@ answer time, as a change list row is judged, skipping a path reached
 through a link that leads elsewhere so the next match takes its place;
 the counts can therefore include paths that cannot be listed. The server searches up to 200,000 paths in index order and
 sends `truncated: true` if the index contains more. Held tracked paths
-are searched in memory while the index stays current.
+are searched in memory while the index stays current. The least recently
+used path lists are evicted to keep up to 16 lists and 1,600,000 paths.
 
 `checkout`, `partial`, `age_ms`, `took_ms`, and `retry_ms` follow the
 change list. A search that times out or is superseded replies with

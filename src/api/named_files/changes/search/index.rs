@@ -72,6 +72,10 @@ struct VerdictState {
 }
 
 impl Index {
+    pub(in crate::api::named_files::changes) fn path_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(super) fn locate(&self, path: &Path) -> Option<usize> {
         self.entries
             .binary_search_by(|entry| entry.path.as_os_str().cmp(path.as_os_str()))
