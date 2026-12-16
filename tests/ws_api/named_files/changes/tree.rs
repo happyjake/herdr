@@ -561,3 +561,6 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
         probe.calls()
     );
 }
+
+#[path = "tree/reach_and_policy.rs"]
+mod reach_and_policy;
