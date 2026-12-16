@@ -869,7 +869,7 @@ impl State {
                 .checkouts
                 .iter()
                 .filter(|(_, entry)| entry.running.is_none())
-                .min_by_key(|(_, entry)| entry.used)
+                .min_by_key(|(_, entry)| (entry.index_used.is_some(), entry.used))
                 .map(|(path, _)| path.clone());
             if let Some(oldest) = oldest {
                 self.checkouts.remove(&oldest);
