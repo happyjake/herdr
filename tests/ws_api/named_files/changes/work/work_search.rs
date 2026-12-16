@@ -647,3 +647,30 @@ fn work_search_keeps_a_finished_index_when_the_query_changes() {
     assert_eq!(index_starts(&stand_in).len(), 1);
     fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn checkouts_walks_named_reach_once_when_marking_work() {
+    let _lock = test_lock();
+    let temp = unique_test_dir();
+    fs::create_dir_all(&temp).unwrap();
+    let log = temp.join("reach.log");
+    let stand_in = stand_in(&[("HERDR_TEST_NAMED_REACH_LOG", log.to_str().unwrap())]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let pane = fixture.pane_at(&own);
+    let paths: Vec<_> = (0..45)
+        .map(|n| {
+            let root = checkout(fixture, &format!("named-{n:02}"));
+            root.join("base.txt").display().to_string()
+        })
+        .collect();
+    name_files(fixture, &pane, &paths);
+    let warmed = checkouts(fixture, &pane);
+    assert_eq!(warmed["cut"], 16);
+    assert_eq!(warmed["checkouts"].as_array().unwrap().len(), 16);
+    let before = read_events(&log).len();
+    let answer = fixture.request("pane.checkouts", json!({"pane_id":pane}));
+    assert_eq!(answer["result"]["cut"], 16);
+    assert_eq!(&read_events(&log)[before..], ["31"]);
+    fs::remove_dir_all(temp).unwrap();
+}
