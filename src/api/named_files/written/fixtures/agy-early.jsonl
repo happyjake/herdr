@@ -1,0 +1,2 @@
+{"type":"PLANNER_RESPONSE","created_at":"1970-01-01T00:00:01Z","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"/written/replace.txt","Target":"discarded_payload_marker","Replacement":"discarded_payload_marker"}},{"name":"write_to_file","args":{"TargetFile":"/written/write-to.txt","CodeContent":"discarded_payload_marker"}}]}
+{"type":"GENERIC","status":"DONE","content":"discarded_payload_marker"}

@@ -1,0 +1,4 @@
+{"type":"session_meta","payload":{"id":"parent","source":"discarded_payload_marker"}}
+{"type":"session_meta","payload":{"id":"child","parent_thread_id":"parent"}}
+{"type":"event_msg","timestamp":"1970-01-01T00:00:03.000Z","payload":{"type":"patch_apply_end","call_id":"parent-event","success":true,"changes":{"/written/end.txt":{"type":"add","content":"discarded_payload_marker"}}}}
+{"type":"event_msg","timestamp":"1970-01-01T00:00:03.001Z","payload":{"type":"item_completed","item":{"type":"FileChange","id":"fork-item","status":"completed","changes":{"/written/fork.txt":{"type":"add","content":"discarded_payload_marker"}}}}}

@@ -5,6 +5,9 @@ mod open;
 mod output;
 pub(crate) mod policy;
 mod policy_cache;
+#[cfg(test)]
+#[path = "named_files/written/parser_tests.rs"]
+mod written_parser_tests;
 
 use std::{
     borrow::Cow,

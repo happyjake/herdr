@@ -1,0 +1,2 @@
+{"type":"response_item","timestamp":"1970-01-01T00:00:01.000Z","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"input-only","status":"completed","input":"*** Begin Patch\n*** Add File: /written/input-only.txt\n+discarded_payload_marker\n*** End Patch"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"input-only","output":"discarded_payload_marker"}}

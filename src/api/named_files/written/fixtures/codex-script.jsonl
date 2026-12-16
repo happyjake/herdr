@@ -1,0 +1,4 @@
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"script","input":"discarded_payload_marker; apply_patch '*** Add File: /written/script.txt'","internal_chat_message_metadata_passthrough":{"turn_id":"turn"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"script","output":"discarded_payload_marker"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"failed","input":"*** Add File: /written/failed.txt\n+discarded_payload_marker"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"failed","output":"discarded_payload_marker"}}

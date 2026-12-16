@@ -32,7 +32,7 @@ fn stand_in(extra: &[(&str, &str)]) -> StandIn {
     logged_git(&env)
 }
 
-fn agent(fixture: &NamedFileServer, pane: &str) -> InPaneReporter {
+pub(super) fn agent(fixture: &NamedFileServer, pane: &str) -> InPaneReporter {
     let server = fixture.server.as_ref().unwrap();
     let dir = server.base.join(pane.replace(':', "-"));
     let agent = InPaneReporter::write(&dir, "pi", &server.socket_path);
@@ -48,7 +48,7 @@ fn agent(fixture: &NamedFileServer, pane: &str) -> InPaneReporter {
     agent
 }
 
-fn started(by: &InPaneReporter, parent: &str, cwd: &Path) -> String {
+pub(super) fn started(by: &InPaneReporter, parent: &str, cwd: &Path) -> String {
     let reply: Value =
         serde_json::from_str(&by.ok(&["workspace", "create", "--cwd", cwd.to_str().unwrap()]))
             .unwrap();

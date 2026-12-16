@@ -1,0 +1,2 @@
+{"type":"PLANNER_RESPONSE","created_at":"1970-01-01T00:00:02Z","tool_calls":[{"name":"edit_file","args":{"Path":"/written/edit.txt","Target":"discarded_payload_marker","Replacement":"discarded_payload_marker"}},{"name":"write_file","args":{"Path":"/written/write.txt","Content":"discarded_payload_marker"}},{"name":"run_command","args":{"Path":"/written/shell.txt","CommandLine":"discarded_payload_marker"}}]}
+{"type":"GENERIC","status":"ERROR","error":"discarded_payload_marker"}

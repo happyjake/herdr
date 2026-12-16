@@ -16,6 +16,8 @@ mod named_commits;
 mod search;
 #[path = "changes/work.rs"]
 mod work;
+#[path = "changes/written_files.rs"]
+mod written_files;
 
 fn git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
