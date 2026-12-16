@@ -757,7 +757,8 @@ pub(super) fn reached_commit(
         .filter(|repo| &repo.common_dir == common)
         .or_else(|| {
             let family = checkouts::resolve_family(context, policy);
-            let reach = checkouts::reach(cwd.as_deref(), &family, table, policy);
+            let written = context.written.view_for_policy(policy);
+            let reach = checkouts::reach(cwd.as_deref(), &family, table, policy, &written);
             let repo = reach
                 .repositories
                 .into_iter()
