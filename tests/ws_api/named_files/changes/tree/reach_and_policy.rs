@@ -51,6 +51,36 @@ fn tree_slice_checkouts_prefers_a_changed_named_worktree_to_its_main() {
 }
 
 #[test]
+fn tree_slice_checkouts_prefers_the_last_changed_file_named_in_one_read() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    for (name, contents) in [("aaa", "aaa\n"), ("zzz", "zzz\n")] {
+        let root = checkout(&fixture, name);
+        write(&root, "hit.md", contents);
+        commit(&root);
+        write(&root, "base.txt", "changed\n");
+    }
+
+    let opened = [("aaa", "zzz"), ("zzz", "aaa")].map(|(first, last)| {
+        let pane = fixture.pane();
+        let first = format!("~/{first}/base.txt");
+        let last = format!("~/{last}/base.txt");
+        print(&fixture, &pane, &format!("{first}\n{last}"));
+        let names = read(&fixture, &pane, false, 24);
+        mark(&names, "files", &first);
+        mark(&names, "files", &last);
+        let list = checkouts(&fixture, &pane);
+        assert_eq!(entry(&list, "aaa")["work"], true, "{list}");
+        assert_eq!(entry(&list, "zzz")["work"], true, "{list}");
+
+        print(&fixture, &pane, "hit.md");
+        let id = mark(&read(&fixture, &pane, false, 24), "files", "hit.md");
+        file_open(&fixture, &pane, &id)["result"]["text"]["content"].clone()
+    });
+    assert_eq!(opened, [json!("zzz\n"), json!("aaa\n")]);
+}
+
+#[test]
 fn tree_slice_work_forgets_a_closed_childs_relative_root_and_preview_header() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
