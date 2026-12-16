@@ -182,33 +182,106 @@ impl Policy {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn resolve(&self, path: &str, folders: &Folders) -> Option<ListedFile> {
-        let expanded = expand(path, self.home.as_deref())?;
+        self.read_candidate(path, folders, &[], false, |spelling, folders| {
+            Ok::<_, std::convert::Infallible>(self.check_candidate(spelling, folders))
+        })
+        .ok()
+        .flatten()
+        .map(|(file, _)| file)
+    }
+
+    pub(super) fn read_candidate<E>(
+        &self,
+        path: &str,
+        folders: &Folders,
+        roots: &[PathBuf],
+        include_folders: bool,
+        mut probe: impl FnMut(&Path, bool) -> Result<Result<(ListedFile, bool), Refusal>, E>,
+    ) -> Result<Option<(ListedFile, bool)>, E> {
+        let Some(expanded) = expand(path, self.home.as_deref()) else {
+            return Ok(None);
+        };
+        let trailing = path.ends_with('/') || cfg!(windows) && path.ends_with('\\');
+        if trailing && !include_folders {
+            return Ok(None);
+        }
         if expanded.is_absolute() {
-            return self.check_absolute(&expanded).ok();
+            return Ok(probe(&expanded, include_folders)?
+                .ok()
+                .filter(|(_, folder)| !trailing || *folder));
         }
-        // Avoid using a partial absolute path (for example C:foo on Windows)
-        // as if it were relative to either of the pane's folders.
         if !matches!(
-            expanded.components().next()?,
-            std::path::Component::Normal(_)
-                | std::path::Component::CurDir
-                | std::path::Component::ParentDir
+            expanded.components().next(),
+            Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
         ) {
-            return None;
+            return Ok(None);
         }
-        if let Some(foreground) = &folders.foreground {
-            match self.check_absolute(&foreground.join(&expanded)) {
-                Ok(file) => return Some(file),
-                Err(Refusal::Refused) => return None,
+        let pane = folders
+            .pane
+            .as_ref()
+            .filter(|pane| folders.foreground.as_ref() != Some(*pane));
+        for root in folders.foreground.iter().chain(pane) {
+            match probe(&root.join(&expanded), include_folders)? {
+                Ok(place) => return Ok((!trailing || place.1).then_some(place)),
+                Err(Refusal::Refused) => return Ok(None),
                 Err(Refusal::Gone) => {}
             }
         }
-        let pane = folders.pane.as_ref()?;
-        if folders.foreground.as_ref() == Some(pane) {
-            return None;
+        if !trailing {
+            for root in roots {
+                if folders.foreground.as_ref() == Some(root) || folders.pane.as_ref() == Some(root)
+                {
+                    continue;
+                }
+                if let Ok((place, false)) = probe(&root.join(&expanded), false)? {
+                    if place.canonical.starts_with(root) {
+                        return Ok(Some((place, false)));
+                    }
+                }
+            }
         }
-        self.check_absolute(&pane.join(expanded)).ok()
+        Ok(None)
+    }
+
+    pub(super) fn check_candidate(
+        &self,
+        spelling: &Path,
+        include_folders: bool,
+    ) -> Result<(ListedFile, bool), Refusal> {
+        let resolved = self
+            .resolve_absolute(spelling)
+            .map_err(|rejected| rejected.reason)?;
+        let kind = resolved
+            .canonical
+            .symlink_metadata()
+            .map_err(refusal_for_io)?;
+        if kind.is_file() {
+            return Ok((resolved, false));
+        }
+        if include_folders && kind.is_dir() && self.may_name_folder(&resolved.canonical) {
+            return Ok((resolved, true));
+        }
+        Err(Refusal::Refused)
+    }
+
+    fn may_name_folder(&self, canonical: &Path) -> bool {
+        canonical.parent().is_some()
+            && !self
+                .roots
+                .iter()
+                .flat_map(Root::forms)
+                .any(|root| canonical == root)
+    }
+
+    pub(super) fn named_folder(&self, file: &ListedFile) -> Result<PathBuf, Refusal> {
+        let (current, directory) = self.check_candidate(&file.spelling, true)?;
+        if directory && current.canonical == file.canonical {
+            Ok(current.canonical)
+        } else {
+            Err(Refusal::Refused)
+        }
     }
 
     pub(crate) fn check_absolute(&self, spelling: &Path) -> Result<ListedFile, Refusal> {
@@ -239,6 +312,24 @@ impl Policy {
                 canonical: Some(resolved.canonical),
             }),
         }
+    }
+
+    pub(super) fn judge_open_exact(&self, path: &Path) -> Result<JudgedFile, RejectedPath> {
+        if !self.allows_spelling(path) || !self.allows_canonical(path) {
+            return Err(RejectedPath {
+                reason: Refusal::Refused,
+                canonical: None,
+            });
+        }
+        crate::platform::named_file::inspect(path)
+            .map(|facts| JudgedFile {
+                canonical: path.to_owned(),
+                facts,
+            })
+            .map_err(|error| RejectedPath {
+                reason: refusal_for_io(error),
+                canonical: None,
+            })
     }
 
     pub(super) fn judge_listing(&self, spelling: &Path) -> Result<Option<JudgedFile>, Refusal> {

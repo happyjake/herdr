@@ -543,6 +543,9 @@ crate::cli::projection::cli_params! {
         /// With named files, ask for confirmed commit marks over the full window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub named_commits: bool => Field::new(false),
+        /// With named files, ask for confirmed folder marks over the full window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub named_folders: bool => Field::new(false),
         #[serde(skip)]
         #[schemars(skip)]
         pub(crate) named_files_capture: Option<crate::api::named_files::ReadCapture> => Field::new(None::<crate::api::named_files::ReadCapture>),
@@ -1239,6 +1242,9 @@ pub struct PaneReadResult {
     /// Confirmed commit marks over the full window, including continued text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits: Option<Vec<NamedCommitMark>>,
+    /// Complete folder mark list for the full read window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<NamedFileMark>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_px: Option<[u32; 2]>,
 }
@@ -1556,6 +1562,101 @@ pub struct PaneFileSearch {
     pub reason: Option<ChangeListReason>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PaneTreeParams {
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneTree {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<TreeListing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<ChangeCheckout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    pub partial: bool,
+    pub age_ms: u64,
+    pub took_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ChangeListReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TreeListing {
+    Tree {
+        folder: TreeFolder,
+        entries: Vec<TreeEntry>,
+    },
+    Flat {
+        folder: TreeFolder,
+        files: Vec<FlatFile>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TreeFolder {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TreeEntry {
+    Folder {
+        id: String,
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changed: Option<usize>,
+    },
+    File {
+        id: String,
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        change: Option<TreeChange>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TreeChange {
+    pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FlatFile {
+    pub id: String,
+    pub name: String,
+    pub folder: String,
+    pub modified_ms: i64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileCheckout {
+    pub id: String,
+    pub name: String,
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2103,6 +2204,9 @@ pub enum PaneFileEdge {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileInfo {
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) checkout: Option<FileCheckout>,
     pub name: String,
     pub path: String,
     pub size: u64,

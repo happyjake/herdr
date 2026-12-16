@@ -503,6 +503,12 @@ impl Lane {
         facts.valid(repo)
     }
 
+    pub(super) fn held_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let facts = state.checkouts.get(&repo.root)?.facts.as_ref()?;
+        (facts.repo == *repo).then(|| facts.checkout.clone())
+    }
+
     pub(super) fn resolve<T: Send + 'static>(
         &self,
         prepare: impl FnOnce() -> T + Send + 'static,
@@ -570,9 +576,19 @@ impl Lane {
                         && work.query != Query::Identify
                         && item.repo == work.repo
                         && (work.query.is_catalog() || Arc::ptr_eq(&item.listing, &work.listing))
+                        && (!matches!(
+                            (&work.query, item.ready.answer.as_ref()),
+                            (
+                                Query::Index(_),
+                                Answer::GitFailed(_) | Answer::RepositoryRefused
+                            )
+                        ) || Arc::ptr_eq(&item.listing, &work.listing))
                         && item.query.covers(&work.query)
                         && (!item.query.is_catalog()
-                            || !matches!(item.ready.answer.as_ref(), Answer::GitFailed(_))
+                            || !matches!(
+                                item.ready.answer.as_ref(),
+                                Answer::GitFailed(_) | Answer::RepositoryRefused
+                            )
                             || item.ready.finished.elapsed() < FAILED_HISTORY_KEPT)
                         && (item.query != Query::Worktrees(None)
                             || item.ready.finished.elapsed() < UNSTAMPED_KEPT)
@@ -860,7 +876,10 @@ impl CheckoutSlot {
                                 | Answer::Landed(_)
                                 | Answer::CommitFiles(_)
                                 | Answer::CommitFilePatch(_)
-                        ) | (Query::Together { .. }, Answer::GitFailed(_))
+                        ) | (
+                            Query::Together { .. } | Query::Index(_),
+                            Answer::GitFailed(_)
+                        ) | (Query::Index(_), Answer::RepositoryRefused)
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
                 } else {

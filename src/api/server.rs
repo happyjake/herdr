@@ -1087,6 +1087,9 @@ fn handle_request(
         Method::PaneFileSearch(params) => {
             super::named_files::handle_search(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneTree(params) => {
+            super::named_files::handle_tree(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileRelated(params) => {
             super::named_files::handle_related(request.id, params, api_tx, &live.named_files)
         }
@@ -2601,6 +2604,7 @@ mod tests {
                                     text: String::new(),
                                     files: None,
                                     commits: None,
+                                    folders: None,
                                     revision: 0,
                                     truncated: false,
                                     effective_offset: None,
@@ -2978,6 +2982,7 @@ mod tests {
                             text: screen.clone(),
                             files: None,
                             commits: None,
+                            folders: None,
                             revision: 0,
                             truncated: false,
                             effective_offset: Some(0),

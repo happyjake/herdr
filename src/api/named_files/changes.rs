@@ -7,6 +7,7 @@ mod named_commits;
 mod past;
 pub(super) mod repository;
 mod search;
+mod tree;
 mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,6 +48,8 @@ pub(super) use named_commits::{commit_marks, NamedCommits};
 pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};
 use repository::{DiscoveryError, Repository};
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
+pub(in crate::api) use tree::handle_tree;
+pub(super) use tree::{flat_file_allowed, TreeState};
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
 
@@ -149,7 +152,7 @@ struct ChangedPath {
 #[derive(Debug, Default)]
 pub(super) struct IdTable {
     ids: HashMap<String, IdEntry>,
-    paths: HashMap<(PathBuf, PathBuf), String>,
+    paths: HashMap<(PathBuf, PathBuf, bool), String>,
     oldest: BTreeMap<u64, String>,
     sequence: u64,
 }
@@ -158,6 +161,7 @@ pub(super) struct IdTable {
 struct IdEntry {
     path: ChangedPath,
     used: u64,
+    folder: bool,
 }
 
 impl IdTable {
@@ -171,7 +175,15 @@ impl IdTable {
     }
 
     fn lookup(&mut self, id: &str) -> Option<ChangedPath> {
-        self.refresh(id).map(|entry| entry.path.clone())
+        self.refresh(id)
+            .filter(|entry| !entry.folder)
+            .map(|entry| entry.path.clone())
+    }
+
+    fn folder(&mut self, id: &str) -> Option<ChangedPath> {
+        self.refresh(id)
+            .filter(|entry| entry.folder)
+            .map(|entry| entry.path.clone())
     }
 
     pub(super) fn named_file(&mut self, id: &str) -> Option<ListedFile> {
@@ -184,7 +196,11 @@ impl IdTable {
     }
 
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
-        let key = (path.checkout.clone(), path.path.clone());
+        self.remember_kind(path, false)
+    }
+
+    fn remember_kind(&mut self, path: ChangedPath, folder: bool) -> Option<String> {
+        let key = (path.checkout.clone(), path.path.clone(), folder);
         if let Some(id) = self.paths.get(&key).cloned() {
             if self.refresh(&id).is_some() {
                 return Some(id);
@@ -193,7 +209,8 @@ impl IdTable {
         let id = loop {
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).ok()?;
-            let id = format!("g_{}", URL_SAFE_NO_PAD.encode(bytes));
+            let prefix = if folder { "d" } else { "g" };
+            let id = format!("{prefix}_{}", URL_SAFE_NO_PAD.encode(bytes));
             if !self.ids.contains_key(&id) {
                 break id;
             }
@@ -204,6 +221,7 @@ impl IdTable {
             IdEntry {
                 path,
                 used: self.sequence,
+                folder,
             },
         );
         self.paths.insert(key, id.clone());
@@ -230,7 +248,8 @@ impl IdTable {
                 .remove(&used)
                 .and_then(|id| self.ids.remove(&id))
             {
-                self.paths.remove(&(entry.path.checkout, entry.path.path));
+                self.paths
+                    .remove(&(entry.path.checkout, entry.path.path, entry.folder));
             }
         }
     }
@@ -404,6 +423,14 @@ fn handle(
         .as_ref()
         .filter(|_| cached)
         .map(|ready| ms(ready.finished.elapsed()));
+    if let (Some(Answer::Listed(report)), Some(policy)) = (
+        answer.as_ref().map(|ready| ready.answer.as_ref()),
+        listing.policy.get(),
+    ) {
+        table
+            .tree
+            .remember_checkout(policy.generation, &root, &report.checkout);
+    }
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
         (Some(Answer::Listed(report)), QueryParams::List { count_only, .. }) => {
             let marks = written.as_ref().filter(|_| !count_only);
@@ -803,6 +830,7 @@ fn failure(id: String, code: &str) -> String {
         "git_failed" => "git could not compute the change",
         "server_unavailable" => "pane lookup is unavailable",
         "checkout_unknown" => "unknown checkout",
+        "folder_unknown" => "unknown folder",
         "commit_unknown" => "unknown commit",
         "commit_gone" => "commit no longer exists",
         "file_unknown" => "the file id is unknown for this pane",

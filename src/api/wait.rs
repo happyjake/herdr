@@ -64,6 +64,7 @@ pub(super) fn wait_for_output<T: ApiTransport>(
                 format: crate::api::schema::ReadFormat::Text,
                 named_files: false,
                 named_commits: false,
+                named_folders: false,
                 named_files_capture: None,
                 strip_ansi: params.strip_ansi,
                 intent: crate::api::schema::ReadIntent::Passive,

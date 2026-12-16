@@ -319,7 +319,11 @@ fn lstat_components(path: &Path) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
     let (parent, name) = checked_parent(path)?;
-    let stat = lstat_at(&parent, &name)?;
+    regular_facts(lstat_at(&parent, &name)?)
+}
+
+#[cfg(unix)]
+fn regular_facts(stat: libc::stat) -> io::Result<Facts> {
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(not_regular());
     }
@@ -342,15 +346,16 @@ pub(crate) fn inspect(path: &Path) -> io::Result<Facts> {
 
 #[cfg(unix)]
 pub(crate) fn descriptor_facts(file: &File) -> io::Result<Facts> {
-    unix_facts(file.metadata()?)
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    unix_facts(metadata)
 }
 
 #[cfg(unix)]
 fn unix_facts(metadata: std::fs::Metadata) -> io::Result<Facts> {
     use std::os::unix::fs::MetadataExt as _;
-    if !metadata.is_file() {
-        return Err(not_regular());
-    }
     Ok(Facts {
         identity: FileIdentity {
             device: metadata.dev(),
@@ -436,4 +441,180 @@ pub(crate) fn descriptor_facts(_file: &File) -> io::Result<Facts> {
         io::ErrorKind::Unsupported,
         "file identity is unavailable",
     ))
+}
+
+/// An absolute directory opened by walking no-follow descriptors.
+pub(crate) struct CheckedDirectory {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl CheckedDirectory {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let (parent, name) = checked_parent(path)?;
+            let file = open_at(&parent, &name, DIR_FLAGS | libc::O_DIRECTORY)?;
+            Ok(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            lstat_components(path)?;
+            if path.symlink_metadata()?.is_dir() {
+                Ok(Self {
+                    path: path.to_owned(),
+                })
+            } else {
+                Err(io::ErrorKind::NotADirectory.into())
+            }
+        }
+    }
+
+    pub(crate) fn entry(&self, name: &std::ffi::OsStr) -> io::Result<DirectoryEntry> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let mode = lstat_at(&self.file, &name)?.st_mode & libc::S_IFMT;
+            Ok(match mode {
+                libc::S_IFDIR => DirectoryEntry::Folder,
+                libc::S_IFREG => DirectoryEntry::File,
+                libc::S_IFLNK => DirectoryEntry::Link,
+                _ => DirectoryEntry::Other,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let kind = self.path.join(name).symlink_metadata()?.file_type();
+            Ok(if kind.is_dir() {
+                DirectoryEntry::Folder
+            } else if kind.is_file() {
+                DirectoryEntry::File
+            } else if kind.is_symlink() {
+                DirectoryEntry::Link
+            } else {
+                DirectoryEntry::Other
+            })
+        }
+    }
+
+    pub(crate) fn stamp(&self) -> io::Result<Facts> {
+        #[cfg(unix)]
+        {
+            unix_facts(self.file.metadata()?)
+        }
+        #[cfg(not(unix))]
+        {
+            let metadata = self.path.symlink_metadata()?;
+            Ok(Facts {
+                identity: FileIdentity {
+                    device: 0,
+                    inode: 0,
+                },
+                size: metadata.len(),
+                changed_ns: 0,
+                modified_ms: modified_ms(metadata.modified()?),
+            })
+        }
+    }
+
+    pub(crate) fn child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let file = open_at(&self.file, &name, DIR_FLAGS | libc::O_DIRECTORY)?;
+            Ok(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            Self::open(&self.path.join(name))
+        }
+    }
+
+    pub(crate) fn file_facts(&self, name: &std::ffi::OsStr) -> io::Result<Facts> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            regular_facts(lstat_at(&self.file, &name)?)
+        }
+        #[cfg(not(unix))]
+        {
+            inspect(&self.path.join(name))
+        }
+    }
+
+    /// Walk the opened directory even if its spelling was replaced later.
+    pub(crate) fn names(&self) -> io::Result<DirectoryNames> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+            let file = open_at(
+                &self.file,
+                c".",
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )?;
+            // SAFETY: The descriptor is live and names a directory. On
+            // success fdopendir owns it and closedir will close it.
+            let dir = unsafe { libc::fdopendir(file.as_raw_fd()) };
+            let dir = std::ptr::NonNull::new(dir).ok_or_else(io::Error::last_os_error)?;
+            let _ = file.into_raw_fd();
+            Ok(DirectoryNames(dir))
+        }
+        #[cfg(not(unix))]
+        {
+            lstat_components(&self.path)?;
+            self.path.read_dir().map(DirectoryNames)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryEntry {
+    Folder,
+    File,
+    Link,
+    Other,
+}
+
+#[cfg(unix)]
+pub(crate) struct DirectoryNames(std::ptr::NonNull<libc::DIR>);
+
+#[cfg(not(unix))]
+pub(crate) struct DirectoryNames(std::fs::ReadDir);
+
+impl Iterator for DirectoryNames {
+    type Item = std::ffi::OsString;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            loop {
+                // SAFETY: The directory stream is open and uniquely owned.
+                // The name is copied before advancing the stream.
+                let entry = unsafe { libc::readdir(self.0.as_ptr()).as_ref()? };
+                let name = unsafe { std::ffi::CStr::from_ptr(entry.d_name.as_ptr()) }.to_bytes();
+                if !matches!(name, b"." | b"..") {
+                    return Some(std::ffi::OsStr::from_bytes(name).to_owned());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.0
+                .find_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryNames {
+    fn drop(&mut self) {
+        // SAFETY: This stream was acquired by fdopendir and is closed once.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
 }

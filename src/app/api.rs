@@ -1573,6 +1573,7 @@ impl App {
             | Method::PaneFileChunk(_)
             | Method::PaneFileTicket(_)
             | Method::PaneFileSearch(_)
+            | Method::PaneTree(_)
             | Method::PaneFileRelated(_)
             | Method::PaneFileTicketDrop(_) => {
                 return responses::encode_error(

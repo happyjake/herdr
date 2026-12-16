@@ -644,13 +644,16 @@ async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending
         answer
             .send((
                 listing.policy.get().is_none(),
-                listing.list(
-                    &pending.full_text,
-                    ReadFormat::Text,
-                    Some(60),
-                    &pending,
-                    None,
-                ),
+                listing
+                    .list(
+                        &pending.full_text,
+                        ReadFormat::Text,
+                        Some(60),
+                        &pending,
+                        None,
+                        false,
+                    )
+                    .0,
             ))
             .unwrap();
     });
@@ -663,7 +666,7 @@ async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending
     let first = current.policy.get().unwrap();
     assert!(Arc::ptr_eq(&first, &current.policy.get().unwrap()));
     assert!(builds.try_recv().is_err());
-    let marks = current.list(&rows, ReadFormat::Text, Some(60), &context(), None);
+    let (marks, _) = current.list(&rows, ReadFormat::Text, Some(60), &context(), None, false);
     assert_eq!(marks.len(), 2, "{marks:?}");
     assert_eq!(marks[0].parts.len(), 1);
     assert_eq!(marks[0].parts[0].text, "report.md");

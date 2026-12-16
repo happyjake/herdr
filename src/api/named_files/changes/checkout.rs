@@ -481,6 +481,21 @@ impl Work {
         Ok(self.checkout(status.branch, default_branch, on_default))
     }
 
+    pub(super) fn identify_index(&self, git: &Git<'_>) -> io::Result<ChangeCheckout> {
+        let stamp = CheckoutFactsStamp::read(&self.repo);
+        let branch = index_branch(&self.repo)?;
+        let default = local_default(git, &self.repo.root)?.map(|(branch, _)| branch);
+        let on_default = default.is_some() && branch == default;
+        let checkout = self.checkout(branch, default, on_default);
+        git.publish_checkout(checkout.clone());
+        if let Some(stamp) =
+            stamp.filter(|stamp| CheckoutFactsStamp::read(&self.repo).as_ref() == Some(stamp))
+        {
+            git.learn(stamp, checkout.clone());
+        }
+        Ok(checkout)
+    }
+
     /// The whole-checkout comparison. The checkout's facts it yields are
     /// published to the flight and kept by the lane with the inputs they were
     /// read from, so a search can use them for as long as those inputs hold.
@@ -786,6 +801,21 @@ impl Work {
         }
         Ok(result)
     }
+}
+
+pub(super) fn index_branch(repo: &Repository) -> io::Result<Option<String>> {
+    let path = repo.git_dir.join("HEAD");
+    let contents = if path.symlink_metadata()?.is_symlink() {
+        named_file::read_link(&path)?
+    } else {
+        super::repository::read_metadata(&path).map_err(|_| invalid())?
+    };
+    let reference = trim(&contents);
+    Ok(reference
+        .strip_prefix(b"ref: ")
+        .unwrap_or(reference)
+        .strip_prefix(b"refs/heads/")
+        .map(|branch| String::from_utf8_lossy(branch).into_owned()))
 }
 
 fn marked(target: Target, result: ChangeHunks) -> Answer {

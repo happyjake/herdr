@@ -339,7 +339,7 @@ impl Grants {
         }
     }
 
-    fn root(&self, id: &str) -> Option<PathBuf> {
+    pub(super) fn root(&self, id: &str) -> Option<PathBuf> {
         self.roots.get(id).map(|(root, _)| root.clone())
     }
 }

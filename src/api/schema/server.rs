@@ -401,6 +401,9 @@ pub struct NamedFilesCapability {
     /// File listings can mark writes from the pane family's session records.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written: bool,
+    /// Checkout tree levels, Named folders and relative checkout paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
     /// The server supports `pane.line.change`, `pane.commit.change` and
     /// `pane.file.history`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

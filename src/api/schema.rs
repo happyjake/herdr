@@ -144,6 +144,7 @@ operations::define_operations! {
     PaneFileTicket(PaneFileTicketParams) => "pane.file.ticket", false, false;
     PaneFileTicketDrop(PaneFileTicketDropParams) => "pane.file.ticket.drop", false, false;
     PaneFileSearch(PaneFileSearchParams) => "pane.file.search", false, false;
+    PaneTree(PaneTreeParams) => "pane.tree", false, false;
     PaneFileRelated(PaneFileRelatedParams) => "pane.file.related", false, false;
     PaneFileHistory(PaneFileHistoryParams) => "pane.file.history", false, false;
     PaneNameFind(PaneNameFindParams) => "pane.name.find", false, false;

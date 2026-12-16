@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1656,7 +1656,18 @@ path and any line suffix. When a suffix is present, `at` gives a one-based
 The server confirms regular files in its home and temporary directories,
 plus any configured roots. It checks the printed path's resolved spelling
 and the symlink target against the secret list. A relative path is tried
-in the foreground process's folder first, then the pane's folder.
+in the foreground process's folder first, then the pane's folder. With
+`capabilities.named_files.tree: true`, it can then try up to eight checkout
+roots already known for the pane. It tries the newest started panes first,
+then checkouts where the pane named a changed file, then repository main
+checkouts in reach. Each filesystem lookup shares the read's existing budget.
+
+With the same capability, pass `named_folders: true` alongside
+`named_files: true` to receive up to 128 `result.read.folders` marks with
+the same `id` and `parts` shape. The server recognizes trailing slashes and
+keeps up to 512 Named folders per pane. The home directory, filesystem root,
+and allowed roots themselves do not get marks. Use a folder id with
+`pane.tree`. Folder ids are scoped to the pane that received them.
 
 The capability reports `chunk_bytes: 783360` and `max_bytes: 67108864`,
 the decoded chunk and total export limits in bytes. `preview: 2` is
@@ -1805,6 +1816,37 @@ working file under the same policy without running Git. An id outside the
 pane's table returns `file_unknown`, and a missing working file returns
 `file_gone`. Release a ticket with `pane.file.ticket.drop` using the
 ticket alone.
+
+**Checkout tree and Named folders.** With `capabilities.named_files.tree:
+true`, call `pane.tree` with `{pane_id}` for the pane's checkout root,
+`{pane_id, checkout_id}` for a checkout the pane was given, or
+`{pane_id, folder_id}` for a folder from a level or a Named folder mark.
+Sending both ids returns `invalid_params`.
+
+A `pane_tree` result with `kind: "tree"` includes `checkout`,
+`folder: {id?, path}`, and up to 500 immediate `entries` from the index
+shared with File search. The root's `path` is empty. Folders sort first,
+then files, in byte order within each kind. Folder entries carry
+`{kind: "folder", id, name, changed?}`. File entries carry
+`{kind: "file", id, name, change?}` and share their file ids with Changes
+and Search. Change information comes from the held change list.
+
+A Named folder outside repositories returns `kind: "flat"` with a
+`folder: {id, path}` and up to 200 `files`, newest first. Each file has
+`{id, name, folder, modified_ms, size}`. Its id works with the Named file
+read methods for ten seconds while the list is kept. The background walk
+visits at most 5,000 entries and descends at most eight folders. It skips
+links, repositories, and protected directories.
+
+A settled listing reports `total`, `hidden`, and `more`; a cut index or
+walk adds `truncated: true`. While work is incomplete, the result carries
+`partial: true` and `retry_ms: 500` with any known checkout. A checkout
+outside the pane's current reach returns `checkout_unknown`. An unknown
+folder id returns `folder_unknown`. The result includes `age_ms` and
+`took_ms`.
+
+`pane.file.open` includes `checkout: {id, name, branch}` when the server's
+last reach judgment places the file in a checkout the pane reaches.
 
 **Search tracked files.** When the pong includes
 `capabilities.named_files.file_search: true`, call `pane.file.search` with

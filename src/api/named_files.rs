@@ -26,6 +26,7 @@ use super::schema::{
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
+pub(super) use changes::handle_tree;
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
 pub(super) use changes::{handle_checkouts, handle_commit_card, handle_commits, handle_work};
 pub(super) use changes::{handle_commit_change, handle_file_history, handle_line_change};
@@ -67,6 +68,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         work: cfg!(unix),
         named_commits: cfg!(unix),
         written: cfg!(unix),
+        tree: cfg!(unix),
         history: cfg!(unix),
         find_name: cfg!(unix),
         preview: Some(2),
@@ -204,6 +206,7 @@ pub(super) fn handle_read(
     let capture = ReadCapture::default();
     params.named_files_capture = Some(capture.clone());
     let named_commits = params.named_commits && cfg!(unix);
+    let named_folders = params.named_folders && cfg!(unix);
     // A text read can wait for alternate-screen harvesting and restoration.
     // Keep the same app response wait as an ordinary pane read.
     let response = super::server::dispatch_to_app_with_timeout(
@@ -235,7 +238,10 @@ pub(super) fn handle_read(
         &read.text
     };
     let source = (read.effective_offset.unwrap_or_default() == 0).then_some(read.source);
-    read.files = Some(listing.list(text, read.format, read.cols, context, source));
+    let (files, folders) =
+        listing.list(text, read.format, read.cols, context, source, named_folders);
+    read.files = Some(files);
+    read.folders = named_folders.then_some(folders);
     if named_commits {
         let commits = changes::commit_marks(shared, &listing, api_tx, context, read, text, source);
         read.commits = Some(if Arc::ptr_eq(&listing, &shared.current()) {
@@ -261,10 +267,15 @@ impl Listing {
         cols: Option<u16>,
         context: &ReadContext,
         source: Option<ReadSource>,
-    ) -> Vec<NamedFileMark> {
+        named_folders: bool,
+    ) -> (Vec<NamedFileMark>, Vec<NamedFileMark>) {
         let Some(policy) = self.policy.get() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
+        let Some(table) = context.table.upgrade() else {
+            return (Vec::new(), Vec::new());
+        };
+        let roots = table.tree.relative_roots(policy.generation);
         let mut answers = None;
         let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
@@ -275,20 +286,35 @@ impl Listing {
                     pane: pane.or_else(|| context.initial_cwd.clone()),
                 });
                 let mut read = ReadAnswers::new(&policy.answers, folders);
-                read.disk_spent = started.elapsed();
+                read.budget.spent = started.elapsed();
+                read.roots = roots.clone();
+                read.include_folders = named_folders;
                 read
             });
-            read.answer(path, Instant::now, |folders| {
-                policy.policy.resolve(path, folders)
+            read.accounted_answer(path, |folders, roots, budget| {
+                policy.policy.read_candidate(
+                    path,
+                    folders,
+                    roots,
+                    named_folders,
+                    |spelling, folders| {
+                        budget.probe(Instant::now, || {
+                            policy.policy.check_candidate(spelling, folders)
+                        })
+                    },
+                )
             })
         });
-
-        // Closing a pane can drop the table while the connection is doing I/O.
-        context.table.upgrade().map_or_else(Vec::new, |table| {
-            let output =
-                source.map(|source| output::Window::new(source, format, context.revision, text));
-            table.publish_names(found, output)
-        })
+        let Some(answers) = answers else {
+            return (Vec::new(), Vec::new());
+        };
+        answers.budget.test_count();
+        let (folders, files): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|mark| answers.folder_paths.contains(&mark.file.canonical));
+        let output =
+            source.map(|source| output::Window::new(source, format, context.revision, text));
+        table.publish_marks(files, folders, output)
     }
 }
 
@@ -578,8 +604,48 @@ struct ReadAnswers<'a> {
     cache: &'a Mutex<DiskAnswers>,
     folders: Arc<Folders>,
     seen: HashMap<Box<str>, Option<Arc<ListedFile>>>,
+    roots: Arc<[PathBuf]>,
+    include_folders: bool,
+    folder_paths: HashSet<PathBuf>,
+    budget: ReadBudget,
+}
+
+struct ReadBudget {
     lookups_left: usize,
-    disk_spent: Duration,
+    spent: Duration,
+}
+
+impl ReadBudget {
+    fn probe<T>(
+        &mut self,
+        now: impl Fn() -> Instant,
+        probe: impl FnOnce() -> T,
+    ) -> Result<T, BudgetExhausted> {
+        if self.lookups_left == 0 || self.spent >= DISK_WORK_BUDGET {
+            return Err(BudgetExhausted);
+        }
+        self.lookups_left -= 1;
+        let start = now();
+        let answer = probe();
+        self.spent += now().saturating_duration_since(start);
+        Ok(answer)
+    }
+
+    fn test_count(&self) {
+        #[cfg(debug_assertions)]
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|_| std::env::var_os("HERDR_TEST_NAMED_READ_COUNTS").is_some())
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(PathBuf::from(home).join("named-read-counts"))
+            {
+                let _ = writeln!(file, "{}", MAX_CANDIDATES - self.lookups_left);
+            }
+        }
+    }
 }
 
 impl<'a> ReadAnswers<'a> {
@@ -588,16 +654,36 @@ impl<'a> ReadAnswers<'a> {
             cache,
             folders,
             seen: HashMap::new(),
-            lookups_left: MAX_CANDIDATES,
-            disk_spent: Duration::ZERO,
+            roots: Arc::default(),
+            include_folders: false,
+            folder_paths: HashSet::new(),
+            budget: ReadBudget {
+                lookups_left: MAX_CANDIDATES,
+                spent: Duration::ZERO,
+            },
         }
     }
 
+    #[cfg(test)]
     fn answer(
         &mut self,
         path: &str,
         now: impl Fn() -> Instant,
         resolve: impl FnOnce(&Folders) -> Option<ListedFile>,
+    ) -> Result<Option<Arc<ListedFile>>, BudgetExhausted> {
+        self.accounted_answer(path, |folders, _, budget| {
+            budget.probe(now, || resolve(folders).map(|file| (file, false)))
+        })
+    }
+
+    fn accounted_answer(
+        &mut self,
+        path: &str,
+        resolve: impl FnOnce(
+            &Folders,
+            &[PathBuf],
+            &mut ReadBudget,
+        ) -> Result<Option<(ListedFile, bool)>, BudgetExhausted>,
     ) -> Result<Option<Arc<ListedFile>>, BudgetExhausted> {
         if let Some(answer) = self.seen.get(path) {
             return Ok(answer.clone());
@@ -605,6 +691,8 @@ impl<'a> ReadAnswers<'a> {
         let key = CacheKey {
             path: path.into(),
             folders: self.folders.clone(),
+            roots: self.roots.clone(),
+            include_folders: self.include_folders,
         };
         let cached = self
             .cache
@@ -614,19 +702,20 @@ impl<'a> ReadAnswers<'a> {
         let answer = if let Some(answer) = cached {
             answer
         } else {
-            if self.lookups_left == 0 || self.disk_spent >= DISK_WORK_BUDGET {
-                return Err(BudgetExhausted);
-            }
-            self.lookups_left -= 1;
-            let start = now();
-            let answer = resolve(&self.folders).map(Arc::new);
-            self.disk_spent += now().saturating_duration_since(start);
+            let answer = resolve(&self.folders, &self.roots, &mut self.budget)?
+                .map(|(file, folder)| (Arc::new(file), folder));
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remember(key, answer.clone());
             answer
         };
+        let answer = answer.map(|(file, folder)| {
+            if folder {
+                self.folder_paths.insert(file.canonical.clone());
+            }
+            file
+        });
         self.seen.insert(path.into(), answer.clone());
         Ok(answer)
     }
@@ -636,21 +725,25 @@ impl<'a> ReadAnswers<'a> {
 struct CacheKey {
     path: Box<str>,
     folders: Arc<Folders>,
+    roots: Arc<[PathBuf]>,
+    include_folders: bool,
 }
+
+type CachedPath = Option<(Arc<ListedFile>, bool)>;
 
 #[derive(Default)]
 struct DiskAnswers {
-    by_key: HashMap<CacheKey, Option<Arc<ListedFile>>>,
+    by_key: HashMap<CacheKey, CachedPath>,
     oldest_first: VecDeque<(Instant, CacheKey)>,
 }
 
 impl DiskAnswers {
-    fn get(&mut self, key: &CacheKey) -> Option<Option<Arc<ListedFile>>> {
+    fn get(&mut self, key: &CacheKey) -> Option<CachedPath> {
         self.expire(Instant::now());
         self.by_key.get(key).cloned()
     }
 
-    fn remember(&mut self, key: CacheKey, answer: Option<Arc<ListedFile>>) {
+    fn remember(&mut self, key: CacheKey, answer: CachedPath) {
         let now = Instant::now();
         self.expire(now);
         if self.by_key.contains_key(&key) {
@@ -693,6 +786,7 @@ pub(crate) struct PaneFiles {
     count_fill: Mutex<changes::CountFill>,
     named_discovery: changes::NamedDiscovery,
     written: written::PaneWritten,
+    tree: changes::TreeState,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }
@@ -701,13 +795,21 @@ pub(crate) struct PaneFiles {
 pub(crate) struct FileLookup {
     file: ListedFile,
     pane: Weak<PaneFiles>,
-    match_canonical: bool,
+    scope: FileScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileScope {
+    Named,
+    WrittenOutside,
+    Checkout,
+    Flat(PathBuf),
 }
 
 impl PartialEq for FileLookup {
     fn eq(&self, other: &Self) -> bool {
         self.file == other.file
-            && self.match_canonical == other.match_canonical
+            && self.scope == other.scope
             && Weak::ptr_eq(&self.pane, &other.pane)
     }
 }
@@ -733,14 +835,18 @@ impl PaneFiles {
 
     #[cfg(test)]
     fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
-        self.publish_names(found, None)
+        self.publish_marks(found, Vec::new(), None).0
     }
 
-    fn publish_names(
+    fn publish_marks(
         &self,
         found: Vec<ConfirmedMark>,
+        folders: Vec<ConfirmedMark>,
         output: Option<output::Window>,
-    ) -> Vec<NamedFileMark> {
+    ) -> (Vec<NamedFileMark>, Vec<NamedFileMark>) {
+        if self.is_retired() {
+            return (Vec::new(), Vec::new());
+        }
         let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         let new_rows = output.map_or_else(Vec::new, |output| table.seen_output.observe(output));
         let marks: Vec<_> = found
@@ -764,7 +870,25 @@ impl PaneFiles {
             )
             .collect();
         table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
-        marks
+        drop(table);
+        let mut folder_marks: Vec<_> = folders
+            .into_iter()
+            .rev()
+            .take(128)
+            .filter_map(|mark| {
+                let newly_printed = mark
+                    .parts
+                    .iter()
+                    .any(|part| new_rows.get(part.line) == Some(&true));
+                Some(NamedFileMark {
+                    id: self.tree.name(mark.file, newly_printed)?,
+                    parts: mark.parts,
+                    at: None,
+                })
+            })
+            .collect();
+        folder_marks.reverse();
+        (marks, folder_marks)
     }
 
     /// The canonical paths of the files this pane named, newest first.
@@ -804,21 +928,26 @@ impl PaneFiles {
     }
 
     pub(crate) fn lookup_for_open(self: &Arc<Self>, file_id: &str) -> Option<FileLookup> {
-        let outside = file_id.starts_with("w_");
-        let file = if file_id.starts_with("g_") {
-            self.changed_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .named_file(file_id)?
-        } else if outside {
-            self.written.open(file_id)?
+        let (file, scope) = if file_id.starts_with("g_") {
+            (
+                self.changed_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .named_file(file_id)?,
+                FileScope::Checkout,
+            )
+        } else if file_id.starts_with("ff_") {
+            let (file, root) = self.tree.flat_file(file_id)?;
+            (file, FileScope::Flat(root))
+        } else if file_id.starts_with("w_") {
+            (self.written.open(file_id)?, FileScope::WrittenOutside)
         } else {
-            self.lookup(file_id)?
+            (self.lookup(file_id)?, FileScope::Named)
         };
         Some(FileLookup {
             file,
             pane: Arc::downgrade(self),
-            match_canonical: outside,
+            scope,
         })
     }
 
@@ -1979,7 +2108,7 @@ mod tests {
             pane: None,
         });
         let mut answers = ReadAnswers::new(&cache, folders);
-        answers.lookups_left = 2;
+        answers.budget.lookups_left = 2;
         let now = Instant::now();
         let mut looked_up = Vec::new();
         let marks = find_marks(

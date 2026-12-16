@@ -439,6 +439,7 @@ impl App {
                     text,
                     files: None,
                     commits: None,
+                    folders: None,
                     revision: 0,
                     truncated,
                     effective_offset,

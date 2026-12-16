@@ -700,6 +700,7 @@ fn pane_read(
                 format: crate::api::schema::ReadFormat::Text,
                 named_files: false,
                 named_commits: false,
+                named_folders: false,
                 named_files_capture: None,
                 strip_ansi,
                 intent: crate::api::schema::ReadIntent::Passive,

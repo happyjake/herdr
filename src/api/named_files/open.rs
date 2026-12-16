@@ -250,9 +250,21 @@ impl OpenState {
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
-        self.with_file(shared, lookup, trace, |path, policy, opened, trace, _| {
-            self.preview(id, params, path, policy, opened, trace)
-        })
+        self.with_file(
+            shared,
+            lookup,
+            trace,
+            |path, policy, opened, trace, listed| {
+                let checkout = shared.current().policy.get().and_then(|snapshot| {
+                    listed
+                        .pane
+                        .upgrade()?
+                        .tree
+                        .file_checkout(snapshot.generation, path)
+                });
+                self.preview(id, params, path, policy, opened, trace, checkout)
+            },
+        )
     }
 
     fn with_file<T>(
@@ -284,8 +296,20 @@ impl OpenState {
         }
         let policy = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &policy.policy;
-        let wrong_place = |path: &Path| listed.match_canonical && path != listed.file.canonical;
-        let judged = match policy.judge_open(&listed.file.spelling) {
+        if let super::FileScope::Flat(folder) = &listed.scope {
+            if !super::changes::flat_file_allowed(policy, folder, &listed.file.spelling) {
+                return Err(Failure::Refused);
+            }
+        }
+        let wrong_place = |path: &Path| {
+            listed.scope == super::FileScope::WrittenOutside && path != listed.file.canonical
+        };
+        let judgment = if matches!(listed.scope, super::FileScope::Named | super::FileScope::WrittenOutside) {
+            policy.judge_open(&listed.file.spelling)
+        } else {
+            policy.judge_open_exact(&listed.file.spelling)
+        };
+        let judged = match judgment {
             Ok(judged) if wrong_place(&judged.canonical) => return Err(Failure::Unknown),
             Ok(judged) => judged,
             Err(rejected) => {
@@ -314,9 +338,11 @@ impl OpenState {
         policy: &Policy,
         mut opened: OpenedFile,
         trace: &mut OpenFacts,
+        checkout: Option<crate::api::schema::FileCheckout>,
     ) -> Result<String, Failure> {
         let prefix = opened.sniff_prefix()?;
         let mut file = self.file_info(path, policy, opened.facts)?;
+        file.checkout = checkout;
 
         let level_two = params.preview == Some(2);
         let kind = if level_two {
@@ -401,6 +427,7 @@ impl OpenState {
         facts: Facts,
     ) -> Result<PaneFileInfo, Failure> {
         Ok(PaneFileInfo {
+            checkout: None,
             name: path
                 .file_name()
                 .ok_or(Failure::Refused)?
@@ -786,7 +813,7 @@ struct Details {
 
 fn encode_with(
     id: &str,
-    file: PaneFileInfo,
+    mut file: PaneFileInfo,
     text: Option<PaneFileText>,
     image: Option<PaneFileImage>,
     Details {
@@ -798,6 +825,7 @@ fn encode_with(
     encode_result(
         id,
         ResponseResult::PaneFile {
+            checkout: file.checkout.take(),
             file,
             text,
             image,
@@ -987,7 +1015,7 @@ mod tests {
                             spelling: "placeholder".into(),
                         },
                         pane: std::sync::Weak::new(),
-                        match_canonical: false,
+                        scope: super::super::FileScope::Named,
                     })),
                     &mut OpenFacts::default(),
                     |_, _, _, _, _| panic!("a fifth reader reached the file"),
@@ -1013,7 +1041,7 @@ mod tests {
                     spelling: path.clone(),
                 },
                 pane: std::sync::Weak::new(),
-                match_canonical: false,
+                scope: super::super::FileScope::Named,
             }))
         };
         let mut trace = OpenFacts::default();

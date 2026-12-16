@@ -5,6 +5,9 @@ use super::*;
 use std::os::unix::fs::symlink;
 use std::time::UNIX_EPOCH;
 
+#[path = "tree/measure.rs"]
+mod measure;
+
 fn checkout(fixture: &NamedFileServer, name: &str) -> PathBuf {
     let root = fixture.home.join(name);
     repo(&root, "main");
@@ -170,7 +173,7 @@ fn tree_slice_excludes_paths_that_git_does_not_track() {
     );
     assert_eq!(
         code(&ask(&fixture, json!({"pane_id":pane,"path":"../outside"}))),
-        "invalid_params"
+        "invalid_request"
     );
     let id = name_folder(&fixture, &pane, "./ignored/");
     let result = level(&fixture, json!({"pane_id":pane,"folder_id":id}));
@@ -273,6 +276,13 @@ fn tree_slice_replies_during_a_stalled_index_and_shares_it_with_search() {
         1
     );
     assert!(!lane_calls(&probe).iter().any(|s| s.contains(" status ")));
+    let fail = write(&root, ".git/fail-index", "");
+    write(&root, "another.txt", "indexed");
+    git(&root, &["add", "--", "another.txt"]);
+    let failed = root_level(fixture, &pane);
+    assert_eq!(failed["reason"], "git_failed");
+    assert!(failed.get("retry_ms").is_none(), "{failed}");
+    fs::remove_file(fail).unwrap();
 }
 
 #[test]
@@ -422,7 +432,7 @@ fn tree_slice_never_marks_home_slash_or_an_allowed_root() {
         &fixture,
         &pane,
         &format!(
-            "~\n~/\n/\n~/sub/../\n{}/\n{}/sub/../\n~/sub/",
+            "~\n~/\n/\n~/sub/..\n~/sub/../\n{}/\n{}/sub/../\n~/sub/",
             allowed.display(),
             allowed.display()
         ),
@@ -453,6 +463,7 @@ fn tree_slice_tries_relative_paths_in_started_checkout_order_after_the_pane() {
     let reporter = agent(&fixture, &pane);
     started(&reporter, &pane, &older);
     started(&reporter, &pane, &newer);
+    reporter.stop();
     checkouts(&fixture, &pane);
     print(&fixture, &pane, "relative.txt\nlocal.txt");
     let result = read(&fixture, &pane, true, 24);
@@ -466,12 +477,9 @@ fn tree_slice_tries_relative_paths_in_started_checkout_order_after_the_pane() {
 #[test]
 fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
     let _lock = test_lock();
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let counts = base.join("read-counts");
     let probe = stand_in(&[
         ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
-        ("HERDR_TEST_NAMED_READ_COUNTS", counts.to_str().unwrap()),
+        ("HERDR_TEST_NAMED_READ_COUNTS", "1"),
     ]);
     let fixture = &probe.fixture;
     let root = checkout(fixture, "checkout");
@@ -479,6 +487,7 @@ fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
     let pane = fixture.pane_at(&root);
     let reporter = agent(fixture, &pane);
     started(&reporter, &pane, &other);
+    reporter.stop();
     checkouts(fixture, &pane);
     let mut window = Vec::new();
     for n in 0..40 {
@@ -490,14 +499,22 @@ fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
         window.push(path);
     }
     print(fixture, &pane, &window.join("\n"));
-    let stall = write(&root, ".git/stall", "");
+    let stall = write(&root, ".git/stall-index", "");
+    let stalled = ask(fixture, json!({"pane_id":pane}));
+    assert_eq!(stalled["result"]["partial"], true, "{stalled}");
+    until(|| {
+        lane_calls(&probe)
+            .iter()
+            .any(|row| row.contains(" ls-files "))
+            .then_some(())
+    });
     let offset = lane_calls(&probe).len();
     let start = Instant::now();
     let result = read(fixture, &pane, true, 110);
     assert!(start.elapsed() < Duration::from_millis(300));
     assert_eq!(result["folders"].as_array().map(Vec::len), Some(40));
     assert_eq!(result["files"].as_array().map(Vec::len), Some(40));
-    let count: usize = fs::read_to_string(&counts)
+    let count: usize = fs::read_to_string(fixture.home.join("named-read-counts"))
         .unwrap()
         .lines()
         .last()
@@ -511,7 +528,6 @@ fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
         probe.calls()
     );
     fs::remove_file(stall).unwrap();
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -520,8 +536,8 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
     let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let fixture = &probe.fixture;
     let own = checkout(fixture, "own");
-    let other = checkout(fixture, "other");
-    let outside = write(&fixture.home, "outside.txt", "outside\n");
+    checkout(fixture, "other");
+    write(&fixture.home, "outside.txt", "outside\n");
     let pane = fixture.pane_at(&own);
     print(fixture, &pane, "~/other/base.txt\n~/outside.txt");
     let names = read(fixture, &pane, false, 24);

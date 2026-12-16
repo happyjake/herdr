@@ -372,6 +372,7 @@ pub(super) fn preview(
     }
     let path = entry.root.join(&entry.row.target.path);
     let file = PaneFileInfo {
+        checkout: None,
         name: path
             .file_name()
             .ok_or("change_refused")?

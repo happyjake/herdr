@@ -490,6 +490,11 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.tree",
+            json!({"pane_id":"w1:p1","folder_id":"d_test"}),
+            json!({"type":"pane_tree","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}),
+        ),
+        (
             "pane.file.related",
             json!({"pane_id":"w1:p1","file_id":"g_test"}),
             json!({
@@ -518,7 +523,9 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     ];
     let names = cases.each_ref().map(|(name, ..)| *name);
     let is_named_file_method = |name: &&str| {
-        *name == "pane.files" || name.starts_with("pane.file.") || name.starts_with("pane.name.")
+        matches!(*name, "pane.files" | "pane.tree")
+            || name.starts_with("pane.file.")
+            || name.starts_with("pane.name.")
     };
     let operations: Vec<_> = Method::OPERATIONS
         .iter()
@@ -566,9 +573,9 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
         .unwrap();
     let fields = file_reply["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 7);
+    assert_eq!(fields.len(), 8);
     for field in [
-        "type", "file", "text", "image", "original", "archive", "head_b64",
+        "type", "file", "text", "image", "original", "archive", "head_b64", "checkout",
     ] {
         assert!(fields.contains_key(field), "missing {field}");
     }
@@ -2134,6 +2141,7 @@ fn subscription_event_envelope_round_trips() {
                 text: "auth: received\n".into(),
                 files: None,
                 commits: None,
+                folders: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

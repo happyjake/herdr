@@ -62,6 +62,7 @@ fn params(pane_id: &str, source: ReadSource, lines: u32, offset: Option<u64>) ->
         format: ReadFormat::Ansi,
         named_files: false,
         named_commits: false,
+        named_folders: false,
         named_files_capture: None,
         strip_ansi: true,
         intent: Default::default(),

@@ -294,6 +294,7 @@ pub enum ResponseResult {
     PaneCommitChange(PaneCommitChange),
     PaneLineChange(PaneLineChange),
     PaneFileSearch(PaneFileSearch),
+    PaneTree(super::PaneTree),
     PaneFileRelated(PaneFileRelated),
     PaneFileHistory(PaneFileHistory),
     PaneNameFind(PaneNameFind),
@@ -305,6 +306,8 @@ pub enum ResponseResult {
     },
     PaneFile {
         file: PaneFileInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<super::FileCheckout>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<PaneFileText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

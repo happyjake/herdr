@@ -136,7 +136,9 @@ impl Trace {
             file_id: ids
                 .filter(|(_, file_id)| outcome == "file_unknown" && !file_id.starts_with("g_"))
                 .map(|(_, file_id)| file_id),
-            path: if ids.is_some_and(|(_, file_id)| file_id.starts_with("g_")) {
+            path: if ids
+                .is_some_and(|(_, file_id)| file_id.starts_with("g_") || file_id.starts_with("ff_"))
+            {
                 None
             } else {
                 facts.path.map(|path| path.to_string_lossy().into_owned())

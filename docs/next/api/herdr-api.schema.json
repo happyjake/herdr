@@ -3859,6 +3859,10 @@
               "description": "Ask for confirmed file marks over the full read window.",
               "type": "boolean"
             },
+            "named_folders": {
+              "description": "With named files, ask for confirmed folder marks over the full window.",
+              "type": "boolean"
+            },
             "offset_from_bottom": {
               "description": "Shift the recent-source window up from the bottom anchor: physical\nrows for `recent`, logical lines for `recent_unwrapped`. Inside a\nlogical line taller than the window, one step degrades to one\nwindow of physical rows so every prefix row stays reachable; page\nby the echoed `effective_offset` rather than assuming fixed units.\nPanes whose only history lives in the Windows console fallback echo\n`has_more: false` at offset zero and reject nonzero offsets.",
               "format": "uint64",
@@ -4500,6 +4504,30 @@
           "required": [
             "start",
             "end"
+          ],
+          "type": "object"
+        },
+        "PaneTreeParams": {
+          "additionalProperties": false,
+          "properties": {
+            "checkout_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "folder_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id"
           ],
           "type": "object"
         },
@@ -7504,6 +7532,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.tree",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTreeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.file.related",
               "type": "string"
             },
@@ -8719,6 +8763,16 @@
             },
             "files": {
               "description": "Complete file mark list for the full read window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedFileMark"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "folders": {
+              "description": "Complete folder mark list for the full read window.",
               "items": {
                 "$ref": "#/schemas/subscription_event/$defs/NamedFileMark"
               },
@@ -10868,6 +10922,27 @@
           ],
           "type": "object"
         },
+        "FileCheckout": {
+          "properties": {
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
         "FileSearchMatch": {
           "properties": {
             "changed": {
@@ -10890,6 +10965,36 @@
             "id",
             "path",
             "printed"
+          ],
+          "type": "object"
+        },
+        "FlatFile": {
+          "properties": {
+            "folder": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "modified_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "folder",
+            "modified_ms",
+            "size"
           ],
           "type": "object"
         },
@@ -11532,6 +11637,10 @@
                 "integer",
                 "null"
               ]
+            },
+            "tree": {
+              "description": "Checkout tree levels, Named folders and relative checkout paths.",
+              "type": "boolean"
             },
             "work": {
               "description": "The server supports `pane.work` and marks work checkouts in `pane.checkouts`.",
@@ -13658,6 +13767,16 @@
                 "null"
               ]
             },
+            "folders": {
+              "description": "Complete folder mark list for the full read window.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedFileMark"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "format": {
               "$ref": "#/schemas/success_response/$defs/ReadFormat"
             },
@@ -13885,6 +14004,137 @@
           "required": [
             "start",
             "end"
+          ],
+          "type": "object"
+        },
+        "PaneTree": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "properties": {
+                    "entries": {
+                      "items": {
+                        "$ref": "#/schemas/success_response/$defs/TreeEntry"
+                      },
+                      "type": "array"
+                    },
+                    "folder": {
+                      "$ref": "#/schemas/success_response/$defs/TreeFolder"
+                    },
+                    "kind": {
+                      "const": "tree",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "folder",
+                    "entries"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "files": {
+                      "items": {
+                        "$ref": "#/schemas/success_response/$defs/FlatFile"
+                      },
+                      "type": "array"
+                    },
+                    "folder": {
+                      "$ref": "#/schemas/success_response/$defs/TreeFolder"
+                    },
+                    "kind": {
+                      "const": "flat",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "folder",
+                    "files"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            {}
+          ],
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "checkout": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeCheckout"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hidden": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "more": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
           ],
           "type": "object"
         },
@@ -16235,6 +16485,19 @@
               "type": "object"
             },
             {
+              "$ref": "#/schemas/success_response/$defs/PaneTree",
+              "properties": {
+                "type": {
+                  "const": "pane_tree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
               "$ref": "#/schemas/success_response/$defs/PaneFileRelated",
               "properties": {
                 "type": {
@@ -16314,6 +16577,16 @@
                   "anyOf": [
                     {
                       "$ref": "#/schemas/success_response/$defs/PaneFileArchive"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "checkout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/FileCheckout"
                     },
                     {
                       "type": "null"
@@ -17931,6 +18204,112 @@
               "type": "string"
             }
           ]
+        },
+        "TreeChange": {
+          "properties": {
+            "added": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/ChangeKind"
+            },
+            "removed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "TreeEntry": {
+          "oneOf": [
+            {
+              "properties": {
+                "changed": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "folder",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "change": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TreeChange"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "file",
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "TreeFolder": {
+          "properties": {
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
         },
         "TurnEnd": {
           "enum": [

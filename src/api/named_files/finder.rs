@@ -581,9 +581,9 @@ fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
 }
 
 fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
-    let text = text.trim_end_matches(['.', ',', ':', ';']);
+    let text = trim_punctuation(text);
     let wrappers = wrapping_brackets(text)?;
-    let text = text[wrappers..text.len() - wrappers].trim_end_matches(['.', ',', ':', ';']);
+    let text = trim_punctuation(&text[wrappers..text.len() - wrappers]);
     if URL_START.is_match(text) {
         return None;
     }
@@ -594,6 +594,18 @@ fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
         path,
         at,
     })
+}
+
+fn trim_punctuation(text: &str) -> &str {
+    let path = text.trim_end_matches([',', ':', ';']);
+    if path.ends_with("/.")
+        || path.ends_with("/..")
+        || cfg!(windows) && (path.ends_with("\\.") || path.ends_with("\\.."))
+    {
+        path
+    } else {
+        text.trim_end_matches(['.', ',', ':', ';'])
+    }
 }
 
 // Keep brackets that belong to a segment and strip pairs enclosing the
@@ -717,6 +729,9 @@ fn is_path(path: &str, quoted: bool) -> bool {
         || path.starts_with("../")
         || windows && (path.starts_with(".\\") || path.starts_with("..\\"));
     let separator = |ch| ch == '/' || windows && ch == '\\';
+    if path.ends_with(separator) {
+        return true;
+    }
     let name = path.rsplit(separator).next().unwrap_or_default();
     if name.is_empty() || matches!(name, "." | "..") {
         return false;

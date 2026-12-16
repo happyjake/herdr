@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
+use crate::api::schema::ChangeCheckout;
 use crate::platform::named_file::{self, Facts};
 
 use super::super::super::{policy::Policy, policy_cache::PolicySnapshot};
@@ -38,7 +39,16 @@ pub(in crate::api::named_files::changes) struct Index {
     pub(super) entries: Vec<Entry>,
     pub(super) truncated: bool,
     pub(super) took_ms: u64,
+    pub(in crate::api::named_files::changes) checkout: Option<ChangeCheckout>,
     verdicts: Verdicts,
+}
+
+pub(in crate::api::named_files::changes) struct LevelPaths {
+    pub(in crate::api::named_files::changes) folders: Vec<PathBuf>,
+    pub(in crate::api::named_files::changes) files: Vec<PathBuf>,
+    pub(in crate::api::named_files::changes) hidden: usize,
+    pub(in crate::api::named_files::changes) truncated: bool,
+    pub(in crate::api::named_files::changes) has_tracked: bool,
 }
 
 pub(super) struct Entry {
@@ -68,6 +78,78 @@ impl Index {
             .ok()
     }
 
+    /// Cut the raw-byte range before visiting its immediate children.
+    /// A whole child subtree occupies one consecutive interval within it.
+    pub(in crate::api::named_files::changes) fn level(
+        &self,
+        folder: &Path,
+        allowed: &[bool],
+    ) -> LevelPaths {
+        let mut prefix = Vec::new();
+        for part in folder.components() {
+            prefix.extend_from_slice(part.as_os_str().as_encoded_bytes());
+            prefix.push(b'/');
+        }
+        let (mut at, end) = if prefix.is_empty() {
+            (0, self.entries.len())
+        } else {
+            let start = self
+                .entries
+                .partition_point(|entry| bytes(entry) < prefix.as_slice());
+            let last = prefix.len() - 1;
+            prefix[last] = b'0';
+            let end = start
+                + self.entries[start..].partition_point(|entry| bytes(entry) < prefix.as_slice());
+            prefix[last] = b'/';
+            (start, end)
+        };
+        let mut level = LevelPaths {
+            folders: Vec::new(),
+            files: Vec::new(),
+            hidden: 0,
+            truncated: self.truncated,
+            has_tracked: at < end,
+        };
+        while at < end {
+            let entry = &self.entries[at];
+            let rest = &bytes(entry)[prefix.len()..];
+            if let Some(separator) = rest.iter().position(|&byte| byte == b'/') {
+                let mut upper = bytes(entry)[..prefix.len() + separator].to_vec();
+                upper.push(b'0');
+                let next = at
+                    + self.entries[at..end]
+                        .partition_point(|entry| bytes(entry) < upper.as_slice());
+                if allowed[at..next].contains(&true) {
+                    if let Some(name) = entry
+                        .path
+                        .strip_prefix(folder)
+                        .ok()
+                        .and_then(|path| path.components().next())
+                    {
+                        level.folders.push(name.as_os_str().into());
+                    }
+                } else {
+                    level.hidden += 1;
+                }
+                at = next;
+            } else {
+                if allowed[at] {
+                    if let Some(name) = entry.path.file_name() {
+                        level.files.push(name.into());
+                    }
+                } else {
+                    level.hidden += 1;
+                }
+                at += 1;
+            }
+        }
+        // A name sorts without its slash (for example "a" before "a-").
+        level
+            .folders
+            .sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        level
+    }
+
     fn retained_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>()
             + self
@@ -79,13 +161,17 @@ impl Index {
     }
 }
 
+fn bytes(entry: &Entry) -> &[u8] {
+    entry.path.as_os_str().as_encoded_bytes()
+}
+
 /// The kept name verdicts of `answer`'s list under `policy`. When they are
 /// not complete, the one pass for this list and policy generation is started
 /// or joined, and the caller waits for it within `hold`. A request
 /// whose hold ends leaves the pass running; a later request finds it further
 /// along or done. A pass ends early when `current` says its policy or its
 /// listing was replaced, or when its list is dropped.
-pub(super) fn verdicts(
+pub(in crate::api::named_files::changes) fn verdicts(
     answer: &Arc<Answer>,
     root: &Path,
     policy: &Arc<PolicySnapshot>,
@@ -222,12 +308,13 @@ pub(in crate::api::named_files::changes) fn read(
     let start = Instant::now();
     // Facts still valid by their own inputs are not read again: an index
     // change then costs the lane's check and ls-files.
-    match git.known_checkout() {
-        Some(checkout) => git.publish_checkout(checkout),
-        None => {
-            work.identify(git)?;
+    let checkout = match git.known_checkout() {
+        Some(checkout) => {
+            git.publish_checkout(checkout.clone());
+            checkout
         }
-    }
+        None => work.identify_index(git)?,
+    };
     let limit = path_limit();
     // Paths are folded as git prints them, so the job ends, and frees the
     // checkout's git slot, when ls-files exits. Names are judged apart from
@@ -259,6 +346,7 @@ pub(in crate::api::named_files::changes) fn read(
         entries,
         truncated,
         took_ms: ms(start.elapsed()),
+        checkout: Some(checkout),
         verdicts: Verdicts::default(),
     };
     tracing::debug!(
@@ -306,17 +394,18 @@ mod level_tests {
                 .collect(),
             truncated,
             took_ms: 0,
+            checkout: None,
             verdicts: Verdicts::default(),
         }
     }
 
-    // Replaced by the production level cutter once the proof is in place.
     fn cut(
-        _index: &Index,
-        _folder: &Path,
-        _allowed: &[bool],
+        index: &Index,
+        folder: &Path,
+        allowed: &[bool],
     ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, bool) {
-        panic!("tracked level cutter is unavailable")
+        let level = index.level(folder, allowed);
+        (level.folders, level.files, level.hidden, level.truncated)
     }
 
     #[test]

@@ -170,6 +170,7 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             while [ -e "$cwd/.git/stall-show" ]; do sleep .04; done;;
         *' ls-files '*)
             while [ -e "$cwd/.git/stall-index" ]; do sleep .04; done
+            if [ -e "$cwd/.git/fail-index" ]; then exit 75; fi
             if [ -e "$cwd/.git/mark-index-exit" ]; then
                 exit_code=0
                 /usr/bin/git "$@" || exit_code=$?

@@ -45,8 +45,8 @@ const HISTORY_LIMIT: usize = 10;
 /// [`Hold::wait`] or [`Hold::step`], so none runs past the deadline.
 #[derive(Clone, Copy)]
 pub(super) struct Hold<'a> {
-    deadline: Instant,
-    cancelled: &'a dyn Fn() -> bool,
+    pub(super) deadline: Instant,
+    pub(super) cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Hold<'_> {
@@ -489,6 +489,11 @@ fn handle(
                     })
                 })
                 .collect();
+            prepared.table.tree.remember_checkout(
+                policy.generation,
+                &prepared.repo.root,
+                &checkout,
+            );
             reply(
                 id,
                 ResponseResult::PaneFileSearch(PaneFileSearch {
