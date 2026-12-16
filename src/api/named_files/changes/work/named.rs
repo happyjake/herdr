@@ -30,7 +30,7 @@ pub(super) struct Checkout {
 struct Name {
     canonical: PathBuf,
     seq: u64,
-    named_at: NamedAt,
+    named_at: Instant,
 }
 
 impl Checkout {
@@ -51,7 +51,7 @@ impl Checkout {
         self.paths.entry(path).or_insert(Name {
             canonical,
             seq,
-            named_at: at,
+            named_at: at.time,
         });
     }
 
