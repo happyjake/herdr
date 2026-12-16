@@ -37,6 +37,7 @@ pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_
 use repository::{DiscoveryError, Repository};
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use work::handle_work;
+pub(super) use work::NamedDiscovery;
 
 const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;

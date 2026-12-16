@@ -665,6 +665,7 @@ pub(crate) struct PaneFiles {
     commits: Mutex<changes::CommitTable>,
     // The pane's current pass over its checkouts' counts.
     count_fill: Mutex<changes::CountFill>,
+    named_discovery: changes::NamedDiscovery,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }
@@ -733,13 +734,17 @@ impl PaneFiles {
             .collect()
     }
 
-    fn has_named_files(&self) -> bool {
-        !self
-            .ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .by_id
-            .is_empty()
+    fn named_version(&self) -> Option<u64> {
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        (!ids.by_id.is_empty()).then_some(ids.seq)
+    }
+
+    fn named_times(&self) -> HashMap<u64, Instant> {
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.by_id
+            .values()
+            .map(|entry| (entry.seq, entry.named_at))
+            .collect()
     }
 
     pub(crate) fn lookup(&self, file_id: &str) -> Option<ListedFile> {

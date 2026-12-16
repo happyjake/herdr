@@ -20,6 +20,9 @@ use super::{
     FamilyPane, PrepareError, Query, Work, HOLD, RETRY_MS,
 };
 
+mod named;
+pub(in crate::api::named_files) use named::NamedDiscovery;
+
 pub(super) const SECTION_LIMIT: usize = 12;
 const FILE_LIMIT: usize = 500;
 const SECTION_FILE_LIMIT: usize = 100;
@@ -28,12 +31,13 @@ const OWN_FRESH_FOR: Duration = Duration::from_secs(2);
 const SECTION_REFRESH_MS: u64 = 15_000;
 const NAMED_REFRESH_MS: u64 = 60_000;
 
+#[derive(Clone)]
 struct Candidate {
     repo: Repository,
     own: bool,
     in_reach: bool,
     panes: Vec<FamilyPane>,
-    named: Vec<(PathBuf, Instant)>,
+    named: Vec<(PathBuf, u64)>,
 }
 
 impl Candidate {
@@ -73,6 +77,7 @@ struct Prepared {
     table: Arc<PaneFiles>,
     candidates: BTreeMap<PathBuf, Candidate>,
     resolving: bool,
+    discovery_pending: bool,
 }
 
 fn candidates(
@@ -120,47 +125,38 @@ fn candidates(
             candidate.panes.push(pane);
         }
     }
-    let named = if table.has_named_files() {
-        let table = table.clone();
-        let listing = listing.clone();
-        let resolve = move || collect_named(reach, &table, &listing);
-        match deadline {
-            Some(deadline) => {
-                let (send, receive) = std::sync::mpsc::channel();
-                let limit = (Instant::now() + Duration::from_millis(90)).min(deadline);
-                let job = Box::new(move || {
-                    if Instant::now() < limit {
-                        let _ = send.send(resolve());
-                    }
-                });
-                if folders().try_send(job).is_ok() {
-                    receive.recv_timeout(remaining(limit)).ok()
+    let mut discovery_pending = false;
+    if let Some(version) = table.named_version() {
+        let discovered = if let Some(deadline) = deadline {
+            table
+                .named_discovery
+                .discover(reach, &table, listing, version, deadline)
+        } else {
+            named::Discovered {
+                candidates: Some(Arc::new(collect_named(reach, &table, listing))),
+                pending: false,
+            }
+        };
+        discovery_pending = discovered.pending;
+        if let Some(named) = discovered.candidates {
+            for (root, additional) in named.iter() {
+                if let Some(candidate) = candidates.get_mut(root) {
+                    candidate.in_reach = true;
+                    candidate.named.clone_from(&additional.named);
                 } else {
-                    None
+                    candidates.insert(root.clone(), additional.clone());
                 }
             }
-            None => Some(resolve()),
+        } else {
+            resolving = true;
         }
-    } else {
-        Some(BTreeMap::new())
-    };
-    if let Some(named) = named {
-        for (root, additional) in named {
-            if let Some(candidate) = candidates.get_mut(&root) {
-                candidate.in_reach = true;
-                candidate.named = additional.named;
-            } else {
-                candidates.insert(root, additional);
-            }
-        }
-    } else {
-        resolving = true;
     }
     Ok(Prepared {
         cwd,
         table,
         candidates,
         resolving,
+        discovery_pending,
     })
 }
 
@@ -169,6 +165,13 @@ fn collect_named(
     table: &PaneFiles,
     listing: &Listing,
 ) -> BTreeMap<PathBuf, Candidate> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HERDR_TEST_WORK_NAMED_WALK_DELAY").is_some()
+        && std::env::var_os("HOME")
+            .is_some_and(|home| PathBuf::from(home).join("slow-named-walk").is_file())
+    {
+        std::thread::sleep(Duration::from_millis(230));
+    }
     let Some(policy) = listing.policy.get() else {
         return BTreeMap::new();
     };
@@ -206,7 +209,7 @@ fn collect_named(
             .entry(root)
             .or_insert_with(|| Candidate::new(repo.clone()))
             .named
-            .push((path.to_path_buf(), entry.named_at));
+            .push((path.to_path_buf(), entry.seq));
     }
     candidates
 }
@@ -319,6 +322,7 @@ struct Queued {
     table: Arc<PaneFiles>,
     entries: Vec<Entry>,
     resolving: bool,
+    discovery_pending: bool,
 }
 
 fn read_number(var: &str, default: u64) -> u64 {
@@ -335,7 +339,12 @@ fn section_limit() -> usize {
     read_number("HERDR_TEST_WORK_SECTION_LIMIT", SECTION_LIMIT as u64) as usize
 }
 
-fn refresh_needed(entry: &Entry, count_only: bool, section: bool) -> bool {
+fn refresh_needed(
+    entry: &Entry,
+    count_only: bool,
+    section: bool,
+    named_at: Option<Instant>,
+) -> bool {
     let Some(kept) = &entry.evidence.latest else {
         return true;
     };
@@ -356,7 +365,7 @@ fn refresh_needed(entry: &Entry, count_only: bool, section: bool) -> bool {
     } else {
         let age = read_number("HERDR_TEST_WORK_NAMED_REFRESH_MS", NAMED_REFRESH_MS);
         kept.finished.elapsed() >= Duration::from_millis(age)
-            || candidate.named.iter().any(|(_, at)| *at > kept.finished)
+            || named_at.is_some_and(|at| at > kept.finished)
     }
 }
 
@@ -381,6 +390,7 @@ fn queue(
         .collect();
     entries.sort_unstable_by_key(order);
     let mut work = 0;
+    let named_times = prepared.table.named_times();
     for entry in &mut entries {
         let candidate = &entry.candidate;
         if !candidate.in_reach {
@@ -393,7 +403,13 @@ fn queue(
                 continue;
             }
         }
-        if refresh_needed(entry, count_only, section) {
+        let named_at = candidate
+            .named
+            .iter()
+            .filter_map(|(_, seq)| named_times.get(seq))
+            .max()
+            .copied();
+        if refresh_needed(entry, count_only, section, named_at) {
             entry.wants = true;
             entry.flight = shared.changes.queue_work(Work {
                 checkout_id: checkout_id(&candidate.repo.root),
@@ -412,6 +428,7 @@ fn queue(
         table: prepared.table,
         entries,
         resolving: prepared.resolving,
+        discovery_pending: prepared.discovery_pending,
     }
 }
 
@@ -491,6 +508,7 @@ pub(in crate::api) fn handle_work(
         table,
         mut entries,
         resolving,
+        discovery_pending,
     } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::Api(response))) => return response,
@@ -552,6 +570,7 @@ pub(in crate::api) fn handle_work(
         &listing,
         count_only,
         resolving,
+        discovery_pending,
     );
     result.took_ms = ms(start.elapsed().saturating_sub(own_wait));
     reply(id, ResponseResult::PaneWork(result))
@@ -564,10 +583,11 @@ fn render(
     listing: &Listing,
     count_only: bool,
     resolving: bool,
+    discovery_pending: bool,
 ) -> PaneWork {
     let mut sections = Vec::new();
     let mut grants = Vec::new();
-    let mut pending = 0;
+    let mut pending = usize::from(discovery_pending);
     let mut more = 0;
     let mut work = 0;
     let mut total = 0;
