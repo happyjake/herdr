@@ -294,9 +294,16 @@ impl Drop for ResolverSlot {
 
 impl Lane {
     pub(super) fn confirmation_slot(&self) -> Option<ResolverSlot> {
+        let limit = JOBS * 2;
+        #[cfg(debug_assertions)]
+        let limit = std::env::var("HERDR_TEST_CONFIRMATION_SLOTS")
+            .ok()
+            .and_then(|limit| limit.parse().ok())
+            .filter(|&test_limit| (1..=limit).contains(&test_limit))
+            .unwrap_or(limit);
         self.confirming
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                (active < JOBS * 2).then_some(active + 1)
+                (active < limit).then_some(active + 1)
             })
             .ok()
             .map(|_| ResolverSlot(self.confirming.clone()))

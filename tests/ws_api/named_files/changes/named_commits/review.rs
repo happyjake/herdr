@@ -13,7 +13,7 @@ fn until_time<T>(limit: Duration, mut get: impl FnMut() -> Option<T>) -> Option<
     }
 }
 
-fn next_commit(root: &Path, name: &str) -> String {
+pub(super) fn next_commit(root: &Path, name: &str) -> String {
     fs::write(root.join(name), name).unwrap();
     commit(root);
     tip(root)

@@ -261,12 +261,53 @@ fn unreached_hashes_and_foreign_commit_ids_are_refused() {
     let foreign_id = show(fixture, &foreign_pane, &foreign_hash);
     let hash = tip(&own);
     print(fixture, &pane, &format!("{foreign_hash}\n{hash}"));
-    marked(fixture, &pane, &hash);
+    let own_id = marked(fixture, &pane, &hash);
     assert_eq!(marks(&read(fixture, &pane, true, 24)).len(), 1);
     for id in [&foreign_id, &json!("k_unissued")] {
         assert_eq!(code(&card(fixture, &pane, id)), "commit_unknown");
         let reply = fixture.request("pane.commit.files", json!({"pane_id":pane,"id":id}));
         assert_eq!(code(&reply), "commit_unknown");
+    }
+    let foreign_files = files(fixture, &foreign_pane, &foreign_id);
+    let foreign_file = &file(&foreign_files, "other.txt")["id"];
+    for file_id in [foreign_file, &json!("g_commit_unissued")] {
+        for (method, params) in [
+            ("pane.file.open", json!({"pane_id":pane,"file_id":file_id})),
+            (
+                "pane.file.chunk",
+                json!({"pane_id":pane,"file_id":file_id,"version":"v_unknown","offset":0}),
+            ),
+            ("pane.change.hunks", json!({"pane_id":pane,"id":file_id})),
+            ("pane.change.open", json!({"pane_id":pane,"id":file_id})),
+            ("pane.file.stat", json!({"pane_id":pane,"file_id":file_id})),
+            (
+                "pane.file.ticket",
+                json!({"pane_id":pane,"file_id":file_id,"version":"v_unknown"}),
+            ),
+            (
+                "pane.file.related",
+                json!({"pane_id":pane,"file_id":file_id}),
+            ),
+            (
+                "pane.file.history",
+                json!({"pane_id":pane,"file_id":file_id}),
+            ),
+            (
+                "pane.line.change",
+                json!({"pane_id":pane,"file_id":file_id,"line":1,"version":"v_unknown"}),
+            ),
+            (
+                "pane.name.find",
+                json!({"pane_id":pane,"file_id":file_id,"name":"other"}),
+            ),
+            (
+                "pane.commit.change",
+                json!({"pane_id":pane,"id":own_id,"file_id":file_id}),
+            ),
+        ] {
+            let reply = fixture.request(method, params);
+            assert_eq!(code(&reply), "change_unknown", "{method}: {reply}");
+        }
     }
 }
 
@@ -615,7 +656,11 @@ fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
     let id = show(fixture, &pane, &tip(&other));
     let listed = files(fixture, &pane, &id);
     let file_id = &file(&listed, "other.txt")["id"];
-    assert_eq!(named(fixture, &pane)["groups"].as_array().unwrap().len(), 1);
+    let groups = named(fixture, &pane);
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
+    let change_id =
+        door::valid_change_file(fixture, &pane, &groups["groups"][0]["checkout"]["id"], &id);
+    let version = door::warm_commit_file(fixture, &pane, file_id);
 
     fs::remove_file(anchor).unwrap();
     let started = Instant::now();
@@ -628,14 +673,19 @@ fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
         ("pane.commit.card", json!({"pane_id":pane,"id":id})),
         (
             "pane.commit.change",
-            json!({"pane_id":pane,"id":id,"file_id":file_id}),
+            json!({"pane_id":pane,"id":id,"file_id":change_id}),
         ),
         ("pane.file.open", json!({"pane_id":pane,"file_id":file_id})),
+        (
+            "pane.file.chunk",
+            json!({"pane_id":pane,"file_id":file_id,"version":version,"offset":0}),
+        ),
         ("pane.change.hunks", json!({"pane_id":pane,"id":file_id})),
         ("pane.change.open", json!({"pane_id":pane,"id":file_id})),
     ] {
         let reply = fixture.request(method, args);
         assert_eq!(code(&reply), "commit_unknown", "{method}: {reply}");
+        assert!(reply.get("result").is_none(), "{method}: {reply}");
     }
     assert_eq!(named(fixture, &pane)["groups"], json!([]));
     loop {
@@ -720,5 +770,7 @@ fn windows_take_sixty_four_candidates_and_the_oldest_naming_is_evicted_at_513() 
     assert_eq!(group["more"], true);
 }
 
+#[path = "named_commits/door.rs"]
+mod door;
 #[path = "named_commits/review.rs"]
 mod review;
