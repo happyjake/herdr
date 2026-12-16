@@ -3,15 +3,16 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::schema::{
-    ChangeKind, ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason, WorkSection,
+    ChangeKind, ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason,
+    WorkSection, WrittenState,
 };
 use crate::api::ApiRequestSender;
 
-use super::super::{Listing, PaneFiles, SharedNamedFiles};
+use super::super::{written::View, Listing, PaneFiles, SharedNamedFiles};
 use super::checkouts::{self, Walk};
 use super::git_lane::{Flight, Lane, Ready, WorkEvidence};
 use super::repository::Repository;
@@ -38,6 +39,7 @@ struct Candidate {
     independently_reached: bool,
     panes: Vec<FamilyPane>,
     named: Option<Arc<named::Checkout>>,
+    written_at: Option<Instant>,
 }
 
 impl Candidate {
@@ -49,6 +51,7 @@ impl Candidate {
             independently_reached: true,
             panes: Vec::new(),
             named: None,
+            written_at: None,
         }
     }
 
@@ -67,6 +70,13 @@ impl Candidate {
         self.named
             .as_ref()
             .is_some_and(|named| named.matches(&report.work_paths))
+    }
+
+    fn written_in(&self, ready: Option<&Ready>, view: &View) -> bool {
+        let Some(Answer::Listed(report)) = ready.map(|ready| ready.answer.as_ref()) else {
+            return false;
+        };
+        view.matches(&self.repo.root, &report.work_paths)
     }
 
     fn still_named(
@@ -95,6 +105,7 @@ struct Prepared {
     candidates: BTreeMap<PathBuf, Candidate>,
     resolving: bool,
     discovery_pending: bool,
+    written: View,
 }
 
 fn candidates(
@@ -113,7 +124,13 @@ fn candidates(
         Some(deadline) => resolve_family(context, listing, deadline),
         None => (checkouts::resolve_family(context, policy), false),
     };
-    let reach = checkouts::family_reach(cwd.as_deref(), &family, policy);
+    let mut reach = checkouts::family_reach(cwd.as_deref(), &family, policy);
+    let written = context.written.view(listing);
+    let written_repos = written.repos();
+    checkouts::add_written_reach(
+        &mut reach,
+        written_repos.iter().map(|candidate| candidate.repo.clone()),
+    );
     let commons: HashSet<_> = reach
         .repositories
         .iter()
@@ -140,6 +157,14 @@ fn candidates(
             });
         if candidate.panes.len() < 3 {
             candidate.panes.push(pane);
+        }
+    }
+    for written in written_repos {
+        if commons.contains(&written.repo.common_dir) {
+            let candidate = candidates
+                .entry(written.repo.root.clone())
+                .or_insert_with(|| Candidate::new(written.repo));
+            candidate.written_at = Some(written.observed);
         }
     }
     let mut discovery_pending = false;
@@ -172,6 +197,7 @@ fn candidates(
         candidates,
         resolving,
         discovery_pending,
+        written,
     })
 }
 
@@ -307,21 +333,23 @@ pub(super) fn marks(context: &Context, listing: &Arc<Listing>, lane: &Lane) -> H
     let Ok(prepared) = candidates(context, listing, None) else {
         return HashSet::new();
     };
+    let written = prepared.written;
     let mut entries: Vec<_> = prepared
         .candidates
         .into_values()
         .filter(|candidate| candidate.in_reach)
         .filter_map(|candidate| {
             let evidence = lane.work_evidence(&candidate.repo, listing);
-            (candidate.definite() || candidate.named_in(evidence.listed.as_ref())).then_some(
-                Entry {
-                    candidate,
-                    evidence,
-                    flight: None,
-                    running: false,
-                    wants: false,
-                },
-            )
+            (candidate.definite()
+                || candidate.named_in(evidence.listed.as_ref())
+                || candidate.written_in(evidence.listed.as_ref(), &written))
+            .then_some(Entry {
+                candidate,
+                evidence,
+                flight: None,
+                running: false,
+                wants: false,
+            })
         })
         .collect();
     entries.sort_unstable_by_key(order);
@@ -346,6 +374,7 @@ struct Queued {
     entries: Vec<Entry>,
     resolving: bool,
     discovery_pending: bool,
+    written: View,
 }
 
 fn read_number(var: &str, default: u64) -> u64 {
@@ -426,7 +455,9 @@ fn queue(
         if !candidate.in_reach {
             continue;
         }
-        let section = candidate.definite() || candidate.named_in(entry.evidence.listed.as_ref());
+        let section = candidate.definite()
+            || candidate.named_in(entry.evidence.listed.as_ref())
+            || candidate.written_in(entry.evidence.listed.as_ref(), &prepared.written);
         if section {
             work += 1;
             if work > section_limit() {
@@ -437,7 +468,12 @@ fn queue(
             .named
             .as_ref()
             .and_then(|named| named.newest_at(&prepared.table));
-        if refresh_needed(entry, count_only, section, named_at) {
+        if refresh_needed(
+            entry,
+            count_only,
+            section,
+            named_at.max(candidate.written_at),
+        ) {
             entry.wants = true;
             entry.flight = queue_listing(
                 &candidate.repo,
@@ -454,6 +490,7 @@ fn queue(
         entries,
         resolving: prepared.resolving,
         discovery_pending: prepared.discovery_pending,
+        written: prepared.written,
     }
 }
 
@@ -499,7 +536,7 @@ fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>
     )
 }
 
-fn not_known(id: String) -> String {
+fn not_known(id: String, written: Option<WrittenState>) -> String {
     reply(
         id,
         ResponseResult::PaneWork(PaneWork {
@@ -513,6 +550,8 @@ fn not_known(id: String) -> String {
             took_ms: 0,
             retry_ms: Some(RETRY_MS),
             reason: None,
+            written: written.filter(|status| *status != WrittenState::None),
+            outside: None,
         }),
     )
 }
@@ -524,7 +563,7 @@ pub(in crate::api) fn handle_work(
     shared: &SharedNamedFiles,
 ) -> String {
     let start = Instant::now();
-    let deadline = start + HOLD;
+    let deadline = start + HOLD - Duration::from_millis(8);
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
@@ -534,8 +573,15 @@ pub(in crate::api) fn handle_work(
     let request_id = id.clone();
     let api_tx = api_tx.clone();
     let count_only = params.count_only;
+    let written = Arc::new(OnceLock::new());
+    let capture = written.clone();
     let Some(receiver) = shared.changes.resolve(move || {
         let context = lookup_pane(request_id, params.pane_id, &api_tx)?;
+        if let Some(owner) = context.table.upgrade() {
+            context.written.watch_outside(&owner, &snapshot);
+        }
+        context.written.kick(&snapshot);
+        let _ = capture.set(context.written.clone());
         let prepared = candidates(
             &context,
             &snapshot,
@@ -552,21 +598,35 @@ pub(in crate::api) fn handle_work(
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::Api(response))) => return response,
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
-        _ => return not_known(id),
+        _ => {
+            return not_known(
+                id,
+                written
+                    .get()
+                    .filter(|_| !count_only)
+                    .and_then(|family| family.view(&listing).status()),
+            )
+        }
     };
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
     if !Arc::ptr_eq(&listing, &shared.current()) {
         return if shared.enabled() {
-            not_known(id)
+            not_known(id, None)
         } else {
             failure(id, "named_files_off")
         };
     }
     match result {
         Some(result) => reply(id, ResponseResult::PaneWork(result)),
-        None => not_known(id),
+        None => not_known(
+            id,
+            written
+                .get()
+                .filter(|_| !count_only)
+                .and_then(|family| family.view(&listing).status()),
+        ),
     }
 }
 
@@ -650,6 +710,7 @@ fn render(
         entries,
         resolving,
         discovery_pending,
+        written,
     } = queued;
     let policy = &listing.policy.get()?.policy;
     let mut sections = Vec::new();
@@ -679,7 +740,8 @@ fn render(
             continue;
         }
         let named = candidate.named_in(entry.evidence.listed.as_ref());
-        if !candidate.definite() && !named {
+        let agent_wrote = candidate.written_in(entry.evidence.listed.as_ref(), &written);
+        if !candidate.definite() && !named && !agent_wrote {
             if held.is_none() {
                 pending += usize::from(running);
                 partial |= entry.wants;
@@ -714,6 +776,7 @@ fn render(
             continue;
         }
         if !candidate.definite()
+            && !agent_wrote
             && !candidate.still_named(entry.evidence.listed.as_ref(), &table, policy)
         {
             continue;
@@ -722,6 +785,7 @@ fn render(
             (candidate.own, WorkReason::Own),
             (candidate.started(), WorkReason::Started),
             (named, WorkReason::Named),
+            (agent_wrote, WorkReason::Written),
         ]
         .into_iter()
         .filter_map(|(yes, why)| yes.then_some(why))
@@ -739,6 +803,7 @@ fn render(
             files: None,
             cut: None,
             reason: None,
+            agent: None,
         };
         match answer {
             Some(Answer::Listed(report)) => {
@@ -751,6 +816,10 @@ fn render(
                 section.changed_ms = report.changed_ms;
                 section.age_ms = held.map(|ready| ms(ready.finished.elapsed()));
                 if !count_only {
+                    if written.status() == Some(WrittenState::Ready) {
+                        section.agent =
+                            Some(written.count(&candidate.repo.root, &report.work_paths));
+                    }
                     if held.is_some_and(|ready| ready.count_only) {
                         partial = true;
                     } else {
@@ -768,6 +837,7 @@ fn render(
                                 cwd.as_deref(),
                                 &table,
                                 listing,
+                                Some(&written),
                             );
                             left -= files.len();
                             shown = shown.saturating_sub(judged.hidden + judged.stale);
@@ -806,6 +876,7 @@ fn render(
     partial |= pending > 0;
     let reason = reason
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
+    let status = (!count_only).then(|| written.status()).flatten();
     Some(PaneWork {
         sections: Some(sections),
         total: Some(total),
@@ -815,8 +886,10 @@ fn render(
         partial,
         age_ms: 0,
         took_ms: 0,
-        retry_ms: partial.then_some(RETRY_MS),
+        retry_ms: (partial || status == Some(WrittenState::Reading)).then_some(RETRY_MS),
         reason,
+        written: status,
+        outside: (!count_only).then(|| written.outside(&table)).flatten(),
     })
 }
 

@@ -1,11 +1,11 @@
 mod checkout;
-mod checkouts;
+pub(super) mod checkouts;
 mod commit_files;
 mod commits;
 mod git_lane;
 mod named_commits;
 mod past;
-mod repository;
+pub(super) mod repository;
 mod search;
 mod work;
 
@@ -21,13 +21,14 @@ use crate::api::{
     schema::{
         ChangeHunksResult, ChangeListReason, ChangeOpenResult, ChangedFile, Method, PaneChange,
         PaneChangeHunks, PaneChangeHunksParams, PaneChangeList, PaneChangeOpenParams,
-        PaneChangesParams, Request, ResponseResult, SuccessResponse,
+        PaneChangesParams, Request, ResponseResult, SuccessResponse, WrittenState,
     },
     server::error_response_json,
     ApiRequestMessage, ApiRequestSender,
 };
 use crate::pane::PaneProcessProbe;
 
+use super::written::View;
 use super::{open::OpenState, policy, ListedFile, Listing, PaneFiles, SharedNamedFiles};
 use checkout::{ms, Answer, Query, Work};
 pub(in crate::api) use checkouts::handle_checkouts;
@@ -61,10 +62,12 @@ struct Context {
     cwd: Option<PathBuf>,
     table: Weak<PaneFiles>,
     family: Vec<FamilyPane>,
+    written: super::WrittenFamily,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct FamilyPane {
+    pub(crate) id: crate::layout::PaneId,
     pub(crate) pane: crate::api::schema::WorkPane,
     pub(crate) probe: Option<PaneProcessProbe>,
     pub(crate) cwd: PathBuf,
@@ -125,12 +128,14 @@ impl PaneChangesCapture {
         cwd: Option<PathBuf>,
         table: &Arc<PaneFiles>,
         family: Vec<FamilyPane>,
+        written: super::WrittenFamily,
     ) {
         let _ = self.0.set(Context {
             probe,
             cwd,
             table: Arc::downgrade(table),
             family,
+            written,
         });
     }
 }
@@ -318,7 +323,7 @@ fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + HOLD;
+    let deadline = Instant::now() + HOLD - Duration::from_millis(20);
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
@@ -329,8 +334,17 @@ fn handle(
     let request_params = params.clone();
     let api_tx = api_tx.clone();
     let access = shared.access.clone();
+    let written = Arc::new(OnceLock::new());
+    let capture = written.clone();
     let Some(receiver) = shared.changes.resolve(move || {
         let context = lookup_pane(request_id, pane_id, &api_tx)?;
+        if matches!(request_params, QueryParams::List { .. }) {
+            if let Some(owner) = context.table.upgrade() {
+                context.written.watch_outside(&owner, &policy);
+            }
+            context.written.kick(&policy);
+            let _ = capture.set(context.written.clone());
+        }
         prepare(lane, context, request_params, policy, access)
     }) else {
         return failure(id, "changes_busy");
@@ -342,11 +356,30 @@ fn handle(
         submission,
     } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(PrepareError::NoCheckout(reason))) => return no_checkout(id, &params, reason),
-        Ok(Err(PrepareError::RepositoryRefused)) => return repository_refused(id, &params),
+        Ok(Err(PrepareError::NoCheckout(reason))) => {
+            return no_checkout(
+                id,
+                &params,
+                reason,
+                written.get().map(|family| family.view(&listing)).as_ref(),
+            )
+        }
+        Ok(Err(PrepareError::RepositoryRefused)) => {
+            return repository_refused(
+                id,
+                &params,
+                written.get().map(|family| family.view(&listing)).as_ref(),
+            )
+        }
         Ok(Err(PrepareError::Api(response))) => return response,
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
-        Ok(Err(PrepareError::Pending)) | Err(_) => return pending(id, params),
+        Ok(Err(PrepareError::Pending)) | Err(_) => {
+            return pending(
+                id,
+                params,
+                written.get().map(|family| family.view(&listing)).as_ref(),
+            )
+        }
     };
     let cached = submission.kept.is_some();
     let refreshing = cached && submission.flight.is_some();
@@ -361,8 +394,9 @@ fn handle(
         return failure(id, "named_files_off");
     }
     if !Arc::ptr_eq(&current, &listing) {
-        return pending(id, params);
+        return pending(id, params, None);
     }
+    let written = written.get().map(|family| family.view(&listing));
     if let (QueryParams::Hunks(_), Some(ready)) = (&params, &answer) {
         shared.changes.discard_hunks_answer(&root, ready);
     }
@@ -371,20 +405,38 @@ fn handle(
         .filter(|_| cached)
         .map(|ready| ms(ready.finished.elapsed()));
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
-        (Some(Answer::Listed(report)), QueryParams::List { count_only, .. }) => reply(
-            id,
-            ResponseResult::PaneChanges(PaneChangeList {
-                checkout: Some(report.checkout.clone()),
-                files: (!count_only).then(|| file_rows(report, &root, &cwd, &table, &listing)),
-                total: report.total,
-                hidden: report.hidden,
-                partial: false,
-                age_ms: age.unwrap_or_default(),
-                took_ms: report.took_ms,
-                retry_ms: refreshing.then_some(RETRY_MS),
-                reason: None,
-            }),
-        ),
+        (Some(Answer::Listed(report)), QueryParams::List { count_only, .. }) => {
+            let marks = written.as_ref().filter(|_| !count_only);
+            let agent = marks
+                .filter(|view| view.status() == Some(WrittenState::Ready))
+                .map(|view| view.count(&root, &report.work_paths));
+            list_reply(
+                id,
+                PaneChangeList {
+                    checkout: Some(report.checkout.clone()),
+                    files: (!count_only).then(|| {
+                        file_rows_from(
+                            report.rows.iter(),
+                            &root,
+                            Some(&cwd),
+                            &table,
+                            &listing,
+                            marks,
+                        )
+                    }),
+                    total: report.total,
+                    hidden: report.hidden,
+                    partial: false,
+                    age_ms: age.unwrap_or_default(),
+                    took_ms: report.took_ms,
+                    retry_ms: refreshing.then_some(RETRY_MS),
+                    reason: None,
+                    written: None,
+                    agent,
+                },
+                marks,
+            )
+        }
         (Some(Answer::Opened { result, .. }), QueryParams::Open(change_id)) => {
             let mut result = (**result).clone();
             if let ChangeOpenResult::Ready {
@@ -413,12 +465,14 @@ fn handle(
             let mut list = empty(count_only);
             list.took_ms = *took;
             list.reason = Some(ChangeListReason::GitFailed);
-            reply(id, ResponseResult::PaneChanges(list))
+            list_reply(id, list, written.as_ref().filter(|_| !count_only))
         }
         (Some(Answer::Refused), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
             failure(id, "change_refused")
         }
-        (Some(Answer::RepositoryRefused), params) => repository_refused(id, &params),
+        (Some(Answer::RepositoryRefused), params) => {
+            repository_refused(id, &params, written.as_ref())
+        }
         (
             Some(Answer::Gone | Answer::HunksGone { .. }),
             QueryParams::Open(_) | QueryParams::Hunks(_),
@@ -426,7 +480,7 @@ fn handle(
         (Some(Answer::GitFailed(_)), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
             failure(id, "git_failed")
         }
-        (_, params) => pending(id, params),
+        (_, params) => pending(id, params, written.as_ref()),
     }
 }
 
@@ -602,22 +656,13 @@ fn checkout_id(root: &Path) -> String {
     format!("c_{}", URL_SAFE_NO_PAD.encode(&hash.finalize()[..16]))
 }
 
-fn file_rows(
-    report: &checkout::Report,
-    root: &Path,
-    cwd: &Path,
-    table: &PaneFiles,
-    listing: &Listing,
-) -> Vec<ChangedFile> {
-    file_rows_from(report.rows.iter(), root, Some(cwd), table, listing)
-}
-
 fn file_rows_from<'a>(
     rows: impl Iterator<Item = &'a checkout::Row>,
     root: &Path,
     cwd: Option<&Path>,
     table: &PaneFiles,
     listing: &Listing,
+    written: Option<&View>,
 ) -> Vec<ChangedFile> {
     let mut table = table
         .changed_ids
@@ -652,6 +697,7 @@ fn file_rows_from<'a>(
                 untracked: target.untracked,
                 uncommitted: row.uncommitted,
                 hash: row.hash.clone(),
+                written: written.is_some_and(|view| view.contains(&full)),
             })
         })
         .collect();
@@ -670,16 +716,26 @@ fn empty(count_only: bool) -> PaneChangeList {
         took_ms: 0,
         retry_ms: None,
         reason: None,
+        written: None,
+        agent: None,
     }
 }
 
-fn pending(id: String, params: QueryParams) -> String {
+fn list_reply(id: String, mut list: PaneChangeList, written: Option<&View>) -> String {
+    list.written = written.and_then(View::status);
+    if list.written == Some(WrittenState::Reading) {
+        list.retry_ms = Some(RETRY_MS);
+    }
+    reply(id, ResponseResult::PaneChanges(list))
+}
+
+fn pending(id: String, params: QueryParams, written: Option<&View>) -> String {
     match params {
         QueryParams::List { count_only, .. } => {
             let mut list = empty(count_only);
             list.partial = true;
             list.retry_ms = Some(RETRY_MS);
-            reply(id, ResponseResult::PaneChanges(list))
+            list_reply(id, list, written.filter(|_| !count_only))
         }
         QueryParams::Open(change_id) => reply(
             id,
@@ -704,20 +760,31 @@ fn pending(id: String, params: QueryParams) -> String {
     }
 }
 
-fn no_checkout(id: String, params: &QueryParams, reason: ChangeListReason) -> String {
+fn no_checkout(
+    id: String,
+    params: &QueryParams,
+    reason: ChangeListReason,
+    written: Option<&View>,
+) -> String {
     match params {
         QueryParams::List { count_only, .. } => {
             let mut list = empty(*count_only);
             list.reason = Some(reason);
-            reply(id, ResponseResult::PaneChanges(list))
+            let written = written.filter(|_| !*count_only);
+            if written.and_then(View::status) == Some(WrittenState::Ready)
+                && reason == ChangeListReason::NoCheckout
+            {
+                list.agent = Some(0);
+            }
+            list_reply(id, list, written)
         }
         QueryParams::Open(_) | QueryParams::Hunks(_) => failure(id, "change_gone"),
     }
 }
 
-fn repository_refused(id: String, params: &QueryParams) -> String {
+fn repository_refused(id: String, params: &QueryParams, written: Option<&View>) -> String {
     match params {
-        QueryParams::List { .. } => no_checkout(id, params, ChangeListReason::NoCheckout),
+        QueryParams::List { .. } => no_checkout(id, params, ChangeListReason::NoCheckout, written),
         QueryParams::Open(_) | QueryParams::Hunks(_) => failure(id, "change_refused"),
     }
 }

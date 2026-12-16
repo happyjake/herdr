@@ -1,0 +1,686 @@
+mod audit;
+mod follow;
+mod parser;
+#[cfg(all(test, unix))]
+mod parser_tests;
+mod records;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use super::changes::{checkouts::Walk, repository::Repository};
+use super::policy::Policy;
+use super::policy_cache::PolicySnapshot;
+use super::{ListedFile, Listing, PaneFiles};
+use crate::api::schema::{OutsideFile, OutsideFiles, WrittenState};
+use audit::Audit;
+pub(crate) use records::Session;
+
+const INTERVAL: Duration = Duration::from_secs(2);
+const REPOSITORY_PATHS: usize = 256;
+const OUTSIDE_LIMIT: usize = 100;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn lane() -> Option<&'static mpsc::Sender<Job>> {
+    static LANE: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    LANE.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<Job>();
+        let receive = Arc::new(Mutex::new(receive));
+        let mut started = false;
+        for _ in 0..2 {
+            let receive = receive.clone();
+            started |= crate::thread_spawn::spawn_named(audit::WORKER, move || {
+                crate::platform::lower_background_thread_priority();
+                loop {
+                    let next = receive
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    match next {
+                        Ok(work) => work(),
+                        Err(_) => break,
+                    }
+                }
+            })
+            .is_ok();
+        }
+        started.then_some(send)
+    })
+    .as_ref()
+}
+
+#[derive(Default)]
+pub(super) struct PaneWritten {
+    generation: AtomicU64,
+    state: Mutex<State>,
+    outside: Mutex<FamilyOutside>,
+    outside_watchers: Mutex<Vec<Weak<PaneFiles>>>,
+    ids: Mutex<OutsideIds>,
+}
+
+impl fmt::Debug for PaneWritten {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaneWritten").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    session: Option<Session>,
+    records: records::Records,
+    held: Option<Arc<Snapshot>>,
+    running: bool,
+    finished: Option<Instant>,
+    found: bool,
+}
+
+struct Snapshot {
+    config: Weak<Listing>,
+    policy: Option<Arc<PolicySnapshot>>,
+    records: HashSet<PathBuf>,
+    paths: HashSet<PathBuf>,
+    repos: Vec<WrittenRepo>,
+    outside: Vec<Outside>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::api::named_files) struct WrittenRepo {
+    pub(in crate::api::named_files) repo: Repository,
+    pub(in crate::api::named_files) ms: u64,
+    pub(in crate::api::named_files) observed: Instant,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Outside {
+    file: ListedFile,
+    name: String,
+    path: String,
+    ms: u64,
+    size: u64,
+}
+
+impl PaneWritten {
+    pub(super) fn sync(&self, session: Option<Session>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.session != session {
+            self.generation.fetch_add(1, Ordering::Release);
+            let old = std::mem::take(&mut *state);
+            state.session = session;
+            state.running = old.running;
+            drop(state);
+            if old.session.is_some() {
+                if let Some(lane) = lane() {
+                    let _ = lane.send(Box::new(move || drop(old)));
+                }
+            }
+        }
+    }
+
+    fn kick(owner: &Arc<PaneFiles>, listing: &Arc<Listing>) {
+        let pane = &owner.written;
+        let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.running
+            || state
+                .finished
+                .is_some_and(|finished| finished.elapsed() < INTERVAL)
+            || owner.is_retired()
+        {
+            return;
+        }
+        let (Some(session), Some(lane)) = (state.session.clone(), lane()) else {
+            return;
+        };
+        let owner = Arc::downgrade(owner);
+        let listing = listing.clone();
+        let generation = pane.generation.load(Ordering::Acquire);
+        state.running = lane
+            .send(Box::new(move || {
+                if let Some(owner) = owner.upgrade() {
+                    Self::run(owner, listing, session, generation);
+                }
+            }))
+            .is_ok();
+    }
+
+    fn run(owner: Arc<PaneFiles>, listing: Arc<Listing>, session: Session, generation: u64) {
+        let pane = &owner.written;
+        let active =
+            || !owner.is_retired() && pane.generation.load(Ordering::Acquire) == generation;
+        let mut records = {
+            let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !active() {
+                state.running = false;
+                return;
+            }
+            std::mem::take(&mut state.records)
+        };
+        let home = crate::worktree::home_dir().and_then(|home| home.canonicalize().ok());
+        let mut audit = Audit::new(home.as_deref());
+        let start = Instant::now();
+        let result = records.read(&session, home.as_deref(), &mut audit, active);
+        let found = records.has_main();
+        let held = match result {
+            Ok(Some(facts)) if active() => {
+                Some(Arc::new(Snapshot::build(facts, &listing, &mut audit)))
+            }
+            Err(_) => {
+                records = records::Records::default();
+                None
+            }
+            _ => None,
+        };
+        audit.finish(start);
+        let previous = pane
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held
+            .clone();
+        let changed = match (&previous, &held) {
+            (Some(previous), Some(next)) => !previous.equivalent(next),
+            (None, None) => false,
+            _ => true,
+        };
+        let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active() {
+            state.running = false;
+            return;
+        }
+        state.records = records;
+        state.found = found;
+        if changed {
+            let old = std::mem::replace(&mut state.held, held);
+            drop(state);
+            drop(old);
+            let watchers = pane
+                .outside_watchers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for watcher in watchers.into_iter().filter_map(|watcher| watcher.upgrade()) {
+                watcher.written.refresh_outside();
+            }
+            state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+        if active() {
+            state.finished = Some(Instant::now());
+        }
+        state.running = false;
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.paths.contains(path))
+    }
+
+    pub(super) fn open(&self, id: &str) -> Option<ListedFile> {
+        let ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = ids.by_id.get(id)?;
+        entry
+            .sources
+            .iter()
+            .any(|owner| {
+                owner.upgrade().is_some_and(|owner| {
+                    !owner.is_retired() && owner.written.contains(&entry.file.canonical)
+                })
+            })
+            .then(|| entry.file.clone())
+    }
+
+    fn refresh_outside(&self) {
+        let (family, listing, version) = {
+            let mut state = self.outside.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(listing) = state.listing.upgrade() else {
+                return;
+            };
+            state.version += 1;
+            (state.family.clone(), listing, state.version)
+        };
+        let view = family.view(&listing);
+        let next = Arc::new(OutsideSummary::build(view.held));
+        let mut state = self.outside.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.version == version {
+            state.held = Some(next);
+        }
+    }
+}
+
+impl Snapshot {
+    fn equivalent(&self, other: &Self) -> bool {
+        self.config.ptr_eq(&other.config)
+            && self.policy.as_ref().map(|policy| policy.generation)
+                == other.policy.as_ref().map(|policy| policy.generation)
+            && self.records == other.records
+            && self.paths == other.paths
+            && self.repos == other.repos
+            && self.outside == other.outside
+    }
+
+    fn build(facts: records::ReadFacts, listing: &Arc<Listing>, audit: &mut Audit) -> Self {
+        let snapshot = listing.policy.get();
+        let policy = snapshot.as_ref().map(|snapshot| &snapshot.policy);
+        let mut paths = HashSet::new();
+        let mut outside = HashMap::<PathBuf, Outside>::new();
+        let mut repos = HashMap::<PathBuf, WrittenRepo>::new();
+        let mut walk = policy.map(Walk::new);
+        for (index, (path, fact)) in facts.writes.newest().enumerate() {
+            paths.insert(path.to_owned());
+            let (Some(walk), Some(policy)) = (&mut walk, policy) else {
+                continue;
+            };
+            audit.inspect();
+            let Ok(judged) = policy.judge_listing(path) else {
+                continue;
+            };
+            let Some(file) = judged else { continue };
+            paths.insert(file.canonical.clone());
+            let Some(folder) = file.canonical.parent() else {
+                continue;
+            };
+            if let Some(root) = walk.root_of(folder) {
+                if index < REPOSITORY_PATHS {
+                    if let Some(repo) = walk.repository(&root) {
+                        repos
+                            .entry(root)
+                            .and_modify(|held| {
+                                held.observed = held.observed.max(fact.observed);
+                            })
+                            .or_insert(WrittenRepo {
+                                repo,
+                                ms: fact.ms,
+                                observed: fact.observed,
+                            });
+                    }
+                }
+            } else if let Some(name) = file
+                .canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            {
+                outside
+                    .entry(file.canonical.clone())
+                    .or_insert_with(|| Outside {
+                        name,
+                        path: policy.display_path(&file.canonical),
+                        ms: fact.ms,
+                        size: file.facts.size,
+                        file: ListedFile {
+                            canonical: file.canonical,
+                            spelling: path.to_owned(),
+                        },
+                    });
+            }
+        }
+        let mut repos: Vec<_> = repos.into_values().collect();
+        repos.sort_unstable_by(|a, b| (b.ms, &b.repo.root).cmp(&(a.ms, &a.repo.root)));
+        let mut outside: Vec<_> = outside.into_values().collect();
+        sort_outside(&mut outside);
+        Self {
+            records: facts.paths.into_iter().collect(),
+            paths,
+            repos,
+            outside,
+            config: Arc::downgrade(listing),
+            policy: snapshot,
+        }
+    }
+}
+
+fn sort_outside(rows: &mut [Outside]) {
+    rows.sort_unstable_by(outside_order);
+}
+
+fn outside_order(a: &Outside, b: &Outside) -> std::cmp::Ordering {
+    (b.ms, &a.file.canonical).cmp(&(a.ms, &b.file.canonical))
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Family(Vec<Weak<PaneFiles>>);
+
+impl Family {
+    pub(crate) fn new<'a>(
+        members: impl IntoIterator<Item = (&'a Arc<PaneFiles>, Option<Session>)>,
+    ) -> Self {
+        let mut panes = Vec::new();
+        for (pane, session) in members {
+            let has_session = session.is_some();
+            pane.written.sync(session);
+            if has_session {
+                panes.push(Arc::downgrade(pane));
+            }
+        }
+        Self(panes)
+    }
+
+    pub(super) fn kick(&self, listing: &Arc<Listing>) {
+        if cfg!(unix) {
+            for pane in self.0.iter().filter_map(Weak::upgrade) {
+                PaneWritten::kick(&pane, listing);
+            }
+        }
+    }
+
+    pub(super) fn watch_outside(&self, owner: &Arc<PaneFiles>, listing: &Arc<Listing>) {
+        let owner_weak = Arc::downgrade(owner);
+        let listing = Arc::downgrade(listing);
+        {
+            let mut state = owner
+                .written
+                .outside
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.family.same_members(self) && state.listing.ptr_eq(&listing) {
+                return;
+            }
+            state.family = self.clone();
+            state.listing = listing;
+            state.version += 1;
+        }
+        if self.0.len() < 2 {
+            return;
+        }
+        for member in self.0.iter().filter_map(Weak::upgrade) {
+            let mut watchers = member
+                .written
+                .outside_watchers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            watchers.retain(|watcher| watcher.strong_count() > 0);
+            if !watchers.iter().any(|watcher| watcher.ptr_eq(&owner_weak)) {
+                watchers.push(owner_weak.clone());
+            }
+        }
+        if let Some(lane) = lane() {
+            let _ = lane.send(Box::new(move || {
+                if let Some(owner) = owner_weak.upgrade().filter(|owner| !owner.is_retired()) {
+                    owner.written.refresh_outside();
+                }
+            }));
+        }
+    }
+
+    fn same_members(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.ptr_eq(b))
+    }
+
+    pub(super) fn view(&self, listing: &Arc<Listing>) -> View {
+        let config = Arc::downgrade(listing);
+        let policy = listing.policy.get();
+        self.snapshot(|held| {
+            held.config.ptr_eq(&config)
+                && held.policy.as_ref().map(|snap| snap.generation)
+                    == policy.as_ref().map(|snap| snap.generation)
+        })
+    }
+
+    pub(super) fn view_for_policy(&self, policy: &Policy) -> View {
+        self.snapshot(|held| {
+            held.policy
+                .as_ref()
+                .is_some_and(|held| &held.policy == policy)
+        })
+    }
+
+    fn snapshot(&self, valid: impl Fn(&Snapshot) -> bool) -> View {
+        let mut view = View::default();
+        for owner in &self.0 {
+            let Some(pane) = owner.upgrade().filter(|pane| !pane.is_retired()) else {
+                continue;
+            };
+            let state = pane
+                .written
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.running && state.finished.is_none() {
+                view.reading = true;
+            }
+            view.found |= state.found;
+            if let Some(held) = state.held.as_ref().filter(|held| valid(held)) {
+                view.held.push((owner.clone(), held.clone()));
+            }
+        }
+        view
+    }
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    held: Vec<(Weak<PaneFiles>, Arc<Snapshot>)>,
+    reading: bool,
+    found: bool,
+}
+
+impl View {
+    pub(super) fn status(&self) -> Option<WrittenState> {
+        cfg!(unix).then_some(if self.reading {
+            WrittenState::Reading
+        } else if self.found {
+            WrittenState::Ready
+        } else {
+            WrittenState::None
+        })
+    }
+
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.held.iter().any(|(_, held)| held.paths.contains(path))
+    }
+
+    pub(super) fn record(&self, path: &Path) -> bool {
+        self.held
+            .iter()
+            .any(|(_, held)| held.records.contains(path))
+    }
+
+    pub(super) fn count(&self, root: &Path, paths: &[PathBuf]) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
+        paths
+            .iter()
+            .filter(|path| self.contains(&root.join(path)))
+            .count()
+    }
+
+    pub(super) fn matches(&self, root: &Path, paths: &[PathBuf]) -> bool {
+        !self.held.is_empty() && paths.iter().any(|path| self.contains(&root.join(path)))
+    }
+
+    pub(super) fn repos(&self) -> Vec<WrittenRepo> {
+        let mut repos = HashMap::<&Path, WrittenRepo>::new();
+        for (_, held) in &self.held {
+            for candidate in &held.repos {
+                repos
+                    .entry(&candidate.repo.root)
+                    .and_modify(|kept| {
+                        kept.ms = kept.ms.max(candidate.ms);
+                        kept.observed = kept.observed.max(candidate.observed);
+                    })
+                    .or_insert_with(|| candidate.clone());
+            }
+        }
+        let mut repos: Vec<_> = repos.into_values().collect();
+        repos.sort_unstable_by(|a, b| (b.ms, &b.repo.root).cmp(&(a.ms, &a.repo.root)));
+        repos
+    }
+
+    pub(super) fn outside(&self, owner: &Arc<PaneFiles>) -> Option<OutsideFiles> {
+        if self.status() != Some(WrittenState::Ready) {
+            return None;
+        }
+        let cached;
+        let (items, total) = match self.held.as_slice() {
+            [] => return None,
+            [(_, held)] => (&held.outside[..], held.outside.len()),
+            _ => {
+                cached = self.family_outside(owner)?;
+                (&cached.rows[..], cached.total)
+            }
+        };
+        let mut ids = owner
+            .written
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let files: Vec<_> = items
+            .iter()
+            .take(OUTSIDE_LIMIT)
+            .filter_map(|item| {
+                let writers = self
+                    .held
+                    .iter()
+                    .filter(|(_, held)| held.paths.contains(&item.file.canonical))
+                    .map(|(owner, _)| owner.clone())
+                    .collect();
+                let id = ids.remember(&item.file, writers)?;
+                Some(OutsideFile {
+                    id,
+                    name: item.name.clone(),
+                    path: item.path.clone(),
+                    written_ms: item.ms,
+                    size: item.size,
+                })
+            })
+            .collect();
+        let cut = total.saturating_sub(files.len());
+        (!files.is_empty()).then_some(OutsideFiles {
+            total,
+            files,
+            cut: (cut > 0).then_some(cut),
+        })
+    }
+
+    fn family_outside(&self, owner: &Arc<PaneFiles>) -> Option<Arc<OutsideSummary>> {
+        let state = owner
+            .written
+            .outside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = &state.held {
+            if held.matches(self) {
+                return Some(held.clone());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct FamilyOutside {
+    held: Option<Arc<OutsideSummary>>,
+    family: Family,
+    listing: Weak<Listing>,
+    version: u64,
+}
+
+struct OutsideSummary {
+    inputs: Vec<Weak<Snapshot>>,
+    rows: Vec<Outside>,
+    total: usize,
+}
+
+impl OutsideSummary {
+    fn build(inputs: Vec<(Weak<PaneFiles>, Arc<Snapshot>)>) -> Self {
+        let mut rows = HashMap::<&Path, &Outside>::new();
+        for (_, held) in &inputs {
+            for item in &held.outside {
+                rows.entry(&item.file.canonical)
+                    .and_modify(|kept| {
+                        if kept.ms < item.ms {
+                            *kept = item;
+                        }
+                    })
+                    .or_insert(item);
+            }
+        }
+        let total = rows.len();
+        let mut rows: Vec<_> = rows.into_values().collect();
+        if rows.len() > OUTSIDE_LIMIT {
+            rows.select_nth_unstable_by(OUTSIDE_LIMIT, |a, b| outside_order(a, b));
+            rows.truncate(OUTSIDE_LIMIT);
+        }
+        rows.sort_unstable_by(|a, b| outside_order(a, b));
+        Self {
+            inputs: inputs
+                .iter()
+                .map(|(_, held)| Arc::downgrade(held))
+                .collect(),
+            rows: rows.into_iter().cloned().collect(),
+            total,
+        }
+    }
+
+    fn matches(&self, view: &View) -> bool {
+        self.inputs.len() == view.held.len()
+            && self
+                .inputs
+                .iter()
+                .zip(&view.held)
+                .all(|(input, (_, held))| input.ptr_eq(&Arc::downgrade(held)))
+    }
+}
+
+#[derive(Default)]
+struct OutsideIds {
+    by_id: HashMap<String, OutsideEntry>,
+    by_path: HashMap<PathBuf, String>,
+    oldest: BTreeMap<u64, String>,
+    seq: u64,
+}
+
+struct OutsideEntry {
+    file: ListedFile,
+    sources: Vec<Weak<PaneFiles>>,
+    seq: u64,
+}
+
+impl OutsideIds {
+    fn remember(&mut self, file: &ListedFile, sources: Vec<Weak<PaneFiles>>) -> Option<String> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let id = if let Some(id) = self.by_path.get(&file.canonical) {
+            let id = id.clone();
+            if let Some(entry) = self.by_id.get(&id) {
+                self.oldest.remove(&entry.seq);
+            }
+            id
+        } else {
+            let id = loop {
+                let mut bytes = [0; 16];
+                getrandom::fill(&mut bytes).ok()?;
+                let id = format!("w_{}", URL_SAFE_NO_PAD.encode(bytes));
+                if !self.by_id.contains_key(&id) {
+                    break id;
+                }
+            };
+            self.by_path.insert(file.canonical.clone(), id.clone());
+            id
+        };
+        self.seq += 1;
+        self.oldest.insert(self.seq, id.clone());
+        self.by_id.insert(
+            id.clone(),
+            OutsideEntry {
+                file: file.clone(),
+                sources,
+                seq: self.seq,
+            },
+        );
+        if self.by_id.len() > super::MAX_PANE_FILES {
+            if let Some((_, oldest)) = self.oldest.pop_first() {
+                if let Some(entry) = self.by_id.remove(&oldest) {
+                    self.by_path.remove(&entry.file.canonical);
+                }
+            }
+        }
+        Some(id)
+    }
+}

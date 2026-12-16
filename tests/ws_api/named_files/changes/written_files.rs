@@ -22,11 +22,21 @@ fn reply(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
 }
 
 fn ask(fixture: &NamedFileServer, pane: &str, method: &str) -> Value {
-    let answer = reply(fixture, method, json!({"pane_id":pane}));
-    assert!(answer.get("error").is_none(), "{method} was refused");
+    let params = if method == READ {
+        json!({"pane_id":pane, "source":"recent", "lines":50})
+    } else {
+        json!({"pane_id":pane})
+    };
+    let answer = reply(fixture, method, params);
+    assert!(
+        answer.get("error").is_none(),
+        "{method} was refused with code {}",
+        answer["error"]["code"],
+    );
     answer["result"].clone()
 }
 
+#[track_caller]
 fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
@@ -331,6 +341,7 @@ fn written_files_large_record_keeps_socket_responsive() {
     let transcript = rollout(fixture, "large");
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     large_record(&transcript, &path);
+    listed(fixture, &pane);
     report_session(fixture, &pane, "codex", "large", None, 1);
     let blocked = hold(fixture);
     assert_eq!(state(&ask(fixture, &pane, NAMED)), "reading");
@@ -673,4 +684,61 @@ fn written_files_requests_do_no_record_or_written_file_io_during_stalls() {
     assert!(audit(fixture)
         .lines()
         .any(|line| line == "inspect file worker"));
+}
+
+#[test]
+fn written_files_counts_the_held_listing_beyond_the_reply_limit() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_WORK_FILES_LIMIT", "1")],
+    );
+    let root = fixture.home.join("checkout");
+    let path = edited(&root);
+    let other = root.join("second.txt");
+    fs::write(&other, b"untracked").unwrap();
+    let pane = fixture.pane_at(&root);
+    let transcript = record(&fixture, "session");
+    write_record(
+        &transcript,
+        &(claude_write(&path, "first", 1) + &claude_write(&other, "second", 2)),
+    );
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    let ready = ready(&fixture, &pane, WORK);
+    let section = &sections(&ready)[0];
+    assert_eq!(rows(section).len(), 1);
+    assert_eq!(section["cut"], 1);
+    assert_eq!(section["agent"], 2);
+}
+
+#[test]
+fn written_files_skips_an_oversize_line_and_keeps_following() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let transcript = record(&fixture, "session");
+    let skipped = fixture.home.join("skipped.txt");
+    let present = fixture.home.join("present.txt");
+    for path in [&skipped, &present] {
+        fs::write(path, b"regular").unwrap();
+    }
+    let overlong_call = json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","name":"Write","id":"long","input":{
+            "file_path":skipped,"content":MARKER.repeat(16 * 1024 * 1024 / MARKER.len() + 1)
+        }}
+    ]}});
+    let result = json!({"type":"user","timestamp":"1970-01-01T00:00:01.001Z",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"long","content":MARKER}]}});
+    write_record(
+        &transcript,
+        &format!(
+            "{overlong_call}\n{result}\n{}",
+            claude_write(&present, "regular", 2)
+        ),
+    );
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    let listing = ready(&fixture, &pane, WORK);
+    assert_eq!(listing["outside"]["total"], 1);
+    assert_eq!(listing["outside"]["files"][0]["name"], "present.txt");
 }

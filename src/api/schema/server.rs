@@ -398,6 +398,9 @@ pub struct NamedFilesCapability {
     /// The server supports marked commit hashes, their files and their previews.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_commits: bool,
+    /// File listings can mark writes from the pane family's session records.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
     /// The server supports `pane.line.change`, `pane.commit.change` and
     /// `pane.file.history`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

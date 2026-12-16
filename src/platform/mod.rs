@@ -4,6 +4,25 @@
 //! modules don't scatter `#[cfg]` branches through product logic.
 
 pub(crate) mod named_file;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn lower_background_thread_priority() {
+    // SAFETY: This only changes the current thread's QoS.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn lower_background_thread_priority() {
+    // SAFETY: On Linux a nice value belongs to the calling thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn lower_background_thread_priority() {}
 #[cfg(unix)]
 pub(crate) mod ssh_agent;
 

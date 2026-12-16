@@ -1262,6 +1262,10 @@ pub struct PaneFilesEntry {
     pub modified_ms: Option<i64>,
     pub seq: u64,
     pub gone: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1321,6 +1325,16 @@ pub struct ChangedFile {
     pub uncommitted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WrittenState {
+    None,
+    Reading,
+    Ready,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1344,6 +1358,10 @@ pub struct PaneChangeList {
     pub retry_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ChangeListReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<WrittenState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1513,6 +1531,8 @@ pub struct FileSearchMatch {
     pub file: CheckoutFile,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1599,6 +1619,7 @@ pub enum WorkReason {
     Own,
     Started,
     Named,
+    Written,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1636,6 +1657,25 @@ pub struct WorkSection {
     pub cut: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ChangeListReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OutsideFile {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub written_ms: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OutsideFiles {
+    pub total: usize,
+    pub files: Vec<OutsideFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1660,6 +1700,10 @@ pub struct PaneWork {
     /// `no_checkout` when there is no work, or `git_failed` when reading the own checkout failed before its facts were known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<ChangeListReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub written: Option<WrittenState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<OutsideFiles>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

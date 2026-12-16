@@ -5,9 +5,7 @@ mod open;
 mod output;
 pub(crate) mod policy;
 mod policy_cache;
-#[cfg(test)]
-#[path = "named_files/written/parser_tests.rs"]
-mod written_parser_tests;
+mod written;
 
 use std::{
     borrow::Cow,
@@ -47,6 +45,7 @@ pub(super) use open::{
 use policy::Folders;
 pub(crate) use policy::ListedFile;
 use policy_cache::{PolicyWorker, SnapshotCell};
+pub(crate) use written::{Family as WrittenFamily, Session as WrittenSession};
 
 const MAX_MARKS: usize = 512;
 const MAX_CANDIDATES: usize = 1024;
@@ -67,6 +66,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         checkouts: cfg!(unix),
         work: cfg!(unix),
         named_commits: cfg!(unix),
+        written: cfg!(unix),
         history: cfg!(unix),
         find_name: cfg!(unix),
         preview: Some(2),
@@ -692,6 +692,7 @@ pub(crate) struct PaneFiles {
     // The pane's current pass over its checkouts' counts.
     count_fill: Mutex<changes::CountFill>,
     named_discovery: changes::NamedDiscovery,
+    written: written::PaneWritten,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }
@@ -712,6 +713,7 @@ impl PaneFiles {
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.named_commits.retire();
+        self.update_written_session(None);
         // What the pane was given goes with it, even while a reply still
         // holds the table.
         *self
@@ -804,6 +806,8 @@ impl PaneFiles {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .named_file(file_id)?
+        } else if file_id.starts_with("w_") {
+            self.written.open(file_id)?
         } else {
             self.lookup(file_id)?
         };
@@ -811,6 +815,10 @@ impl PaneFiles {
             file,
             pane: Arc::downgrade(self),
         })
+    }
+
+    pub(crate) fn update_written_session(&self, session: Option<WrittenSession>) {
+        self.written.sync(session);
     }
 }
 

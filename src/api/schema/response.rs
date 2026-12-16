@@ -18,7 +18,7 @@ use super::panes::{
     PaneChange, PaneChangeHunks, PaneChangeList, PaneCheckouts, PaneCommit, PaneCommitChange,
     PaneCommitFiles, PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileOriginal,
     PaneFileRelated, PaneFileSearch, PaneFilesEntry, PaneLineChange, PaneNameFind,
-    PaneNamedCommits, PaneWork,
+    PaneNamedCommits, PaneWork, WrittenState,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -277,6 +277,10 @@ pub enum ResponseResult {
     PaneFiles {
         files: Vec<PaneFilesEntry>,
         more: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        written: Option<WrittenState>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
     },
     PaneChanges(PaneChangeList),
     PaneChange(PaneChange),

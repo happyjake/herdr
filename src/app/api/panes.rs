@@ -1864,17 +1864,18 @@ impl App {
     }
 
     pub(super) fn handle_pane_files_lookup(
-        &self,
+        &mut self,
         id: String,
         pane: &str,
         capture: &crate::api::named_files::PaneFilesCapture,
     ) -> String {
-        let Some(pane_id) = self.unique_terminal_pane(pane) else {
+        let Ok(target) = self.resolve_terminal_target(pane) else {
             return pane_not_found(id, pane);
         };
-        if let Some(table) = self.named_file_panes.get(&pane_id) {
-            capture.record(table);
-        }
+        let family = self.capture_work_family(target.ws_idx, target.pane_id);
+        let written = self.capture_written_family(target.pane_id, &family);
+        let table = self.named_file_panes.entry(target.pane_id).or_default();
+        capture.record(table, written);
         encode_success(id, ResponseResult::Ok {})
     }
 
@@ -1905,9 +1906,52 @@ impl App {
             .and_then(|terminal| self.terminal_runtimes.get(terminal))
             .map(|runtime| runtime.folder_probe());
         let family = self.capture_work_family(target.ws_idx, target.pane_id);
+        let written = self.capture_written_family(target.pane_id, &family);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
-        capture.record(probe, cwd, table, family);
+        capture.record(probe, cwd, table, family, written);
         encode_success(id, ResponseResult::Ok {})
+    }
+
+    fn written_session(
+        &self,
+        pane: crate::layout::PaneId,
+    ) -> Option<crate::api::named_files::WrittenSession> {
+        if !cfg!(unix) {
+            return None;
+        }
+        let terminal = self.state.terminal_for_pane(pane)?;
+        let session = crate::app::creation::terminal_agent_session_info(terminal)?;
+        crate::api::named_files::WrittenSession::new(session)
+    }
+
+    pub(super) fn refresh_written_session(&self, pane: crate::layout::PaneId) {
+        if let Some(table) = self.named_file_panes.get(&pane) {
+            table.update_written_session(self.written_session(pane));
+        }
+    }
+
+    fn capture_written_family(
+        &mut self,
+        pane: crate::layout::PaneId,
+        family: &[crate::api::named_files::FamilyPane],
+    ) -> crate::api::named_files::WrittenFamily {
+        let mut members = Vec::new();
+        for pane in std::iter::once(pane).chain(family.iter().map(|member| member.id)) {
+            let session = self.written_session(pane);
+            let table = if session.is_some() {
+                Some(self.named_file_panes.entry(pane).or_default().clone())
+            } else {
+                self.named_file_panes.get(&pane).cloned()
+            };
+            if let Some(table) = table {
+                members.push((table, session));
+            }
+        }
+        crate::api::named_files::WrittenFamily::new(
+            members
+                .iter()
+                .map(|(table, session)| (table, session.clone())),
+        )
     }
 
     fn capture_work_family(
@@ -1964,6 +2008,7 @@ impl App {
             {
                 pending.push(public.clone());
                 family.push(FamilyPane {
+                    id,
                     pane: WorkPane {
                         id: public,
                         label: terminal.manual_label.clone(),
@@ -2132,6 +2177,7 @@ impl App {
                 params.session_start_source,
             ),
         });
+        self.refresh_written_session(pane_id);
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
         self.report_agent_resume(

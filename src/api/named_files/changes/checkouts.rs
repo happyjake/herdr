@@ -56,7 +56,7 @@ pub(super) fn reach(
     table: &PaneFiles,
     policy: &Policy,
 ) -> Reach {
-    reach_until(cwd, family, table, policy, None)
+    reach_until(cwd, family, table, policy, None, &super::View::default())
 }
 
 /// As [`reach`], stopping once the repository of `wanted` is in reach.
@@ -66,10 +66,30 @@ fn reach_until(
     table: &PaneFiles,
     policy: &Policy,
     wanted: Option<&Path>,
+    written: &super::View,
 ) -> Reach {
     let mut reach = family_reach(cwd, family, policy);
+    add_written_reach(
+        &mut reach,
+        written.repos().into_iter().map(|candidate| candidate.repo),
+    );
     add_named_reach(&mut reach, table, policy, wanted);
     reach
+}
+
+pub(super) fn add_written_reach(reach: &mut Reach, repos: impl IntoIterator<Item = Repository>) {
+    for repo in repos {
+        if reach.repositories.len() >= REPOSITORY_LIMIT {
+            break;
+        }
+        if !reach
+            .repositories
+            .iter()
+            .any(|held| held.common_dir == repo.common_dir)
+        {
+            reach.repositories.push(repo);
+        }
+    }
 }
 
 pub(super) fn family_reach(
@@ -161,7 +181,7 @@ pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Reposit
 
 /// One request's walk over the named files' folders: each folder is looked
 /// at once and each checkout resolved once.
-pub(super) struct Walk<'a> {
+pub(in crate::api::named_files) struct Walk<'a> {
     policy: &'a Policy,
     /// The checkout root each folder visited leads to, or none.
     leads: HashMap<PathBuf, Option<PathBuf>>,
@@ -169,7 +189,7 @@ pub(super) struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    pub(super) fn new(policy: &'a Policy) -> Self {
+    pub(in crate::api::named_files) fn new(policy: &'a Policy) -> Self {
         Self {
             policy,
             leads: HashMap::new(),
@@ -180,7 +200,7 @@ impl<'a> Walk<'a> {
     /// The first folder at or above `folder` that holds a `.git`, as
     /// discovery finds it. A walk that meets a folder already visited stops
     /// there: every folder below it was looked at for a `.git` of its own.
-    pub(super) fn root_of(&mut self, folder: &Path) -> Option<PathBuf> {
+    pub(in crate::api::named_files) fn root_of(&mut self, folder: &Path) -> Option<PathBuf> {
         let mut visited = Vec::new();
         let mut found = None;
         for ancestor in folder.ancestors() {
@@ -204,7 +224,7 @@ impl<'a> Walk<'a> {
         found
     }
 
-    pub(super) fn repository(&mut self, root: &Path) -> Option<Repository> {
+    pub(in crate::api::named_files) fn repository(&mut self, root: &Path) -> Option<Repository> {
         let policy = self.policy;
         self.resolved
             .entry(root.to_path_buf())
@@ -257,11 +277,19 @@ pub(super) fn reached_given(
         .ok()
         .filter(|repo| repo.root == root)?;
     let family = resolve_family(context, policy);
-    reach_until(cwd, &family, table, policy, Some(&repo.common_dir))
-        .repositories
-        .iter()
-        .any(|reached| reached.common_dir == repo.common_dir)
-        .then_some(repo)
+    let written = context.written.view_for_policy(policy);
+    reach_until(
+        cwd,
+        &family,
+        table,
+        policy,
+        Some(&repo.common_dir),
+        &written,
+    )
+    .repositories
+    .iter()
+    .any(|reached| reached.common_dir == repo.common_dir)
+    .then_some(repo)
 }
 
 /// When a pane's pass over its missing and old counts started, and when its
@@ -746,7 +774,15 @@ fn prepare(
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
-    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy);
+    let written = context.written.view(&listing);
+    let reach = reach_until(
+        cwd.as_deref(),
+        &family,
+        &table,
+        &policy.policy,
+        None,
+        &written,
+    );
     let work = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories

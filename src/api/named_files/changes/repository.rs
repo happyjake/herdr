@@ -17,10 +17,10 @@ pub(super) enum DiscoveryError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Repository {
-    pub(super) root: PathBuf,
+pub(in crate::api::named_files) struct Repository {
+    pub(in crate::api::named_files) root: PathBuf,
     pub(super) git_dir: PathBuf,
-    pub(super) common_dir: PathBuf,
+    pub(in crate::api::named_files) common_dir: PathBuf,
     pub(super) objects: PathBuf,
     common_record: Option<Vec<u8>>,
     object_stores: BTreeSet<PathBuf>,

@@ -562,6 +562,7 @@ impl App {
             self.render_notify.notify_one();
         }
         for update in &pane_updates {
+            self.refresh_written_session(update.pane_id);
             self.refresh_new_herdr_toast_context_for_update(update, &previous_toast);
             self.emit_pane_state_update(update);
         }

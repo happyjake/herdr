@@ -1,11 +1,10 @@
-use super::written::parser::Reader;
-use crate::prompt_trail::PromptTrailAgent::{self, Agy, Claude, Codex, Pi};
-use std::collections::HashSet;
+use super::parser::{Reader, Seen};
+use crate::api::schema::PromptTrailAgent::{self, Agy, Claude, Codex, Pi};
 use std::path::{Path, PathBuf};
 
 const MARKER: &str = "discarded_payload_marker";
 
-fn feed(reader: &mut Reader, fixture: &str, seen: &mut HashSet<String>) -> Vec<(PathBuf, u64)> {
+fn feed(reader: &mut Reader, fixture: &str, seen: &mut Seen) -> Vec<(PathBuf, u64)> {
     let mut writes = Vec::new();
     for line in fixture.lines() {
         reader.line(
@@ -28,10 +27,13 @@ fn expected(rows: &[(&str, u64)]) -> Vec<(PathBuf, u64)> {
 
 fn reads(agent: PromptTrailAgent, fixture: &str, rows: &[(&str, u64)]) {
     let mut reader = Reader::new(agent);
-    let mut seen = HashSet::new();
-    let writes = feed(&mut reader, fixture, &mut seen);
+    let mut seen = Seen::default();
+    let mut writes = feed(&mut reader, fixture, &mut seen);
     assert!(!format!("{reader:?} {writes:?} {seen:?}").contains(MARKER));
-    assert!(writes == expected(rows), "unexpected write facts");
+    writes.sort_unstable();
+    let mut expected = expected(rows);
+    expected.sort_unstable();
+    assert!(writes == expected, "unexpected write facts");
 }
 
 #[test]
@@ -72,7 +74,7 @@ fn written_files_codex_uses_outcomes_in_each_patch_era() {
 
 #[test]
 fn written_files_codex_fork_replay_counts_each_event_id_once() {
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     let mut parent = Reader::new(Codex);
     let mut child = Reader::new(Codex);
     let parent = feed(
@@ -123,7 +125,7 @@ fn written_files_agy_extracts_planner_calls_for_both_tool_name_eras() {
 #[test]
 fn written_files_waiting_calls_evict_the_oldest() {
     let mut reader = Reader::new(Claude);
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     for i in 0..257 {
         let call = format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Write","id":"call-{i}","input":{{"file_path":"/written/x","content":"{MARKER}"}}}}]}}}}"#

@@ -269,6 +269,7 @@ struct Prepared {
     repo: Repository,
     cwd: PathBuf,
     table: Arc<PaneFiles>,
+    written: super::super::WrittenFamily,
     source: Option<PathBuf>,
     stamp: index::Stamp,
     changed: Option<Ready>,
@@ -477,12 +478,14 @@ fn handle(
             disk.finish();
             let paths = matches.iter().map(|found| found.path);
             let published = Publisher::new(&prepared, &policy.policy, paths);
+            let written = prepared.written.view(&listing);
             let files = matches
                 .into_iter()
                 .filter_map(|found| {
                     Some(FileSearchMatch {
                         file: published.file(found.path)?,
                         changed: found.changed,
+                        written: written.contains(&prepared.repo.root.join(found.path)),
                     })
                 })
                 .collect();
@@ -619,6 +622,7 @@ fn prepare(
         repo,
         cwd,
         table,
+        written: context.written,
         source,
         stamp,
         changed,

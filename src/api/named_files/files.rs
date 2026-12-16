@@ -4,21 +4,30 @@ use std::{
 };
 
 use crate::api::{
-    schema::{Method, PaneFilesEntry, PaneTarget, Request, ResponseResult, SuccessResponse},
+    schema::{
+        Method, PaneFilesEntry, PaneTarget, Request, ResponseResult, SuccessResponse, WrittenState,
+    },
     server::{dispatch_to_app_with_timeout, error_response_json},
     ApiRequestSender,
 };
 
 use super::{
     policy::{JudgedFile, Policy},
-    IdEntry, PaneFiles, SharedNamedFiles,
+    written::View,
+    IdEntry, PaneFiles, SharedNamedFiles, WrittenFamily,
 };
 
 const MAX_FILES: usize = 512;
 const JUDGMENT_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PaneFilesCapture(Arc<OnceLock<Weak<PaneFiles>>>);
+pub(crate) struct PaneFilesCapture(Arc<OnceLock<CapturedFiles>>);
+
+#[derive(Debug)]
+struct CapturedFiles {
+    table: Weak<PaneFiles>,
+    written: WrittenFamily,
+}
 
 impl PartialEq for PaneFilesCapture {
     fn eq(&self, other: &Self) -> bool {
@@ -29,8 +38,11 @@ impl PartialEq for PaneFilesCapture {
 impl Eq for PaneFilesCapture {}
 
 impl PaneFilesCapture {
-    pub(crate) fn record(&self, table: &Arc<PaneFiles>) {
-        let _ = self.0.set(Arc::downgrade(table));
+    pub(crate) fn record(&self, table: &Arc<PaneFiles>, written: WrittenFamily) {
+        let _ = self.0.set(CapturedFiles {
+            table: Arc::downgrade(table),
+            written,
+        });
     }
 }
 
@@ -69,16 +81,23 @@ pub(in crate::api) fn handle_files(
     if !listing.config.enabled {
         return disabled();
     }
-    let (entries, table_len) = capture
-        .0
-        .get()
-        .and_then(Weak::upgrade)
+    let captured = capture.0.get();
+    let written = captured.map_or_else(View::default, |captured| {
+        if let Some(owner) = captured.table.upgrade() {
+            captured.written.watch_outside(&owner, &listing);
+        }
+        captured.written.kick(&listing);
+        captured.written.view(&listing)
+    });
+    let (entries, table_len) = captured
+        .and_then(|captured| captured.table.upgrade())
         .map_or_else(|| (Vec::new(), 0), |table| table.newest_files());
     let snapshot = listing.policy.get();
     reply.result = describe_files(
         entries,
         table_len,
         snapshot.as_ref().map(|snapshot| &snapshot.policy),
+        &written,
         Instant::now,
     );
     serde_json::to_string(&reply).unwrap_or(response)
@@ -88,6 +107,7 @@ fn describe_files(
     entries: Vec<(String, IdEntry)>,
     table_len: usize,
     policy: Option<&Policy>,
+    written: &View,
     mut now: impl FnMut() -> Instant,
 ) -> ResponseResult {
     let mut files = Vec::with_capacity(entries.len());
@@ -97,11 +117,17 @@ fn describe_files(
             if now() >= deadline {
                 break;
             }
-            files.extend(describe(id, entry, policy));
+            files.extend(describe(id, entry, policy, written));
         }
     }
     let more = table_len > files.len();
-    ResponseResult::PaneFiles { files, more }
+    let written = written.status();
+    ResponseResult::PaneFiles {
+        files,
+        more,
+        written,
+        retry_ms: (written == Some(WrittenState::Reading)).then_some(500),
+    }
 }
 
 impl PaneFiles {
@@ -135,7 +161,7 @@ impl IdEntry {
     }
 }
 
-fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntry> {
+fn describe(id: String, entry: IdEntry, policy: &Policy, written: &View) -> Option<PaneFilesEntry> {
     let metadata = entry.judged(policy)?;
     let canonical = metadata
         .as_ref()
@@ -149,6 +175,8 @@ fn describe(id: String, entry: IdEntry, policy: &Policy) -> Option<PaneFilesEntr
         modified_ms: metadata.as_ref().map(|metadata| metadata.facts.modified_ms),
         seq: entry.seq,
         gone: metadata.is_none(),
+        written: written.contains(canonical),
+        record: written.record(canonical),
     })
 }
 
@@ -189,17 +217,22 @@ mod tests {
             })
             .collect();
         let start = Instant::now();
-        let full = describe_files(entries.clone(), 3, Some(&policy), || start);
-        let ResponseResult::PaneFiles { files, more: false } = full else {
+        let full = describe_files(entries.clone(), 3, Some(&policy), &View::default(), || {
+            start
+        });
+        let ResponseResult::PaneFiles {
+            files, more: false, ..
+        } = full
+        else {
             panic!("expected a complete list: {full:?}");
         };
         assert_eq!(files.len(), 3);
 
         let mut elapsed = [0, 0, 1999, 2000].into_iter();
-        let partial = describe_files(entries, 3, Some(&policy), || {
+        let partial = describe_files(entries, 3, Some(&policy), &View::default(), || {
             start + Duration::from_millis(elapsed.next().unwrap())
         });
-        let ResponseResult::PaneFiles { files, more } = partial else {
+        let ResponseResult::PaneFiles { files, more, .. } = partial else {
             panic!("expected a file list: {partial:?}");
         };
         assert_eq!(
