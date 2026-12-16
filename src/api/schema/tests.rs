@@ -666,6 +666,11 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.commits.named",
+            json!({"pane_id":"w1:p1"}),
+            json!({"type":"pane_named_commits","groups":[],"pending":1,"retry_ms":500,"age_ms":0}),
+        ),
+        (
             "pane.commit.card",
             json!({"pane_id":"w1:p1","id":"k_1"}),
             json!({
@@ -673,6 +678,11 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
                 "message":"first\n\nbody\n","truncated":true,"at":1700000000,"landed":true,
                 "issue_base":"https://github.com/o/n/issues/"
             }),
+        ),
+        (
+            "pane.commit.files",
+            json!({"pane_id":"w1:p1","id":"k_1"}),
+            json!({"type":"pane_commit_files","files":[],"total":0,"hidden":0,"more":false}),
         ),
         (
             "pane.commit.change",
@@ -698,7 +708,7 @@ fn change_review_methods_and_replies_round_trip_in_advertised_order() {
     let is_change_review_method = |name: &&str| {
         matches!(
             *name,
-            "pane.changes" | "pane.checkouts" | "pane.work" | "pane.commits"
+            "pane.changes" | "pane.checkouts" | "pane.work" | "pane.commits" | "pane.commits.named"
         ) || name.starts_with("pane.change.")
             || name.starts_with("pane.commit.")
             || name.starts_with("pane.line.")
@@ -2123,6 +2133,7 @@ fn subscription_event_envelope_round_trips() {
                 format: ReadFormat::Text,
                 text: "auth: received\n".into(),
                 files: None,
+                commits: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

@@ -629,7 +629,7 @@ fn foreign() -> io::Error {
 /// `copy from`, `copy to`) is `path` or `from`. A section starts at a
 /// `diff --git` line and its header ends at its first hunk; no line of a
 /// hunk starts with `diff`.
-fn header_names_only(patch: &[u8], path: &Path, from: Option<&Path>) -> bool {
+pub(super) fn header_names_only(patch: &[u8], path: &Path, from: Option<&Path>) -> bool {
     let mut header = true;
     for line in patch.split(|&byte| byte == b'\n') {
         if let Some(names) = line.strip_prefix(b"diff --git ") {
@@ -860,7 +860,7 @@ pub(in crate::api) fn handle_line_change(
                 commit,
                 path_then: Some((&path, path_then)),
             };
-            let given = commits.give(&repo.root, &[given], false);
+            let given = commits.give(&repo, &[given], false);
             let Some((commit_id, (short, subject, at))) = given
                 .into_iter()
                 .next()
@@ -1010,7 +1010,7 @@ pub(in crate::api) fn handle_file_history(
         .commits
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .give(&repo.root, &given, true);
+        .give(&repo, &given, true);
     let commits = rows
         .iter()
         .zip(ids)
@@ -1102,14 +1102,30 @@ pub(in crate::api) fn handle_commit_change(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
-            let commit_repo = checkouts::reached(
-                &table,
-                &context,
-                cwd.as_deref(),
-                &entry.root,
-                &policy.policy,
-            )
+            let commit_repo = if entry.named {
+                super::named_commits::reached(&table, &context, &entry.root, &policy.policy)
+            } else {
+                checkouts::reached(
+                    &table,
+                    &context,
+                    cwd.as_deref(),
+                    &entry.root,
+                    &policy.policy,
+                )
+            }
             .ok_or(PrepareError::Error("commit_unknown"))?;
+            if super::commit_files::is_commit_file(&params.file_id) {
+                let held = table
+                    .commit_files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&params.file_id);
+                return Err(PrepareError::Error(if held {
+                    "invalid_params"
+                } else {
+                    "change_unknown"
+                }));
+            }
             let file =
                 resolve_file(&context, &table, &params.file_id, &listing).map_err(|error| {
                     match error {

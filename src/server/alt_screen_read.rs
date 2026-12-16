@@ -532,6 +532,7 @@ mod tests {
                 format: ReadFormat::Text,
                 text: String::new(),
                 files: None,
+                commits: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

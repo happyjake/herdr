@@ -540,6 +540,9 @@ crate::cli::projection::cli_params! {
         /// Ask for confirmed file marks over the full read window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub named_files: bool => Field::new(false),
+        /// With named files, ask for confirmed commit marks over the full window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub named_commits: bool => Field::new(false),
         #[serde(skip)]
         #[schemars(skip)]
         pub(crate) named_files_capture: Option<crate::api::named_files::ReadCapture> => Field::new(None::<crate::api::named_files::ReadCapture>),
@@ -1233,6 +1236,9 @@ pub struct PaneReadResult {
     /// Complete file mark list for the full read window, including continued text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<NamedFileMark>>,
+    /// Confirmed commit marks over the full window, including continued text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<Vec<NamedCommitMark>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_px: Option<[u32; 2]>,
 }
@@ -1691,6 +1697,54 @@ pub struct PaneCommits {
 pub struct PaneCommitCardParams {
     pub pane_id: String,
     pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedCommitMark {
+    pub id: String,
+    pub parts: Vec<NamedFilePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneNamedCommits {
+    pub groups: Vec<NamedCommitGroup>,
+    pub pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct NamedCommitGroup {
+    pub checkout: CheckoutEntry,
+    pub commits: Vec<LandedCommit>,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PaneCommitFiles {
+    Pending {
+        pending: bool,
+        retry_ms: u64,
+    },
+    Ready {
+        files: Vec<CommitFile>,
+        total: usize,
+        hidden: usize,
+        more: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitFile {
+    pub id: String,
+    pub path: String,
+    pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

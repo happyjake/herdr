@@ -32,6 +32,15 @@ pub(super) fn window(
     page(file, facts.size, budget, place, &cache.pages(facts))
 }
 
+pub(super) fn commit_window(
+    file: &mut (impl Read + Seek),
+    size: u64,
+    budget: usize,
+    place: Option<PaneFilePlace>,
+) -> io::Result<Option<PaneFileText>> {
+    page(file, size, budget, place, &Pages::default())
+}
+
 fn page(
     file: &mut (impl Read + Seek),
     size: u64,

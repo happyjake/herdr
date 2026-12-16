@@ -17,6 +17,7 @@ pub(in crate::api) use ticket::{
 };
 
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -547,6 +548,119 @@ fn sniff(bytes: &[u8], size: u64) -> Sniffed {
     }
 }
 
+/// Render a preview from a held Git blob or a bounded region of a large blob.
+pub(super) fn commit_preview(
+    id: &str,
+    path: &Path,
+    mut file: PaneFileInfo,
+    params: &PaneFileOpenParams,
+    prefix: &[u8],
+    start: u64,
+    before_lines: u64,
+    data: impl AsRef<[u8]> + Send + 'static,
+) -> Result<String, &'static str> {
+    let result = (|| {
+        let level_two = params.preview == Some(2);
+        let len = data.as_ref().len() as u64;
+        let whole = start == 0 && len == file.size;
+        let kind = if level_two {
+            media::sniff_source(prefix, path, file.size, |buf, at| {
+                let offset = usize::try_from(at.checked_sub(start)?).ok()?;
+                buf.copy_from_slice(data.as_ref().get(offset..offset.checked_add(buf.len())?)?);
+                Some(())
+            })
+        } else {
+            sniff(prefix, file.size)
+        };
+        let mut data = Cursor::new(data);
+        match kind {
+            Sniffed::Text => {
+                if whole {
+                    if let Some(svg) = whole_svg(id, &file, &mut data, prefix.to_vec())? {
+                        return Ok(svg);
+                    }
+                }
+                file.kind = PaneFileKind::Text;
+                file.media_type = text_media_type(path).into();
+                let place = match params.place {
+                    Some(PaneFilePlace::Line { line }) => {
+                        std::num::NonZeroU64::new(line.get().saturating_sub(before_lines).max(1))
+                            .map(|line| PaneFilePlace::Line { line })
+                    }
+                    Some(PaneFilePlace::FromByte { from_byte }) => Some(PaneFilePlace::FromByte {
+                        from_byte: from_byte.saturating_sub(start),
+                    }),
+                    Some(PaneFilePlace::BeforeByte { before_byte }) => {
+                        Some(PaneFilePlace::BeforeByte {
+                            before_byte: before_byte.saturating_sub(start),
+                        })
+                    }
+                    place => place,
+                };
+                let budget = content_budget(id, &file)?;
+                let window = text::commit_window(&mut data, len, budget, place)
+                    .map_err(|_| Failure::Refused)?
+                    .map(|mut window| {
+                        window.start_byte += start;
+                        window.end_byte += start;
+                        window.first_line = window.first_line.map(|line| line + before_lines);
+                        window.more_before = window.start_byte > 0;
+                        window.more_after = window.end_byte < file.size;
+                        window
+                    });
+                if window.is_some() {
+                    return encode(id, file, window, None);
+                }
+                file.kind = PaneFileKind::Other;
+                file.media_type = "application/octet-stream".into();
+            }
+            Sniffed::Image(format) if whole => {
+                return image::preview(id, file, data, prefix, format, params.width_px, MAX_BYTES);
+            }
+            Sniffed::Archive(format) if whole => {
+                return archive::preview(id, file, data, prefix, format)
+                    .map(|(response, _)| response);
+            }
+            Sniffed::Raster(format) => {
+                file.media_type = format.media_type().into();
+                if let Some(budget) = picture_budget(id, &file, None).filter(|_| whole) {
+                    if let Some(image) = raster::preview(
+                        data,
+                        file.size,
+                        MAX_BYTES,
+                        format,
+                        params.width_px.unwrap_or(1024),
+                        budget,
+                    )? {
+                        file.kind = PaneFileKind::Image;
+                        return encode(id, file, None, Some(image));
+                    }
+                }
+            }
+            Sniffed::Image(format) => file.media_type = format.media_type().into(),
+            Sniffed::Archive(_) => {}
+            Sniffed::Other(media_type) => file.media_type = media_type.into(),
+            Sniffed::Container(kind, media_type) => {
+                file.kind = kind;
+                file.media_type = media_type.into();
+            }
+        }
+        let head_b64 =
+            (level_two && file.kind == PaneFileKind::Other).then(|| head::encode(prefix));
+        encode_with(
+            id,
+            file,
+            None,
+            None,
+            Details {
+                head_b64,
+                ..Details::default()
+            },
+        )
+    })();
+    result.map_err(Failure::code)
+}
+
 fn text_media_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -580,7 +694,7 @@ fn content_budget(id: &str, file: &PaneFileInfo) -> Result<usize, Failure> {
 fn whole_svg(
     id: &str,
     file: &PaneFileInfo,
-    descriptor: &mut File,
+    descriptor: &mut (impl std::io::Read + std::io::Seek),
     prefix: Vec<u8>,
 ) -> Result<Option<String>, Failure> {
     if file.size >= MAX_INITIAL_REQUEST_BYTES as u64 || !svg::could_have_root(&prefix) {

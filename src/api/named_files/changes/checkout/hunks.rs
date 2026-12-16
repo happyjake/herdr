@@ -71,6 +71,30 @@ pub(super) fn from_patch(target: &Target, patch: ChangeOpenResult) -> Option<Cha
     Some(result)
 }
 
+pub(in crate::api::named_files::changes) fn committed(
+    reader: impl Read,
+    target: &Target,
+    hash: String,
+    binary: bool,
+    version: Option<String>,
+    from_commit: Option<String>,
+    to_commit: Option<String>,
+) -> io::Result<ChangeHunks> {
+    let whole = matches!(target.kind, ChangeKind::New | ChangeKind::Deleted);
+    let output = parse(reader, whole)?;
+    let mut result = empty(target, hash, binary || output.binary);
+    result.version = version;
+    result.from_commit = from_commit;
+    result.to_commit = to_commit;
+    if let Some(hunks) = result.hunks.as_mut() {
+        *hunks = output.hunks;
+        result.total = output.total;
+        result.removed_bytes = output.removed_bytes;
+        result.truncated = result.total > hunks.len() as u64 || output.removed_cut;
+    }
+    Ok(result)
+}
+
 fn empty(target: &Target, hash: String, binary: bool) -> ChangeHunks {
     let text = !binary && target.kind != ChangeKind::Submodule;
     ChangeHunks {

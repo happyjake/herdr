@@ -13,6 +13,39 @@ const PATCH_LIMIT: usize = 1_048_576;
 const BINARY_PROBE: usize = 8_000;
 const CHUNK: usize = 32 * 1024;
 
+pub(in crate::api::named_files::changes) fn committed(
+    mut reader: impl Read,
+    target: &Target,
+    hash: String,
+    binary: bool,
+    from_commit: Option<String>,
+    to_commit: Option<String>,
+) -> io::Result<ChangeOpenResult> {
+    let mut patch = Patch::default();
+    let mut chunk = [0; CHUNK];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        patch.push(&chunk[..n]);
+    }
+    let binary = binary
+        || patch
+            .prefix
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"Binary files "));
+    Ok(patch.finish(
+        target,
+        hash,
+        Rendered {
+            binary,
+            from_commit,
+            to_commit,
+        },
+    ))
+}
+
 type Counts = Option<(u64, u64)>;
 
 pub(super) fn tracked(

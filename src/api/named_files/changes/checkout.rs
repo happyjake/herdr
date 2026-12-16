@@ -12,7 +12,7 @@ use super::super::{open::OpenState, policy::Policy, Listing, PaneFiles};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
 use super::search::{find, history, index};
-use super::{checkouts, commits, past};
+use super::{checkouts, commit_files, commits, named_commits, past};
 
 mod fingerprint;
 mod hunks;
@@ -28,6 +28,27 @@ const EMPTY_SHA1_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_SHA256_TREE: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 type Paths<T> = HashMap<PathBuf, T>;
+
+pub(super) fn committed_hash(
+    target: &Target,
+    old_mode: &str,
+    new_mode: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> String {
+    fingerprint::change_hash(
+        target,
+        &[
+            old_mode.as_bytes(),
+            new_mode.as_bytes(),
+            old.unwrap_or_default().as_bytes(),
+            new.unwrap_or_default().as_bytes(),
+        ],
+    )
+}
+
+pub(super) use hunks::committed as committed_hunks;
+pub(super) use patch::committed as committed_patch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Query {
@@ -57,6 +78,16 @@ pub(super) enum Query {
     },
     /// What a commit card still needs.
     Card(Box<commits::CardQuery>),
+    NamedBatch {
+        main: PathBuf,
+        words: Vec<String>,
+    },
+    CommitFiles {
+        oid: String,
+        stamp: Option<commits::ObjectStamp>,
+    },
+    CommitBlob(Box<commit_files::BlobQuery>),
+    CommitFilePatch(Box<commit_files::PatchQuery>),
     /// The commit that last changed one line of the working file.
     Line(Box<past::LineQuery>),
     /// The commits that changed one file, kept while HEAD and the default
@@ -99,6 +130,10 @@ impl Query {
                 | Self::Worktrees(_)
                 | Self::Landed { .. }
                 | Self::Card(_)
+                | Self::NamedBatch { .. }
+                | Self::CommitFiles { .. }
+                | Self::CommitBlob(_)
+                | Self::CommitFilePatch(_)
                 | Self::Line(_)
                 | Self::FileLog(_)
                 | Self::CommitPatch(_)
@@ -109,7 +144,10 @@ impl Query {
     /// True for the kinds where a pane's newest question stops its older
     /// ones, and only its own.
     pub(super) fn newest_of_pane_wins(&self) -> bool {
-        self.kept_bound().is_some()
+        matches!(
+            self,
+            Self::Line(_) | Self::FileLog(_) | Self::CommitPatch(_) | Self::Find(_)
+        )
     }
 
     /// How many answers of this kind a checkout keeps, oldest out first.
@@ -117,6 +155,7 @@ impl Query {
         match self {
             Self::Line(_) => Some(32),
             Self::FileLog(_) | Self::CommitPatch(_) => Some(16),
+            Self::CommitFiles { .. } | Self::CommitFilePatch(_) => Some(16),
             Self::Find(_) => Some(4),
             _ => None,
         }
@@ -131,6 +170,13 @@ impl Query {
 
     pub(super) fn same_kind(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    pub(super) fn immutable_file(&self) -> bool {
+        matches!(
+            self,
+            Self::CommitFiles { .. } | Self::CommitBlob(_) | Self::CommitFilePatch(_)
+        )
     }
 
     pub(super) fn covers(&self, other: &Self) -> bool {
@@ -206,6 +252,10 @@ pub(super) enum Answer {
     Worktrees(Box<checkouts::Worktrees>),
     Landed(Box<commits::Landed>),
     Card(Box<commits::CardParts>),
+    NamedBatch(Box<named_commits::Batch>),
+    CommitFiles(Arc<commit_files::Files>),
+    CommitBytes(Arc<commit_files::Bytes>),
+    CommitFilePatch(Box<commit_files::Diff>),
     Blamed(Box<past::Blamed>),
     FileLog(Box<past::FileLog>),
     CommitPatch(Box<past::CommitPatch>),
@@ -321,6 +371,13 @@ impl Work {
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
             Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
             Query::Card(card) => commits::card(git, &self.repo, card),
+            Query::NamedBatch { main, words } => {
+                named_commits::read_batch(git, &self.repo, main, words)
+                    .map(|batch| Answer::NamedBatch(Box::new(batch)))
+            }
+            Query::CommitFiles { oid, .. } => commit_files::read_files(git, &self.repo, oid),
+            Query::CommitBlob(blob) => commit_files::read_blob(git, blob),
+            Query::CommitFilePatch(patch) => commit_files::read_patch(git, &self.repo, patch),
             Query::Line(line) => past::line(self, git, policy, line),
             Query::FileLog(log) => past::file_log(git, &self.repo, log),
             Query::CommitPatch(patch) => past::commit_patch(git, &self.repo, patch),

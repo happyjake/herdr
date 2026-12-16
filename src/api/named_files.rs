@@ -28,6 +28,10 @@ use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessPr
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
 pub(super) use changes::{handle_checkouts, handle_commit_card, handle_commits, handle_work};
 pub(super) use changes::{handle_commit_change, handle_file_history, handle_line_change};
+pub(super) use changes::{
+    handle_commit_chunk, handle_commit_open, is_commit_file, unsupported_commit_file,
+};
+pub(super) use changes::{handle_commit_files, handle_named_commits};
 pub(super) use changes::{handle_name_find, handle_related, handle_search};
 pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
@@ -59,6 +63,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         file_search: cfg!(unix),
         checkouts: cfg!(unix),
         work: cfg!(unix),
+        named_commits: cfg!(unix),
         history: cfg!(unix),
         find_name: cfg!(unix),
         preview: Some(2),
@@ -195,6 +200,7 @@ pub(super) fn handle_read(
 ) -> String {
     let capture = ReadCapture::default();
     params.named_files_capture = Some(capture.clone());
+    let named_commits = params.named_commits && cfg!(unix);
     // A text read can wait for alternate-screen harvesting and restoration.
     // Keep the same app response wait as an ordinary pane read.
     let response = super::server::dispatch_to_app_with_timeout(
@@ -227,6 +233,14 @@ pub(super) fn handle_read(
     };
     let source = (read.effective_offset.unwrap_or_default() == 0).then_some(read.source);
     read.files = Some(listing.list(text, read.format, read.cols, context, source));
+    if named_commits {
+        let commits = changes::commit_marks(shared, &listing, api_tx, context, read, text, source);
+        read.commits = Some(if Arc::ptr_eq(&listing, &shared.current()) {
+            commits
+        } else {
+            Vec::new()
+        });
+    }
     serde_json::to_string(&reply).unwrap_or(response)
 }
 
@@ -670,6 +684,8 @@ pub(crate) struct PaneFiles {
     // The checkout ids this pane was given, and its commit ids.
     checkouts: Mutex<changes::Grants>,
     commits: Mutex<changes::CommitTable>,
+    named_commits: changes::NamedCommits,
+    commit_files: Mutex<changes::CommitFileTable>,
     // The pane's current pass over its checkouts' counts.
     count_fill: Mutex<changes::CountFill>,
     named_discovery: changes::NamedDiscovery,

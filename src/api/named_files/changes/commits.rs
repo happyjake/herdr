@@ -38,10 +38,13 @@ static NEXT_COMMIT: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug)]
 pub(super) struct CommitEntry {
     pub(super) root: PathBuf,
+    pub(super) checked_repo: Repository,
     pub(super) oid: String,
     short: String,
     subject: String,
-    at: i64,
+    pub(super) at: i64,
+    pub(super) named: bool,
+    pub(super) files: Option<(Option<ObjectStamp>, Arc<super::commit_files::Files>)>,
     used: u64,
 }
 
@@ -50,6 +53,7 @@ pub(super) struct CommitEntry {
 pub(in crate::api::named_files) struct CommitTable {
     ids: HashMap<String, CommitEntry>,
     by_commit: HashMap<(PathBuf, String), String>,
+    pinned_names: HashSet<String>,
     // The path a file of a checkout had in a commit, as the line or history
     // answer that gave the commit's id read it: (id, checkout, today's path).
     paths_then: HashMap<(String, PathBuf, PathBuf), PathBuf>,
@@ -63,7 +67,7 @@ pub(super) struct Given<'a> {
 }
 
 impl CommitTable {
-    fn publish(&mut self, root: &Path, commits: &[Commit]) -> Vec<String> {
+    fn publish(&mut self, repo: &Repository, commits: &[Commit]) -> Vec<String> {
         let given: Vec<_> = commits
             .iter()
             .map(|commit| Given {
@@ -71,17 +75,18 @@ impl CommitTable {
                 path_then: None,
             })
             .collect();
-        self.give(root, &given, true)
+        self.give(repo, &given, true)
     }
 
     /// Gives each commit its id. `display` replaces the short name and
     /// subject a held id shows; otherwise a held id keeps them.
     pub(super) fn give(
         &mut self,
-        root: &Path,
+        repo: &Repository,
         commits: &[Given<'_>],
         display: bool,
     ) -> Vec<String> {
+        let root = &repo.root;
         let mut given = Vec::with_capacity(commits.len());
         for Given { commit, path_then } in commits {
             self.sequence += 1;
@@ -96,6 +101,10 @@ impl CommitTable {
                 .entry(id.clone())
                 .and_modify(|entry| {
                     entry.used = used;
+                    if entry.checked_repo != *repo {
+                        entry.checked_repo = repo.clone();
+                        entry.files = None;
+                    }
                     if display {
                         entry.short.clone_from(&commit.short);
                         entry.subject.clone_from(&commit.subject);
@@ -104,10 +113,13 @@ impl CommitTable {
                 })
                 .or_insert_with(|| CommitEntry {
                     root: root.to_path_buf(),
+                    checked_repo: repo.clone(),
                     oid: commit.oid.clone(),
                     short: commit.short.clone(),
                     subject: commit.subject.clone(),
                     at: commit.at,
+                    named: false,
+                    files: None,
                     used,
                 });
             if let Some((today, then)) = path_then {
@@ -147,7 +159,7 @@ impl CommitTable {
         let mut oldest: Vec<_> = self
             .ids
             .iter()
-            .filter(|(id, _)| !spared.contains(id.as_str()))
+            .filter(|(id, _)| !spared.contains(id.as_str()) && !self.pinned_names.contains(*id))
             .map(|(id, entry)| (entry.used, id.clone()))
             .collect();
         oldest.sort_unstable();
@@ -168,6 +180,32 @@ impl CommitTable {
         let entry = self.ids.get_mut(id)?;
         entry.used = self.sequence;
         Some(entry.clone())
+    }
+
+    pub(super) fn remember_named(&mut self, id: &str) {
+        if let Some(entry) = self.ids.get_mut(id) {
+            entry.named = true;
+            self.pinned_names.insert(id.to_owned());
+        }
+    }
+
+    pub(super) fn unpin_named(&mut self, id: &str) {
+        self.pinned_names.remove(id);
+    }
+
+    pub(super) fn keep_files(
+        &mut self,
+        root: &Path,
+        oid: &str,
+        stamp: Option<ObjectStamp>,
+        files: Arc<super::commit_files::Files>,
+    ) {
+        let Some(id) = self.by_commit.get(&(root.to_path_buf(), oid.to_owned())) else {
+            return;
+        };
+        if let Some(entry) = self.ids.get_mut(id) {
+            entry.files = Some((stamp, files));
+        }
     }
 }
 
@@ -402,10 +440,10 @@ struct Kept {
 
 /// The files a commit's object is read from: its loose file and the packs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ObjectStamp(Option<Facts>, Option<(std::time::SystemTime, u64)>);
+pub(super) struct ObjectStamp(Option<Facts>, Option<(std::time::SystemTime, u64)>);
 
 impl ObjectStamp {
-    fn read(repo: &Repository, oid: &str) -> Option<Self> {
+    pub(super) fn read(repo: &Repository, oid: &str) -> Option<Self> {
         let (folder, file) = oid.split_at_checked(2)?;
         let loose = index::facts(&repo.objects.join(folder).join(file)).ok()?;
         let packs = repo.objects.join("pack").symlink_metadata().ok();
@@ -661,7 +699,7 @@ pub(in crate::api) fn handle_commits(
                 .commits
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .publish(&repo.root, &landed.commits);
+                .publish(&repo, &landed.commits);
             let commits = landed
                 .commits
                 .iter()
@@ -741,13 +779,17 @@ pub(in crate::api) fn handle_commit_card(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let cwd = context.working_folder();
-            let repo = checkouts::reached(
-                &table,
-                &context,
-                cwd.as_deref(),
-                &entry.root,
-                &policy.policy,
-            )
+            let repo = if entry.named {
+                super::named_commits::reached(&table, &context, &entry.root, &policy.policy)
+            } else {
+                checkouts::reached(
+                    &table,
+                    &context,
+                    cwd.as_deref(),
+                    &entry.root,
+                    &policy.policy,
+                )
+            }
             .ok_or(PrepareError::Error("commit_unknown"))?;
             Ok((context, table, entry, repo))
         }
@@ -802,6 +844,9 @@ pub(in crate::api) fn handle_commit_card(
     }
     if !shared.current().config.enabled {
         return failure(id, "named_files_off");
+    }
+    if entry.named && !Arc::ptr_eq(&listing, &shared.current()) {
+        return pending_card(id, commit);
     }
     let (Some(message), Some(landed), Some(origin)) = (parts.message, parts.landed, parts.origin)
     else {
@@ -944,17 +989,17 @@ mod tests {
                 })
                 .collect()
         };
-        let root = Path::new("/r");
-        let first = table.publish(root, &commits(0..COMMITS_PER_PANE));
+        let repo = Repository::for_test(Path::new("checkout"));
+        let first = table.publish(&repo, &commits(0..COMMITS_PER_PANE));
         // Using an old id keeps it.
         assert!(table.lookup(&first[0]).is_some());
-        let again = table.publish(root, &commits(COMMITS_PER_PANE..COMMITS_PER_PANE + 2));
+        let again = table.publish(&repo, &commits(COMMITS_PER_PANE..COMMITS_PER_PANE + 2));
         assert_eq!(table.ids.len(), COMMITS_PER_PANE);
         assert!(table.lookup(&first[0]).is_some());
         assert!(table.lookup(&first[1]).is_none() && table.lookup(&first[2]).is_none());
         assert!(again.iter().all(|id| table.lookup(id).is_some()));
         // The same commit keeps its id.
-        let same = table.publish(root, &commits(COMMITS_PER_PANE..COMMITS_PER_PANE + 1));
+        let same = table.publish(&repo, &commits(COMMITS_PER_PANE..COMMITS_PER_PANE + 1));
         assert_eq!(same[0], again[0]);
     }
 

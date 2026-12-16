@@ -204,7 +204,7 @@ impl<'a> Walk<'a> {
         found
     }
 
-    fn repository(&mut self, root: &Path) -> Option<Repository> {
+    pub(super) fn repository(&mut self, root: &Path) -> Option<Repository> {
         let policy = self.policy;
         self.resolved
             .entry(root.to_path_buf())
@@ -246,7 +246,7 @@ pub(super) fn reached(
 
 /// The checkout at `root` when this pane may be given it and reaches its
 /// repository.
-fn reached_given(
+pub(super) fn reached_given(
     table: &PaneFiles,
     context: &Context,
     cwd: Option<&Path>,
@@ -664,7 +664,7 @@ fn absolute_path(bytes: &[u8]) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn folder_name(path: &Path) -> String {
+pub(super) fn folder_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()

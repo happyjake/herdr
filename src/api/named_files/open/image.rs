@@ -1,6 +1,5 @@
 mod avif;
 
-use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use crate::api::schema::{PaneFileInfo, PaneFileKind, PaneFileOriginal};
@@ -14,7 +13,7 @@ const HEADER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) fn preview(
     id: &str,
     mut file: PaneFileInfo,
-    mut source: File,
+    mut source: impl Read + Seek + Send + 'static,
     prefix: &[u8],
     format: Format,
     width: Option<u32>,

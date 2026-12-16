@@ -27,6 +27,19 @@ pub(super) struct Repository {
 }
 
 impl Repository {
+    #[cfg(test)]
+    pub(super) fn for_test(root: &Path) -> Self {
+        let git_dir = root.join(".git");
+        Self {
+            root: root.to_owned(),
+            common_dir: git_dir.clone(),
+            objects: git_dir.join("objects"),
+            git_dir,
+            common_record: None,
+            object_stores: BTreeSet::new(),
+        }
+    }
+
     pub(super) fn discover(cwd: &Path, policy: &Policy) -> Result<Self, DiscoveryError> {
         for root in cwd.ancestors() {
             let marker = root.join(".git");
@@ -160,7 +173,7 @@ fn optional_metadata(policy: &Policy, spelling: &Path) -> Result<Option<Vec<u8>>
     }
 }
 
-fn read_metadata(path: &Path) -> Result<Vec<u8>, DiscoveryError> {
+pub(super) fn read_metadata(path: &Path) -> Result<Vec<u8>, DiscoveryError> {
     let expected = named_file::inspect(path).map_err(|_| DiscoveryError::Invalid)?;
     let file = named_file::open_read(path).map_err(|_| DiscoveryError::Invalid)?;
     if named_file::descriptor_facts(&file).map_err(|_| DiscoveryError::Invalid)? != expected {

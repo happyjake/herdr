@@ -3,6 +3,9 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "named_commits/measure.rs"]
+mod measure;
+
 fn checkout(fixture: &NamedFileServer, name: &str) -> PathBuf {
     let root = fixture.home.join(name);
     repo(&root, "main");
@@ -114,11 +117,25 @@ fn file_read(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
 
 #[test]
 fn full_and_short_hashes_open_the_same_landed_commit_card() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
     let pane = fixture.pane_at(&root);
-    let hash = tip(&root);
+    let hash = (0..64)
+        .find_map(|index| {
+            let oid = tip(&root);
+            let prefix = &oid[..7];
+            if prefix.bytes().any(|b| b.is_ascii_digit())
+                && prefix.bytes().any(|b| b.is_ascii_lowercase())
+            {
+                return Some(oid);
+            }
+            fs::write(root.join("subject.txt"), index.to_string()).unwrap();
+            commit(&root);
+            None
+        })
+        .expect("fixture needs a candidate with both letters and digits");
     let short = &hash[..7];
     let stall = stand_in.log.with_file_name("stall-message");
     fs::write(&stall, "").unwrap();
@@ -134,15 +151,23 @@ fn full_and_short_hashes_open_the_same_landed_commit_card() {
 
 #[test]
 fn a_second_repository_groups_its_commit_under_its_checkout() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let own = checkout(fixture, "own");
-    let other = checkout(fixture, "other");
+    let other = fixture.home.join("other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-qb", "main", "--object-format=sha256"]);
+    git(&other, &["config", "user.name", "Test"]);
+    git(&other, &["config", "user.email", "test@example.invalid"]);
+    fs::write(other.join("base.txt"), "base\n").unwrap();
     fs::write(other.join("other.txt"), "second\n").unwrap();
     commit(&other);
     let pane = fixture.pane_at(&own);
     name_file(fixture, &pane, &other.join("base.txt"));
-    let id = show(fixture, &pane, &tip(&other));
+    let hash = tip(&other);
+    assert_eq!(hash.len(), 64);
+    let id = show(fixture, &pane, &hash[..40]);
     let list = poll(|| {
         let list = named(fixture, &pane);
         (list["pending"] == 0 && list["groups"][0]["commits"][0]["id"] == id).then_some(list)
@@ -153,6 +178,7 @@ fn a_second_repository_groups_its_commit_under_its_checkout() {
 
 #[test]
 fn a_settled_unknown_word_stays_plain_on_rereads() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -173,6 +199,7 @@ fn a_settled_unknown_word_stays_plain_on_rereads() {
 
 #[test]
 fn an_ambiguous_prefix_stays_plain_even_with_a_confirmed_hash() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -203,6 +230,7 @@ fn an_ambiguous_prefix_stays_plain_even_with_a_confirmed_hash() {
 
 #[test]
 fn unreached_hashes_and_foreign_commit_ids_are_refused() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let own = checkout(fixture, "own");
@@ -226,16 +254,20 @@ fn unreached_hashes_and_foreign_commit_ids_are_refused() {
 
 #[test]
 fn stalled_git_keeps_reads_fast_and_preserves_held_marks() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
     let pane = fixture.pane_at(&root);
     let hash = tip(&root);
     let id = show(fixture, &pane, &hash);
+    fs::write(root.join("another.txt"), "new commit\n").unwrap();
+    commit(&root);
+    let new_hash = tip(&root);
     let stall = stand_in.log.with_file_name("stall-message");
     fs::write(&stall, "").unwrap();
     let before = lane_calls(&stand_in).len();
-    print(fixture, &pane, &format!("{hash}\n789abcd"));
+    print(fixture, &pane, &format!("{hash}\n{new_hash}"));
     read(fixture, &pane, true, 24);
     let child = poll(|| {
         read(fixture, &pane, true, 24);
@@ -292,6 +324,7 @@ fn many_commits(root: &Path, count: usize) -> Vec<String> {
 
 #[test]
 fn sixty_four_candidates_across_three_repositories_take_six_processes_at_most() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let fixture = &stand_in.fixture;
     let own = checkout(fixture, "own");
@@ -322,6 +355,7 @@ fn sixty_four_candidates_across_three_repositories_take_six_processes_at_most() 
 
 #[test]
 fn commit_files_include_renames_binary_deletions_merges_roots_and_the_cap() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -376,6 +410,23 @@ fn commit_files_include_renames_binary_deletions_merges_roots_and_the_cap() {
     assert_eq!(file(&merged, "renamed.txt")["from"], "base.txt");
     assert_eq!(file(&merged, "binary.dat")["binary"], true);
     assert_eq!(file(&merged, "deleted.txt")["kind"], "deleted");
+    let deleted = &file(&merged, "deleted.txt")["id"];
+    assert_eq!(
+        code(&file_read(
+            fixture,
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":deleted})
+        )),
+        "file_gone"
+    );
+    let binary = &file(&merged, "binary.dat")["id"];
+    let patch = complete(
+        fixture,
+        "pane.change.open",
+        json!({"pane_id":pane,"id":binary}),
+    );
+    assert_eq!(patch["result"]["binary"], true, "{patch}");
+    assert!(patch["result"].get("patch").is_none());
     let capped = files(fixture, &pane, &marked(fixture, &pane, &large));
     assert_eq!(capped["total"], 201);
     assert_eq!(capped["more"], true);
@@ -384,6 +435,7 @@ fn commit_files_include_renames_binary_deletions_merges_roots_and_the_cap() {
 
 #[test]
 fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -392,7 +444,8 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
     commit(&root);
     let hash = tip(&root);
     let pane = fixture.pane_at(&root);
-    let listed = files(fixture, &pane, &show(fixture, &pane, &hash));
+    let commit_id = show(fixture, &pane, &hash);
+    let listed = files(fixture, &pane, &commit_id);
     let id = &file(&listed, "base.txt")["id"];
     let args = json!({"pane_id":pane,"file_id":id});
     let open = || file_read(fixture, "pane.file.open", args.clone());
@@ -409,6 +462,7 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
     ));
     fs::remove_file(stall).unwrap();
     let first = open();
+    assert_eq!(lane_calls(&stand_in).len() - before, 1);
     fs::remove_file(root.join("base.txt")).unwrap();
     let after = open();
     let version = &first["result"]["file"]["version"];
@@ -443,10 +497,25 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
         "{patch}"
     );
     assert_eq!(patch["result"]["hash"], hunks["result"]["hash"]);
+    assert_eq!(
+        code(&fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))),
+        "invalid_params"
+    );
+    fs::remove_file(root.join(".git/objects").join(&hash[..2]).join(&hash[2..])).unwrap();
+    assert_eq!(code(&open()), "commit_gone");
+    assert_eq!(
+        code(&complete(
+            fixture,
+            "pane.commit.files",
+            json!({"pane_id":pane,"id":commit_id})
+        )),
+        "commit_gone"
+    );
 }
 
 #[test]
 fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -469,12 +538,14 @@ fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
     fs::remove_file(stall).unwrap();
     let ready = files(fixture, &pane, &id);
     let calls = lane_calls(&stand_in).len();
+    assert_eq!(calls - before, 1);
     assert_eq!(files(fixture, &pane, &id), ready);
     assert_eq!(lane_calls(&stand_in).len(), calls);
 }
 
 #[test]
 fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let own = checkout(fixture, "own");
@@ -492,6 +563,9 @@ fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
     fs::remove_file(anchor).unwrap();
     let started = Instant::now();
     let before = lane_calls(&stand_in).len();
+    // A read uses the last completed reach judgment. The requests that
+    // open the id below must apply the new reach immediately.
+    assert_eq!(marks(&read(fixture, &pane, true, 24))[0]["id"], id);
     for (method, args) in [
         ("pane.commit.files", json!({"pane_id":pane,"id":id})),
         ("pane.commit.card", json!({"pane_id":pane,"id":id})),
@@ -522,6 +596,7 @@ fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
 
 #[test]
 fn a_hash_inside_a_named_file_mark_is_excluded() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");
@@ -548,6 +623,7 @@ fn a_hash_inside_a_named_file_mark_is_excluded() {
 
 #[test]
 fn windows_take_sixty_four_candidates_and_the_oldest_naming_is_evicted_at_513() {
+    let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let fixture = &stand_in.fixture;
     let root = checkout(fixture, "own");

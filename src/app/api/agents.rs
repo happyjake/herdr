@@ -438,6 +438,7 @@ impl App {
                     format: params.format,
                     text,
                     files: None,
+                    commits: None,
                     revision: 0,
                     truncated,
                     effective_offset,

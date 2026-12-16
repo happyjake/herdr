@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
@@ -42,8 +42,10 @@ const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
     resolving: Arc<AtomicUsize>,
+    confirming: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
     pub(super) cards: Arc<Cards>,
+    pub(super) commit_bytes: Arc<super::commit_files::BytesCache>,
 }
 
 #[derive(Default)]
@@ -216,7 +218,7 @@ impl Flight {
         Instant::now() + lease
     }
 
-    fn renew(&self, work: &Work) {
+    pub(super) fn renew(&self, work: &Work) {
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         waiters.retain(|(_, until)| *until > now);
@@ -235,7 +237,7 @@ impl Flight {
 
     /// Takes `owner`'s lease off this flight. A flight no pane wants stops
     /// at its next check, and its git with it.
-    fn withdraw(&self, owner: &Weak<PaneFiles>) {
+    pub(super) fn withdraw(&self, owner: &Weak<PaneFiles>) {
         self.waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -283,6 +285,24 @@ impl Drop for ResolverSlot {
 }
 
 impl Lane {
+    pub(super) fn coordinate_confirmation(&self, work: impl FnOnce() + Send + 'static) -> bool {
+        if self
+            .confirming
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
+                (active < JOBS * 2).then_some(active + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let slot = ResolverSlot(self.confirming.clone());
+        crate::thread_spawn::spawn_named("herdr-confirm-commits", move || {
+            let _slot = slot;
+            work();
+        })
+        .is_ok()
+    }
+
     pub(super) fn discard_hunks_answer(&self, root: &Path, ready: &Ready) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = state.checkouts.get_mut(root) {
@@ -563,6 +583,9 @@ impl Lane {
                 });
             }
             if let Some(running) = &entry.running {
+                if work.query.immutable_file() && entry.waiting.len() >= 256 {
+                    return None;
+                }
                 if full && spare_job.is_none() && !running.work.query.same_kind(&work.query) {
                     return kept.map(|ready| Submission {
                         kept: Some(ready),
@@ -572,7 +595,7 @@ impl Lane {
                 if full && reserve == 0 && matches!(running.work.query, Query::WorkList { .. }) {
                     running.cancelled.store(true, Ordering::Release);
                 }
-                if !per_pane {
+                if !per_pane && !work.query.immutable_file() {
                     if running.work.query.same_kind(&work.query) {
                         running.cancelled.store(true, Ordering::Release);
                     }
@@ -686,8 +709,12 @@ impl CheckoutSlot {
             };
             let git = Git {
                 flight: &flight,
+                commit_bytes: &self.lane.commit_bytes,
                 deadline: Instant::now() + JOB_LIMIT,
-                layout_checked: Cell::new(false),
+                // Commit-file requests have compared the current repository
+                // with the same layout Git reported when it gave the id.
+                // The spawn still rechecks every pinned location on disk.
+                layout_checked: Cell::new(flight.work.query.immutable_file()),
                 list,
                 known: facts.and_then(|facts| facts.valid(&flight.work.repo)),
                 learned: RefCell::new(None),
@@ -702,6 +729,28 @@ impl CheckoutSlot {
             // request still waits for them.
             if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, &answer) {
                 self.lane.cards.keep(&flight.work.repo, query, parts);
+            }
+            if let (Query::CommitBlob(query), Answer::CommitBytes(bytes)) =
+                (&flight.work.query, &answer)
+            {
+                self.lane.commit_bytes.keep(query, bytes.clone());
+            }
+            if let (Query::CommitFiles { oid, stamp }, Answer::CommitFiles(files)) =
+                (&flight.work.query, &answer)
+            {
+                let owners: Vec<_> = flight
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .filter_map(|(pane, _)| pane.upgrade())
+                    .collect();
+                for pane in owners.into_iter().filter(|pane| !pane.is_retired()) {
+                    pane.commits
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .keep_files(&flight.work.repo.root, oid, stamp.clone(), files.clone());
+                }
             }
             let mut state = self
                 .lane
@@ -739,6 +788,8 @@ impl CheckoutSlot {
                                 | Answer::History(_)
                                 | Answer::Worktrees(_)
                                 | Answer::Landed(_)
+                                | Answer::CommitFiles(_)
+                                | Answer::CommitFilePatch(_)
                         ) | (Query::Together { .. }, Answer::GitFailed(_))
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
@@ -855,6 +906,13 @@ impl Drop for CheckoutSlot {
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Layout,
+    NamedLayout,
+    NamedObjects,
+    CommitFiles,
+    CommitBlob,
+    CommitFilePatch {
+        hunks: bool,
+    },
     Status,
     Refs,
     OriginHead,
@@ -897,6 +955,70 @@ impl Command {
                 "--git-common-dir",
                 "--git-path",
                 "objects",
+            ],
+            Self::NamedLayout => &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--git-path",
+                "objects",
+                "--show-object-format",
+            ],
+            Self::NamedObjects => &["cat-file", "--batch-command"],
+            Self::CommitBlob => &["cat-file", "--batch-command"],
+            Self::CommitFiles => &[
+                "diff-tree",
+                "--root",
+                "--diff-merges=first-parent",
+                "--format=%P",
+                "--raw",
+                "--numstat",
+                "-z",
+                "--abbrev=64",
+                "-M",
+                "-r",
+                "--no-show-signature",
+                "--no-notes",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+            ],
+            Self::CommitFilePatch { hunks: false } => &[
+                "show",
+                "--format=",
+                "--root",
+                "--diff-merges=first-parent",
+                "--patch",
+                "-U3",
+                "-M",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--no-show-signature",
+                "--no-notes",
+            ],
+            Self::CommitFilePatch { hunks: true } => &[
+                "show",
+                "--format=",
+                "--root",
+                "--diff-merges=first-parent",
+                "--patch",
+                "-U0",
+                "-M",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                "--no-show-signature",
+                "--no-notes",
             ],
             Self::Status => &[
                 "status",
@@ -1163,6 +1285,7 @@ impl Command {
 
 pub(super) struct Git<'a> {
     flight: &'a Flight,
+    commit_bytes: &'a super::commit_files::BytesCache,
     deadline: Instant,
     layout_checked: Cell<bool>,
     list: Option<Ready>,
@@ -1171,6 +1294,51 @@ pub(super) struct Git<'a> {
 }
 
 impl Git<'_> {
+    pub(super) fn commit_bytes(&self) -> &super::commit_files::BytesCache {
+        self.commit_bytes
+    }
+    /// Read abbreviation candidates alongside the layout probe. Commit
+    /// contents are read only after the reported layout agrees with the
+    /// worktree and object directory the lane already checked on disk.
+    pub(super) fn named_layout(&self, args: &[&OsStr]) -> io::Result<Vec<u8>> {
+        let layout = self
+            .run_pinned(Command::NamedLayout, args, None, |_, stdout| {
+                read_metadata(stdout).map(|bytes| (bytes, false))
+            })?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let end = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(1)
+            .map(|(index, _)| index + 1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let policy = self
+            .flight
+            .work
+            .listing
+            .policy
+            .get()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        self.flight
+            .work
+            .repo
+            .check_git_layout(&policy.policy, &layout[..end])?;
+        self.layout_checked.set(true);
+        Ok(layout[end..].to_vec())
+    }
+
+    pub(super) fn batch<T: Send>(
+        &self,
+        operation: Command,
+        read: impl FnOnce(ChildStdin, ChildStdout) -> io::Result<(T, bool)> + Send,
+    ) -> io::Result<Option<T>> {
+        self.ensure_layout()?;
+        self.run_pinned(operation, &[], None, |stdin, stdout| {
+            read(stdin.ok_or(io::ErrorKind::BrokenPipe)?, stdout)
+        })
+    }
+
     pub(super) fn full_list(&self) -> Option<&super::checkout::Report> {
         match self.list.as_ref()?.answer.as_ref() {
             Answer::Listed(report) => Some(report),
@@ -1242,7 +1410,13 @@ impl Git<'_> {
         if root != repo.root {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.ensure_layout()?;
+        self.run_pinned(operation, args, excludes, |_, stdout| read(stdout))
+    }
+
+    fn ensure_layout(&self) -> io::Result<()> {
         if !self.layout_checked.get() {
+            let repo = &self.flight.work.repo;
             let policy = self
                 .flight
                 .work
@@ -1251,14 +1425,14 @@ impl Git<'_> {
                 .get()
                 .ok_or(io::ErrorKind::PermissionDenied)?;
             let layout = self
-                .run_pinned(Command::Layout, &[], None, |stdout| {
+                .run_pinned(Command::Layout, &[], None, |_, stdout| {
                     read_metadata(stdout).map(|output| (output, false))
                 })?
                 .ok_or(io::ErrorKind::InvalidData)?;
             repo.check_git_layout(&policy.policy, &layout)?;
             self.layout_checked.set(true);
         }
-        self.run_pinned(operation, args, excludes, read)
+        Ok(())
     }
 
     fn run_pinned<T: Send>(
@@ -1266,7 +1440,7 @@ impl Git<'_> {
         operation: Command,
         args: &[&OsStr],
         excludes: Option<&OsStr>,
-        read: impl FnOnce(ChildStdout) -> io::Result<(T, bool)> + Send,
+        read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
         self.check()?;
         let repo = &self.flight.work.repo;
@@ -1307,7 +1481,10 @@ impl Git<'_> {
             .arg(format!("core.hooksPath={null}"));
         if matches!(
             operation,
-            Command::ContentIds | Command::CommitPatch | Command::CommitPatchAlone
+            Command::ContentIds
+                | Command::CommitPatch
+                | Command::CommitPatchAlone
+                | Command::CommitFilePatch { .. }
         ) {
             command.args(["-c", "core.quotePath=true"]);
         }
@@ -1339,10 +1516,16 @@ impl Git<'_> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .stdin(
+                if matches!(operation, Command::NamedObjects | Command::CommitBlob) {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                },
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if !matches!(operation, Command::Layout) {
+        if !matches!(operation, Command::Layout | Command::NamedLayout) {
             // Data commands use the paths the layout probe verified.
             command
                 .env("GIT_COMMON_DIR", &repo.common_dir)
@@ -1368,9 +1551,10 @@ impl Git<'_> {
                 .stdout
                 .take()
                 .ok_or(io::ErrorKind::BrokenPipe)?;
+            let stdin = process.child.stdin.take();
             let reader = std::thread::Builder::new()
                 .name("herdr-git-output".into())
-                .spawn_scoped(scope, move || read(stdout))?;
+                .spawn_scoped(scope, move || read(stdin, stdout))?;
             let mut reader = Some(reader);
             let mut joined = None;
             let status = loop {
@@ -1397,8 +1581,13 @@ impl Git<'_> {
             if status.success() {
                 return Ok(Some(output));
             }
-            if status.code() == Some(128) && matches!(operation, Command::Blame) {
-                // Git knows no such path: the file is not tracked.
+            if status.code() == Some(128)
+                && matches!(
+                    operation,
+                    Command::Blame | Command::CommitFiles | Command::CommitFilePatch { .. }
+                )
+            {
+                // Git knows no such tracked path or commit.
                 return Err(io::ErrorKind::NotFound.into());
             }
             if status.code() == Some(1)

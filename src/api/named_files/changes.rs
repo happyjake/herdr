@@ -1,7 +1,9 @@
 mod checkout;
 mod checkouts;
+mod commit_files;
 mod commits;
 mod git_lane;
+mod named_commits;
 mod past;
 mod repository;
 mod search;
@@ -30,9 +32,17 @@ use super::{open::OpenState, policy, ListedFile, Listing, PaneFiles, SharedNamed
 use checkout::{ms, Answer, Query, Work};
 pub(in crate::api) use checkouts::handle_checkouts;
 pub(in crate::api::named_files) use checkouts::{CountFill, Grants};
+pub(in crate::api) use commit_files::handle_commit_files;
+pub(super) use commit_files::CommitFileTable;
+pub(in crate::api) use commit_files::{
+    handle_chunk as handle_commit_chunk, handle_open as handle_commit_open, is_commit_file,
+    unsupported as unsupported_commit_file,
+};
 pub(in crate::api::named_files) use commits::CommitTable;
 pub(in crate::api) use commits::{handle_commit_card, handle_commits};
 pub(super) use git_lane::Lane;
+pub(in crate::api) use named_commits::handle_named_commits;
+pub(super) use named_commits::{commit_marks, NamedCommits};
 pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};
 use repository::{DiscoveryError, Repository};
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
@@ -246,6 +256,9 @@ pub(in crate::api) fn handle_change_open(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
+    if commit_files::is_commit_file(&params.id) {
+        return commit_files::handle_diff(id, params.pane_id, params.id, false, api_tx, shared);
+    }
     handle(
         id,
         params.pane_id,
@@ -261,6 +274,9 @@ pub(in crate::api) fn handle_change_hunks(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
+    if commit_files::is_commit_file(&params.id) {
+        return commit_files::handle_diff(id, params.pane_id, params.id, true, api_tx, shared);
+    }
     handle(
         id,
         params.pane_id,
@@ -725,8 +741,10 @@ fn failure(id: String, code: &str) -> String {
         "file_unknown" => "the file id is unknown for this pane",
         "file_refused" => "the file is not available for hand-over",
         "file_gone" => "the file no longer exists",
+        "file_busy" => "the server is at its limit of file reads",
+        "file_too_large" => "the file exceeds the export ceiling",
         "file_changed" => "the file changed since it was read",
-        "invalid_params" => "the line is not within the file",
+        "invalid_params" => "the requested place or file id is invalid",
         _ => "changed file could not be handed over",
     };
     error_response_json(id, code, message.into())

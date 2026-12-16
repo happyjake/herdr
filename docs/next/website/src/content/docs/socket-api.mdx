@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.commits`, `pane.commit.card`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1995,6 +1995,36 @@ of a checkout the pane may no longer use returns `commit_unknown`, and a commit 
 `commit_gone`. Each pane keeps up to 2,048 commit ids, dropping the least
 recently used. The card calls also return the pane errors,
 `named_files_off`, `changes_busy`, and `git_failed`.
+
+**Named commits.** When the pong includes
+`capabilities.named_files.named_commits: true`, send `named_commits: true`
+with `named_files: true` to `pane.read`. The reply includes `commits` with
+the confirmed commit marks in the read window. Each mark has a commit
+`id` and file-mark `parts`. The server checks up to 64 distinct lowercase
+hex candidates per window in the background. A mark can remain visible
+until the next reach check finishes. Every use of its id checks reach again.
+
+Call `pane.commits.named` with `{pane_id}` for the pane's confirmed commits
+grouped by checkout, its own checkout first. Each group has a `checkout`,
+up to 30 `commits` in newest naming order, and `more`. The
+`pane_named_commits` reply includes `age_ms`, `pending`, and
+`retry_ms: 500` while candidates are pending. A commit shares its id with
+the checkout's landed list. Checkout ids can be used with `pane.commits`.
+
+Call `pane.commit.files` with `{pane_id, id}` for a commit the pane was
+given. The `pane_commit_files` reply contains up to 200 `files` in Git's
+order, comparing with the first parent, or with the empty tree for a
+root commit. Each file has `id`, `path`, `kind`, and, where applicable,
+`from` or `binary: true`. The reply includes `total`, `hidden`, and
+`more`, or `pending: true` and `retry_ms: 500` during the read.
+
+These file ids open the commit's own content with `pane.file.open` and
+`pane.file.chunk`, and its change with `pane.change.open` and
+`pane.change.hunks`. The preview version stays stable. Open and chunk
+use `file_busy` while the blob is being read. Patch and hunks use their
+existing pending replies. The server refuses out-of-reach commits with
+`commit_unknown`, unissued commit-file ids with `change_unknown`, and
+file paths that fail the hand-over rule with `change_refused`.
 
 **A line's last change.** When the pong includes
 `capabilities.named_files.history: true`, call `pane.line.change` with

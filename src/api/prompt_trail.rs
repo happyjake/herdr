@@ -677,6 +677,7 @@ fn ask_for_span(
                     ReadFormat::Text
                 },
                 named_files: false,
+                named_commits: false,
                 named_files_capture: None,
                 strip_ansi: !styled,
                 intent: crate::api::schema::ReadIntent::Passive,
@@ -2262,6 +2263,7 @@ mod tests {
                 format,
                 text: rows.collect::<Vec<_>>().join("\n"),
                 files: None,
+                commits: None,
                 revision: 0,
                 truncated: top > 0,
                 effective_offset: Some(0),
@@ -2290,6 +2292,7 @@ mod tests {
                 format: ReadFormat::Text,
                 text: self.rows[top..bottom].join("\n") + "\n",
                 files: None,
+                commits: None,
                 revision: 0,
                 truncated: top > 0,
                 effective_offset: Some(landed as u64),

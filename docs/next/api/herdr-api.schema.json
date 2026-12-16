@@ -3851,6 +3851,10 @@
                 "null"
               ]
             },
+            "named_commits": {
+              "description": "With named files, ask for confirmed commit marks over the full window.",
+              "type": "boolean"
+            },
             "named_files": {
               "description": "Ask for confirmed file marks over the full read window.",
               "type": "boolean"
@@ -7308,7 +7312,39 @@
         {
           "properties": {
             "method": {
+              "const": "pane.commits.named",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.commit.card",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneCommitCardParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.commit.files",
               "type": "string"
             },
             "params": {
@@ -8278,6 +8314,24 @@
             }
           ]
         },
+        "NamedCommitMark": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
+          ],
+          "type": "object"
+        },
         "NamedFileLocation": {
           "properties": {
             "col": {
@@ -8619,6 +8673,16 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "commits": {
+              "description": "Confirmed commit marks over the full window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedCommitMark"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             },
@@ -9867,6 +9931,34 @@
               "type": "string"
             }
           ]
+        },
+        "CommitFile": {
+          "properties": {
+            "binary": {
+              "type": "boolean"
+            },
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/ChangeKind"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "path",
+            "kind"
+          ],
+          "type": "object"
         },
         "ConfigReloadStatus": {
           "enum": [
@@ -11235,6 +11327,46 @@
           ],
           "type": "object"
         },
+        "NamedCommitGroup": {
+          "properties": {
+            "checkout": {
+              "$ref": "#/schemas/success_response/$defs/CheckoutEntry"
+            },
+            "commits": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/LandedCommit"
+              },
+              "type": "array"
+            },
+            "more": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "checkout",
+            "commits",
+            "more"
+          ],
+          "type": "object"
+        },
+        "NamedCommitMark": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
+          ],
+          "type": "object"
+        },
         "NamedFileLocation": {
           "properties": {
             "col": {
@@ -11368,6 +11500,10 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "named_commits": {
+              "description": "The server supports marked commit hashes, their files and their previews.",
+              "type": "boolean"
             },
             "preview": {
               "description": "Highest preview level supported by `pane.file.open`.",
@@ -11736,6 +11872,57 @@
             "id"
           ],
           "type": "object"
+        },
+        "PaneCommitFiles": {
+          "anyOf": [
+            {
+              "properties": {
+                "pending": {
+                  "type": "boolean"
+                },
+                "retry_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "pending",
+                "retry_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "files": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/CommitFile"
+                  },
+                  "type": "array"
+                },
+                "hidden": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "more": {
+                  "type": "boolean"
+                },
+                "total": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "files",
+                "total",
+                "hidden",
+                "more"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "PaneCommits": {
           "properties": {
@@ -13092,6 +13279,40 @@
           ],
           "type": "object"
         },
+        "PaneNamedCommits": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "groups": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedCommitGroup"
+              },
+              "type": "array"
+            },
+            "pending": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "groups",
+            "pending",
+            "age_ms"
+          ],
+          "type": "object"
+        },
         "PaneNeighborResult": {
           "properties": {
             "direction": {
@@ -13288,6 +13509,16 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "commits": {
+              "description": "Confirmed commit marks over the full window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedCommitMark"
+              },
+              "type": [
+                "array",
                 "null"
               ]
             },
@@ -15793,10 +16024,36 @@
               "type": "object"
             },
             {
+              "$ref": "#/schemas/success_response/$defs/PaneNamedCommits",
+              "properties": {
+                "type": {
+                  "const": "pane_named_commits",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
               "$ref": "#/schemas/success_response/$defs/PaneCommit",
               "properties": {
                 "type": {
                   "const": "pane_commit",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/PaneCommitFiles",
+              "properties": {
+                "type": {
+                  "const": "pane_commit_files",
                   "type": "string"
                 }
               },

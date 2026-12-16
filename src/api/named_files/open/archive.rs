@@ -3,7 +3,6 @@ mod zip;
 
 pub(super) use tar::valid_header_prefix as valid_tar_header;
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{
@@ -36,7 +35,7 @@ impl Format {
 pub(super) fn preview(
     id: &str,
     mut file: PaneFileInfo,
-    source: File,
+    source: impl Read + Seek,
     prefix: &[u8],
     format: Format,
 ) -> Result<(String, PaneFileKind), Failure> {

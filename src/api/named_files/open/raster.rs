@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -93,7 +92,7 @@ impl Format {
 }
 
 pub(super) fn preview(
-    mut file: File,
+    mut file: impl Read + Seek + Send + 'static,
     size: u64,
     max_source_bytes: u64,
     format: Format,

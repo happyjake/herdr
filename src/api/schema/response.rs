@@ -16,8 +16,9 @@ use super::panes::{
 };
 use super::panes::{
     PaneChange, PaneChangeHunks, PaneChangeList, PaneCheckouts, PaneCommit, PaneCommitChange,
-    PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileOriginal, PaneFileRelated,
-    PaneFileSearch, PaneFilesEntry, PaneLineChange, PaneNameFind, PaneWork,
+    PaneCommitFiles, PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileOriginal,
+    PaneFileRelated, PaneFileSearch, PaneFilesEntry, PaneLineChange, PaneNameFind,
+    PaneNamedCommits, PaneWork,
 };
 use super::plugins::{
     InstalledPluginInfo, PluginActionInfo, PluginCommandLogInfo, PluginInvocationContext,
@@ -283,7 +284,9 @@ pub enum ResponseResult {
     PaneCheckouts(PaneCheckouts),
     PaneWork(PaneWork),
     PaneCommits(PaneCommits),
+    PaneNamedCommits(PaneNamedCommits),
     PaneCommit(PaneCommit),
+    PaneCommitFiles(PaneCommitFiles),
     PaneCommitChange(PaneCommitChange),
     PaneLineChange(PaneLineChange),
     PaneFileSearch(PaneFileSearch),

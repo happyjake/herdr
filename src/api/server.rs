@@ -981,6 +981,26 @@ fn handle_request(
         );
     }
 
+    let unsupported = match &request.method {
+        Method::PaneFileStat(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneFileTicket(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneFileRelated(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneFileHistory(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneLineChange(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneNameFind(params) => Some((&params.pane_id, &params.file_id)),
+        _ => None,
+    };
+    if let Some((pane, file)) =
+        unsupported.filter(|(_, file)| super::named_files::is_commit_file(file))
+    {
+        return super::named_files::unsupported_commit_file(
+            request.id,
+            pane.clone(),
+            file.clone(),
+            api_tx,
+            &live.named_files,
+        );
+    }
     match request.method {
         Method::PaneRead(params) if params.named_files && live.named_files.enabled() => {
             super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
@@ -1006,8 +1026,14 @@ fn handle_request(
         Method::PaneCommits(params) => {
             super::named_files::handle_commits(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneNamedCommits(params) => {
+            super::named_files::handle_named_commits(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneCommitCard(params) => {
             super::named_files::handle_commit_card(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneCommitFiles(params) => {
+            super::named_files::handle_commit_files(request.id, params, api_tx, &live.named_files)
         }
         Method::PaneCommitChange(params) => {
             super::named_files::handle_commit_change(request.id, params, api_tx, &live.named_files)
@@ -1020,6 +1046,9 @@ fn handle_request(
         }
         Method::PaneNameFind(params) => {
             super::named_files::handle_name_find(request.id, params, api_tx, &live.named_files)
+        }
+        Method::PaneFileOpen(params) if super::named_files::is_commit_file(&params.file_id) => {
+            super::named_files::handle_commit_open(request.id, params, api_tx, &live.named_files)
         }
         Method::PaneFileOpen(params) => super::named_files::handle_open(
             request.id,
@@ -1035,6 +1064,9 @@ fn handle_request(
             &live.named_files,
             credentials,
         ),
+        Method::PaneFileChunk(params) if super::named_files::is_commit_file(&params.file_id) => {
+            super::named_files::handle_commit_chunk(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneFileChunk(params) => super::named_files::handle_chunk(
             request.id,
             params,
@@ -2568,6 +2600,7 @@ mod tests {
                                     format: crate::api::schema::ReadFormat::Text,
                                     text: String::new(),
                                     files: None,
+                                    commits: None,
                                     revision: 0,
                                     truncated: false,
                                     effective_offset: None,
@@ -2944,6 +2977,7 @@ mod tests {
                             format: params.format,
                             text: screen.clone(),
                             files: None,
+                            commits: None,
                             revision: 0,
                             truncated: false,
                             effective_offset: Some(0),

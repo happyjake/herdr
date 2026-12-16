@@ -132,7 +132,9 @@ operations::define_operations! {
     PaneCheckouts(PaneCheckoutsParams) => "pane.checkouts", false, false;
     PaneWork(PaneWorkParams) => "pane.work", false, false;
     PaneCommits(PaneCommitsParams) => "pane.commits", false, false;
+    PaneNamedCommits(PaneTarget) => "pane.commits.named", false, false;
     PaneCommitCard(PaneCommitCardParams) => "pane.commit.card", false, false;
+    PaneCommitFiles(PaneCommitCardParams) => "pane.commit.files", false, false;
     PaneCommitChange(PaneCommitChangeParams) => "pane.commit.change", false, false;
     PaneLineChange(PaneLineChangeParams) => "pane.line.change", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;

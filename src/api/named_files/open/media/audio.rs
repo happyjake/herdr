@@ -1,7 +1,3 @@
-use crate::platform::named_file;
-
-use super::OpenedFile;
-
 const MAX_ID3_SKIP: u64 = 64 * 1024;
 const MAX_FRAME_HEADER: usize = 15;
 
@@ -24,10 +20,14 @@ struct Frame {
     length: Option<u64>,
 }
 
-pub(super) fn media_type(prefix: &[u8], opened: &OpenedFile) -> Option<&'static str> {
+pub(super) fn media_type(
+    prefix: &[u8],
+    size: u64,
+    mut read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
+) -> Option<&'static str> {
     let offset = if prefix.starts_with(b"ID3") {
         let end = id3_tag_end(prefix)?;
-        if end > opened.facts.size {
+        if end > size {
             return None;
         }
         // Bound how far a preview skips tag data. An in-bounds tag beyond
@@ -41,8 +41,8 @@ pub(super) fn media_type(prefix: &[u8], opened: &OpenedFile) -> Option<&'static 
     } else {
         return None;
     };
-    let first = frame_at(prefix, opened, offset)?;
-    let second = frame_at(prefix, opened, offset + first.length?)?;
+    let first = frame_at(prefix, size, offset, &mut read_at)?;
+    let second = frame_at(prefix, size, offset + first.length?, &mut read_at)?;
     (first.format == second.format).then_some(match first.format {
         Format::Mpeg { .. } => "audio/mpeg",
         Format::Adts { .. } => "audio/aac",
@@ -66,12 +66,13 @@ fn id3_tag_end(bytes: &[u8]) -> Option<u64> {
     Some(10 + size + footer)
 }
 
-fn frame_at(prefix: &[u8], opened: &OpenedFile, offset: u64) -> Option<Frame> {
-    let length = opened
-        .facts
-        .size
-        .checked_sub(offset)?
-        .min(MAX_FRAME_HEADER as u64) as usize;
+fn frame_at(
+    prefix: &[u8],
+    size: u64,
+    offset: u64,
+    read_at: &mut impl FnMut(&mut [u8], u64) -> Option<()>,
+) -> Option<Frame> {
+    let length = size.checked_sub(offset)?.min(MAX_FRAME_HEADER as u64) as usize;
     if length < 4 {
         return None;
     }
@@ -84,7 +85,7 @@ fn frame_at(prefix: &[u8], opened: &OpenedFile, offset: u64) -> Option<Frame> {
     }
     let mut header = [0; MAX_FRAME_HEADER];
     let bytes = &mut header[..length];
-    named_file::read_exact_at(&opened.file, bytes, offset).ok()?;
+    read_at(bytes, offset)?;
     frame(bytes)
 }
 

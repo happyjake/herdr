@@ -7,6 +7,17 @@ use crate::api::schema::{PaneFileArchiveFormat, PaneFileKind};
 use super::{accepts_text, archive, image, raster, text_media_type, OpenedFile, Sniffed};
 
 pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
+    sniff_source(bytes, path, opened.facts.size, |buf, at| {
+        crate::platform::named_file::read_exact_at(&opened.file, buf, at).ok()
+    })
+}
+
+pub(super) fn sniff_source(
+    bytes: &[u8],
+    path: &Path,
+    size: u64,
+    read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
+) -> Sniffed {
     const OTHER: Sniffed = Sniffed::Other("application/octet-stream");
 
     if matches!(
@@ -15,7 +26,6 @@ pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) ->
     ) {
         return Sniffed::Container(PaneFileKind::Pdf, "application/pdf");
     }
-    let size = opened.facts.size;
     if accepts_text(bytes, size) {
         return Sniffed::Text;
     }
@@ -52,7 +62,7 @@ pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) ->
     {
         return Sniffed::Image(image::Format::Raster(format));
     }
-    match container(bytes, path, opened) {
+    match container(bytes, path, size, read_at) {
         Some((PaneFileKind::Image, "image/webp")) => Sniffed::Image(image::Format::Webp),
         Some((PaneFileKind::Image, "image/avif")) => Sniffed::Image(image::Format::Avif),
         Some((kind, media_type)) => Sniffed::Container(kind, media_type),
@@ -60,13 +70,13 @@ pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) ->
     }
 }
 
-pub(super) fn container(
+fn container(
     bytes: &[u8],
     path: &Path,
-    opened: &OpenedFile,
+    file_size: u64,
+    read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
 ) -> Option<(PaneFileKind, &'static str)> {
     use PaneFileKind::{Audio, Image, Video};
-    let file_size = opened.facts.size;
 
     if let Some((kind, media_type)) = iso_media(bytes, file_size) {
         return Some((kind, media_type));
@@ -99,7 +109,7 @@ pub(super) fn container(
     {
         "audio/flac"
     } else {
-        audio::media_type(bytes, opened)?
+        audio::media_type(bytes, file_size, read_at)?
     };
     Some((Audio, media_type))
 }
