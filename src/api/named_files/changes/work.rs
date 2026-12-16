@@ -318,6 +318,7 @@ pub(super) fn marks(context: &Context, listing: &Arc<Listing>, lane: &Lane) -> H
                     candidate,
                     evidence,
                     flight: None,
+                    running: false,
                     wants: false,
                 },
             )
@@ -335,6 +336,7 @@ struct Entry {
     candidate: Candidate,
     evidence: WorkEvidence,
     flight: Option<Arc<Flight>>,
+    running: bool,
     wants: bool,
 }
 
@@ -412,6 +414,7 @@ fn queue(
                 candidate,
                 evidence,
                 flight: None,
+                running: false,
                 wants: false,
             }
         })
@@ -608,6 +611,13 @@ fn finish_work(
     }
     let own_wait = work_start.elapsed();
     for entry in &mut queued.entries {
+        // A completed flight publishes its evidence before signaling. Read
+        // its state first so this reply can never pair an earlier empty
+        // evidence snapshot with a later observation that work has settled.
+        entry.running = entry
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.wait(Duration::ZERO).is_none());
         entry.evidence = shared.changes.work_evidence(&entry.candidate.repo, listing);
     }
     queued.entries.sort_unstable_by_key(order);
@@ -646,10 +656,7 @@ fn render(
         SECTION_FILE_LIMIT as u64,
     ) as usize;
     for entry in entries {
-        let running = entry
-            .flight
-            .as_ref()
-            .is_some_and(|flight| flight.wait(Duration::ZERO).is_none());
+        let running = entry.running;
         let candidate = entry.candidate;
         if !candidate.in_reach {
             more += 1;

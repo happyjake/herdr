@@ -223,7 +223,7 @@ fn work_jobs_run_for_two_checkouts_at_the_same_time() {
     let pane = eight(&stand_in.fixture);
     fs::write(base(&stand_in).join("delay-status"), "0.15").unwrap();
     let report = counted(&stand_in.fixture, &pane, 8);
-    assert_eq!(report["total"], 8);
+    assert_eq!(report["total"], 8, "{report}");
     assert_eq!(most_at_once(&stand_in, "status"), 2, "{}", stand_in.calls());
 }
 
@@ -331,7 +331,7 @@ fn work_count_only_runs_no_line_counts_or_file_rows() {
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
     let pane = eight(&stand_in.fixture);
     let result = counted(&stand_in.fixture, &pane, 8);
-    assert_eq!(result["total"], 8);
+    assert_eq!(result["total"], 8, "{result}");
     lane_quiet(&stand_in);
     let calls = lane_calls(&stand_in);
     assert!(
