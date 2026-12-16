@@ -674,3 +674,216 @@ fn checkouts_walks_named_reach_once_when_marking_work() {
     assert_eq!(&read_events(&log)[before..], ["31"]);
     fs::remove_dir_all(temp).unwrap();
 }
+
+fn origin_reads(stand_in: &StandIn) -> usize {
+    lane_calls(stand_in)
+        .iter()
+        .filter(|line| line.contains(" --get remote.origin.url"))
+        .count()
+}
+
+#[test]
+fn work_search_cards_accept_only_well_formed_github_origins() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    origin(&own, "https://elsewhere.example?@github.com/Fixture/Own");
+    let paths: Vec<_> = [
+        "https://elsewhere.example?token=@github.com/Fixture/Query",
+        "https://elsewhere.example#@github.com/Fixture/Fragment",
+        "elsewhere.example?@github.com:Fixture/Scp",
+        "https://elsewhere.example\n@github.com/Fixture/Control",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, url)| {
+        let root = checkout(fixture, &format!("other-{n}"));
+        origin(&root, url);
+        root.join("base.txt").display().to_string()
+    })
+    .collect();
+    git(
+        &own,
+        &["commit", "--allow-empty", "-qm", "See Fixture/Example#1"],
+    );
+    let pane = fixture.pane_at(&own);
+    name_files(fixture, &pane, &paths);
+    let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+    card(fixture, &pane, &id);
+    until(|| (origin_reads(&stand_in) == 5).then_some(()));
+    lane_quiet(&stand_in);
+    let reply = card(fixture, &pane, &id);
+    assert_eq!(reply["result"]["type"], "pane_commit");
+    assert!(reply["result"].get("issue_base").is_none());
+    assert!(reply["result"].get("issue_repos").is_none());
+    assert_eq!(origin_reads(&stand_in), 5);
+
+    let longest_owner = "a".repeat(39);
+    let longest_name = "b".repeat(100);
+    let longest_url = format!("https://github.com/{longest_owner}/{longest_name}.git/");
+    let longest_repo = format!("{longest_owner}/{longest_name}");
+    for (url, names) in [
+        (
+            "https://reader:token@GitHub.COM:443/Fixture/Https.git",
+            "Fixture/Https",
+        ),
+        ("ssh://reader@github.com:22/Fixture/Ssh.git", "Fixture/Ssh"),
+        ("reader@github.com:Fixture/Scp.git", "Fixture/Scp"),
+        (&longest_url, &longest_repo),
+    ] {
+        origin(&own, url);
+        let reply = card(fixture, &pane, &id);
+        assert_eq!(
+            reply["result"]["issue_base"],
+            format!("https://github.com/{names}/issues/")
+        );
+        assert_eq!(reply["result"]["issue_repos"], json!([names]));
+    }
+    for url in [
+        format!("https://github.com/a{longest_owner}/Repo"),
+        format!("https://github.com/Owner/b{longest_name}"),
+        "https://github.com:/Fixture/Repo".into(),
+        "https://github.com/Fixture/Repo ".into(),
+        "https://github.com/Fixture/Repo\n".into(),
+        "two@users@github.com:Fixture/Repo".into(),
+    ] {
+        origin(&own, &url);
+        let reply = card(fixture, &pane, &id);
+        assert_eq!(reply["result"]["type"], "pane_commit");
+        assert!(reply["result"].get("issue_base").is_none());
+        assert!(reply["result"].get("issue_repos").is_none());
+    }
+}
+
+fn server_rss_kib(fixture: &NamedFileServer) -> u64 {
+    let pid = fixture
+        .server
+        .as_ref()
+        .unwrap()
+        .child
+        .child
+        .process_id()
+        .unwrap();
+    let output = Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn bounded_card(fixture: &NamedFileServer, pane: &str, id: &Value) -> (Value, usize) {
+    use std::io::{BufRead, BufReader, Read as _};
+    use std::os::unix::net::UnixStream;
+
+    let path = &fixture.server.as_ref().unwrap().socket_path;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut socket = UnixStream::connect(path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(
+            socket,
+            "{}",
+            request("pane.commit.card", json!({"pane_id":pane,"id":id}))
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let size = BufReader::new(socket)
+            .take(4097)
+            .read_until(b'\n', &mut bytes)
+            .expect("read a bounded commit card");
+        assert!(size <= 4096, "commit card exceeded 4096 bytes");
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        if reply["result"]["pending"] != true {
+            return (reply, size);
+        }
+        assert!(Instant::now() < deadline, "commit card stayed pending");
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn work_search_cards_bound_oversized_origin_reads_and_replies() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "own");
+    let pane = fixture.pane_at(&root);
+    let id = commits(&fixture, &pane)["landed"][0]["id"].clone();
+    let before = card(&fixture, &pane, &id);
+    assert_eq!(before["result"]["type"], "pane_commit");
+    let baseline = server_rss_kib(&fixture);
+
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/config"))
+        .unwrap();
+    write!(config, "\n[remote \"origin\"]\n\turl = https://github.com/").unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    for segment in 0..2 {
+        if segment == 1 {
+            config.write_all(b"/").unwrap();
+        }
+        for _ in 0..512 {
+            config.write_all(&chunk).unwrap();
+        }
+    }
+    writeln!(config).unwrap();
+    drop(config);
+    let mut size = 0;
+    for _ in 0..3 {
+        let (reply, bytes) = bounded_card(&fixture, &pane, &id);
+        assert_eq!(reply["result"]["type"], "pane_commit");
+        assert!(reply["result"].get("issue_base").is_none());
+        assert!(reply["result"].get("issue_repos").is_none());
+        size = size.max(bytes);
+    }
+    let resident = server_rss_kib(&fixture);
+    let growth = resident.saturating_sub(baseline);
+    eprintln!("oversized origin: largest card {size} bytes, server resident growth {growth} KiB");
+    assert!(
+        growth < 32 * 1024,
+        "server retained {growth} KiB after opening the card"
+    );
+}
+
+#[test]
+fn work_search_cards_keep_the_newest_sixty_four_origins() {
+    use crate::named_files::changes::checkouts::move_pane;
+
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let roots: Vec<_> = (0..65)
+        .map(|n| {
+            let root = checkout(fixture, &format!("origin-{n:02}"));
+            origin(&root, &format!("https://github.com/Fixture/Repo{n:02}.git"));
+            root
+        })
+        .collect();
+    let pane = fixture.pane_at(&roots[0]);
+    let ask = |n: usize| {
+        move_pane(fixture, &pane, &roots[n]);
+        let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+        let reply = card(fixture, &pane, &id);
+        assert_eq!(
+            reply["result"]["issue_repos"],
+            json!([format!("Fixture/Repo{n:02}")])
+        );
+    };
+    for n in 0..65 {
+        ask(n);
+    }
+    assert_eq!(origin_reads(&stand_in), 65);
+    ask(1);
+    ask(64);
+    assert_eq!(origin_reads(&stand_in), 65);
+    ask(0);
+    assert_eq!(origin_reads(&stand_in), 66);
+}
