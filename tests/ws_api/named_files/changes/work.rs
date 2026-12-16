@@ -125,31 +125,11 @@ fn eight(fixture: &NamedFileServer) -> String {
 #[test]
 fn a_stalled_work_checkout_leaves_seven_counted_within_three_asks() {
     let _lock = test_lock();
-    let stand_in = stand_in(&[]);
-    let pane = eight(&stand_in.fixture);
-    fs::write(base(&stand_in).join("stall-status-checkout-1"), "").unwrap();
-    let start = Instant::now();
-    let mut result = work(&stand_in.fixture, &pane, true);
-    let first = start.elapsed();
-    assert!(first <= Duration::from_millis(300), "first reply {first:?}");
-    for _ in 1..3 {
-        if sections(&result).len() == 8 && result["total"] == 7 && result["pending"] == 1 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(500));
-        result = work(&stand_in.fixture, &pane, true);
-    }
-    eprintln!(
-        "first reply {first:?}, seven counted by {:?}",
-        start.elapsed()
-    );
-    assert_eq!(sections(&result).len(), 8, "{result}");
-    assert_eq!(result["pending"], 1, "{result}");
-    assert_eq!(result["total"], 7, "{result}");
-    assert_eq!(result["partial"], true, "{result}");
-    assert_eq!(result["retry_ms"], 500, "{result}");
+    let result = stall_with_seven_counted("stall-status-checkout-1", 8);
     let section = section(&result, "checkout-1");
     assert_eq!(section["why"], json!(["started"]));
+    assert_eq!(section["checkout"]["branch"], "main");
+    assert_eq!(section["checkout"]["default_branch"], "main");
     for key in [
         "total",
         "hidden",
@@ -161,6 +141,40 @@ fn a_stalled_work_checkout_leaves_seven_counted_within_three_asks() {
     ] {
         assert!(section.get(key).is_none(), "{section}");
     }
+}
+
+#[test]
+fn a_stalled_work_checkout_with_unknown_facts_is_pending_without_a_section() {
+    let _lock = test_lock();
+    let result = stall_with_seven_counted("stall-worktrees-checkout-1", 7);
+    assert!(!names(&result).contains(&"checkout-1"), "{result}");
+}
+
+fn stall_with_seven_counted(flag: &str, size: usize) -> Value {
+    let stand_in = stand_in(&[]);
+    let pane = eight(&stand_in.fixture);
+    fs::write(base(&stand_in).join(flag), "").unwrap();
+    let start = Instant::now();
+    let mut result = work(&stand_in.fixture, &pane, true);
+    let first = start.elapsed();
+    assert!(first <= Duration::from_millis(300), "first reply {first:?}");
+    for _ in 1..3 {
+        if sections(&result).len() == size && result["total"] == 7 && result["pending"] == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+        result = work(&stand_in.fixture, &pane, true);
+    }
+    eprintln!(
+        "first reply {first:?}, seven counted by {:?}",
+        start.elapsed()
+    );
+    assert_eq!(sections(&result).len(), size, "{result}");
+    assert_eq!(result["pending"], 1, "{result}");
+    assert_eq!(result["total"], 7, "{result}");
+    assert_eq!(result["partial"], true, "{result}");
+    assert_eq!(result["retry_ms"], 500, "{result}");
+    result
 }
 
 // 2. Data commands overlap on distinct checkouts.
