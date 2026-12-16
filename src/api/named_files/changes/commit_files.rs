@@ -291,10 +291,7 @@ pub(in crate::api) fn handle_commit_files(
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let policy = &policy.policy;
             let repo = named_commits::reached_commit(&table, &context, &commit, policy)
-                .filter(|repo| {
-                    repo == &commit.checked_repo
-                        || commit.named && repo.shares_checked_objects(&commit.checked_repo)
-                })
+                .filter(|repo| repo.shares_checked_objects(&commit.checked_repo))
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let stamp = ObjectStamp::read(&repo, &commit.oid);
             let files = match commit.files {

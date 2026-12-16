@@ -109,11 +109,15 @@ struct Judgment {
 
 struct Reachable {
     repo: Repository,
-    display: Repository,
-    checkout: CheckoutEntry,
-    work: bool,
+    group: Option<GroupCheckout>,
     independent: bool,
     witnesses: Vec<IdEntry>,
+}
+
+struct GroupCheckout {
+    repo: Repository,
+    checkout: CheckoutEntry,
+    work: bool,
 }
 
 impl Judgment {
@@ -269,9 +273,7 @@ pub(in crate::api::named_files) fn commit_marks(
             .reach
             .as_ref()
             .filter(|judgment| judgment.current(listing));
-        let judge = !state.judging
-            && (!marks.is_empty() || !state.named.is_empty())
-            && judgment.is_none_or(|held| held.finished.elapsed() >= REACH_AGE);
+        let judge = !marks.is_empty() || !state.named.is_empty();
         let marks = marks
             .into_iter()
             .filter_map(|mark| {
@@ -313,13 +315,14 @@ fn launch(
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut starting = false;
-    if !state.confirming
+    let judgment_due = judge
+        && !state.judging
         && state
-            .words
-            .values()
-            .any(|word| matches!(word.verdict, Verdict::Queued))
-    {
+            .reach
+            .as_ref()
+            .filter(|held| held.current(&listing))
+            .is_none_or(|held| held.finished.elapsed() >= REACH_AGE);
+    if judgment_due {
         let job = Job {
             lane: lane.clone(),
             listing: listing.clone(),
@@ -328,30 +331,29 @@ fn launch(
             owner: owner.clone(),
             access: access.clone(),
         };
-        let shared = shared.clone();
-        if crate::thread_spawn::spawn_named("herdr-confirm-commits", move || job.confirm(&shared))
-            .is_ok()
-        {
-            starting = state
-                .started
-                .is_none_or(|start| start.elapsed() >= CONFIRM_INTERVAL)
-                && state
-                    .retry_after
-                    .is_none_or(|after| Instant::now() >= after);
-            state.confirming = true;
+        if crate::thread_spawn::spawn_named("herdr-commit-reach", move || job.refresh()).is_ok() {
+            state.judging = true;
         }
     }
-    if judge && !state.judging && !starting {
+    if !state.confirming
+        && state
+            .words
+            .values()
+            .any(|word| matches!(word.verdict, Verdict::Queued))
+    {
         let job = Job {
-            lane: lane.clone(),
+            lane,
             listing,
             api_tx,
             pane,
             owner,
             access,
         };
-        if lane.resolve(move || job.refresh()).is_some() {
-            state.judging = true;
+        let shared = shared.clone();
+        if crate::thread_spawn::spawn_named("herdr-confirm-commits", move || job.confirm(&shared))
+            .is_ok()
+        {
+            state.confirming = true;
         }
     }
 }
@@ -401,26 +403,20 @@ impl Job {
             .into_iter()
             .take(REPOSITORIES)
             .filter_map(|repo| {
-                let repo = checkouts::may_give(&repo.root, policy).ok()?;
-                let main = main_root(&repo, policy)?;
-                let display = if own == Some(&repo.root) {
-                    repo.clone()
-                } else {
-                    checkouts::may_give(&main, policy)
-                        .ok()
-                        .filter(|main| main.common_dir == repo.common_dir)
-                        .unwrap_or_else(|| repo.clone())
-                };
-                let checkout = checkout_from_disk(&display, &main);
+                let is_own = own == Some(&repo.root);
+                let group = group_checkout(&repo, policy, is_own, &work);
+                // The pane can confirm from its own Git layout even when
+                // the place rules would withhold its checkout's label.
+                if !is_own && group.is_none() {
+                    return None;
+                }
                 let independent = independent
                     .repositories
                     .iter()
                     .any(|seen| seen.common_dir == repo.common_dir);
                 Some(Reachable {
                     repo,
-                    work: work.contains(&display.root),
-                    display,
-                    checkout,
+                    group,
                     independent,
                     witnesses: Vec::new(),
                 })
@@ -485,6 +481,7 @@ impl Job {
                 .started
                 .map(|at| at + CONFIRM_INTERVAL)
                 .max(state.retry_after);
+            // The pane's timer takes a slot only when its job can run.
             if due.is_none_or(|due| now >= due) {
                 if let Some(slot) = self.lane.confirmation_slot() {
                     self.listing = shared.current();
@@ -707,7 +704,22 @@ pub(super) fn reached(
     policy: &super::policy::Policy,
 ) -> Option<Repository> {
     let cwd = context.working_folder();
-    let repo = checkouts::reached_given(table, context, cwd.as_deref(), root, policy)?;
+    reached_at(table, context, cwd.as_deref(), root, policy)
+}
+
+fn reached_at(
+    table: &PaneFiles,
+    context: &Context,
+    cwd: Option<&Path>,
+    root: &Path,
+    policy: &super::policy::Policy,
+) -> Option<Repository> {
+    if let Some(own) = cwd.and_then(|folder| Repository::discover(folder, policy).ok()) {
+        if own.root == root {
+            return Some(own);
+        }
+    }
+    let repo = checkouts::reached_given(table, context, cwd, root, policy)?;
     main_root(&repo, policy)?;
     Some(repo)
 }
@@ -718,15 +730,11 @@ pub(super) fn reached_commit(
     commit: &CommitEntry,
     policy: &super::policy::Policy,
 ) -> Option<Repository> {
-    let original = reached(table, context, &commit.root, policy);
-    if !commit.named {
-        return original;
-    }
+    let cwd = context.working_folder();
     let common = &commit.checked_repo.common_dir;
-    original
+    reached_at(table, context, cwd.as_deref(), &commit.root, policy)
         .filter(|repo| &repo.common_dir == common)
         .or_else(|| {
-            let cwd = context.working_folder();
             let family = checkouts::resolve_family(context, policy);
             let reach = checkouts::reach(cwd.as_deref(), &family, table, policy);
             let repo = reach
@@ -739,16 +747,46 @@ pub(super) fn reached_commit(
         })
 }
 
-fn held_checkout(lane: &Lane, reachable: &Reachable, judgment: &Judgment) -> Option<CheckoutEntry> {
+fn held_checkout(
+    lane: &Lane,
+    reachable: &Reachable,
+    group: &GroupCheckout,
+    judgment: &Judgment,
+) -> Option<CheckoutEntry> {
     let kept = lane.kept_worktrees(&reachable.repo)?;
     let Answer::Worktrees(worktrees) = kept.answer.as_ref() else {
         return None;
     };
-    let checkout = worktrees.held_entry(&reachable.display)?;
+    let checkout = worktrees.held_entry(&group.repo)?;
     (kept.finished >= judgment.begun
-        || (checkout.branch == reachable.checkout.branch
-            && checkout.default_branch == reachable.checkout.default_branch))
+        || (checkout.branch == group.checkout.branch
+            && checkout.default_branch == group.checkout.default_branch))
         .then_some(checkout)
+}
+
+fn group_checkout(
+    repo: &Repository,
+    policy: &super::policy::Policy,
+    own: bool,
+    work: &HashSet<PathBuf>,
+) -> Option<GroupCheckout> {
+    if checkouts::may_give(&repo.root, policy).ok().as_ref() != Some(repo) {
+        return None;
+    }
+    let main = main_root(repo, policy)?;
+    let display = if own {
+        repo.clone()
+    } else {
+        checkouts::may_give(&main, policy)
+            .ok()
+            .filter(|main| main.common_dir == repo.common_dir)
+            .unwrap_or_else(|| repo.clone())
+    };
+    Some(GroupCheckout {
+        checkout: checkout_from_disk(&display, &main),
+        work: work.contains(&display.root),
+        repo: display,
+    })
 }
 
 fn checkout_from_disk(repo: &Repository, main: &Path) -> CheckoutEntry {
@@ -813,15 +851,16 @@ pub(in crate::api) fn handle_named_commits(
                 .upgrade()
                 .filter(|table| !table.is_retired())
                 .ok_or(PrepareError::Error("pane_not_found"))?;
-            {
+            let refresh = {
                 let mut state = table
                     .named_commits
                     .0
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 state.asked = Some(Instant::now());
-            }
-            launch(&shared, &listing, &api_tx, pane, &table, false);
+                !state.named.is_empty() || !state.words.is_empty()
+            };
+            launch(&shared, &listing, &api_tx, pane, &table, refresh);
             let (held, entries, pending, confirmed) = {
                 let state = table
                     .named_commits
@@ -862,11 +901,14 @@ pub(in crate::api) fn handle_named_commits(
                     let Some(reachable) = held.entry(&repository) else {
                         continue;
                     };
-                    let root = reachable.display.root.clone();
+                    let Some(group) = &reachable.group else {
+                        continue;
+                    };
+                    let root = group.repo.root.clone();
                     let Ok(given) = checkouts::may_give(&root, policy) else {
                         continue;
                     };
-                    if given != reachable.display || main_root(&given, policy).is_none() {
+                    if given != group.repo || main_root(&given, policy).is_none() {
                         continue;
                     }
                     if !independent.contains(&reachable.repo.common_dir)
@@ -885,18 +927,18 @@ pub(in crate::api) fn handle_named_commits(
                     }
                     entries.sort_unstable_by_key(|(_, named)| std::cmp::Reverse(named.printed));
                     let first = &entries[0].1;
-                    let mut checkout = held_checkout(&shared.changes, reachable, &held)
-                        .unwrap_or_else(|| reachable.checkout.clone());
+                    let mut checkout = held_checkout(&shared.changes, reachable, group, &held)
+                        .unwrap_or_else(|| group.checkout.clone());
                     checkout.own = own == Some(&root);
                     if let Some(count) = shared.changes.kept_count(&given, &listing) {
                         match count.answer.as_ref() {
                             Answer::Listed(report) => {
                                 checkout.total = Some(report.total);
                                 checkout.hidden = Some(report.hidden);
-                                checkout.work = reachable.work;
+                                checkout.work = group.work;
                             }
                             Answer::GitFailed(_) | Answer::RepositoryRefused => {
-                                checkout.work = reachable.work && count.work_header.is_some();
+                                checkout.work = group.work && count.work_header.is_some();
                             }
                             _ => {}
                         }

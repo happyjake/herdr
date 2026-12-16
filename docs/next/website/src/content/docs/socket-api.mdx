@@ -2005,7 +2005,12 @@ The server checks up to 64 distinct lowercase hex candidates per window
 in the background. A stalled repository leaves its check unfinished and
 later repositories can still answer. A later read retries an unfinished
 candidate after 30 seconds. A mark can remain visible until the next
-reach check finishes. Every use of its id checks reach again.
+reach check finishes. Reads and `pane.commits.named` start due reach
+checks independently of any confirmation in progress. Every use of a
+commit id checks reach again.
+The pane's own checkout uses the same access rules as `pane.commits` for
+both confirmation and using a commit or file id. This also covers own
+checkouts whose labels the server withholds from checkout lists.
 
 Call `pane.commits.named` with `{pane_id}` for the pane's confirmed commits
 grouped by checkout, its own checkout first. Each group has a `checkout`,

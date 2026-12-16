@@ -20,8 +20,8 @@ use super::git_lane::{Command, Git, Ready, Submission};
 use super::repository::Repository;
 use super::search::{history::Head, index};
 use super::{
-    checkout_id, checkouts, chosen_checkout, failure, lookup_pane, remaining, reply, Context,
-    PrepareError, HOLD, RETRY_MS,
+    checkout_id, chosen_checkout, failure, lookup_pane, remaining, reply, Context, PrepareError,
+    HOLD, RETRY_MS,
 };
 
 const LANDED: usize = 30;
@@ -43,7 +43,6 @@ pub(super) struct CommitEntry {
     short: String,
     subject: String,
     pub(super) at: i64,
-    pub(super) named: bool,
     pub(super) files: Option<(Option<ObjectStamp>, Arc<super::commit_files::Files>)>,
     used: u64,
 }
@@ -121,7 +120,6 @@ impl CommitTable {
                     short: commit.short.clone(),
                     subject: commit.subject.clone(),
                     at: commit.at,
-                    named: false,
                     files: None,
                     used,
                 });
@@ -169,14 +167,12 @@ impl CommitTable {
         let mut evicted = HashSet::new();
         for (_, id) in oldest.into_iter().take(excess) {
             if let Some(entry) = self.ids.remove(&id) {
-                if entry.named {
-                    self.named_by_repository
-                        .remove(&(entry.checked_repo.common_dir, entry.oid.clone()));
-                }
                 self.by_commit.remove(&(entry.root, entry.oid));
             }
             evicted.insert(id);
         }
+        self.named_by_repository
+            .retain(|_, id| !evicted.contains(id));
         if !self.paths_then.is_empty() {
             self.paths_then.retain(|(id, ..), _| !evicted.contains(id));
         }
@@ -190,8 +186,7 @@ impl CommitTable {
     }
 
     pub(super) fn remember_named(&mut self, id: &str) {
-        if let Some(entry) = self.ids.get_mut(id) {
-            entry.named = true;
+        if let Some(entry) = self.ids.get(id) {
             self.named_by_repository.insert(
                 (entry.checked_repo.common_dir.clone(), entry.oid.clone()),
                 id.to_owned(),
@@ -795,19 +790,9 @@ pub(in crate::api) fn handle_commit_card(
                 .lookup(&params.id)
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
-            let cwd = context.working_folder();
-            let repo = if entry.named {
+            let repo =
                 super::named_commits::reached_commit(&table, &context, &entry, &policy.policy)
-            } else {
-                checkouts::reached(
-                    &table,
-                    &context,
-                    cwd.as_deref(),
-                    &entry.root,
-                    &policy.policy,
-                )
-            }
-            .ok_or(PrepareError::Error("commit_unknown"))?;
+                    .ok_or(PrepareError::Error("commit_unknown"))?;
             Ok((context, table, entry, repo))
         }
     };
@@ -862,7 +847,7 @@ pub(in crate::api) fn handle_commit_card(
     if !shared.current().config.enabled {
         return failure(id, "named_files_off");
     }
-    if entry.named && !Arc::ptr_eq(&listing, &shared.current()) {
+    if !Arc::ptr_eq(&listing, &shared.current()) {
         return pending_card(id, commit);
     }
     let (Some(message), Some(landed), Some(origin)) = (parts.message, parts.landed, parts.origin)

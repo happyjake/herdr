@@ -23,8 +23,7 @@ use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
 use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
 use super::{
-    checkout_id, checkouts, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD,
-    RETRY_MS,
+    checkout_id, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
 };
 
 const HISTORY: usize = 50;
@@ -1101,19 +1100,9 @@ pub(in crate::api) fn handle_commit_change(
                 .lookup(&params.id)
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
-            let cwd = context.working_folder();
-            let commit_repo = if entry.named {
+            let commit_repo =
                 super::named_commits::reached_commit(&table, &context, &entry, &policy.policy)
-            } else {
-                checkouts::reached(
-                    &table,
-                    &context,
-                    cwd.as_deref(),
-                    &entry.root,
-                    &policy.policy,
-                )
-            }
-            .ok_or(PrepareError::Error("commit_unknown"))?;
+                    .ok_or(PrepareError::Error("commit_unknown"))?;
             if super::commit_files::is_commit_file(&params.file_id) {
                 let held = table
                     .commit_files
