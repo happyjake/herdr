@@ -61,6 +61,7 @@ pub(super) enum Query {
     Open(PathBuf),
     Hunks(PathBuf),
     Index(index::Stamp),
+    WorkSearch(super::search::work::RankJob),
     Together {
         path: PathBuf,
         head: history::Head,
@@ -247,6 +248,7 @@ pub(super) enum Answer {
         inputs: Option<HunkInputs>,
     },
     Indexed(Box<index::Index>),
+    Ranked(Box<super::search::work::Ranked>),
     History(Box<history::History>),
     Identified(Box<ChangeCheckout>),
     Worktrees(Box<checkouts::Worktrees>),
@@ -368,6 +370,7 @@ impl Work {
                 return self.read_change(git, root, policy, path, start);
             }
             Query::Index(stamp) => index::read(self, git, *stamp),
+            Query::WorkSearch(_) => unreachable!("group search uses the lane's tracked paths"),
             Query::Identify => self
                 .identify(git)
                 .map(|checkout| Answer::Identified(Box::new(checkout))),
@@ -456,7 +459,7 @@ impl Work {
         Answer::Superseded
     }
 
-    fn checked_answer(
+    pub(super) fn checked_answer(
         &self,
         result: io::Result<Answer>,
         policy: &Policy,

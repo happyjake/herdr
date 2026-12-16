@@ -309,6 +309,49 @@ pub(super) fn allowed_path(policy: &Policy, root: &Path, path: &Path) -> bool {
     policy.allows_canonical(&root.join(path))
 }
 
+pub(super) fn judge_in_job(
+    index: &Index,
+    root: &Path,
+    policy: &PolicySnapshot,
+    git: &Git<'_>,
+) -> io::Result<Arc<[bool]>> {
+    let lock = || {
+        index
+            .verdicts
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    {
+        let state = lock();
+        if state.generation == Some(policy.generation) {
+            if let Some(entries) = &state.entries {
+                return Ok(entries.clone());
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(index.entries.len());
+    for chunk in index.entries.chunks(CHUNK) {
+        git.check()?;
+        entries.extend(
+            chunk
+                .iter()
+                .map(|entry| allowed_path(&policy.policy, root, &entry.path)),
+        );
+    }
+    let entries: Arc<[bool]> = entries.into();
+    let mut state = lock();
+    if state.generation <= Some(policy.generation) {
+        *state = VerdictState {
+            generation: Some(policy.generation),
+            running: false,
+            entries: Some(entries.clone()),
+        };
+        index.verdicts.finished.notify_all();
+    }
+    Ok(entries)
+}
+
 pub(in crate::api::named_files::changes) fn read(
     work: &Work,
     git: &Git<'_>,
@@ -324,6 +367,16 @@ pub(in crate::api::named_files::changes) fn read(
         }
         None => work.identify_index(git)?,
     };
+    read_paths(work, git, stamp, checkout, start)
+}
+
+pub(super) fn read_paths(
+    work: &Work,
+    git: &Git<'_>,
+    stamp: Stamp,
+    checkout: ChangeCheckout,
+    start: Instant,
+) -> io::Result<Answer> {
     let limit = path_limit();
     // Paths are folded as git prints them, so the job ends, and frees the
     // checkout's git slot, when ls-files exits. Names are judged apart from

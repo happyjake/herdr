@@ -15,6 +15,7 @@ use super::super::{Listing, PaneFiles};
 use super::checkout::{Answer, CheckoutFactsStamp, Query, Work};
 use super::commits::Cards;
 use super::repository::Repository;
+use super::search::index;
 use super::search::Searches;
 use crate::api::schema::{ChangeCheckout, WorkCheckout};
 
@@ -86,6 +87,16 @@ impl CheckoutFacts {
 }
 
 impl Checkout {
+    fn paths(&mut self, repo: &Repository, stamp: index::Stamp) -> Option<Ready> {
+        let ready = self.kept.iter().rev().find(|entry| {
+            entry.repo == *repo
+                && entry.query == Query::Index(stamp)
+                && matches!(entry.ready.answer.as_ref(), Answer::Indexed(_))
+        })?;
+        self.index_used = Some(Instant::now());
+        Some(ready.ready.clone())
+    }
+
     fn full_list(&self, work: &Work) -> Option<&Ready> {
         self.kept.iter().rev().find_map(|entry| {
             (entry.repo == work.repo
@@ -179,6 +190,7 @@ pub(super) struct Flight {
     cancelled: AtomicBool,
     result: Mutex<Option<Ready>>,
     waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
+    index_waiters: Mutex<Vec<(Weak<PaneFiles>, Instant)>>,
     ready: Condvar,
     checkout: OnceLock<ChangeCheckout>,
     work_header: OnceLock<(WorkCheckout, Option<u64>)>,
@@ -193,6 +205,7 @@ impl Flight {
             cancelled: AtomicBool::new(false),
             result: Mutex::default(),
             waiters,
+            index_waiters: Mutex::default(),
             ready: Condvar::new(),
             checkout: OnceLock::new(),
             work_header: OnceLock::new(),
@@ -255,7 +268,12 @@ impl Flight {
             return false;
         }
         let now = Instant::now();
-        self.waiters
+        let waiters = if matches!(&self.work.query, Query::WorkSearch(job) if !job.wanted()) {
+            &self.index_waiters
+        } else {
+            &self.waiters
+        };
+        waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
@@ -395,6 +413,36 @@ impl Lane {
         }
     }
 
+    pub(super) fn list_in_progress(&self, repo: &Repository, listing: &Arc<Listing>) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .checkouts
+            .get(&repo.root)
+            .into_iter()
+            .flat_map(|entry| entry.running.iter().chain(&entry.waiting))
+            .chain(&state.work_queue)
+            .chain(&state.foreground_queue)
+            .any(|flight| {
+                flight.work.repo == *repo
+                    && flight.work.query.is_list()
+                    && Arc::ptr_eq(&flight.work.listing, listing)
+                    && flight.wanted()
+            })
+    }
+
+    pub(super) fn queue_foreground(&self, work: Work) -> Option<Arc<Flight>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.foreground_queue.retain(|flight| flight.wanted());
+        if state.foreground_queue.len() >= 256 {
+            return None;
+        }
+        let flight = Arc::new(Flight::new(work));
+        state.foreground_queue.push_back(flight.clone());
+        drop(state);
+        self.start_queued();
+        Some(flight)
+    }
+
     pub(super) fn queue_work(&self, work: Work) -> Option<Arc<Flight>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.work_queue.retain(|flight| flight.wanted());
@@ -507,8 +555,13 @@ impl Lane {
 
     pub(super) fn held_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let facts = state.checkouts.get(&repo.root)?.facts.as_ref()?;
-        (facts.repo == *repo).then(|| facts.checkout.clone())
+        let entry = state.checkouts.get(&repo.root)?;
+        entry.facts.as_ref().filter(|facts| facts.repo == *repo)
+            .map(|facts| facts.checkout.clone())
+            .or_else(|| entry.kept.iter().rev().filter(|kept| kept.repo == *repo).find_map(|kept| {
+                let Answer::Indexed(index) = kept.ready.answer.as_ref() else { return None };
+                index.checkout.clone()
+            }))
     }
 
     pub(super) fn resolve<T: Send + 'static>(
@@ -664,6 +717,30 @@ impl Lane {
                 });
             }
             if let Some(running) = &entry.running {
+                if matches!((&running.work.query, &work.query), (Query::WorkSearch(job), Query::Index(stamp))
+                    if job.stamp == *stamp && running.wanted())
+                {
+                    // The rank can be withdrawn while another caller is still
+                    // waiting for the tracked paths it is reading.
+                    let mut waiters = running
+                        .index_waiters
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some((_, until)) = waiters
+                        .iter_mut()
+                        .find(|(owner, _)| owner.ptr_eq(&work.owner))
+                    {
+                        *until = Flight::lease_end(&work.query);
+                    } else {
+                        waiters.push((work.owner.clone(), Flight::lease_end(&work.query)));
+                    }
+                    let flight = Arc::new(Flight::new(work));
+                    entry.waiting.push_back(flight.clone());
+                    return Some(Submission {
+                        kept,
+                        flight: Some(flight),
+                    });
+                }
                 if work.query.immutable_file() && entry.waiting.len() >= 256 {
                     return None;
                 }
@@ -781,18 +858,24 @@ impl CheckoutSlot {
     fn run(mut self) {
         loop {
             let work = {
-                let state = self
+                let mut state = self
                     .lane
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                state.checkouts.get(&self.root).and_then(|entry| {
+                state.checkouts.get_mut(&self.root).and_then(|entry| {
                     let flight = entry.running.clone()?;
                     let list = entry.full_list(&flight.work).cloned();
-                    Some((flight, list, entry.facts.clone()))
+                    let stamp = match &flight.work.query {
+                        Query::Index(stamp) => Some(*stamp),
+                        Query::WorkSearch(job) => Some(job.stamp),
+                        _ => None,
+                    };
+                    let indexed = stamp.and_then(|stamp| entry.paths(&flight.work.repo, stamp));
+                    Some((flight, list, entry.facts.clone(), indexed))
                 })
             };
-            let Some((flight, list, facts)) = work else {
+            let Some((flight, list, facts, indexed)) = work else {
                 return;
             };
             let git = Git {
@@ -810,24 +893,52 @@ impl CheckoutSlot {
                 known: facts.and_then(|facts| facts.valid(&flight.work.repo)),
                 learned: RefCell::new(None),
             };
-            let answer = if flight.wanted() {
-                flight.work.run(&git)
+            let mut fetched = None;
+            let answer = if !flight.wanted() {
+                Arc::new(Answer::Superseded)
             } else {
-                Answer::Superseded
+                match (&flight.work.query, indexed) {
+                    (Query::WorkSearch(job), indexed) => {
+                        Arc::new(job.run(&flight.work, &git, indexed, &mut fetched))
+                    }
+                    (Query::Index(_), Some(ready)) => {
+                        if let Some(checkout) = git.known_checkout() {
+                            git.publish_checkout(checkout);
+                            ready.answer
+                        } else {
+                            let start = Instant::now();
+                            match flight.work.identify_index(&git) {
+                                Ok(_) => ready.answer,
+                                Err(error) => Arc::new(flight.work.listing.policy.get().map_or(
+                                    Answer::Superseded,
+                                    |policy| {
+                                        flight.work.checked_answer(
+                                            Err(error),
+                                            &policy.policy,
+                                            start,
+                                        )
+                                    },
+                                )),
+                            }
+                        }
+                    }
+                    _ => Arc::new(flight.work.run(&git)),
+                }
             };
             let learned = git.learned.take();
             // A card's parts are kept as the job ends, whether or not a
             // request still waits for them.
-            if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, &answer) {
+            if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, answer.as_ref())
+            {
                 self.lane.cards.keep(&flight.work.repo, query, parts);
             }
             if let (Query::CommitBlob(query), Answer::CommitBytes(bytes)) =
-                (&flight.work.query, &answer)
+                (&flight.work.query, answer.as_ref())
             {
                 self.lane.commit_bytes.keep(query, bytes.clone());
             }
             if let (Query::CommitFiles { oid, stamp }, Answer::CommitFiles(files)) =
-                (&flight.work.query, &answer)
+                (&flight.work.query, answer.as_ref())
             {
                 let owners: Vec<_> = flight
                     .waiters
@@ -859,12 +970,31 @@ impl CheckoutSlot {
                 });
             }
             let mut index_inserted = false;
+            if let Some((stamp, indexed)) = fetched.filter(|_| flight.wanted()) {
+                let finished = Instant::now();
+                entry
+                    .kept
+                    .retain(|item| !matches!(item.query, Query::Index(_)));
+                entry.kept.push_back(Kept {
+                    repo: flight.work.repo.clone(),
+                    query: Query::Index(stamp),
+                    listing: flight.work.listing.clone(),
+                    ready: Ready {
+                        answer: indexed,
+                        finished,
+                        work_header: None,
+                        count_only: false,
+                    },
+                });
+                entry.index_used = Some(finished);
+                index_inserted = true;
+            }
             if !flight.wanted() {
                 flight.abandon();
             } else {
                 let finished = Instant::now();
                 let ready = Ready {
-                    answer: Arc::new(answer),
+                    answer,
                     finished,
                     work_header: flight.work_header().cloned(),
                     count_only: flight.work.query.count_only(),
@@ -888,6 +1018,8 @@ impl CheckoutSlot {
                         ) | (Query::Index(_), Answer::RepositoryRefused)
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
+                } else if matches!(flight.work.query, Query::WorkSearch(_)) {
+                    false
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)
                 };

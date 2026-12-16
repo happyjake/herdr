@@ -7,8 +7,8 @@ use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::schema::{
-    ChangeKind, ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkReason,
-    WorkSection, WrittenState,
+    ChangeKind, ChangeListReason, PaneWork, PaneWorkParams, ResponseResult, WorkCheckout,
+    WorkReason, WorkSection, WrittenState,
 };
 use crate::api::ApiRequestSender;
 
@@ -115,6 +115,7 @@ fn candidates(
     context: &Context,
     listing: &Arc<Listing>,
     deadline: Option<Instant>,
+    strict_reach: bool,
 ) -> Result<Prepared, PrepareError> {
     let table = context
         .table
@@ -136,6 +137,11 @@ fn candidates(
         policy,
         written_repos.iter().map(|candidate| candidate.repo.clone()),
     );
+    let current_reach = strict_reach.then(|| {
+        let mut current = reach.clone();
+        checkouts::add_named_reach(&mut current, &table, policy, None);
+        current
+    });
     let commons: HashSet<_> = reach
         .repositories
         .iter()
@@ -188,14 +194,15 @@ fn candidates(
         };
         discovery_pending = discovered.pending;
         named_at = discovered.found.as_ref().and_then(|named| named.judged_at);
-        if let Some(named) = discovered.found {
+        if let Some(current) = current_reach {
+            reach = current;
+            named_at = Some(judged_at);
+        } else if let Some(named) = &discovered.found {
             checkouts::extend_named_reach(&mut reach, &named.repositories, &table, policy);
+        }
+        if let Some(named) = discovered.found {
             for (root, checkout) in &named.candidates {
-                if !reach
-                    .repositories
-                    .iter()
-                    .any(|repo| repo.common_dir == checkout.repo.common_dir)
-                {
+                if !reach.repositories.iter().any(|repo| repo.common_dir == checkout.repo.common_dir) {
                     continue;
                 }
                 let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
@@ -359,7 +366,7 @@ pub(super) fn marks(
     listing: &Arc<Listing>,
     lane: &Lane,
 ) -> (HashSet<PathBuf>, Vec<PathBuf>) {
-    let Ok(prepared) = candidates(context, listing, None) else {
+    let Ok(prepared) = candidates(context, listing, None, false) else {
         return (HashSet::new(), Vec::new());
     };
     let Some(policy) = listing.policy.get() else {
@@ -417,6 +424,92 @@ fn changed_roots(
         .collect();
     changed.sort_unstable();
     changed.into_iter().map(|(_, root)| root).collect()
+}
+
+pub(super) struct SearchCheckout {
+    pub(super) repo: Repository,
+    pub(super) own: bool,
+    pub(super) header: Option<WorkCheckout>,
+}
+
+pub(super) struct SearchCheckouts {
+    pub(super) table: Arc<PaneFiles>,
+    pub(super) cwd: Option<PathBuf>,
+    pub(super) written: View,
+    pub(super) groups: Vec<SearchCheckout>,
+    pub(super) pending: usize,
+    pub(super) more: usize,
+}
+
+pub(super) fn search_checkouts(
+    context: &Context,
+    listing: &Arc<Listing>,
+    lane: &Lane,
+    deadline: Instant,
+) -> Result<SearchCheckouts, PrepareError> {
+    let prepared = candidates(context, listing, Some(deadline), true)?;
+    let policy = &listing.policy.get().ok_or(PrepareError::Pending)?.policy;
+    let mut pending = usize::from(prepared.resolving || prepared.discovery_pending);
+    let mut more = 0;
+    let mut entries: Vec<_> = prepared
+        .candidates
+        .into_values()
+        .filter_map(|candidate| {
+            if !candidate.in_reach {
+                more += 1;
+                return None;
+            }
+            let evidence = lane.work_evidence(&candidate.repo, listing);
+            if matches!(
+                evidence.latest.as_ref().map(|ready| ready.answer.as_ref()),
+                Some(Answer::RepositoryRefused)
+            ) {
+                return None;
+            }
+            if !candidate.definite()
+                && !candidate.written_in(evidence.listed.as_ref(), &prepared.written)
+                && !candidate.still_named(evidence.listed.as_ref(), &prepared.table, policy)
+            {
+                pending += usize::from(
+                    evidence.listed.is_none() && lane.list_in_progress(&candidate.repo, listing),
+                );
+                return None;
+            }
+            (checkouts::may_give(&candidate.repo.root, policy)
+                .ok()
+                .as_ref()
+                == Some(&candidate.repo))
+            .then_some(Entry {
+                candidate,
+                evidence,
+                flight: None,
+                running: false,
+                wants: false,
+            })
+        })
+        .collect();
+    entries.sort_unstable_by_key(order);
+    more += entries.len().saturating_sub(section_limit());
+    let groups = entries
+        .into_iter()
+        .take(section_limit())
+        .map(|entry| SearchCheckout {
+            header: entry
+                .evidence
+                .display_header(None)
+                .map(|(header, _)| header),
+            own: entry.candidate.own,
+            repo: entry.candidate.repo,
+        })
+        .collect();
+    Ok(SearchCheckouts {
+        table: prepared.table,
+        cwd: prepared.cwd,
+        written: prepared.written,
+        groups,
+        pending,
+        more,
+    })
 }
 
 struct Entry {
@@ -651,6 +744,7 @@ pub(in crate::api) fn handle_work(
             &context,
             &snapshot,
             Some(deadline - Duration::from_millis(20)),
+            false,
         )?;
         let queued = queue(prepared, count_only, &shared_copy, &snapshot);
         let table = queued.table.clone();

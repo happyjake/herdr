@@ -395,6 +395,9 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.work` and marks work checkouts in `pane.checkouts`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work: bool,
+    /// The server supports `pane.work.search`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_search: bool,
     /// The server supports marked commit hashes, their files and their previews.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_commits: bool,

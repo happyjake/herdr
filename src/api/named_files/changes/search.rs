@@ -2,6 +2,7 @@ pub(super) mod find;
 pub(super) mod history;
 pub(super) mod index;
 mod ranking;
+pub(super) mod work;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -146,7 +147,13 @@ fn test_log(line: &str) {
 }
 
 #[derive(Default)]
-pub(super) struct Searches(Mutex<HashMap<String, Weak<AtomicBool>>>);
+struct ActiveSearch {
+    reply: Weak<AtomicBool>,
+    question: Weak<work::Question>,
+}
+
+#[derive(Default)]
+pub(super) struct Searches(Mutex<HashMap<String, ActiveSearch>>);
 
 struct SearchRequest {
     searches: Arc<Searches>,
@@ -156,20 +163,43 @@ struct SearchRequest {
 
 impl Searches {
     fn start(self: &Arc<Self>, pane: &str) -> SearchRequest {
+        self.begin(pane, None).0
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        pane: &str,
+        terms: Option<Vec<String>>,
+    ) -> (SearchRequest, Option<Arc<work::Question>>) {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let previous = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(pane.to_owned(), Arc::downgrade(&cancelled));
-        if let Some(previous) = previous.and_then(|old| old.upgrade()) {
+        let mut active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        active.retain(|_, state| {
+            state.question.strong_count() != 0 || state.reply.strong_count() != 0
+        });
+        let state = active.entry(pane.to_owned()).or_default();
+        if let Some(previous) = state.reply.upgrade() {
             previous.store(true, Ordering::Release);
         }
-        SearchRequest {
-            searches: self.clone(),
-            pane: pane.to_owned(),
-            cancelled,
-        }
+        let previous = state.question.upgrade();
+        let question = match (previous, terms) {
+            (Some(previous), Some(terms)) if previous.terms == terms => Some(previous),
+            (previous, terms) => {
+                if let Some(previous) = previous {
+                    previous.cancel();
+                }
+                terms.map(|terms| Arc::new(work::Question::new(terms)))
+            }
+        };
+        state.reply = Arc::downgrade(&cancelled);
+        state.question = question.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        (
+            SearchRequest {
+                searches: self.clone(),
+                pane: pane.to_owned(),
+                cancelled,
+            },
+            question,
+        )
     }
 }
 
@@ -180,10 +210,10 @@ impl Drop for SearchRequest {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if live
-            .get(&self.pane)
-            .is_some_and(|key| key.ptr_eq(&Arc::downgrade(&self.cancelled)))
-        {
+        if live.get(&self.pane).is_some_and(|state| {
+            state.reply.ptr_eq(&Arc::downgrade(&self.cancelled))
+                && state.question.strong_count() == 0
+        }) {
             live.remove(&self.pane);
         }
     }
@@ -195,17 +225,9 @@ pub(in crate::api) fn handle_search(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let query = &params.query;
-    if query.len() > 128
-        || query.chars().any(char::is_control)
-        || query.split_whitespace().next().is_none()
-    {
+    let Some(terms) = terms(&params.query) else {
         return failure(id, "invalid_params");
-    }
-    let terms = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>();
+    };
     handle(
         id,
         params.pane_id,
@@ -214,6 +236,16 @@ pub(in crate::api) fn handle_search(
         api_tx,
         shared,
     )
+}
+
+fn terms(query: &str) -> Option<Vec<String>> {
+    if query.len() > 128
+        || query.chars().any(char::is_control)
+        || query.split_whitespace().next().is_none()
+    {
+        return None;
+    }
+    Some(query.split_whitespace().map(str::to_lowercase).collect())
 }
 
 pub(in crate::api) fn handle_related(
@@ -928,7 +960,8 @@ impl RelatedRequest<'_> {
 }
 
 struct Publisher<'a> {
-    prepared: &'a Prepared,
+    root: &'a Path,
+    cwd: &'a Path,
     policy: &'a Policy,
     ids: HashMap<&'a Path, String>,
 }
@@ -939,8 +972,23 @@ impl<'a> Publisher<'a> {
         policy: &'a Policy,
         paths: impl Iterator<Item = &'a Path>,
     ) -> Self {
-        let mut table = prepared
-            .table
+        Self::in_checkout(
+            &prepared.table,
+            &prepared.repo.root,
+            &prepared.cwd,
+            policy,
+            paths,
+        )
+    }
+
+    fn in_checkout(
+        pane: &PaneFiles,
+        root: &'a Path,
+        cwd: &'a Path,
+        policy: &'a Policy,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> Self {
+        let mut table = pane
             .changed_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -950,7 +998,7 @@ impl<'a> Publisher<'a> {
                 continue;
             }
             if let Some(id) = table.remember(ChangedPath {
-                checkout: prepared.repo.root.clone(),
+                checkout: root.to_path_buf(),
                 path: path.to_path_buf(),
                 spelling: None,
             }) {
@@ -959,7 +1007,8 @@ impl<'a> Publisher<'a> {
         }
         table.evict_oldest_except(ids.values().map(String::as_str));
         Self {
-            prepared,
+            root,
+            cwd,
             policy,
             ids,
         }
@@ -967,8 +1016,8 @@ impl<'a> Publisher<'a> {
 
     fn file(&self, path: &Path) -> Option<CheckoutFile> {
         let id = self.ids.get(path)?.clone();
-        let full = self.prepared.repo.root.join(path);
-        let printed = match full.strip_prefix(&self.prepared.cwd) {
+        let full = self.root.join(path);
+        let printed = match full.strip_prefix(self.cwd) {
             Ok(relative) => relative.to_string_lossy().into_owned(),
             Err(_) => self.policy.display_path(&full),
         };

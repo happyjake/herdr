@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -2018,6 +2018,25 @@ server rechecks access at use. The id returns `file_unknown` when the
 path leaves the pane family's written tables or resolves to a different
 canonical path.
 
+**Search in work checkouts.** When `capabilities.named_files.work_search`
+is true, send `pane.work.search { pane_id, query }`. The query has the
+same rules as `pane.file.search`. The `pane_work_search` reply follows
+the order of `pane.work` and lists up to 12 `groups`, with `more`
+counting further work checkouts.
+
+Each group includes a `checkout` as given by `pane.work`. A ready group
+includes `files` in File search's order and shape, `total` matching paths,
+and `truncated: true` if the tracked-path list reached its limit. Groups
+hold up to five rows each, or 50 for a single group. Read more rows with
+`pane.file.search` using the same query and the group's checkout id.
+
+A group that is still being read carries only its checkout. A group whose
+read fails carries `reason: "git_failed"`. The reply's `pending` counts
+work checkouts whose facts are still being read. When anything is pending
+the reply includes `partial: true` and `retry_ms: 500`. Ready groups can
+be served again without ranking while the query and index stamp hold and
+the pane still reaches their checkouts. A newer search supersedes the
+pane's earlier question. Grouped search starts no status scan.
 **Checkouts in reach.** When the pong includes
 `capabilities.named_files.checkouts: true`, call `pane.checkouts` with
 `{pane_id}`. The `pane_checkouts` reply lists the checkout containing the

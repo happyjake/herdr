@@ -775,6 +775,32 @@ impl Worktrees {
             ahead,
         })
     }
+
+    pub(super) fn search_header(
+        &self,
+        repo: &Repository,
+        policy: &Policy,
+    ) -> io::Result<crate::api::schema::WorkCheckout> {
+        let facts = self.work_header(repo, policy)?;
+        let checkout = facts
+            .checkout
+            .or_else(|| {
+                let row = self.checkouts.iter().find(|row| row.root == repo.git_dir)?;
+                Some(crate::api::schema::ChangeCheckout {
+                    id: checkout_id(&repo.root),
+                    name: folder_name(&repo.root),
+                    branch: row.branch.clone(),
+                    default_branch: self.default_branch().map(str::to_owned),
+                    on_default: self.default_ref.is_some()
+                        && row.branch.as_deref() == self.default_branch(),
+                })
+            })
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        Ok(crate::api::schema::WorkCheckout {
+            repo: facts.repo,
+            checkout,
+        })
+    }
 }
 
 struct Worktree {

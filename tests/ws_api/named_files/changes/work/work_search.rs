@@ -187,6 +187,7 @@ fn a_new_question_stops_the_older_work_search_jobs() {
 fn a_work_search_retry_reuses_ready_groups_without_git_or_ranking() {
     let _lock = test_lock();
     let temp = unique_test_dir();
+    fs::create_dir_all(&temp).unwrap();
     let rank_log = temp.join("rank.log");
     let stand_in = stand_in(&[
         (
@@ -297,6 +298,7 @@ fn work_search_limits_work_to_twelve_path_lists() {
 fn only_checkouts_counts_past_sixteen_and_printing_again_moves_reach() {
     let _lock = test_lock();
     let temp = unique_test_dir();
+    fs::create_dir_all(&temp).unwrap();
     let log = temp.join("reach.log");
     let stand_in = stand_in(&[("HERDR_TEST_NAMED_REACH_LOG", log.to_str().unwrap())]);
     let fixture = &stand_in.fixture;

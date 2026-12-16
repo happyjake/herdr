@@ -47,6 +47,8 @@ pub(in crate::api) use named_commits::handle_named_commits;
 pub(super) use named_commits::{commit_marks, NamedCommits};
 pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};
 use repository::{DiscoveryError, Repository};
+pub(in crate::api) use search::work::handle_work_search;
+pub(super) use search::work::Question as SearchQuestion;
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use tree::handle_tree;
 pub(super) use tree::{flat_file_allowed, TreeState};

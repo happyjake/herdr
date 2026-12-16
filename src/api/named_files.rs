@@ -34,7 +34,7 @@ pub(super) use changes::{
     handle_commit_chunk, handle_commit_open, is_commit_file, unsupported_commit_file,
 };
 pub(super) use changes::{handle_commit_files, handle_named_commits};
-pub(super) use changes::{handle_name_find, handle_related, handle_search};
+pub(super) use changes::{handle_name_find, handle_related, handle_search, handle_work_search};
 pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
@@ -66,6 +66,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         file_search: cfg!(unix),
         checkouts: cfg!(unix),
         work: cfg!(unix),
+        work_search: cfg!(unix),
         named_commits: cfg!(unix),
         written: cfg!(unix),
         tree: cfg!(unix),
@@ -841,6 +842,7 @@ pub(crate) struct PaneFiles {
     named_discovery: changes::NamedDiscovery,
     written: written::PaneWritten,
     tree: changes::TreeState,
+    work_search: Mutex<Option<Arc<changes::SearchQuestion>>>,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
 }

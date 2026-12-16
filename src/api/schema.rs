@@ -131,6 +131,7 @@ operations::define_operations! {
     PaneChangeHunks(PaneChangeHunksParams) => "pane.change.hunks", false, false;
     PaneCheckouts(PaneCheckoutsParams) => "pane.checkouts", false, false;
     PaneWork(PaneWorkParams) => "pane.work", false, false;
+    PaneWorkSearch(PaneWorkSearchParams) => "pane.work.search", false, false;
     PaneCommits(PaneCommitsParams) => "pane.commits", false, false;
     PaneNamedCommits(PaneTarget) => "pane.commits.named", false, false;
     PaneCommitCard(PaneCommitCardParams) => "pane.commit.card", false, false;

@@ -1023,6 +1023,9 @@ fn handle_request(
         Method::PaneWork(params) => {
             super::named_files::handle_work(request.id, params, api_tx, &live.named_files)
         }
+        Method::PaneWorkSearch(params) => {
+            super::named_files::handle_work_search(request.id, params, api_tx, &live.named_files)
+        }
         Method::PaneCommits(params) => {
             super::named_files::handle_commits(request.id, params, api_tx, &live.named_files)
         }
