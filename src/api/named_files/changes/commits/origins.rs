@@ -8,6 +8,7 @@ use super::super::named_commits::main_root;
 use super::*;
 
 pub(super) const KEPT_FOR: Duration = Duration::from_secs(600);
+const KEPT_ORIGINS: usize = 64;
 // Leave time to judge reach again and write the card in its ordinary hold.
 const REJUDGE_MARGIN: Duration = Duration::from_millis(40);
 
@@ -144,7 +145,23 @@ impl Origins {
         };
         let mut origins = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = origins.entry(repo.common_dir.clone()).or_default();
-        slot.origin = Some(Origin::new(config, name));
+        if slot.origin.replace(Origin::new(config, name)).is_some() {
+            return;
+        }
+        let held = origins
+            .iter()
+            .filter_map(|(common, slot)| Some((common, slot.origin.as_ref()?.finished)));
+        if held.clone().count() > KEPT_ORIGINS {
+            if let Some(common) = held
+                .min_by_key(|(common, finished)| (*finished, *common))
+                .map(|(common, _)| common.clone())
+            {
+                origins
+                    .get_mut(&common)
+                    .expect("held origin has a slot")
+                    .origin = None;
+            }
+        }
     }
 
     pub(super) fn has_others(&self, repo: &Repository) -> bool {

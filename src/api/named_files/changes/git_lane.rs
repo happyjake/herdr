@@ -1720,12 +1720,24 @@ impl Git<'_> {
     pub(super) fn issue_origin(
         &self,
     ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
-        let raw = self.run_pinned(Command::OriginUrl, &[], None, |_, stdout| {
-            read_metadata(stdout).map(|bytes| (bytes, false))
-        })?;
-        Ok(raw
-            .as_deref()
-            .and_then(|url| super::commits::issue_repository(std::str::from_utf8(url).ok()?)))
+        use super::commits::{issue_repository, ORIGIN_URL_BYTES};
+
+        self.run_pinned(Command::OriginUrl, &[], None, |_, stdout| {
+            // Git adds one newline. One more byte distinguishes a full
+            // value from a prefix, even if the value itself ends in a newline.
+            let mut output = Vec::new();
+            stdout
+                .take((ORIGIN_URL_BYTES + 2) as u64)
+                .read_to_end(&mut output)?;
+            if output.len() > ORIGIN_URL_BYTES + 1 {
+                return Ok((None, true));
+            }
+            let origin = output
+                .strip_suffix(b"\n")
+                .and_then(|url| issue_repository(std::str::from_utf8(url).ok()?));
+            Ok((origin, false))
+        })
+        .map(Option::flatten)
     }
 
     pub(super) fn run<T: Send>(

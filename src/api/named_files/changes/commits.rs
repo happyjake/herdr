@@ -27,6 +27,7 @@ use super::{
 const LANDED: usize = 30;
 const SUBJECT_CHARS: usize = 200;
 const MESSAGE_BYTES: usize = 65_536;
+pub(super) const ORIGIN_URL_BYTES: usize = 4 * 1024;
 const COMMITS_PER_PANE: usize = 2_048;
 const KEPT_PER_REPOSITORY: usize = 512;
 const KEPT_REPOSITORIES: usize = 64;
@@ -376,43 +377,57 @@ fn message(object: &[u8]) -> Message {
 
 /// The owner and name of a github.com origin.
 pub(super) fn issue_repository(url: &str) -> Option<IssueRepository> {
-    let url = url.trim();
-    let rest = if let Some((scheme, rest)) = url.split_once("://") {
-        let scheme = scheme.to_ascii_lowercase();
-        if !["https", "http", "git", "ssh", "git+ssh", "ssh+git"].contains(&scheme.as_str()) {
+    if url.len() > ORIGIN_URL_BYTES
+        || url.bytes().any(|byte| byte.is_ascii_control())
+        || url.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let path = if let Some((scheme, rest)) = url.split_once("://") {
+        if !["https", "http", "git", "ssh", "git+ssh", "ssh+git"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+        {
             return None;
         }
-        let (authority, path) = rest.split_once('/')?;
+        let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#'])?);
+        let path = suffix.strip_prefix('/')?;
         let host = authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host);
         let host = match host.rsplit_once(':') {
-            Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+            Some((host, port))
+                if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                host
+            }
             Some(_) => return None,
             None => host,
         };
         if !host.eq_ignore_ascii_case("github.com") {
             return None;
         }
-        path.to_owned()
+        path
     } else {
         // The scp-like form: [user@]github.com:owner/name
         let (authority, path) = url.split_once(':')?;
-        if authority.contains('/') {
+        if authority.contains(['/', '?', '#']) {
             return None;
         }
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
+        let host = match authority.split_once('@') {
+            Some((user, host)) if !user.is_empty() && !host.contains('@') => host,
+            Some(_) => return None,
+            None => authority,
+        };
         if !host.eq_ignore_ascii_case("github.com") {
             return None;
         }
-        path.to_owned()
+        path
     };
-    let path = rest.strip_suffix('/').unwrap_or(&rest);
+    let path = path.strip_suffix('/').unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    (github_segment(owner) && github_segment(name))
+    (owner.len() <= 39 && name.len() <= 100 && github_segment(owner) && github_segment(name))
         .then(|| IssueRepository(format!("{owner}/{name}")))
 }
 
