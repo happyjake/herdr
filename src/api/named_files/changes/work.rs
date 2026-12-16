@@ -338,6 +338,17 @@ fn section_limit() -> usize {
     read_number("HERDR_TEST_WORK_SECTION_LIMIT", SECTION_LIMIT as u64) as usize
 }
 
+fn section_fresh_for(own: bool) -> Duration {
+    if own {
+        OWN_FRESH_FOR
+    } else {
+        Duration::from_millis(read_number(
+            "HERDR_TEST_WORK_SECTION_REFRESH_MS",
+            SECTION_REFRESH_MS,
+        ))
+    }
+}
+
 fn refresh_needed(
     entry: &Entry,
     count_only: bool,
@@ -354,13 +365,9 @@ fn refresh_needed(
     {
         return true;
     }
-    if candidate.own {
-        return matches!(kept.answer.as_ref(), Answer::RepositoryRefused)
-            || kept.finished.elapsed() >= OWN_FRESH_FOR;
-    }
     if section {
-        let age = read_number("HERDR_TEST_WORK_SECTION_REFRESH_MS", SECTION_REFRESH_MS);
-        kept.finished.elapsed() >= Duration::from_millis(age)
+        (candidate.own && matches!(kept.answer.as_ref(), Answer::RepositoryRefused))
+            || kept.finished.elapsed() >= section_fresh_for(candidate.own)
     } else {
         let age = read_number("HERDR_TEST_WORK_NAMED_REFRESH_MS", NAMED_REFRESH_MS);
         kept.finished.elapsed() >= Duration::from_millis(age)
@@ -666,6 +673,9 @@ fn render(
         };
         match answer {
             Some(Answer::Listed(report)) => {
+                partial |= held.is_some_and(|ready| {
+                    ready.finished.elapsed() >= section_fresh_for(candidate.own)
+                });
                 total += report.total;
                 hidden += report.hidden;
                 section.total = Some(report.total);

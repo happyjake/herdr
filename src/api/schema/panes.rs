@@ -1641,7 +1641,7 @@ pub struct PaneWork {
     pub pending: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub more: Option<usize>,
-    /// The reply is missing requested information. A refresh of a usable answer is independent.
+    /// The reply is missing requested information or showing a section whose answer needs a refresh.
     pub partial: bool,
     pub age_ms: u64,
     pub took_ms: u64,

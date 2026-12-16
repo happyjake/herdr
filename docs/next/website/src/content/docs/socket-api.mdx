@@ -1891,7 +1891,10 @@ nothing to `pending`. If the read failed before its checkout facts were
 known, the section is omitted. For the own checkout this also adds
 `reason: "git_failed"` to the reply alongside any other sections.
 `partial: true` includes `retry_ms: 500` while requested information is
-missing. A refresh behind a usable held answer does not set either field.
+missing or a displayed section is older than its freshness period. An
+expired answer is served with its age while Git refreshes it. The own
+section uses the two-second freshness threshold of `pane.changes`
+clients, and other sections use 15 seconds.
 Before the pane's own checkout is known the exact result is
 `{"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}`.
 A pane with no checkout and no qualifying sections gets

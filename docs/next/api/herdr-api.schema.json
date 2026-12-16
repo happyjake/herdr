@@ -13586,7 +13586,7 @@
               ]
             },
             "partial": {
-              "description": "The reply is missing requested information. A refresh of a usable answer is independent.",
+              "description": "The reply is missing requested information or showing a section whose answer needs a refresh.",
               "type": "boolean"
             },
             "pending": {

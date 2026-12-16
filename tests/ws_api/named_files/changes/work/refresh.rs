@@ -1,0 +1,83 @@
+use super::*;
+
+fn refreshes_after_edit(count_only: bool, own: bool, poll: Duration) {
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("own");
+    repo(&root, "main");
+    let pane = fixture.pane_at(&root);
+    let target = if own {
+        root
+    } else {
+        let child = fixture.home.join("started");
+        repo(&child, "main");
+        let by = agent(fixture, &pane);
+        started(&by, &pane, &child);
+        child
+    };
+    let name = if own { "own" } else { "started" };
+    let ready = work_until(fixture, &pane, count_only, |reply| {
+        reply["partial"] == false && sections(reply).len() == if own { 1 } else { 2 }
+    });
+    let mut params = json!({"pane_id":pane,"count_only":count_only});
+    if !own {
+        params["checkout_id"] = section(&ready, name)["checkout"]["id"].clone();
+    }
+    let changes = || fixture.request("pane.changes", params.clone())["result"].clone();
+    assert_eq!(section(&ready, name)["total"], 0, "{ready}");
+    assert_eq!(changes()["total"], 0);
+    lane_quiet(&stand_in);
+    let editing_before = Duration::from_secs(3);
+    thread::sleep(poll - editing_before);
+    fs::write(target.join("base.txt"), "edited before the poll\n").unwrap();
+    thread::sleep(editing_before);
+
+    let stall = base(&stand_in).join(format!("stall-status-{name}"));
+    fs::write(&stall, "").unwrap();
+    let first = work(fixture, &pane, count_only);
+    let ordinary = changes();
+    assert_eq!(
+        section(&first, name)["total"],
+        ordinary["total"],
+        "{first}, {ordinary}"
+    );
+    assert_eq!(ordinary["total"], 0, "{ordinary}");
+    assert!(section(&first, name)["age_ms"].as_u64().unwrap() >= poll.as_millis() as u64);
+    assert_eq!(ordinary["retry_ms"], 500, "{ordinary}");
+    assert_eq!(first["partial"], true, "{first}");
+    assert_eq!(first["retry_ms"], ordinary["retry_ms"], "{first}");
+    fs::remove_file(stall).unwrap();
+
+    thread::sleep(Duration::from_millis(500));
+    let refreshed = work(fixture, &pane, count_only);
+    let ordinary = changes();
+    assert_eq!(section(&refreshed, name)["total"], 1, "{refreshed}");
+    assert_eq!(ordinary["total"], 1, "{ordinary}");
+    assert_eq!(refreshed["partial"], false, "{refreshed}");
+    assert!(refreshed.get("retry_ms").is_none(), "{refreshed}");
+    if !count_only {
+        assert_eq!(section(&refreshed, name)["files"][0]["path"], "base.txt");
+    }
+    eprintln!(
+        "MEASURE edit 3 s before {} s poll, count_only={count_only}, own={own}: first total 0 age {} ms, retry total 1 age {} ms",
+        poll.as_secs(), section(&first, name)["age_ms"], section(&refreshed, name)["age_ms"],
+    );
+}
+
+#[test]
+fn work_expired_own_count_catches_the_edit_on_the_chip_retry() {
+    let _lock = test_lock();
+    refreshes_after_edit(true, true, Duration::from_secs(15));
+}
+
+#[test]
+fn work_expired_own_list_catches_the_edit_on_the_sheet_retry() {
+    let _lock = test_lock();
+    refreshes_after_edit(false, true, Duration::from_secs(5));
+}
+
+#[test]
+fn work_expired_started_count_catches_the_edit_on_the_retry() {
+    let _lock = test_lock();
+    refreshes_after_edit(true, false, Duration::from_secs(15));
+}
