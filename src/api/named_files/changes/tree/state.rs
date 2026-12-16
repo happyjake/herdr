@@ -52,6 +52,7 @@ pub(super) struct Memory {
     pub(super) judged_at: Option<Instant>,
     pub(super) own: Option<PathBuf>,
     pub(super) family: Vec<PathBuf>,
+    pub(super) written: Vec<PathBuf>,
     pub(super) changed: Vec<PathBuf>,
     pub(super) main: Vec<PathBuf>,
     pub(super) named: Vec<(Instant, NamedReach)>,
@@ -160,6 +161,7 @@ impl TreeState {
                 .own
                 .iter()
                 .chain(&reach.family)
+                .chain(&reach.written)
                 .chain(&reach.changed)
                 .chain(&reach.main)
             {
@@ -315,6 +317,7 @@ impl TreeState {
             reach.own = None;
         }
         reach.family.retain(|held| held != root);
+        reach.written.retain(|held| held != root);
         reach.changed.retain(|held| held != root);
         reach.main.retain(|held| held != root);
         reach.judged_at = Some(judged_at);

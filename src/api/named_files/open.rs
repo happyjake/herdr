@@ -304,7 +304,10 @@ impl OpenState {
         let wrong_place = |path: &Path| {
             listed.scope == super::FileScope::WrittenOutside && path != listed.file.canonical
         };
-        let judgment = if matches!(listed.scope, super::FileScope::Named | super::FileScope::WrittenOutside) {
+        let judgment = if matches!(
+            listed.scope,
+            super::FileScope::Named | super::FileScope::WrittenOutside
+        ) {
             policy.judge_open(&listed.file.spelling)
         } else {
             if !policy.allows_file_alias(&listed.file) {

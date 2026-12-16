@@ -362,6 +362,9 @@ pub(super) fn marks(
     let Ok(prepared) = candidates(context, listing, None) else {
         return (HashSet::new(), Vec::new());
     };
+    let Some(policy) = listing.policy.get() else {
+        return (HashSet::new(), Vec::new());
+    };
     let written = prepared.written;
     let mut entries: Vec<_> = prepared
         .candidates
@@ -382,7 +385,7 @@ pub(super) fn marks(
         })
         .collect();
     entries.sort_unstable_by_key(order);
-    let changed = changed_roots(&entries, &prepared.table);
+    let changed = changed_roots(&entries, &prepared.table, &policy.policy);
     let work = entries
         .into_iter()
         .take(section_limit())
@@ -391,12 +394,18 @@ pub(super) fn marks(
     (work, changed)
 }
 
-fn changed_roots(entries: &[Entry], table: &PaneFiles) -> Vec<PathBuf> {
+fn changed_roots(
+    entries: &[Entry],
+    table: &PaneFiles,
+    policy: &super::policy::Policy,
+) -> Vec<PathBuf> {
     let mut changed: Vec<_> = entries
         .iter()
         .filter_map(|entry| {
             let candidate = &entry.candidate;
-            if candidate.in_reach && candidate.named_in(entry.evidence.listed.as_ref()) {
+            if candidate.in_reach
+                && candidate.still_named(entry.evidence.listed.as_ref(), table, policy)
+            {
                 Some((
                     Reverse(candidate.named.as_ref()?.newest_at(table)),
                     candidate.repo.root.clone(),
@@ -776,7 +785,7 @@ fn render(
     let mut sections = Vec::new();
     let mut grants = Vec::new();
     let mut headers = Vec::new();
-    let relative_changed = changed_roots(&entries, &table);
+    let relative_changed = changed_roots(&entries, &table, policy);
     let mut pending = usize::from(discovery_pending);
     let mut more = 0;
     let mut work = 0;

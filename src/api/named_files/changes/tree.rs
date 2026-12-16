@@ -96,6 +96,7 @@ pub(super) fn remember_reach(
         .own
         .iter()
         .chain(&reach.family)
+        .chain(&reach.written)
         .chain(&reach.repositories)
         .chain(&main)
     {
@@ -125,6 +126,7 @@ pub(super) fn remember_reach(
             judged_at: Some(judgment.at),
             own: reach.own.as_ref().map(|repo| repo.root.clone()),
             family: reach.family.iter().map(|repo| repo.root.clone()).collect(),
+            written: reach.written.iter().map(|repo| repo.root.clone()).collect(),
             changed,
             main: main.into_iter().map(|repo| repo.root).collect(),
             named,
@@ -194,7 +196,7 @@ fn reached(
     policy: &Policy,
 ) -> Result<Repository, PrepareError> {
     let judged_at = Instant::now();
-    checkouts::reached(
+    checkouts::reached_given(
         table,
         context,
         context.working_folder().as_deref(),

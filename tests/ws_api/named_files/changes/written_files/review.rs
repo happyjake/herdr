@@ -1,4 +1,20 @@
+use super::super::checkouts::{checkouts, complete, entry};
 use super::*;
+
+fn open_relative(fixture: &NamedFileServer, pane: &str, path: &str) -> Value {
+    super::super::named_commits::print(fixture, pane, path);
+    let read = fixture.request(
+        READ,
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    );
+    let marks = rows(&read["result"]["read"]);
+    assert_eq!(marks.len(), 1, "{read}");
+    assert_eq!(marks[0]["parts"][0]["text"], path, "{read}");
+    fixture.request(
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":marks[0]["id"]}),
+    )
+}
 
 fn fixture() -> NamedFileServer {
     NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT])
@@ -389,6 +405,157 @@ fn written_files_reach_confirms_groups_and_opens_named_commit_files() {
             .map(str::to_owned)
     });
     assert_eq!(data, "original\n");
+}
+
+#[test]
+fn tree_slice_written_files_linked_root_precedes_named_roots() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    fs::write(own.join("base.txt"), "own\n").unwrap();
+    fs::create_dir(own.join("src")).unwrap();
+    let main = fixture.home.join("main");
+    repo(&main, "main");
+    let linked = fixture.home.join("linked");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+    );
+    fs::write(linked.join("base.txt"), "written\n").unwrap();
+    fs::write(linked.join("shared.md"), "linked\n").unwrap();
+    let named = fixture.home.join("named");
+    let named_base = edited(&named);
+    fs::write(named.join("shared.md"), "named\n").unwrap();
+
+    let pane = fixture.pane_at(&own.join("src"));
+    name_file(&fixture, &pane, &named_base);
+    let transcript = record(&fixture, "session");
+    write_record(
+        &transcript,
+        &claude_write(&linked.join("base.txt"), "write", 1),
+    );
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    ready(&fixture, &pane, NAMED);
+    let list = checkouts(&fixture, &pane);
+    let listed = &entry(&list, "linked")["id"];
+    let checkout = eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        let sections = sections(&result);
+        if state(&result) != "ready" || result["partial"] != false || sections.len() != 3 {
+            return None;
+        }
+        assert_eq!(sections[0]["checkout"]["name"], "own", "{result}");
+        let written = sections
+            .iter()
+            .find(|section| section["why"] == json!(["written"]))?;
+        assert_eq!(written["checkout"]["name"], "linked", "{result}");
+        Some(written["checkout"]["id"].clone())
+    });
+    assert_eq!(&checkout, listed, "{list}");
+    let tree = complete(
+        &fixture,
+        "pane.tree",
+        json!({"pane_id":pane,"checkout_id":checkout}),
+    );
+    assert_eq!(tree["result"]["checkout"]["id"], checkout, "{tree}");
+
+    let own_file = open_relative(&fixture, &pane, "base.txt");
+    assert_eq!(own_file["result"]["text"]["content"], "own\n", "{own_file}");
+    let written_file = open_relative(&fixture, &pane, "shared.md");
+    assert_eq!(
+        written_file["result"]["text"]["content"], "linked\n",
+        "{written_file}"
+    );
+    assert_eq!(
+        written_file["result"]["checkout"]["id"], checkout,
+        "{written_file}"
+    );
+}
+
+#[test]
+fn tree_slice_written_files_take_reach_slots_before_named_folders() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let transcript = record(&fixture, "session");
+    let mut writes = String::new();
+    for index in 0..7 {
+        let path = edited(&fixture.home.join(format!("written-{index}")));
+        writes.push_str(&claude_write(&path, &format!("write-{index}"), index));
+    }
+    write_record(&transcript, &writes);
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    ready(&fixture, &pane, NAMED);
+
+    edited(&fixture.home.join("folder-checkout"));
+    super::super::named_commits::print(&fixture, &pane, "~/folder-checkout/");
+    let read = fixture.request(
+        READ,
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true,"named_folders":true}),
+    );
+    let folder = &read["result"]["read"]["folders"][0]["id"];
+    assert!(folder.is_string(), "{read}");
+    let params = json!({"pane_id":pane,"folder_id":folder});
+    let tree = complete(&fixture, "pane.tree", params.clone());
+    assert_eq!(tree["error"]["code"], "checkout_unknown", "{tree}");
+
+    report_session(&fixture, &pane, "claude", "cleared", None, 2);
+    let tree = complete(&fixture, "pane.tree", params);
+    assert_eq!(
+        tree["result"]["checkout"]["name"], "folder-checkout",
+        "{tree}"
+    );
+    assert_eq!(tree["result"]["entries"][0]["name"], "base.txt", "{tree}");
+}
+
+#[test]
+fn tree_slice_written_files_clear_preserves_alternative_named_reach() {
+    let _lock = test_lock();
+    let probe = stand_in(&[("HERDR_TEST_WORK_NAMED_WALK_DELAY", "1")]);
+    let fixture = &probe.fixture;
+    let pane = fixture.pane();
+    let other = fixture.home.join("other");
+    let base = edited(&other);
+    let keep = other.join("keep.md");
+    let relative = other.join("only-other.md");
+    fs::write(&keep, "keep\n").unwrap();
+    fs::write(&relative, "other\n").unwrap();
+    let transcript = record(fixture, "session");
+    write_record(&transcript, &claude_write(&base, "write", 1));
+    report_session(fixture, &pane, "claude", "session", Some(&transcript), 1);
+    ready(fixture, &pane, NAMED);
+    name_file(fixture, &pane, &keep);
+    name_file(fixture, &pane, &base);
+    let checkout = eventually(|| {
+        let result = ask(fixture, &pane, WORK);
+        (result["partial"] == false).then_some(())?;
+        sections(&result)
+            .iter()
+            .find(|section| section["why"] == json!(["named", "written"]))
+            .map(|section| section["checkout"]["id"].clone())
+    });
+
+    thread::sleep(Duration::from_millis(650));
+    fs::write(fixture.home.join("slow-named-walk"), "").unwrap();
+    fs::remove_file(base).unwrap();
+    report_session(fixture, &pane, "claude", "cleared", None, 2);
+    let reply = fixture.request(WORK, json!({"pane_id":pane,"count_only":true}));
+    let work = &reply["result"];
+    assert_eq!(work["partial"], false, "{work}");
+    let held = sections(work)
+        .iter()
+        .find(|section| section["checkout"]["id"] == checkout);
+    assert_eq!(
+        held.map(|section| &section["why"]),
+        Some(&json!(["named"])),
+        "{work}"
+    );
+    let opened = open_relative(fixture, &pane, "only-other.md");
+    assert_eq!(opened["result"]["text"]["content"], "other\n", "{opened}");
+    assert_eq!(opened["result"]["checkout"]["id"], checkout, "{opened}");
 }
 
 #[test]

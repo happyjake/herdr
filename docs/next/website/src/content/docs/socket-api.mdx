@@ -1660,7 +1660,8 @@ in the foreground process's folder first, then the pane's folder. With
 `capabilities.named_files.tree: true`, it can then try up to eight checkout
 roots from the pane's latest reach judgment. It tries the pane's own checkout
 first, then the checkouts of started panes from newest to oldest, then
-checkouts where the pane named a changed file, then main checkouts in reach.
+checkouts reached through Written files, checkouts where the pane named a
+changed file, and main checkouts in reach.
 The server tries these roots after checking the window's candidates in the
 foreground and pane folders. The extra lookups use the remaining read budget.
 

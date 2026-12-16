@@ -42,10 +42,11 @@ const WORKTREE_ENTRIES: usize = 256;
 pub(super) struct Reach {
     /// The checkout that holds the pane's working folder.
     pub(super) own: Option<Repository>,
-    /// One checkout of each repository in reach: the own one first, then
-    /// those of the most recently named files, at most eight.
+    /// One checkout per repository, ordered by own, family, written and Named
+    /// reach, at most eight.
     pub(super) repositories: Vec<Repository>,
     pub(super) family: Vec<Repository>,
+    pub(super) written: Vec<Repository>,
     pub(super) named: Vec<NamedReach>,
 }
 
@@ -132,18 +133,24 @@ pub(super) fn independent_reach(
     reach
 }
 
-pub(super) fn add_written_reach(reach: &mut Reach, written: impl IntoIterator<Item = Repository>) {
+fn add_written_reach(reach: &mut Reach, written: impl IntoIterator<Item = Repository>) {
+    let mut written_commons = HashSet::new();
     for repo in written {
-        if reach.repositories.len() >= REPOSITORY_LIMIT {
-            break;
+        if written_commons.contains(&repo.common_dir) {
+            continue;
         }
         if !reach
             .repositories
             .iter()
             .any(|held| held.common_dir == repo.common_dir)
         {
-            reach.repositories.push(repo);
+            if reach.repositories.len() >= REPOSITORY_LIMIT {
+                continue;
+            }
+            reach.repositories.push(repo.clone());
         }
+        written_commons.insert(repo.common_dir.clone());
+        reach.written.push(repo);
     }
 }
 
@@ -178,6 +185,7 @@ pub(super) fn family_reach(
         own,
         repositories,
         family: started,
+        written: Vec::new(),
         named: Vec::new(),
     }
 }
@@ -189,19 +197,20 @@ pub(super) fn add_named_reach(
     wanted: Option<&Path>,
 ) {
     let repositories = &mut reach.repositories;
+    let written: HashSet<_> = reach.written.iter().map(|repo| &repo.common_dir).collect();
     let mut commons: HashMap<_, _> = repositories
         .iter()
-        .map(|repo| (repo.common_dir.clone(), false))
+        .map(|repo| (repo.common_dir.clone(), written.contains(&repo.common_dir)))
         .collect();
     // A full judgment remembers alternatives for each repository reached
-    // through Named witnesses. A targeted check needs only one witness.
+    // through Named or written witnesses. A targeted check only needs one.
     let admits = |repo: &Repository, commons: &HashMap<PathBuf, bool>, count| match commons
         .get(&repo.common_dir)
     {
         Some(named) => *named && wanted.is_none(),
         None => count < REPOSITORY_LIMIT,
     };
-    if repositories.len() >= REPOSITORY_LIMIT
+    if (repositories.len() >= REPOSITORY_LIMIT && (written.is_empty() || wanted.is_some()))
         || wanted.is_some_and(|wanted| commons.contains_key(wanted))
     {
         return;
@@ -275,6 +284,7 @@ pub(super) fn extend_named_reach(
         .named
         .iter()
         .map(|named| named.repo.common_dir.clone())
+        .chain(reach.written.iter().map(|repo| repo.common_dir.clone()))
         .collect();
     let mut seen: HashSet<_> = reach.named.iter().map(|named| &named.witness).collect();
     let mut alternatives = Vec::new();
@@ -998,9 +1008,8 @@ fn prepare(
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
-    let mut reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
-    let family = family.into_iter().map(|(repo, _)| repo.root).collect();
-    let work = super::work::marks(&context, &listing, lane);
+    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
+    let (work, changed) = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories
         .iter()
