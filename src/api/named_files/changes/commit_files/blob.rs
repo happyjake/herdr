@@ -191,9 +191,16 @@ pub(in crate::api::named_files::changes) fn read_blob(
                 reservation: None,
             }
         } else {
-            region(read, size, query.slice)?
+            region(&mut read, size, query.slice)?
         };
         let early = !bytes.whole();
+        if !early {
+            let mut separator = [0];
+            read.read_exact(&mut separator)?;
+            if separator != [b'\n'] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
         reservation.shrink(bytes.cost());
         bytes.reservation = Some(reservation);
         Ok((Arc::new(bytes), early))

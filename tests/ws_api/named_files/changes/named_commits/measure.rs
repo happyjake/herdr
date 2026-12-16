@@ -1,22 +1,4 @@
 use super::*;
-use std::io::{BufRead, BufReader};
-
-fn socket(fixture: &NamedFileServer, method: &str, params: Value) -> (Value, u128, u128) {
-    let path = &fixture.server.as_ref().unwrap().socket_path;
-    let mut stream = UnixStream::connect(path).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let start = Instant::now();
-    writeln!(stream, "{}", request(method, params)).unwrap();
-    let mut reader = BufReader::new(stream);
-    assert!(!reader.fill_buf().unwrap().is_empty());
-    let first = start.elapsed().as_micros();
-    let mut text = String::new();
-    reader.read_line(&mut text).unwrap();
-    let reply = serde_json::from_str(&text).unwrap();
-    (reply, first, start.elapsed().as_micros())
-}
 
 /// Releases a real Git process after a fixed delay so both the first ask
 /// and the settled reply can be measured from outside the stall.
@@ -181,7 +163,7 @@ fn measure_named_commits() {
                 first
             };
             let version = &open["result"]["file"]["version"];
-            assert_eq!(open["result"]["file"]["size"], 1024 * 1024);
+            assert_eq!(open["result"]["file"]["size"], 1024 * 1024, "{open}");
             let mut offset = 0;
             for eof in [false, true] {
                 let chunk = poll(|| {

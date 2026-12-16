@@ -1,6 +1,7 @@
 use super::checkouts::{card, code, commits, complete, lane_calls, name_file, stand_in};
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "named_commits/measure.rs"]
@@ -110,9 +111,26 @@ fn files(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
 
 fn file_read(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
     poll(|| {
-        let reply = fixture.request(method, params.clone());
+        let (reply, _, _) = socket(fixture, method, params.clone());
         (reply["error"]["code"] != "file_busy").then_some(reply)
     })
+}
+
+fn socket(fixture: &NamedFileServer, method: &str, params: Value) -> (Value, u128, u128) {
+    let path = &fixture.server.as_ref().unwrap().socket_path;
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let start = Instant::now();
+    writeln!(stream, "{}", request(method, params)).unwrap();
+    let mut reader = BufReader::new(stream);
+    assert!(!reader.fill_buf().unwrap().is_empty());
+    let first = start.elapsed().as_micros();
+    let mut text = String::new();
+    reader.read_line(&mut text).unwrap();
+    let reply = serde_json::from_str(&text).unwrap();
+    (reply, first, start.elapsed().as_micros())
 }
 
 #[test]
@@ -460,7 +478,7 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
     assert!(alive(
         stand_in.child_matching(before, |line| line.contains(" cat-file "))
     ));
-    fs::remove_file(stall).unwrap();
+    fs::remove_file(&stall).unwrap();
     let first = open();
     assert_eq!(lane_calls(&stand_in).len() - before, 1);
     fs::remove_file(root.join("base.txt")).unwrap();
@@ -497,6 +515,42 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
         "{patch}"
     );
     assert_eq!(patch["result"]["hash"], hunks["result"]["hash"]);
+    let mut large = vec![0; 9 * 1024 * 1024];
+    fs::write(root.join("first.bin"), &large).unwrap();
+    large[1] = 1;
+    fs::write(root.join("second.bin"), &large).unwrap();
+    drop(large);
+    commit(&root);
+    let large = files(fixture, &pane, &show(fixture, &pane, &tip(&root)));
+    let first_id = &file(&large, "first.bin")["id"];
+    let second_id = &file(&large, "second.bin")["id"];
+    let first_large = file_read(
+        fixture,
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":first_id}),
+    );
+    let first_version = &first_large["result"]["file"]["version"];
+    assert!(first_version.is_string(), "{first_large}");
+    let second_large = file_read(
+        fixture,
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":second_id}),
+    );
+    assert_eq!(second_large["result"]["file"]["size"], 9 * 1024 * 1024);
+    fs::write(&stall, "").unwrap();
+    let chunk = json!({"pane_id":pane,"file_id":first_id,"version":first_version,"offset":0});
+    assert_eq!(
+        code(&fixture.request("pane.file.chunk", chunk.clone())),
+        "file_busy"
+    );
+    fs::remove_file(&stall).unwrap();
+    let resumed = file_read(fixture, "pane.file.chunk", chunk);
+    let bytes = STANDARD
+        .decode(resumed["result"]["bytes_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes.len(), 783_360);
+    assert!(bytes.iter().all(|&byte| byte == 0));
+
     assert_eq!(
         code(&fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))),
         "invalid_params"
