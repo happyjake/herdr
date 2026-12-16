@@ -397,30 +397,35 @@ impl Job {
         let family = checkouts::resolve_family(&context, policy);
         let written = context.written.view_for_policy(policy);
         let independent = checkouts::family_reach(cwd.as_deref(), &family, policy);
-        let mut reach = independent.clone();
-        checkouts::add_written_reach(
-            &mut reach,
-            written.repos().into_iter().map(|candidate| candidate.repo),
-        );
-        checkouts::add_named_reach(&mut reach, table, policy, None);
-        let own = reach.own.as_ref().map(|repo| &repo.root);
-        let work = super::work::marks(&context, &self.listing, &self.lane);
-        let mut repositories: Vec<_> = reach
-            .repositories
-            .into_iter()
+        let reach = checkouts::reach(cwd.as_deref(), &family, table, policy, &written);
+        // Confirmation can use the pane's own checked Git layout even
+        // when the checkout cannot be given as a root or group.
+        let own = cwd
+            .as_deref()
+            .and_then(|cwd| Repository::discover(cwd, policy).ok());
+        let (work, _) = super::work::marks(&context, &self.listing, &self.lane);
+        let other_repositories = reach.repositories.into_iter().filter(|repo| {
+            own.as_ref()
+                .is_none_or(|own| own.common_dir != repo.common_dir)
+        });
+        let mut repositories: Vec<_> = own
+            .iter()
+            .cloned()
+            .chain(other_repositories)
             .take(REPOSITORIES)
             .filter_map(|repo| {
-                let is_own = own == Some(&repo.root);
+                let is_own = own.as_ref() == Some(&repo);
                 let group = group_checkout(&repo, policy, is_own, &work);
                 // The pane can confirm from its own Git layout even when
                 // the place rules would withhold its checkout's label.
                 if !is_own && group.is_none() {
                     return None;
                 }
-                let independent = independent
-                    .repositories
-                    .iter()
-                    .any(|seen| seen.common_dir == repo.common_dir);
+                let independent = is_own
+                    || independent
+                        .repositories
+                        .iter()
+                        .any(|seen| seen.common_dir == repo.common_dir);
                 Some(Reachable {
                     repo,
                     group,
