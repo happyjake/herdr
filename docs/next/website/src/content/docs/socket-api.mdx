@@ -2037,22 +2037,23 @@ the reply includes `partial: true` and `retry_ms: 500`. Ready groups can
 be served again without ranking while the query and index stamp hold and
 the pane still reaches their checkouts. A newer search supersedes the
 pane's earlier question. Grouped search starts no status scan.
+
 **Checkouts in reach.** When the pong includes
 `capabilities.named_files.checkouts: true`, call `pane.checkouts` with
 `{pane_id}`. The `pane_checkouts` reply lists the checkout containing the
 pane's working folder, the checkouts where open descendants sit, the
-checkout of each file the pane has named, and
-every other checkout Git lists for those repositories: the main checkout
-and each linked worktree. The server finds a named file's checkout on the
-file system from the first folder above it holding `.git`. A file in a
+checkouts of Written files, and repositories reached through Named files
+and opened Named folders. It also lists their main checkouts and linked
+worktrees. The server finds a named path's checkout on the file system
+from the first folder above it holding `.git`. A file in a
 linked worktree brings in its repository, a file in a submodule brings in
 the submodule's own repository, and a file outside any checkout brings in
 nothing. The pane's own repository and repositories of started sections
-take precedence. Named files fill the remaining places under sixteen
-repositories, most recently printed first. Printing a Named file again
-moves its repository forward. When further repositories are cut,
-`pane.checkouts` includes `cut`. It looks at up to 256 more Named files
-and stops counting at sixteen repositories.
+come first, followed by Written files' repositories. Named files and
+opened Named folders fill the remaining places under sixteen repositories,
+most recently printed or opened first. When further repositories with
+Named files are cut, `pane.checkouts` includes `cut`. It looks at up to
+256 more Named files and stops counting at sixteen repositories.
 
 Each entry has the `id` that `pane.changes` gives the same checkout, the
 main checkout's folder name as `repo`, the checkout's folder `name`,

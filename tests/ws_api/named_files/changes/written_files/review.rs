@@ -482,7 +482,7 @@ fn tree_slice_written_files_take_reach_slots_before_named_folders() {
     let pane = fixture.pane_at(&own);
     let transcript = record(&fixture, "session");
     let mut writes = String::new();
-    for index in 0..7 {
+    for index in 0..15 {
         let path = edited(&fixture.home.join(format!("written-{index}")));
         writes.push_str(&claude_write(&path, &format!("write-{index}"), index));
     }

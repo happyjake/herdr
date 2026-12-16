@@ -32,6 +32,28 @@ impl Repository {
             && self.objects == checked.objects
             && self.object_stores == checked.object_stores
     }
+
+    /// Hints for locating witnesses after the reach limit has been filled.
+    /// The caller still verifies any checkout it finds through a hint.
+    pub(super) fn linked_roots(&self, policy: &Policy, limit: usize) -> Vec<PathBuf> {
+        let Ok(folder) = directory(policy, &self.common_dir.join("worktrees")) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Vec::new();
+        };
+        entries
+            .take(limit)
+            .filter_map(|entry| {
+                let admin = entry.ok()?.path();
+                let record = optional_metadata(policy, &admin.join("gitdir")).ok()??;
+                let marker = admin.join(disk_path(trim_line_end(&record)).ok()?);
+                let root = marker.parent()?;
+                place(policy, root).ok()
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(root: &Path) -> Self {
         let git_dir = root.join(".git");

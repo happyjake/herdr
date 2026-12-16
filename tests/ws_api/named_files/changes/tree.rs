@@ -623,3 +623,132 @@ mod reach_and_policy;
 
 #[path = "tree/flat_ids.rs"]
 mod flat_ids;
+
+#[test]
+fn tree_slice_opened_folder_competes_with_named_files_for_sixteen_repositories() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let folder_repo = checkout(&fixture, "folder-repo");
+    write(&folder_repo, "src/leaf.txt", "tracked\n");
+    commit(&folder_repo);
+    let pane = fixture.pane_at(&own);
+
+    let folder = name_folder(&fixture, &pane, "~/folder-repo/src/");
+    let tree = level(&fixture, json!({"pane_id":pane,"folder_id":folder}));
+    let folder_checkout = tree["checkout"]["id"].clone();
+    let oldest = checkout(&fixture, "first-named");
+    super::checkouts::name_file(&fixture, &pane, &oldest.join("base.txt"));
+    let paths: Vec<_> = (0..14)
+        .map(|n| {
+            let root = checkout(&fixture, &format!("named-{n:02}"));
+            root.join("base.txt").display().to_string()
+        })
+        .collect();
+    super::checkouts::name_files(&fixture, &pane, &paths);
+
+    let files_first = checkouts(&fixture, &pane);
+    let file_checkout = entry(&files_first, "first-named")["id"].clone();
+    assert_eq!(files_first["checkouts"].as_array().unwrap().len(), 16);
+    assert!(files_first.get("cut").is_none(), "{files_first}");
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"checkout_id":folder_checkout})
+        )),
+        "checkout_unknown"
+    );
+
+    let reopened = level(&fixture, json!({"pane_id":pane,"folder_id":folder}));
+    assert_eq!(reopened["checkout"]["id"], folder_checkout);
+    let folders_first = checkouts(&fixture, &pane);
+    assert_eq!(entry(&folders_first, "folder-repo")["id"], folder_checkout);
+    assert_eq!(folders_first["cut"], 1);
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"checkout_id":file_checkout})
+        )),
+        "checkout_unknown"
+    );
+
+    super::checkouts::name_file(&fixture, &pane, &oldest.join("base.txt"));
+    let printed_again = checkouts(&fixture, &pane);
+    assert_eq!(entry(&printed_again, "first-named")["id"], file_checkout);
+    assert_eq!(entry(&printed_again, "folder-repo")["id"], folder_checkout);
+    assert_eq!(printed_again["cut"], 1);
+
+    print(
+        &fixture,
+        &pane,
+        "~/folder-repo/src/\n~/first-named/base.txt",
+    );
+    let together = read(&fixture, &pane, true, 24);
+    assert_eq!(mark(&together, "folders", "~/folder-repo/src/"), folder);
+    mark(&together, "files", "~/first-named/base.txt");
+    super::checkouts::name_files(&fixture, &pane, &paths);
+    let last_printed = checkouts(&fixture, &pane);
+    assert_eq!(entry(&last_printed, "first-named")["id"], file_checkout);
+    assert_eq!(
+        code(&ask(
+            &fixture,
+            json!({"pane_id":pane,"checkout_id":folder_checkout})
+        )),
+        "checkout_unknown"
+    );
+}
+
+#[test]
+fn tree_slice_and_work_search_reuse_each_others_tracked_paths() {
+    let _lock = test_lock();
+    for search_first in [true, false] {
+        let stand_in = stand_in(&[]);
+        let fixture = &stand_in.fixture;
+        let root = checkout(fixture, "checkout");
+        write(&root, "needle.txt", "tracked\n");
+        commit(&root);
+        let pane = fixture.pane_at(&root);
+        let search = || {
+            let reply = complete(
+                fixture,
+                "pane.work.search",
+                json!({"pane_id":pane,"query":"needle"}),
+            );
+            let result = &reply["result"];
+            assert_eq!(result["type"], "pane_work_search", "{reply}");
+            assert_eq!(result["groups"][0]["files"][0]["path"], "needle.txt");
+            let id = result["groups"][0]["files"][0]["id"].clone();
+            let opened = file_open(fixture, &pane, &id);
+            assert_eq!(
+                opened["result"]["checkout"]["id"], result["groups"][0]["checkout"]["id"],
+                "{opened}"
+            );
+            id
+        };
+        let tree = || {
+            let level = root_level(fixture, &pane);
+            assert_eq!(level["checkout"]["name"], "checkout");
+            assert_eq!(rows(&level, "entries"), ["base.txt", "needle.txt"]);
+            level["entries"][1]["id"].clone()
+        };
+        let (a, b) = if search_first {
+            (search(), tree())
+        } else {
+            (tree(), search())
+        };
+        assert_eq!(a, b);
+        let calls = lane_calls(&stand_in);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains(" ls-files "))
+                .count(),
+            1,
+            "{calls:#?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains(" status ")),
+            "{calls:#?}"
+        );
+    }
+}

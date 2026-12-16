@@ -454,9 +454,11 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
             .filter(|call| call.contains(" --get remote.origin.url"))
             .collect::<Vec<_>>()
     };
-    let before = Instant::now();
-    let answer = card(fixture, &pane, &id);
-    let cold = before.elapsed();
+    let (answer, cold) = until(|| {
+        let before = Instant::now();
+        let answer = card(fixture, &pane, &id);
+        (answer["result"]["issue_repos"].as_array()?.len() == 2).then(|| (answer, before.elapsed()))
+    });
     let repos = answer["result"]["issue_repos"].as_array().unwrap();
     assert_eq!(repos.len(), 2, "{answer}");
     assert!(repos.contains(&json!("Main/Project")), "{answer}");
@@ -510,12 +512,18 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
     });
     let stall = slow.join(".git/stall-origin");
     fs::write(&stall, "").unwrap();
-    let before = Instant::now();
-    let answer = card(fixture, &pane, &id);
-    assert!(
-        before.elapsed() <= cold + Duration::from_millis(550),
-        "{answer}"
-    );
+    let answer = until(|| {
+        let before = Instant::now();
+        let answer = card(fixture, &pane, &id);
+        assert!(
+            before.elapsed() <= cold + Duration::from_millis(550),
+            "{answer}"
+        );
+        origin_calls()
+            .iter()
+            .any(|call| call.contains("/slow "))
+            .then_some(answer)
+    });
     assert_eq!(answer["result"]["type"], "pane_commit", "{answer}");
     assert!(!answer["result"]["issue_repos"]
         .as_array()
@@ -700,6 +708,12 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
     .map(|(n, url)| {
         let root = checkout(fixture, &format!("other-{n}"));
         origin(&root, url);
+        let pane = fixture.pane_at(&root);
+        let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+        let answer = card(fixture, &pane, &id);
+        assert_eq!(answer["result"]["type"], "pane_commit");
+        assert!(answer["result"].get("issue_base").is_none());
+        assert!(answer["result"].get("issue_repos").is_none());
         root.join("base.txt").display().to_string()
     })
     .collect();
@@ -710,9 +724,6 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
     let pane = fixture.pane_at(&own);
     name_files(fixture, &pane, &paths);
     let id = commits(fixture, &pane)["landed"][0]["id"].clone();
-    card(fixture, &pane, &id);
-    until(|| (origin_reads(&stand_in) == 5).then_some(()));
-    lane_quiet(&stand_in);
     let reply = card(fixture, &pane, &id);
     assert_eq!(reply["result"]["type"], "pane_commit");
     assert!(reply["result"].get("issue_base").is_none());

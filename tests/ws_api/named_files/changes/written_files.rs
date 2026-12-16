@@ -807,3 +807,71 @@ fn written_files_outside_combines_live_family_paths_once() {
     assert_eq!(after["outside"]["files"][0]["written_ms"], 1004);
     owner.stop();
 }
+
+#[test]
+fn written_files_work_search_keeps_written_reach_ahead_of_named_reach() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("own");
+    repo(&root, "main");
+    let other = fixture.home.join("written");
+    let path = edited(&other);
+    git(
+        &root,
+        &["commit", "--allow-empty", "-qm", "See Fixture/Written#1"],
+    );
+    git(
+        &other,
+        &[
+            "config",
+            "--local",
+            "remote.origin.url",
+            "git@github.com:Fixture/Written.git",
+        ],
+    );
+    let pane = fixture.pane_at(&root);
+    let transcript = record(&fixture, "session");
+    write_record(&transcript, &claude_write(&path, "write", 1));
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    eventually(|| {
+        let answer = ready(&fixture, &pane, WORK);
+        sections(&answer)
+            .iter()
+            .any(|item| item["checkout"]["name"] == "written" && item["why"] == json!(["written"]))
+            .then_some(())
+    });
+
+    let paths: Vec<_> = (0..15)
+        .map(|n| {
+            let root = fixture.home.join(format!("named-{n:02}"));
+            repo(&root, "main");
+            root.join("base.txt").display().to_string()
+        })
+        .collect();
+    super::checkouts::name_files(&fixture, &pane, &paths);
+    let reach = super::checkouts::checkouts(&fixture, &pane);
+    assert_eq!(reach["checkouts"].as_array().unwrap().len(), 16);
+    assert_eq!(reach["cut"], 1);
+    let checkout = super::checkouts::entry(&reach, "written");
+    let grouped = super::checkouts::complete(
+        &fixture,
+        "pane.work.search",
+        json!({"pane_id":pane,"query":"base"}),
+    );
+    assert_eq!(grouped["result"]["type"], "pane_work_search", "{grouped}");
+    let group = grouped["result"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["checkout"]["id"] == checkout["id"])
+        .unwrap_or_else(|| panic!("written checkout missing: {grouped}"));
+    assert_eq!(group["files"][0]["path"], "base.txt");
+    assert_eq!(group["files"][0]["written"], true);
+    assert_eq!(group["files"][0]["changed"], true);
+
+    let id = super::checkouts::commits(&fixture, &pane)["landed"][0]["id"].clone();
+    eventually(|| {
+        let card = super::checkouts::card(&fixture, &pane, &id);
+        (card["result"]["issue_repos"] == json!(["Fixture/Written"])).then_some(())
+    });
+}

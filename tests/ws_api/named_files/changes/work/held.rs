@@ -153,7 +153,15 @@ fn work_drops_a_displaced_repository_after_named_discovery_finishes() {
     let file = newest.join("base.txt").canonicalize().unwrap();
     name_file(fixture, &pane, &file);
     fs::remove_file(&file).unwrap();
-    let held = listed_work(fixture, &pane, 2);
+    // Filling the reach slots can take longer than the own listing's age.
+    // Start the displacement with both displayed sections settled.
+    let held = work_until(fixture, &pane, false, |report| {
+        report["partial"] == false
+            && sections(report).len() == 2
+            && sections(report)
+                .iter()
+                .all(|section| section["files"].is_array())
+    });
     let id = &section(&held, "oldest")["checkout"]["id"];
     fs::write(fixture.home.join("slow-named-walk"), "").unwrap();
     fs::write(file, "restored work\n").unwrap();

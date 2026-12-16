@@ -904,6 +904,7 @@ impl PaneFiles {
             return (Vec::new(), Vec::new());
         }
         let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let read_at = Instant::now();
         let marks: Vec<_> = found
             .into_iter()
             .filter_map(
@@ -917,7 +918,12 @@ impl PaneFiles {
                         .iter()
                         .any(|part| new_rows.get(part.line) == Some(&true));
                     Some(NamedFileMark {
-                        id: table.remember(file, printed, newly_printed)?,
+                        id: table.remember(
+                            file,
+                            printed,
+                            newly_printed,
+                            NamedAt::printed(read_at, &parts),
+                        )?,
                         parts,
                         at,
                     })
@@ -936,7 +942,11 @@ impl PaneFiles {
                     .iter()
                     .any(|part| new_rows.get(part.line) == Some(&true));
                 Some(NamedFileMark {
-                    id: self.tree.name(mark.file, newly_printed)?,
+                    id: self.tree.name(
+                        mark.file,
+                        newly_printed,
+                        NamedAt::printed(read_at, &mark.parts),
+                    )?,
                     parts: mark.parts,
                     at: None,
                 })
@@ -1011,13 +1021,39 @@ impl PaneFiles {
     }
 }
 
+/// Printings seen in one read share a time. Terminal position orders
+/// them across the separate file and folder tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NamedAt {
+    time: Instant,
+    position: (usize, usize),
+}
+
+impl NamedAt {
+    fn printed(time: Instant, parts: &[NamedFilePart]) -> Self {
+        let position = parts
+            .iter()
+            .map(|part| (part.line, part.start))
+            .max()
+            .unwrap_or_default();
+        Self { time, position }
+    }
+
+    fn opened() -> Self {
+        Self {
+            time: Instant::now(),
+            position: (usize::MAX, usize::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct IdEntry {
     file: Arc<ListedFile>,
     original: Arc<ListedFile>,
     printed: Arc<str>,
     seq: u64,
-    named_at: Instant,
+    named_at: NamedAt,
 }
 
 #[derive(Debug, Default)]
@@ -1025,7 +1061,7 @@ struct IdTable {
     by_id: HashMap<String, IdEntry>,
     by_path: HashMap<PathBuf, String>,
     oldest_first: VecDeque<String>,
-    by_printing: BTreeMap<(Instant, u64), String>,
+    by_printing: BTreeMap<(NamedAt, u64), String>,
     seq: u64,
     seen_output: output::Seen,
 }
@@ -1036,13 +1072,14 @@ impl IdTable {
         file: Arc<ListedFile>,
         printed: Arc<str>,
         newly_printed: bool,
+        named_at: NamedAt,
     ) -> Option<String> {
         if let Some(id) = self.by_path.get(&file.canonical) {
             if let Some(stored) = self.by_id.get_mut(id) {
                 stored.file = file;
-                if newly_printed {
+                if newly_printed && named_at > stored.named_at {
                     self.by_printing.remove(&(stored.named_at, stored.seq));
-                    stored.named_at = Instant::now();
+                    stored.named_at = named_at;
                     self.by_printing
                         .insert((stored.named_at, stored.seq), id.clone());
                 }
@@ -1060,7 +1097,6 @@ impl IdTable {
         self.by_path.insert(file.canonical.clone(), id.clone());
         self.oldest_first.push_back(id.clone());
         self.seq += 1;
-        let named_at = Instant::now();
         self.by_printing.insert((named_at, self.seq), id.clone());
         self.by_id.insert(
             id.clone(),
@@ -2250,7 +2286,12 @@ mod tests {
 
         let remember = |table: &mut IdTable, index| {
             table
-                .remember(file(index), format!("alias-{index}.md").into(), false)
+                .remember(
+                    file(index),
+                    format!("alias-{index}.md").into(),
+                    false,
+                    NamedAt::opened(),
+                )
                 .unwrap()
         };
         let id = remember(&mut table.ids.lock().unwrap(), 0);

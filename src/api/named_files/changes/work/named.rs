@@ -65,7 +65,7 @@ impl Checkout {
                 let name = self.paths.get(path)?;
                 table
                     .named_entry(&name.canonical, name.seq)
-                    .map(|entry| entry.named_at)
+                    .map(|entry| entry.named_at.time)
             })
             .max()
             .max(self.newest_at)

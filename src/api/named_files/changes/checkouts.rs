@@ -219,8 +219,7 @@ fn walk_named_reach(
         .iter()
         .map(|repo| (repo.common_dir.clone(), written.contains(&repo.common_dir)))
         .collect();
-    let mut witness_roots: HashSet<_> =
-        reach.written.iter().map(|repo| repo.root.clone()).collect();
+    let mut witness_roots = None;
     let mut walk = Walk::new(policy);
     let mut cut = HashSet::new();
     let mut extra_files = 0;
@@ -245,8 +244,24 @@ fn walk_named_reach(
         // After admitting the last repository, only the checkouts admitted
         // by this judgment can supply more witnesses. The cut scan is the
         // sole exception that resolves additional repositories.
-        if full && !count_this && !witness_roots.iter().any(|root| folder.starts_with(root)) {
-            continue;
+        if full && !count_this {
+            let roots = witness_roots.get_or_insert_with(|| {
+                let mut roots = HashSet::new();
+                for repo in reach.repositories.iter().chain(&reach.written) {
+                    if commons.get(&repo.common_dir) == Some(&true)
+                        && roots.insert(repo.root.clone())
+                    {
+                        if repo.common_dir.ends_with(".git") {
+                            roots.extend(repo.common_dir.parent().map(Path::to_path_buf));
+                        }
+                        roots.extend(repo.linked_roots(policy, WORKTREE_ENTRIES));
+                    }
+                }
+                roots
+            });
+            if !roots.iter().any(|root| folder.starts_with(root)) {
+                continue;
+            }
         }
         lookups += 1;
         let Some(repo) = walk.root_of(folder).and_then(|root| walk.repository(&root)) else {
@@ -273,7 +288,6 @@ fn walk_named_reach(
         if commons.insert(common, true).is_none() {
             reach.repositories.push(named.repo.clone());
         }
-        witness_roots.insert(named.repo.root.clone());
         reach.named.push(named);
     }
     log_reach_lookups(lookups);

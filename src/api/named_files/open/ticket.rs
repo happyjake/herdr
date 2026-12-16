@@ -505,6 +505,7 @@ mod tests {
                 }),
                 path.file_name().unwrap().to_string_lossy().as_ref().into(),
                 false,
+                super::super::super::NamedAt::opened(),
             )
             .unwrap();
         (pane, id)

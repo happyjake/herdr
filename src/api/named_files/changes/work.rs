@@ -139,9 +139,14 @@ fn candidates(
     );
     let has_names = table.has_named_files() || table.tree.has_opened_folders();
     let discovered = if !has_names {
-        named::Discovered { found: None, pending: false }
+        named::Discovered {
+            found: None,
+            pending: false,
+        }
     } else if deadline.is_some() {
-        table.named_discovery.discover(reach.clone(), &table, listing)
+        table
+            .named_discovery
+            .discover(reach.clone(), &table, listing)
     } else {
         named::Discovered {
             found: Some(Arc::new(collect_named(reach.clone(), &table, listing))),
@@ -184,33 +189,48 @@ fn section_candidates(
     written: Vec<super::super::written::WrittenRepo>,
     named: Option<&named::Candidates>,
 ) -> BTreeMap<PathBuf, Candidate> {
-    let independent: HashSet<_> = reach.own.iter().chain(&reach.family).chain(&reach.written)
-        .map(|repo| &repo.common_dir).collect();
+    let independent: HashSet<_> = reach
+        .own
+        .iter()
+        .chain(&reach.family)
+        .chain(&reach.written)
+        .map(|repo| &repo.common_dir)
+        .collect();
     let mut candidates = BTreeMap::new();
     if let Some(own) = reach.own.clone() {
-        candidates.entry(own.root.clone()).or_insert_with(|| Candidate::new(own)).own = true;
+        candidates
+            .entry(own.root.clone())
+            .or_insert_with(|| Candidate::new(own))
+            .own = true;
     }
     for (repo, pane) in family {
         let in_reach = reach.own.as_ref().is_some_and(|own| own.root == repo.root)
             || reach.family.iter().any(|started| started.root == repo.root);
-        let candidate = candidates.entry(repo.root.clone()).or_insert_with(|| Candidate {
-            in_reach,
-            ..Candidate::new(repo)
-        });
+        let candidate = candidates
+            .entry(repo.root.clone())
+            .or_insert_with(|| Candidate {
+                in_reach,
+                ..Candidate::new(repo)
+            });
         if candidate.panes.len() < 3 {
             candidate.panes.push(pane);
         }
     }
     for written in written {
         if independent.contains(&written.repo.common_dir) {
-            let candidate = candidates.entry(written.repo.root.clone())
+            let candidate = candidates
+                .entry(written.repo.root.clone())
                 .or_insert_with(|| Candidate::new(written.repo));
             candidate.written_at = Some(written.observed);
         }
     }
     if let Some(named) = named {
         for (root, checkout) in named {
-            if !reach.repositories.iter().any(|repo| repo.common_dir == checkout.repo.common_dir) {
+            if !reach
+                .repositories
+                .iter()
+                .any(|repo| repo.common_dir == checkout.repo.common_dir)
+            {
                 continue;
             }
             let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
@@ -288,7 +308,7 @@ fn named_members(
                 path.to_owned(),
                 entry.original.canonical.clone(),
                 entry.seq,
-                entry.named_at,
+                entry.named_at.time,
             );
     }
     candidates
@@ -376,7 +396,14 @@ pub(super) fn marks(
     let Some(policy) = listing.policy.get() else {
         return (HashSet::new(), Vec::new());
     };
-    marked_roots(prepared.candidates, &prepared.written, &prepared.table, &policy.policy, listing, lane)
+    marked_roots(
+        prepared.candidates,
+        &prepared.written,
+        &prepared.table,
+        &policy.policy,
+        listing,
+        lane,
+    )
 }
 
 pub(super) fn marks_for_checkouts(

@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile};
 
+use super::super::super::NamedAt;
 use super::super::{checkout::Answer, checkouts::NamedReach, Lane, ListedFile};
 use super::{flat::FlatLists, DiskLevel};
 
@@ -32,7 +33,7 @@ pub(super) struct State {
     names: HashMap<String, Named>,
     by_path: HashMap<(PathBuf, PathBuf), String>,
     oldest: BTreeMap<u64, String>,
-    opened: BTreeMap<(Instant, u64), String>,
+    opened: BTreeMap<(NamedAt, u64), String>,
     pub(super) flats: FlatLists,
     levels: Vec<(LevelKey, Arc<Job<DiskLevel>>)>,
     reach: Memory,
@@ -44,7 +45,7 @@ pub(super) struct State {
 struct Named {
     file: Arc<ListedFile>,
     sequence: u64,
-    opened_at: Option<Instant>,
+    opened_at: Option<NamedAt>,
 }
 
 #[derive(Default)]
@@ -93,6 +94,7 @@ impl TreeState {
         &self,
         file: Arc<ListedFile>,
         newly_printed: bool,
+        printed_at: NamedAt,
     ) -> Option<String> {
         let mut state = self.lock();
         let key = (file.canonical.clone(), file.spelling.clone());
@@ -115,7 +117,7 @@ impl TreeState {
             state.oldest.remove(&previous.sequence);
             if let Some(at) = previous.opened_at {
                 state.opened.remove(&(at, previous.sequence));
-                let at = Instant::now();
+                let at = at.max(printed_at);
                 state.names.get_mut(&id)?.opened_at = Some(at);
                 state.opened.insert((at, sequence), id.clone());
             }
@@ -141,7 +143,7 @@ impl TreeState {
 
     pub(in crate::api::named_files) fn opened_folders(
         &self,
-    ) -> Vec<(Instant, String, Arc<ListedFile>)> {
+    ) -> Vec<(NamedAt, String, Arc<ListedFile>)> {
         let state = self.lock();
         state
             .opened
@@ -378,7 +380,7 @@ impl State {
             return false;
         };
         let sequence = named.sequence;
-        let now = Instant::now();
+        let now = NamedAt::opened();
         if let Some(at) = named.opened_at.replace(now) {
             self.opened.remove(&(at, sequence));
         }

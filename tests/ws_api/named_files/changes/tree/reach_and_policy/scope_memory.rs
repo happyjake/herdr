@@ -231,3 +231,68 @@ fn tree_slice_work_preserves_a_header_for_a_reachable_sibling_checkout() {
     assert_eq!(after["result"]["checkout"], before["result"]["checkout"]);
     level(&fixture, params);
 }
+
+#[test]
+fn tree_slice_keeps_a_linked_witness_past_the_sixteenth_repository() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_WORK_NAMED_WALK_DELAY", "1")],
+    );
+    let own = checkout(&fixture, "own");
+    let main = checkout(&fixture, "main");
+    write(&main, "keep.md", "original\n");
+    commit(&main);
+    let side = fixture.home.join("side");
+    linked(&main, &side);
+    write(&side, "keep.md", "linked change\n");
+    write(&side, "only-side.md", "linked path\n");
+    write(&main, "base.txt", "main change\n");
+
+    let pane = fixture.pane_at(&own);
+    let keep_path = "~/side/keep.md";
+    print(&fixture, &pane, keep_path);
+    let keep = mark(&read(&fixture, &pane, false, 24), "files", keep_path);
+    let names: Vec<_> = (0..14)
+        .map(|n| {
+            checkout(&fixture, &format!("named-{n:02}"))
+                .join("base.txt")
+                .display()
+                .to_string()
+        })
+        .collect();
+    super::super::checkouts::name_files(&fixture, &pane, &names);
+    print(&fixture, &pane, "~/main/base.txt");
+    mark(
+        &read(&fixture, &pane, false, 24),
+        "files",
+        "~/main/base.txt",
+    );
+
+    let reached = checkouts(&fixture, &pane);
+    assert_eq!(
+        reached["checkouts"].as_array().unwrap().len(),
+        17,
+        "{reached}"
+    );
+    work_count(&fixture, &pane, 3);
+    fs::write(fixture.home.join("slow-named-walk"), "").unwrap();
+    thread::sleep(Duration::from_millis(650));
+    fs::remove_file(main.join("base.txt")).unwrap();
+
+    let reply = fixture.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert!(
+        reply["result"]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|section| section["checkout"]["name"] == "side"),
+        "{reply}"
+    );
+    let opened = file_open(&fixture, &pane, &keep);
+    assert_eq!(opened["result"]["checkout"]["name"], "side", "{opened}");
+    print(&fixture, &pane, "only-side.md");
+    mark(&read(&fixture, &pane, false, 24), "files", "only-side.md");
+}

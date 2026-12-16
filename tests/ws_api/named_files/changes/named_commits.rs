@@ -774,3 +774,47 @@ fn windows_take_sixty_four_candidates_and_the_oldest_naming_is_evicted_at_513() 
 mod door;
 #[path = "named_commits/review.rs"]
 mod review;
+
+#[test]
+fn named_commits_keep_a_group_reached_through_an_opened_named_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "own");
+    let other = checkout(&fixture, "other");
+    fs::create_dir(other.join("src")).unwrap();
+    fs::write(other.join("src/file.txt"), "tracked\n").unwrap();
+    commit(&other);
+    let pane = fixture.pane_at(&own);
+
+    print(&fixture, &pane, "~/other/src/");
+    let answer = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane,"source":"recent","lines":24,"named_files":true,"named_folders":true,
+        }),
+    );
+    let folder = answer["result"]["read"]["folders"][0]["id"].clone();
+    assert!(folder.is_string(), "{answer}");
+    let tree = complete(
+        &fixture,
+        "pane.tree",
+        json!({"pane_id":pane,"folder_id":folder}),
+    );
+    assert_eq!(tree["result"]["checkout"]["name"], "other");
+
+    let hash = tip(&other);
+    let marked = show(&fixture, &pane, &hash);
+    poll(|| {
+        let list = named(&fixture, &pane);
+        list["groups"]
+            .as_array()?
+            .iter()
+            .any(|group| {
+                group["checkout"]["name"] == "other"
+                    && group["commits"]
+                        .as_array()
+                        .is_some_and(|commits| commits.iter().any(|commit| commit["id"] == marked))
+            })
+            .then_some(())
+    });
+}

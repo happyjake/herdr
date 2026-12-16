@@ -211,7 +211,7 @@ mod tests {
                         file,
                         printed: printed.into(),
                         seq,
-                        named_at: Instant::now(),
+                        named_at: super::super::NamedAt::opened(),
                     },
                 )
             })
