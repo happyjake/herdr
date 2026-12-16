@@ -136,6 +136,7 @@ pub(super) struct WorkEvidence {
     pub(super) latest: Option<Ready>,
     pub(super) listed: Option<Ready>,
     pub(super) header: Option<(WorkCheckout, Option<u64>)>,
+    running_header: Option<(WorkCheckout, Option<u64>)>,
 }
 
 impl WorkEvidence {
@@ -145,7 +146,10 @@ impl WorkEvidence {
     ) -> Option<(WorkCheckout, Option<u64>)> {
         let latest = self.latest.as_ref();
         let read_header = latest.and_then(|ready| ready.work_header.as_ref());
-        let held = read_header.or(self.header.as_ref()).or(in_flight)?;
+        let held = read_header
+            .or(self.header.as_ref())
+            .or(in_flight)
+            .or(self.running_header.as_ref())?;
         let listing = latest
             .filter(|ready| matches!(ready.answer.as_ref(), Answer::Listed(_)))
             .or_else(|| {
@@ -431,6 +435,16 @@ impl Lane {
                 .as_ref()
                 .filter(|item| item.repo == *repo && Arc::ptr_eq(listing, &item.listing))
                 .map(|item| item.value.clone()),
+            running_header: slot
+                .running
+                .as_ref()
+                .filter(|flight| {
+                    matches!(flight.work.query, Query::WorkList { .. })
+                        && flight.work.repo == *repo
+                        && Arc::ptr_eq(listing, &flight.work.listing)
+                })
+                .and_then(|flight| flight.work_header())
+                .cloned(),
         }
     }
 
