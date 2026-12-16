@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::super::super::NamedAt;
 use super::{checkouts, collect_named, folders, Listing, PaneFiles, Repository, RETRY_MS};
 
 const WITNESSES: usize = 8;
@@ -23,13 +24,13 @@ pub(super) struct Checkout {
     // listing, without walking the pane's Named table.
     paths: HashMap<PathBuf, Name>,
     recent: Vec<PathBuf>,
-    newest_at: Option<Instant>,
+    newest_at: Option<NamedAt>,
 }
 
 struct Name {
     canonical: PathBuf,
     seq: u64,
-    named_at: Instant,
+    named_at: NamedAt,
 }
 
 impl Checkout {
@@ -42,7 +43,7 @@ impl Checkout {
         }
     }
 
-    pub(super) fn add(&mut self, path: PathBuf, canonical: PathBuf, seq: u64, at: Instant) {
+    pub(super) fn add(&mut self, path: PathBuf, canonical: PathBuf, seq: u64, at: NamedAt) {
         self.newest_at = self.newest_at.max(Some(at));
         if !self.paths.contains_key(&path) && self.recent.len() < WITNESSES {
             self.recent.push(path.clone());
@@ -58,14 +59,14 @@ impl Checkout {
         paths.iter().any(|path| self.paths.contains_key(path))
     }
 
-    pub(super) fn newest_at(&self, table: &PaneFiles) -> Option<Instant> {
+    pub(super) fn newest_at(&self, table: &PaneFiles) -> Option<NamedAt> {
         self.recent
             .iter()
             .filter_map(|path| {
                 let name = self.paths.get(path)?;
                 table
                     .named_entry(&name.canonical, name.seq)
-                    .map(|entry| entry.named_at.time)
+                    .map(|entry| entry.named_at)
             })
             .max()
             .max(self.newest_at)

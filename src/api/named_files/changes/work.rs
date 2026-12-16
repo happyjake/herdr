@@ -308,7 +308,7 @@ fn named_members(
                 path.to_owned(),
                 entry.original.canonical.clone(),
                 entry.seq,
-                entry.named_at.time,
+                entry.named_at,
             );
     }
     candidates
@@ -676,7 +676,8 @@ fn queue(
         let named_at = candidate
             .named
             .as_ref()
-            .and_then(|named| named.newest_at(&prepared.table));
+            .and_then(|named| named.newest_at(&prepared.table))
+            .map(|at| at.time);
         if refresh_needed(
             entry,
             count_only,
