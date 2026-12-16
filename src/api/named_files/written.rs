@@ -74,8 +74,9 @@ struct State {
     session: Option<Session>,
     records: records::Records,
     held: Option<Arc<Snapshot>>,
-    running: bool,
+    running: Option<u64>,
     finished: Option<Instant>,
+    settled: bool,
     found: bool,
 }
 
@@ -113,6 +114,7 @@ impl PaneWritten {
             let old = std::mem::take(&mut *state);
             state.session = session;
             state.running = old.running;
+            state.finished = old.finished;
             drop(state);
             if old.session.is_some() {
                 if let Some(lane) = lane() {
@@ -125,7 +127,7 @@ impl PaneWritten {
     fn kick(owner: &Arc<PaneFiles>, listing: &Arc<Listing>) {
         let pane = &owner.written;
         let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.running
+        if state.running.is_some()
             || state
                 .finished
                 .is_some_and(|finished| finished.elapsed() < INTERVAL)
@@ -145,7 +147,8 @@ impl PaneWritten {
                     Self::run(owner, listing, session, generation);
                 }
             }))
-            .is_ok();
+            .is_ok()
+            .then_some(generation);
     }
 
     fn run(owner: Arc<PaneFiles>, listing: Arc<Listing>, session: Session, generation: u64) {
@@ -155,7 +158,8 @@ impl PaneWritten {
         let mut records = {
             let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !active() {
-                state.running = false;
+                state.running = None;
+                state.finished = Some(Instant::now());
                 return;
             }
             std::mem::take(&mut state.records)
@@ -189,7 +193,8 @@ impl PaneWritten {
         };
         let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !active() {
-            state.running = false;
+            state.running = None;
+            state.finished = Some(Instant::now());
             return;
         }
         state.records = records;
@@ -208,10 +213,9 @@ impl PaneWritten {
             }
             state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
         }
-        if active() {
-            state.finished = Some(Instant::now());
-        }
-        state.running = false;
+        state.settled = active();
+        state.finished = Some(Instant::now());
+        state.running = None;
     }
 
     fn contains(&self, path: &Path) -> bool {
@@ -451,7 +455,9 @@ impl Family {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if state.running && state.finished.is_none() {
+            if !state.settled
+                && state.running == Some(pane.written.generation.load(Ordering::Acquire))
+            {
                 view.reading = true;
             }
             view.found |= state.found;

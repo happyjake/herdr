@@ -131,8 +131,8 @@ fn measure_written_files() {
     let pace = fixture.home.join("written-pace");
     fs::write(&pace, b"80").unwrap();
     report_session(&fixture, &pane, "codex", "paced", None, 2);
-    ask(&fixture, &pane, NAMED);
     let when_started = eventually(|| {
+        ask(&fixture, &pane, NAMED);
         let bytes = progress(&fixture);
         (bytes > 0).then_some(bytes)
     });

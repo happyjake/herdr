@@ -518,12 +518,19 @@ fn written_files_a_new_session_clears_marks_at_once() {
     write_record(&first, &claude_write(&path, "write", 1));
     write_record(&second, "");
     report_session(&fixture, &pane, "claude", "first", Some(&first), 1);
-    assert!(marked(&ready(&fixture, &pane, CHANGE), "base.txt"));
+    name_file(&fixture, &pane, &path);
+    let named = |result: &Value| {
+        rows(result)
+            .iter()
+            .find(|row| row["name"] == "base.txt")
+            .map(|row| row["written"] == true)
+    };
+    assert_eq!(named(&ready(&fixture, &pane, NAMED)), Some(true));
     let blocked = hold(&fixture);
     report_session(&fixture, &pane, "claude", "first", Some(&first), 2);
-    assert!(marked(&ask(&fixture, &pane, CHANGE), "base.txt"));
+    assert_eq!(named(&ask(&fixture, &pane, NAMED)), Some(true));
     report_session(&fixture, &pane, "claude", "second", Some(&second), 3);
-    assert!(!marked(&ask(&fixture, &pane, CHANGE), "base.txt"));
+    assert_eq!(named(&ask(&fixture, &pane, NAMED)), Some(false));
     fs::remove_file(blocked).unwrap();
     assert_eq!(ready(&fixture, &pane, CHANGE)["agent"], 0);
 }
