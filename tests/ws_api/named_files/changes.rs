@@ -897,10 +897,14 @@ fn change_review_feature_off_and_named_file_wire_bytes_are_preserved() {
         raw_reply(&mut ws, "pane.files", json!({"pane_id":pane})),
         named_before
     );
-    assert_eq!(
-        raw_reply(&mut ws, "pane.file.open", named_params),
-        open_before
+    let open_after = raw_reply(&mut ws, "pane.file.open", named_params);
+    let checkout = &list["checkout"];
+    let added = format!(
+        r#","checkout":{{"id":{},"name":{},"branch":{}}}"#,
+        checkout["id"], checkout["name"], checkout["branch"]
     );
+    assert!(open_after.contains(&added), "{open_after}");
+    assert_eq!(open_after.replacen(&added, "", 1), open_before);
 
     fixture.reload("enabled = false");
     let ping = fixture.request("ping", json!({}));
