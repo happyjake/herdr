@@ -277,18 +277,30 @@ impl Flight {
             return false;
         }
         let now = Instant::now();
-        let waiters = if matches!(&self.work.query, Query::WorkSearch(job) if !job.wanted()) {
-            &self.index_waiters
-        } else {
-            &self.waiters
+        let live = |waiters: &Mutex<Vec<(Weak<PaneFiles>, Instant)>>| {
+            waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|(owner, until)| {
+                    *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
+                })
         };
-        waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|(owner, until)| {
-                *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
-            })
+        match &self.work.query {
+            Query::WorkSearch(job) => {
+                (job.wanted() && live(&self.waiters)) || live(&self.index_waiters)
+            }
+            _ => live(&self.waiters),
+        }
+    }
+
+    fn keep_queued(&self) -> bool {
+        if self.wanted() {
+            true
+        } else {
+            self.abandon();
+            false
+        }
     }
 
     fn confirms_names(&self) -> bool {
@@ -441,7 +453,7 @@ impl Lane {
 
     pub(super) fn queue_foreground(&self, work: Work) -> Option<Arc<Flight>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.foreground_queue.retain(|flight| flight.wanted());
+        state.foreground_queue.retain(|flight| flight.keep_queued());
         if state.foreground_queue.len() >= 256 {
             return None;
         }
@@ -516,7 +528,7 @@ impl Lane {
                 return;
             }
             let spare = state.running + super::checkouts::COUNT_RESERVE < JOBS;
-            state.foreground_queue.retain(|flight| flight.wanted());
+            state.foreground_queue.retain(|flight| flight.keep_queued());
             state.work_queue.retain(|flight| flight.wanted());
             let idle = |flight: &Arc<Flight>| {
                 state
@@ -902,6 +914,7 @@ impl CheckoutSlot {
                 deadline: match flight.work.query {
                     Query::NamedBatch { deadline, .. } => deadline,
                     Query::IssueOrigin(ref query) => query.until,
+                    Query::WorkSearch(_) => Instant::now() + work_search_job_limit(),
                     _ => Instant::now() + JOB_LIMIT,
                 },
                 // Commit-file requests have compared the current repository
@@ -1122,6 +1135,17 @@ impl CheckoutSlot {
             }
         }
     }
+}
+
+fn work_search_job_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("HERDR_TEST_WORK_SEARCH_JOB_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms).min(JOB_LIMIT);
+    }
+    JOB_LIMIT
 }
 
 fn trim_indexes(state: &mut State) {

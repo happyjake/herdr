@@ -164,7 +164,16 @@ impl RankJob {
                 took_ms: ms(start.elapsed()),
             })))
         };
-        work.checked_answer(rank(), &policy.policy, start)
+        let result = rank();
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            )
+        }) {
+            return Answer::Superseded;
+        }
+        work.checked_answer(result, &policy.policy, start)
     }
 }
 
@@ -292,6 +301,9 @@ fn queue(
                 },
             );
         }
+    }
+    if question.cancelled() {
+        jobs.clear();
     }
     groups
 }

@@ -101,12 +101,13 @@ fn each_work_checkout_has_its_own_matches_and_row_limit() {
 #[test]
 fn a_stalled_work_search_group_leaves_other_groups_whole() {
     let _lock = test_lock();
-    let stand_in = stand_in(&[]);
+    let stand_in = stand_in(&[("HERDR_TEST_WORK_SEARCH_JOB_MS", "1500")]);
     let fixture = &stand_in.fixture;
     let (pane, _, roots) = family(fixture, &[2, 3, 4]);
     counted(fixture, &pane, 3);
     let stall = roots[1].join(".git/stall-index");
     fs::write(&stall, "").unwrap();
+    let before = stand_in.calls().lines().count();
     let start = Instant::now();
     let first = search(fixture, &pane, "needle");
     assert!(start.elapsed() <= Duration::from_millis(300), "{first}");
@@ -123,6 +124,17 @@ fn a_stalled_work_search_group_leaves_other_groups_whole() {
     assert_eq!(answer["partial"], true, "{answer}");
     assert_eq!(answer["retry_ms"], 500);
     assert_eq!(answer["pending"], 0);
+    let child = stand_in.child_matching(before, |line| {
+        line.contains("/repo-01 ") && line.contains(" ls-files ")
+    });
+    until(|| (!alive(child)).then_some(()));
+    let answer = search(fixture, &pane, "needle");
+    assert_eq!(answer["retry_ms"], 500, "{answer}");
+    assert_eq!(
+        group(&answer, "repo-01").as_object().unwrap().len(),
+        1,
+        "{answer}"
+    );
     fs::remove_file(stall).unwrap();
     let answer = whole(fixture, &pane, "needle");
     assert_eq!(group(&answer, "repo-01")["total"], 3, "{answer}");
