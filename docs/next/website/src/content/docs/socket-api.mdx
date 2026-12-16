@@ -1828,9 +1828,10 @@ Sending both ids returns `invalid_params`.
 
 A `pane_tree` result with `kind: "tree"` includes `checkout`,
 `folder: {id?, path}`, and up to 500 immediate `entries` from the index
-shared with File search. At the checkout root, `folder` is `{path: ""}`
-even when the request uses a Named folder id. Folders sort first,
-then files, in byte order within each kind. Folder entries carry
+shared with File search. `folder.path` is from the checkout's root.
+At the checkout root, `folder` is `{path: ""}` even when the request uses
+a Named folder id. Folders sort first, then files, in byte order within
+each kind. Folder entries carry
 `{kind: "folder", id, name, changed?}`. File entries carry
 `{kind: "file", id, name, change?}` and share their file ids with Changes
 and Search. Change information comes from the held change list.

@@ -329,16 +329,7 @@ fn prepare(
         id: params
             .folder_id
             .filter(|_| !relative.as_os_str().is_empty()),
-        path: if relative.as_os_str().is_empty() {
-            String::new()
-        } else if let Some(spelling) = spelling
-            .as_ref()
-            .filter(|spelling| rules.display_spelling(spelling) != rules.display_path(&absolute))
-        {
-            rules.display_spelling(spelling)
-        } else {
-            relative.to_string_lossy().into_owned()
-        },
+        path: relative.to_string_lossy().into_owned(),
     };
     Ok(Selected {
         table,
