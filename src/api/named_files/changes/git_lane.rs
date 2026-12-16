@@ -61,6 +61,8 @@ struct Checkout {
     kept: VecDeque<Kept>,
     used: Option<Instant>,
     facts: Option<CheckoutFacts>,
+    last_listed: Option<Kept>,
+    work_header: Option<KeptWorkHeader>,
 }
 
 /// A checkout's facts as the last whole-checkout comparison read them, with
@@ -92,11 +94,25 @@ impl Checkout {
     }
 }
 
+#[derive(Clone)]
 struct Kept {
     repo: Repository,
     query: Query,
     listing: Arc<Listing>,
     ready: Ready,
+}
+
+struct KeptWorkHeader {
+    repo: Repository,
+    listing: Arc<Listing>,
+    value: (WorkCheckout, Option<u64>),
+}
+
+#[derive(Default)]
+pub(super) struct WorkEvidence {
+    pub(super) latest: Option<Ready>,
+    pub(super) listed: Option<Ready>,
+    pub(super) header: Option<(WorkCheckout, Option<u64>)>,
 }
 
 #[derive(Clone)]
@@ -270,26 +286,30 @@ impl Lane {
             })
     }
 
-    pub(super) fn kept_work(
-        &self,
-        repo: &Repository,
-        listing: &Arc<Listing>,
-        want_files: bool,
-    ) -> Option<Ready> {
+    pub(super) fn work_evidence(&self, repo: &Repository, listing: &Arc<Listing>) -> WorkEvidence {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .checkouts
-            .get(&repo.root)?
-            .kept
-            .iter()
-            .rev()
-            .find_map(|item| {
-                (item.repo == *repo
-                    && Arc::ptr_eq(listing, &item.listing)
-                    && matches!(item.query, Query::WorkList { .. })
-                    && (!want_files || !item.query.count_only()))
-                .then(|| item.ready.clone())
-            })
+        let Some(slot) = state.checkouts.get(&repo.root) else {
+            return WorkEvidence::default();
+        };
+        let matches = |item: &Kept| item.repo == *repo && Arc::ptr_eq(listing, &item.listing);
+        WorkEvidence {
+            latest: slot
+                .kept
+                .iter()
+                .rev()
+                .find(|item| item.query.is_list() && matches(item))
+                .map(|item| item.ready.clone()),
+            listed: slot
+                .last_listed
+                .as_ref()
+                .filter(|item| matches(item))
+                .map(|item| item.ready.clone()),
+            header: slot
+                .work_header
+                .as_ref()
+                .filter(|item| item.repo == *repo && Arc::ptr_eq(listing, &item.listing))
+                .map(|item| item.value.clone()),
+        }
     }
 
     pub(super) fn queue_work(&self, work: Work) -> Option<Arc<Flight>> {
@@ -711,12 +731,27 @@ impl CheckoutSlot {
                             }
                         }
                     }
-                    entry.kept.push_back(Kept {
+                    let kept = Kept {
                         repo: flight.work.repo.clone(),
                         query: flight.work.query.clone(),
                         listing: flight.work.listing.clone(),
                         ready: ready.clone(),
-                    });
+                    };
+                    if matches!(ready.answer.as_ref(), Answer::Listed(_)) {
+                        entry.last_listed = Some(kept.clone());
+                    }
+                    if let Some(value) = ready
+                        .work_header
+                        .as_ref()
+                        .filter(|_| !matches!(ready.answer.as_ref(), Answer::RepositoryRefused))
+                    {
+                        entry.work_header = Some(KeptWorkHeader {
+                            repo: kept.repo.clone(),
+                            listing: kept.listing.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                    entry.kept.push_back(kept);
                 }
                 flight.finish(ready);
             }

@@ -13,7 +13,7 @@ use crate::api::ApiRequestSender;
 
 use super::super::{Listing, PaneFiles, SharedNamedFiles};
 use super::checkouts::{self, Walk};
-use super::git_lane::{Flight, Lane, Ready};
+use super::git_lane::{Flight, Lane, Ready, WorkEvidence};
 use super::repository::Repository;
 use super::{
     checkout_id, failure, file_rows_with_limit, lookup_pane, ms, remaining, reply, Answer, Context,
@@ -288,13 +288,15 @@ pub(super) fn marks(context: &Context, listing: &Arc<Listing>, lane: &Lane) -> H
         .into_values()
         .filter(|candidate| candidate.in_reach)
         .filter_map(|candidate| {
-            let kept = lane.kept_count(&candidate.repo, listing);
-            (candidate.definite() || candidate.named_in(kept.as_ref())).then_some(Entry {
-                candidate,
-                kept,
-                flight: None,
-                wants: false,
-            })
+            let evidence = lane.work_evidence(&candidate.repo, listing);
+            (candidate.definite() || candidate.named_in(evidence.listed.as_ref())).then_some(
+                Entry {
+                    candidate,
+                    evidence,
+                    flight: None,
+                    wants: false,
+                },
+            )
         })
         .collect();
     entries.sort_unstable_by_key(order);
@@ -307,7 +309,7 @@ pub(super) fn marks(context: &Context, listing: &Arc<Listing>, lane: &Lane) -> H
 
 struct Entry {
     candidate: Candidate,
-    kept: Option<Ready>,
+    evidence: WorkEvidence,
     flight: Option<Arc<Flight>>,
     wants: bool,
 }
@@ -333,16 +335,22 @@ fn section_limit() -> usize {
     read_number("HERDR_TEST_WORK_SECTION_LIMIT", SECTION_LIMIT as u64) as usize
 }
 
-fn refresh_needed(candidate: &Candidate, kept: Option<&Ready>, count_only: bool) -> bool {
-    let Some(kept) = kept else { return true };
-    if !count_only && kept.count_only && matches!(kept.answer.as_ref(), Answer::Listed(_)) {
+fn refresh_needed(entry: &Entry, count_only: bool, section: bool) -> bool {
+    let Some(kept) = &entry.evidence.latest else {
+        return true;
+    };
+    let candidate = &entry.candidate;
+    if section
+        && matches!(kept.answer.as_ref(), Answer::Listed(_))
+        && (entry.evidence.header.is_none() || (!count_only && kept.count_only))
+    {
         return true;
     }
     if candidate.own {
         return matches!(kept.answer.as_ref(), Answer::RepositoryRefused)
             || kept.finished.elapsed() >= OWN_FRESH_FOR;
     }
-    if candidate.started() || candidate.named_in(Some(kept)) {
+    if section {
         let age = read_number("HERDR_TEST_WORK_SECTION_REFRESH_MS", SECTION_REFRESH_MS);
         kept.finished.elapsed() >= Duration::from_millis(age)
     } else {
@@ -362,13 +370,10 @@ fn queue(
         .candidates
         .into_values()
         .map(|candidate| {
-            let kept = shared
-                .changes
-                .kept_work(&candidate.repo, listing, !count_only)
-                .or_else(|| shared.changes.kept_work(&candidate.repo, listing, false));
+            let evidence = shared.changes.work_evidence(&candidate.repo, listing);
             Entry {
                 candidate,
-                kept,
+                evidence,
                 flight: None,
                 wants: false,
             }
@@ -381,14 +386,14 @@ fn queue(
         if !candidate.in_reach {
             continue;
         }
-        let section = candidate.definite() || candidate.named_in(entry.kept.as_ref());
+        let section = candidate.definite() || candidate.named_in(entry.evidence.listed.as_ref());
         if section {
             work += 1;
             if work > section_limit() {
                 continue;
             }
         }
-        if refresh_needed(candidate, entry.kept.as_ref(), count_only || !section) {
+        if refresh_needed(entry, count_only, section) {
             entry.wants = true;
             entry.flight = shared.changes.queue_work(Work {
                 checkout_id: checkout_id(&candidate.repo.root),
@@ -411,7 +416,11 @@ fn queue(
 }
 
 fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>, String) {
-    let answer = entry.kept.as_ref().map(|ready| ready.answer.as_ref());
+    let answer = entry
+        .evidence
+        .latest
+        .as_ref()
+        .map(|ready| ready.answer.as_ref());
     let changed = match answer {
         Some(Answer::Listed(report)) => report.changed_ms,
         _ => None,
@@ -491,10 +500,16 @@ pub(in crate::api) fn handle_work(
     let work_start = Instant::now();
     // An existing own answer can be served immediately. On a cold request
     // let the lane publish its header while independent jobs make progress.
-    if let Some(own) = entries
-        .iter()
-        .find(|entry| entry.candidate.own && entry.kept.is_none())
-    {
+    if let Some(own) = entries.iter().find(|entry| {
+        entry.candidate.own
+            && entry.evidence.header.is_none()
+            && !entry.evidence.latest.as_ref().is_some_and(|ready| {
+                matches!(
+                    ready.answer.as_ref(),
+                    Answer::RepositoryRefused | Answer::GitFailed(_)
+                )
+            })
+    }) {
         while own.flight.as_ref().is_some_and(|flight| {
             flight.work_header().is_none() && flight.wait(Duration::ZERO).is_none()
         }) && remaining(deadline) > Duration::from_millis(5)
@@ -525,12 +540,9 @@ pub(in crate::api) fn handle_work(
         };
     }
     for entry in &mut entries {
-        if entry.kept.is_none() {
-            entry.kept = entry
-                .flight
-                .as_ref()
-                .and_then(|flight| flight.wait(Duration::ZERO));
-        }
+        entry.evidence = shared
+            .changes
+            .work_evidence(&entry.candidate.repo, &listing);
     }
     entries.sort_unstable_by_key(order);
     let mut result = render(
@@ -577,12 +589,12 @@ fn render(
             more += 1;
             continue;
         }
-        let held = entry.kept.as_ref();
+        let held = entry.evidence.latest.as_ref();
         let answer = held.map(|ready| ready.answer.as_ref());
         if matches!(answer, Some(Answer::RepositoryRefused)) {
             continue;
         }
-        let named = candidate.named_in(held);
+        let named = candidate.named_in(entry.evidence.listed.as_ref());
         if !candidate.definite() && !named {
             if held.is_none() {
                 pending += usize::from(running);
@@ -595,14 +607,12 @@ fn render(
             more += 1;
             continue;
         }
-        let header = held
-            .and_then(|ready| ready.work_header.as_ref())
-            .or_else(|| {
-                entry
-                    .flight
-                    .as_ref()
-                    .and_then(|flight| flight.work_header())
-            });
+        let header = entry.evidence.header.as_ref().or_else(|| {
+            entry
+                .flight
+                .as_ref()
+                .and_then(|flight| flight.work_header())
+        });
         let Some((header, ahead)) = header else {
             if matches!(answer, Some(Answer::GitFailed(_))) {
                 if candidate.own {

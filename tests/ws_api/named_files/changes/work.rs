@@ -5,6 +5,9 @@ use super::checkouts::{
 use super::*;
 use crate::support::InPaneReporter;
 
+#[path = "work/evidence.rs"]
+mod evidence;
+
 fn stand_in(extra: &[(&str, &str)]) -> StandIn {
     let mut env = vec![("CHANGE_TEST_SKIP_NICE_LOG", "1")];
     env.extend_from_slice(extra);
