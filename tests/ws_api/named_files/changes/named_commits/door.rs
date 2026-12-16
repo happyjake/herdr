@@ -69,6 +69,16 @@ fn named_commits_own_checkout_at_a_refused_root_confirms_and_opens() {
 #[test]
 fn named_commits_a_relisted_own_id_uses_the_own_checkout_door() {
     let _lock = test_lock();
+    relisted_own_id(false);
+}
+
+#[test]
+fn named_commits_a_relisted_id_survives_a_move_from_the_refused_main_checkout() {
+    let _lock = test_lock();
+    relisted_own_id(true);
+}
+
+fn relisted_own_id(move_checkout: bool) {
     let stand = stand_in(&[]);
     let f = &stand.fixture;
     let root = checkout(f, "proj/restricted-main");
@@ -79,8 +89,15 @@ fn named_commits_a_relisted_own_id_uses_the_own_checkout_door() {
         &root,
         &["worktree", "add", "-qb", "topic", linked.to_str().unwrap()],
     );
-    let pane = f.pane_at(&linked);
+    let pane = f.pane_at(if move_checkout { &root } else { &linked });
     let id = show(f, &pane, &hash);
+    if move_checkout {
+        f.request(
+            "pane.send_text",
+            json!({"pane_id":pane,"text":"cd ../linked"}),
+        );
+        f.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+    }
     name_file(f, &pane, &linked.join("base.txt"));
     let listed = read(f, &pane, false, 24);
     let ordinary_id = &listed["files"][0]["id"];
