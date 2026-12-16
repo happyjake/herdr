@@ -1,3 +1,4 @@
+mod flat;
 mod state;
 
 use std::collections::HashMap;
@@ -94,6 +95,7 @@ const FLAT_LIMIT: usize = 200;
 const WALK_LIMIT: usize = 5_000;
 const WALK_DEPTH: usize = 8;
 
+#[derive(Clone)]
 struct FlatListing {
     files: Vec<crate::api::schema::FlatFile>,
     paths: HashMap<String, PathBuf>,
@@ -765,17 +767,32 @@ fn render_flat(
     let Some(id) = &folder.id else {
         return Err("folder_unknown");
     };
-    let job = table
-        .tree
-        .lock()
-        .flat_job(id, policy.generation, &shared.changes, {
-            let policy = policy.clone();
-            move || walk_flat(&named, &policy.policy).ok()
-        });
-    let ready = job.and_then(|job| job.wait(deadline));
-    if table.tree.lock().named_folder(id).is_none() {
-        return Err("folder_unknown");
-    }
+    let request = {
+        let mut state = table.tree.lock();
+        if state.named_folder(id).is_none() {
+            return Err("folder_unknown");
+        }
+        state
+            .flats
+            .request(id, policy.generation, &shared.changes, {
+                let policy = policy.clone();
+                move || walk_flat(&named, &policy.policy).ok()
+            })
+    };
+    let ready = match request {
+        Some(flat::Request::Cached(finished, listing)) => Some(Ok((finished, listing))),
+        Some(flat::Request::Walking(job)) => {
+            let finished = job.wait(deadline).is_some();
+            let mut state = table.tree.lock();
+            if state.named_folder(id).is_none() {
+                return Err("folder_unknown");
+            }
+            finished
+                .then(|| state.flats.response(id, policy.generation))
+                .flatten()
+        }
+        None => None,
+    };
     let Some(ready) = ready else {
         return Ok(result);
     };

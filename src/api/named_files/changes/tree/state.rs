@@ -11,11 +11,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile};
 
 use super::super::{checkout::Answer, Lane, ListedFile};
-use super::{DiskLevel, FlatListing};
+use super::{flat::FlatLists, DiskLevel};
 
 const NAMED_LIMIT: usize = 512;
 const JOB_LIMIT: usize = 16;
-pub(super) const FLAT_TTL: Duration = Duration::from_secs(10);
+const LEVEL_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(in crate::api::named_files) struct TreeState(Mutex<State>);
@@ -32,7 +32,7 @@ pub(super) struct State {
     names: HashMap<String, Named>,
     by_path: HashMap<(PathBuf, PathBuf), String>,
     oldest: BTreeMap<u64, String>,
-    flats: HashMap<String, (u64, Arc<Job<FlatListing>>)>,
+    pub(super) flats: FlatLists,
     levels: Vec<(LevelKey, Arc<Job<DiskLevel>>)>,
     reach: Memory,
 }
@@ -101,7 +101,7 @@ impl TreeState {
                         .by_path
                         .remove(&(named.file.canonical.clone(), named.file.spelling.clone()));
                 }
-                state.flats.remove(&evicted);
+                state.flats.drop_folder(&evicted);
             }
         }
         Some(id)
@@ -224,27 +224,17 @@ impl TreeState {
     }
 
     pub(in crate::api::named_files) fn flat_file(&self, id: &str) -> Option<(ListedFile, PathBuf)> {
-        let state = self.lock();
-        for (folder_id, (_, job)) in &state.flats {
-            let Some(Ok((finished, list))) = job.ready() else {
-                continue;
-            };
-            if finished.elapsed() >= FLAT_TTL {
-                continue;
-            }
-            if let Some(path) = list.paths.get(id) {
-                let folder = &state.names.get(folder_id)?.file;
-                let relative = path.strip_prefix(&folder.canonical).ok()?;
-                return Some((
-                    ListedFile {
-                        canonical: path.clone(),
-                        spelling: folder.spelling.join(relative),
-                    },
-                    folder.canonical.clone(),
-                ));
-            }
-        }
-        None
+        let State { flats, names, .. } = &mut *self.lock();
+        let (folder_id, path) = flats.file(id)?;
+        let folder = &names.get(folder_id)?.file;
+        let relative = path.strip_prefix(&folder.canonical).ok()?;
+        Some((
+            ListedFile {
+                canonical: path.to_owned(),
+                spelling: folder.spelling.join(relative),
+            },
+            folder.canonical.clone(),
+        ))
     }
 }
 
@@ -271,28 +261,6 @@ impl State {
         true
     }
 
-    pub(super) fn flat_job(
-        &mut self,
-        id: &str,
-        generation: u64,
-        lane: &Lane,
-        walk: impl FnOnce() -> Option<FlatListing> + Send + 'static,
-    ) -> Option<Arc<Job<FlatListing>>> {
-        self.flats.retain(|_, (generation_held, job)| {
-            *generation_held == generation
-                && job.ready().is_none_or(|answer| match answer {
-                    Ok((held, _)) | Err(held) => held.elapsed() < FLAT_TTL,
-                })
-        });
-        if let Some((_, job)) = self.flats.get(id) {
-            return Some(job.clone());
-        }
-        self.names.get(id)?;
-        let job = Job::start(lane, walk)?;
-        self.flats.insert(id.to_owned(), (generation, job.clone()));
-        Some(job)
-    }
-
     pub(super) fn level_job(
         &mut self,
         key: LevelKey,
@@ -302,7 +270,7 @@ impl State {
         self.levels.retain(|(held, job)| {
             held.answer.strong_count() > 0
                 && job.ready().is_none_or(|result| match result {
-                    Ok((finished, _)) | Err(finished) => finished.elapsed() < FLAT_TTL,
+                    Ok((finished, _)) | Err(finished) => finished.elapsed() < LEVEL_TTL,
                 })
         });
         if let Some((_, job)) = self.levels.iter().find(|(held, _)| held.same(&key)) {
@@ -343,7 +311,7 @@ impl LevelKey {
     }
 }
 
-type Finished<T> = Result<(Instant, Arc<T>), Instant>;
+pub(super) type Finished<T> = Result<(Instant, Arc<T>), Instant>;
 
 pub(super) struct Job<T> {
     ready: Mutex<Option<Finished<T>>>,
@@ -351,7 +319,10 @@ pub(super) struct Job<T> {
 }
 
 impl<T: Send + Sync + 'static> Job<T> {
-    fn start(lane: &Lane, run: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Arc<Self>> {
+    pub(super) fn start(
+        lane: &Lane,
+        run: impl FnOnce() -> Option<T> + Send + 'static,
+    ) -> Option<Arc<Self>> {
         let job = Arc::new(Self {
             ready: Mutex::new(None),
             changed: Condvar::new(),
@@ -367,7 +338,7 @@ impl<T: Send + Sync + 'static> Job<T> {
         Some(job)
     }
 
-    fn ready(&self) -> Option<Finished<T>> {
+    pub(super) fn ready(&self) -> Option<Finished<T>> {
         self.ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

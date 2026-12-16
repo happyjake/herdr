@@ -106,9 +106,18 @@ fn tree_slice_ninth_flat_list_evicts_the_least_recently_listed_ids() {
         file_open(&fixture, &pane, &second)["result"]["text"]["content"],
         "contents\n"
     );
+    assert_eq!(
+        row_id(&list(&fixture, &pane, &folders[1]), "file.md"),
+        second
+    );
     assert_ne!(
         row_id(&list(&fixture, &pane, &folders[0]), "file.md"),
         first
+    );
+    assert_eq!(
+        file_open(&fixture, &pane, &second)["result"]["text"]["content"],
+        "contents\n",
+        "relisting a cached answer refreshes its place in the list order"
     );
 }
 

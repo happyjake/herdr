@@ -1837,9 +1837,14 @@ and Search. Change information comes from the held change list.
 A Named folder outside repositories returns `kind: "flat"` with a
 `folder: {id, path}` and up to 200 `files`, newest first. Each file has
 `{id, name, folder, modified_ms, size}`. Its id works with file open, stat,
-chunks, and tickets for ten seconds while the list is kept. The background walk
-visits at most 5,000 entries and descends at most eight folders. It skips
-links, repositories, and protected directories.
+chunks, and tickets for the pane that received it. The server reuses a
+finished list for ten seconds before starting another walk. Each pane
+retains the ids of its eight most recently listed folders. A newer list
+keeps the ids of paths it still contains and retires the rest. Dropping
+the Named folder also retires its ids. File access rechecks the current
+path without following links. The background walk visits at most 5,000
+entries and descends at most eight folders. It skips links, repositories,
+and protected directories.
 
 A listing reports `total`, `hidden`, `more`, and `partial: false`. A cut
 index or walk adds `truncated: true`. While work is incomplete, the result
