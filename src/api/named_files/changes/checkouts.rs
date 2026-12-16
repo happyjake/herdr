@@ -46,6 +46,48 @@ pub(super) struct Reach {
     /// those of the most recently named files, at most eight.
     pub(super) repositories: Vec<Repository>,
     pub(super) family: Vec<Repository>,
+    pub(super) named: Vec<NamedReach>,
+}
+
+#[derive(Clone)]
+pub(super) struct NamedReach {
+    repo: Repository,
+    witness: NamedWitness,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum NamedWitness {
+    File { path: PathBuf, seq: u64 },
+    Folder(String),
+}
+
+impl NamedReach {
+    pub(super) fn folder(repo: Repository, id: String) -> Self {
+        Self {
+            repo,
+            witness: NamedWitness::Folder(id),
+        }
+    }
+
+    pub(super) fn same_witness(&self, other: &Self) -> bool {
+        self.witness == other.witness
+    }
+
+    fn recheck(&self, walk: &mut Walk<'_>, table: &PaneFiles) -> Option<Repository> {
+        let policy = walk.policy;
+        let found = match &self.witness {
+            NamedWitness::File { path, seq } => {
+                let file = table.named_entry(path, *seq)?.judged(policy)??;
+                let root = walk.root_of(file.canonical.parent()?)?;
+                walk.repository(&root)?
+            }
+            NamedWitness::Folder(id) => {
+                let folder = table.tree.opened_folder(id)?;
+                rules_for_named_folder(walk, policy, &folder)?
+            }
+        };
+        (found == self.repo).then_some(found)
+    }
 }
 
 /// Reach starts with the pane, its family and their held written repositories.
@@ -112,7 +154,7 @@ pub(super) fn family_reach(
 ) -> Reach {
     let own = cwd
         .and_then(|cwd| Repository::discover(cwd, policy).ok())
-        .filter(|repo| main_checkout(repo, policy).is_ok());
+        .filter(|repo| may_give(&repo.root, policy).ok().as_ref() == Some(repo));
     let mut repositories = Vec::new();
     let mut commons = HashSet::new();
     if let Some(own) = &own {
@@ -136,6 +178,7 @@ pub(super) fn family_reach(
         own,
         repositories,
         family: started,
+        named: Vec::new(),
     }
 }
 
@@ -180,18 +223,26 @@ pub(super) fn add_named_reach(
             continue;
         };
         if commons.insert(repo.common_dir.clone()) {
+            reach.named.push(NamedReach {
+                repo: repo.clone(),
+                witness: NamedWitness::File {
+                    path: entry.original.canonical.clone(),
+                    seq: entry.seq,
+                },
+            });
             repositories.push(repo);
         }
     }
     if repositories.len() < REPOSITORY_LIMIT
         && !wanted.is_some_and(|wanted| commons.contains(wanted))
     {
-        for folder in table.tree.opened_folders() {
+        for (id, folder) in table.tree.opened_folders() {
             let Some(repo) = rules_for_named_folder(&mut walk, policy, &folder) else {
                 continue;
             };
             if commons.insert(repo.common_dir.clone()) {
                 let found = wanted == Some(repo.common_dir.as_path());
+                reach.named.push(NamedReach::folder(repo.clone(), id));
                 repositories.push(repo);
                 if found || repositories.len() >= REPOSITORY_LIMIT {
                     break;
@@ -201,17 +252,26 @@ pub(super) fn add_named_reach(
     }
 }
 
-pub(super) fn extend_named_reach(reach: &mut Reach, named: &[Repository]) {
-    for repo in named {
+pub(super) fn extend_named_reach(
+    reach: &mut Reach,
+    named: &[NamedReach],
+    table: &PaneFiles,
+    policy: &Policy,
+) {
+    let mut walk = Walk::new(policy);
+    for observed in named {
         if reach.repositories.len() >= REPOSITORY_LIMIT {
             break;
         }
         if !reach
             .repositories
             .iter()
-            .any(|held| held.common_dir == repo.common_dir)
+            .any(|held| held.common_dir == observed.repo.common_dir)
         {
-            reach.repositories.push(repo.clone());
+            if let Some(repo) = observed.recheck(&mut walk, table) {
+                reach.repositories.push(repo);
+                reach.named.push(observed.clone());
+            }
         }
     }
 }
@@ -1064,9 +1124,13 @@ pub(in crate::api) fn handle_checkouts(
     super::tree::remember_reach(
         &prepared.table,
         &policy,
-        prepared.judged_at,
-        &prepared.reach,
-        prepared.changed,
+        super::tree::ReachJudgment {
+            source: super::tree::Judgment::Checkouts,
+            at: prepared.judged_at,
+            named_at: Some(prepared.judged_at),
+            reach: &prepared.reach,
+            changed: prepared.changed,
+        },
         rows.iter().map(|row| {
             (
                 row.repo.root.clone(),

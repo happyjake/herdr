@@ -108,6 +108,7 @@ struct Prepared {
     written: View,
     reach: checkouts::Reach,
     judged_at: Instant,
+    named_at: Option<Instant>,
 }
 
 fn candidates(
@@ -173,6 +174,7 @@ fn candidates(
         }
     }
     let mut discovery_pending = false;
+    let mut named_at = Some(judged_at);
     if table.has_named_files() || !table.tree.opened_folders().is_empty() {
         let discovered = if deadline.is_some() {
             table
@@ -185,9 +187,17 @@ fn candidates(
             }
         };
         discovery_pending = discovered.pending;
+        named_at = discovered.found.as_ref().and_then(|named| named.judged_at);
         if let Some(named) = discovered.found {
-            checkouts::extend_named_reach(&mut reach, &named.repositories);
+            checkouts::extend_named_reach(&mut reach, &named.repositories, &table, policy);
             for (root, checkout) in &named.candidates {
+                if !reach
+                    .repositories
+                    .iter()
+                    .any(|repo| repo.common_dir == checkout.repo.common_dir)
+                {
+                    continue;
+                }
                 let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {
                     independently_reached: commons.contains(&checkout.repo.common_dir),
                     ..Candidate::new(checkout.repo.clone())
@@ -206,6 +216,7 @@ fn candidates(
         written,
         reach,
         judged_at,
+        named_at,
     })
 }
 
@@ -214,6 +225,7 @@ fn collect_named(
     table: &PaneFiles,
     listing: &Listing,
 ) -> named::Found {
+    let judged_at = Instant::now();
     #[cfg(debug_assertions)]
     if std::env::var_os("HERDR_TEST_WORK_NAMED_WALK_DELAY").is_some()
         && std::env::var_os("HOME")
@@ -225,7 +237,6 @@ fn collect_named(
         return named::Found::default();
     };
     let policy = &policy.policy;
-    let independent = reach.repositories.len();
     checkouts::add_named_reach(&mut reach, table, policy, None);
     let commons: HashSet<_> = reach
         .repositories
@@ -270,7 +281,8 @@ fn collect_named(
         .collect();
     named::Found {
         candidates,
-        repositories: reach.repositories.split_off(independent),
+        repositories: reach.named,
+        judged_at: Some(judged_at),
     }
 }
 
@@ -415,6 +427,7 @@ struct Queued {
     written: View,
     reach: checkouts::Reach,
     judged_at: Instant,
+    named_at: Option<Instant>,
 }
 
 fn read_number(var: &str, default: u64) -> u64 {
@@ -533,6 +546,7 @@ fn queue(
         written: prepared.written,
         reach: prepared.reach,
         judged_at: prepared.judged_at,
+        named_at: prepared.named_at,
     }
 }
 
@@ -755,6 +769,7 @@ fn render(
         written,
         reach,
         judged_at,
+        named_at,
     } = queued;
     let snapshot = listing.policy.get()?;
     let policy = &snapshot.policy;
@@ -930,9 +945,13 @@ fn render(
         super::tree::remember_reach(
             &table,
             &snapshot,
-            judged_at,
-            &reach,
-            relative_changed,
+            super::tree::ReachJudgment {
+                source: super::tree::Judgment::Work,
+                at: judged_at,
+                named_at,
+                reach: &reach,
+                changed: relative_changed,
+            },
             headers,
         );
     }

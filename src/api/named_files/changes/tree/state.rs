@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile};
 
-use super::super::{checkout::Answer, Lane, ListedFile};
+use super::super::{checkout::Answer, checkouts::NamedReach, Lane, ListedFile};
 use super::{flat::FlatLists, DiskLevel};
 
 const NAMED_LIMIT: usize = 512;
@@ -35,6 +35,9 @@ pub(super) struct State {
     pub(super) flats: FlatLists,
     levels: Vec<(LevelKey, Arc<Job<DiskLevel>>)>,
     reach: Memory,
+    work_headers: Headers,
+    checkout_headers: Headers,
+    scoped_headers: Headers,
 }
 
 struct Named {
@@ -51,7 +54,26 @@ pub(super) struct Memory {
     pub(super) family: Vec<PathBuf>,
     pub(super) changed: Vec<PathBuf>,
     pub(super) main: Vec<PathBuf>,
-    pub(super) checkouts: Vec<(PathBuf, ChangeCheckout)>,
+    pub(super) named: Vec<(Instant, NamedReach)>,
+}
+
+struct Header {
+    at: Instant,
+    generation: u64,
+    checkout: ChangeCheckout,
+}
+
+type Headers = HashMap<PathBuf, Header>;
+
+pub(in crate::api::named_files::changes) enum Judgment {
+    Work,
+    Checkouts,
+}
+
+pub(super) struct HeldScope {
+    pub(super) roots: HashSet<PathBuf>,
+    pub(super) named: Vec<(Instant, NamedReach)>,
+    pub(super) changed: Vec<PathBuf>,
 }
 
 pub(super) fn new_id(prefix: &str) -> Option<String> {
@@ -107,7 +129,7 @@ impl TreeState {
         Some(id)
     }
 
-    pub(in crate::api::named_files) fn opened_folders(&self) -> Vec<Arc<ListedFile>> {
+    pub(in crate::api::named_files) fn opened_folders(&self) -> Vec<(String, Arc<ListedFile>)> {
         let state = self.lock();
         state
             .oldest
@@ -115,9 +137,18 @@ impl TreeState {
             .rev()
             .filter_map(|id| {
                 let named = state.names.get(id)?;
-                named.opened.then(|| named.file.clone())
+                named.opened.then(|| (id.clone(), named.file.clone()))
             })
             .collect()
+    }
+
+    pub(in crate::api::named_files::changes) fn opened_folder(
+        &self,
+        id: &str,
+    ) -> Option<Arc<ListedFile>> {
+        let state = self.lock();
+        let named = state.names.get(id)?;
+        named.opened.then(|| named.file.clone())
     }
 
     pub(in crate::api::named_files) fn relative_roots(&self, generation: u64) -> Arc<[PathBuf]> {
@@ -152,12 +183,14 @@ impl TreeState {
         if state.reach.generation != generation {
             return None;
         }
-        let (_, checkout) = state
-            .reach
-            .checkouts
+        let (_, header) = state
+            .work_headers
             .iter()
-            .filter(|(root, _)| path.starts_with(root))
-            .max_by_key(|(root, _)| root.as_os_str().len())?;
+            .chain(&state.checkout_headers)
+            .chain(&state.scoped_headers)
+            .filter(|(root, header)| header.generation == generation && path.starts_with(root))
+            .max_by_key(|(root, header)| (root.as_os_str().len(), header.at))?;
+        let checkout = &header.checkout;
         Some(FileCheckout {
             id: checkout.id.clone(),
             name: checkout.name.clone(),
@@ -165,9 +198,55 @@ impl TreeState {
         })
     }
 
-    pub(super) fn replace_reach(&self, next: Memory) {
+    pub(super) fn held_scope(&self) -> HeldScope {
+        let state = self.lock();
+        HeldScope {
+            roots: state
+                .work_headers
+                .keys()
+                .chain(state.checkout_headers.keys())
+                .chain(state.scoped_headers.keys())
+                .cloned()
+                .collect(),
+            named: state.reach.named.clone(),
+            changed: state.reach.changed.clone(),
+        }
+    }
+
+    pub(super) fn replace_reach(
+        &self,
+        next: Memory,
+        judgment: Judgment,
+        headers: HashMap<PathBuf, ChangeCheckout>,
+        still_reachable: &HashSet<PathBuf>,
+    ) {
         let mut state = self.lock();
         if next.generation >= state.reach.generation && next.judged_at >= state.reach.judged_at {
+            let Some(at) = next.judged_at else { return };
+            let generation = next.generation;
+            let keep = |root: &PathBuf, header: &mut Header| {
+                if still_reachable.contains(root) {
+                    header.generation = generation;
+                    true
+                } else {
+                    header.at > at && header.generation == generation
+                }
+            };
+            state.work_headers.retain(keep);
+            state.checkout_headers.retain(keep);
+            state.scoped_headers.retain(keep);
+            let source = match judgment {
+                Judgment::Work => &mut state.work_headers,
+                Judgment::Checkouts => &mut state.checkout_headers,
+            };
+            source.retain(|_, header| header.at > at);
+            for (root, checkout) in headers {
+                source.entry(root).or_insert(Header {
+                    at,
+                    generation,
+                    checkout,
+                });
+            }
             state.reach = next;
         }
     }
@@ -179,10 +258,18 @@ impl TreeState {
         grant: &super::super::checkouts::Grant,
         checkout: &ChangeCheckout,
         own: bool,
+        named: Option<NamedReach>,
     ) {
         let mut state = self.lock();
         if generation < state.reach.generation
             || state.reach.judged_at.is_some_and(|last| last > judged_at)
+        {
+            return;
+        }
+        if state
+            .scoped_headers
+            .get(&grant.root)
+            .is_some_and(|header| header.at > judged_at)
         {
             return;
         }
@@ -200,10 +287,21 @@ impl TreeState {
                 reach.main.push(main.clone());
             }
         }
-        if let Some((_, held)) = reach.checkouts.iter_mut().find(|(held, _)| held == root) {
-            *held = checkout.clone();
-        } else if reach.checkouts.len() < 40 {
-            reach.checkouts.push((root.clone(), checkout.clone()));
+        if let Some(named) = named {
+            reach.named.retain(|(_, old)| !old.same_witness(&named));
+            if reach.named.len() < 40 {
+                reach.named.push((judged_at, named));
+            }
+        }
+        if state.scoped_headers.len() < 40 || state.scoped_headers.contains_key(root) {
+            state.scoped_headers.insert(
+                root.clone(),
+                Header {
+                    at: judged_at,
+                    generation,
+                    checkout: checkout.clone(),
+                },
+            );
         }
     }
 
@@ -219,8 +317,11 @@ impl TreeState {
         reach.family.retain(|held| held != root);
         reach.changed.retain(|held| held != root);
         reach.main.retain(|held| held != root);
-        reach.checkouts.retain(|(held, _)| held != root);
         reach.judged_at = Some(judged_at);
+        let forget = |held: &PathBuf, header: &mut Header| held != root || header.at > judged_at;
+        state.work_headers.retain(forget);
+        state.checkout_headers.retain(forget);
+        state.scoped_headers.retain(forget);
     }
 
     pub(in crate::api::named_files) fn flat_file(&self, id: &str) -> Option<(ListedFile, PathBuf)> {
@@ -243,6 +344,7 @@ impl State {
         if self.reach.generation != generation {
             self.reach = Memory {
                 generation,
+                named: std::mem::take(&mut self.reach.named),
                 ..Memory::default()
             };
         }

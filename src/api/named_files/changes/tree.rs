@@ -1,7 +1,7 @@
 mod flat;
 mod state;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,17 +24,44 @@ use super::{
     ChangedPath, Context, DiscoveryError, Listing, PaneFiles, PrepareError, Query, Repository,
     SharedNamedFiles, Work, HOLD, RETRY_MS,
 };
+pub(super) use state::Judgment;
 pub(in crate::api::named_files) use state::TreeState;
+
+pub(super) struct ReachJudgment<'a> {
+    pub(super) source: Judgment,
+    pub(super) at: Instant,
+    pub(super) named_at: Option<Instant>,
+    pub(super) reach: &'a checkouts::Reach,
+    pub(super) changed: Vec<PathBuf>,
+}
 
 pub(super) fn remember_reach(
     table: &PaneFiles,
     policy: &PolicySnapshot,
-    judged_at: Instant,
-    reach: &checkouts::Reach,
-    changed: Vec<PathBuf>,
+    judgment: ReachJudgment<'_>,
     headers: impl IntoIterator<Item = (PathBuf, ChangeCheckout)>,
 ) {
     let rules = &policy.policy;
+    let held = table.tree.held_scope();
+    let mut reach = judgment.reach.clone();
+    let newer: Vec<_> = held
+        .named
+        .into_iter()
+        .filter(|(at, _)| judgment.named_at.is_none_or(|named_at| *at > named_at))
+        .collect();
+    let witnesses: Vec<_> = newer.iter().map(|(_, named)| named.clone()).collect();
+    checkouts::extend_named_reach(&mut reach, &witnesses, table, rules);
+    let named = reach
+        .named
+        .iter()
+        .map(|witness| {
+            let at = newer
+                .iter()
+                .find(|(_, old)| old.same_witness(witness))
+                .map_or(judgment.named_at.unwrap_or(judgment.at), |(at, _)| *at);
+            (at, witness.clone())
+        })
+        .collect();
     let reached = |root: &Path| {
         checkouts::may_give(root, rules).is_ok_and(|repo| {
             reach
@@ -47,10 +74,15 @@ pub(super) fn remember_reach(
         .into_iter()
         .filter(|(root, _)| reached(root))
         .collect();
-    let changed: Vec<_> = changed
-        .into_iter()
-        .filter(|root| headers.contains_key(root) || reached(root))
-        .collect();
+    let mut changed = judgment.changed;
+    if judgment.named_at.is_none() {
+        for root in held.changed {
+            if !changed.contains(&root) {
+                changed.push(root);
+            }
+        }
+    }
+    changed.retain(|root| headers.contains_key(root) || reached(root));
     let main: Vec<_> = reach
         .repositories
         .iter()
@@ -78,15 +110,25 @@ pub(super) fn remember_reach(
             }
         }
     }
-    table.tree.replace_reach(state::Memory {
-        generation: policy.generation,
-        judged_at: Some(judged_at),
-        own: reach.own.as_ref().map(|repo| repo.root.clone()),
-        family: reach.family.iter().map(|repo| repo.root.clone()).collect(),
-        changed,
-        main: main.into_iter().map(|repo| repo.root).collect(),
-        checkouts: headers.into_iter().collect(),
-    });
+    let retained: HashSet<_> = held
+        .roots
+        .into_iter()
+        .filter(|root| headers.contains_key(root) || reached(root))
+        .collect();
+    table.tree.replace_reach(
+        state::Memory {
+            generation: policy.generation,
+            judged_at: Some(judgment.at),
+            own: reach.own.as_ref().map(|repo| repo.root.clone()),
+            family: reach.family.iter().map(|repo| repo.root.clone()).collect(),
+            changed,
+            main: main.into_iter().map(|repo| repo.root).collect(),
+            named,
+        },
+        judgment.source,
+        headers,
+        &retained,
+    );
 }
 use state::{flat_row, new_id, LevelKey};
 
@@ -138,6 +180,7 @@ struct CheckoutTarget {
     submission: Option<Submission>,
     own: bool,
     grant: checkouts::Grant,
+    named: Option<checkouts::NamedReach>,
 }
 
 fn reached(
@@ -175,7 +218,7 @@ fn prepare(
     let rules = &policy.policy;
     let mut tracked_id = false;
     let mut spelling = None;
-    let own = params.folder_id.is_none() && params.checkout_id.is_none();
+    let mut named_witness = None;
     let (repo, relative) = if let Some(id) = &params.folder_id {
         let named = table.tree.lock().named_folder(id);
         if let Some(named) = named {
@@ -203,6 +246,7 @@ fn prepare(
                 return Err(PrepareError::Error("folder_unknown"));
             }
             let repo = reached(&table, &context, &repo.root, rules)?;
+            named_witness = Some(checkouts::NamedReach::folder(repo.clone(), id.clone()));
             let relative = root
                 .strip_prefix(&repo.root)
                 .map_err(|_| PrepareError::Error("folder_unknown"))?
@@ -243,6 +287,7 @@ fn prepare(
     };
     let grant =
         checkouts::Grant::check(&repo, rules).ok_or(PrepareError::Error("checkout_unknown"))?;
+    let own = context.is_own_checkout(&repo, rules);
     // Check the folder's spelling even when its index and level are held.
     let absolute = repo.root.join(&relative);
     let display = spelling.as_deref().unwrap_or(&absolute);
@@ -303,6 +348,7 @@ fn prepare(
             submission,
             own,
             grant,
+            named: named_witness,
         })),
     })
 }
@@ -368,6 +414,7 @@ pub(in crate::api) fn handle_tree(
                 submission,
                 own,
                 grant,
+                named,
             } = *target;
             result.checkout = known;
             let query = CheckoutLevel {
@@ -379,6 +426,7 @@ pub(in crate::api) fn handle_tree(
                 directory,
                 own,
                 grant,
+                named,
                 judged_at: start,
                 deadline,
                 shared,
@@ -452,6 +500,7 @@ struct CheckoutLevel<'a> {
     own: bool,
     judged_at: Instant,
     grant: checkouts::Grant,
+    named: Option<checkouts::NamedReach>,
     deadline: Instant,
     shared: &'a SharedNamedFiles,
     listing: &'a Arc<Listing>,
@@ -605,6 +654,7 @@ impl CheckoutLevel<'_> {
                 &self.grant,
                 checkout,
                 self.own,
+                self.named.clone(),
             );
         }
         result.listing = Some(TreeListing::Tree {

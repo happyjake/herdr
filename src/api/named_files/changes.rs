@@ -89,6 +89,13 @@ impl Context {
     fn working_folder(&self) -> Option<PathBuf> {
         working_folder(self.probe.as_ref(), self.cwd.as_deref())
     }
+
+    fn is_own_checkout(&self, repo: &Repository, policy: &policy::Policy) -> bool {
+        self.working_folder()
+            .and_then(|cwd| Repository::discover(&cwd, policy).ok())
+            .as_ref()
+            == Some(repo)
+    }
 }
 
 /// The checkout a request is about: the one `checkout_id` names when given,
@@ -355,6 +362,7 @@ struct Prepared {
     table: Arc<PaneFiles>,
     submission: git_lane::Submission,
     grant: Option<checkouts::Grant>,
+    own: bool,
 }
 
 fn handle(
@@ -396,6 +404,7 @@ fn handle(
         table,
         submission,
         grant,
+        own,
     } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => {
@@ -456,7 +465,8 @@ fn handle(
             deadline - HOLD,
             grant,
             &report.checkout,
-            cwd.starts_with(&root),
+            own,
+            None,
         );
     }
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
@@ -622,6 +632,7 @@ fn prepare(
         QueryParams::List { .. } => checkouts::Grant::check(&repo, &policy.policy),
         _ => None,
     };
+    let own = grant.is_some() && context.is_own_checkout(&repo, &policy.policy);
     if listed.as_ref().is_some_and(|path| path.checkout != root) {
         return Err(PrepareError::Error("change_gone"));
     }
@@ -708,6 +719,7 @@ fn prepare(
         table,
         submission,
         grant,
+        own,
     })
 }
 

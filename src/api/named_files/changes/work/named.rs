@@ -13,7 +13,8 @@ pub(super) type Candidates = BTreeMap<PathBuf, Arc<Checkout>>;
 #[derive(Default)]
 pub(super) struct Found {
     pub(super) candidates: Candidates,
-    pub(super) repositories: Vec<Repository>,
+    pub(super) repositories: Vec<checkouts::NamedReach>,
+    pub(super) judged_at: Option<Instant>,
 }
 
 pub(super) struct Checkout {

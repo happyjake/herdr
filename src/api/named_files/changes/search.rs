@@ -268,6 +268,7 @@ enum Request {
 struct Prepared {
     repo: Repository,
     grant: Option<checkouts::Grant>,
+    own: bool,
     cwd: PathBuf,
     table: Arc<PaneFiles>,
     written: super::super::WrittenFamily,
@@ -497,7 +498,8 @@ fn handle(
                     began,
                     grant,
                     &checkout,
-                    prepared.cwd.starts_with(&prepared.repo.root),
+                    prepared.own,
+                    None,
                 );
             }
             reply(
@@ -602,6 +604,11 @@ fn prepare(
         .policy
         .get()
         .and_then(|policy| checkouts::Grant::check(&repo, &policy.policy));
+    let own = grant.is_some()
+        && listing
+            .policy
+            .get()
+            .is_some_and(|policy| context.is_own_checkout(&repo, &policy.policy));
     let checkout = shared.changes.known_checkout(&repo);
     let submission = shared
         .changes
@@ -636,6 +643,7 @@ fn prepare(
     Ok(Prepared {
         repo,
         grant,
+        own,
         cwd,
         table,
         written: context.written,
