@@ -275,6 +275,14 @@ impl Listing {
         let Some(table) = context.table.upgrade() else {
             return (Vec::new(), Vec::new());
         };
+        let new_rows = source.map_or_else(Vec::new, |source| {
+            table
+                .ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .seen_output
+                .observe(output::Window::new(source, format, context.revision, text))
+        });
         let roots = table.tree.relative_roots(policy.generation);
         let mut answers = None;
         let found = find_marks(text, format, cols, |path| {
@@ -287,34 +295,64 @@ impl Listing {
                 });
                 let mut read = ReadAnswers::new(&policy.answers, folders);
                 read.budget.spent = started.elapsed();
-                read.roots = roots.clone();
                 read.include_folders = named_folders;
                 read
             });
-            read.accounted_answer(path, |folders, roots, budget| {
-                policy.policy.read_candidate(
-                    path,
-                    folders,
-                    roots,
-                    named_folders,
-                    |spelling, folders| {
+            read.accounted_answer(path, |folders, _, budget| {
+                policy
+                    .policy
+                    .read_candidate(path, folders, named_folders, |spelling, folders| {
                         budget.probe(Instant::now, || {
                             policy.policy.check_candidate(spelling, folders)
                         })
-                    },
-                )
+                    })
             })
         });
-        let Some(answers) = answers else {
+        let Some(mut answers) = answers else {
             return (Vec::new(), Vec::new());
         };
+        let mut found = found;
+        if !roots.is_empty() && !answers.missing.is_empty() && !answers.budget.exhausted() {
+            answers.seen.clear();
+            answers.roots = roots;
+            let fallback = find_marks(text, format, cols, |path| {
+                let Some(relative) = answers.missing.get(path).cloned() else {
+                    return Ok(None);
+                };
+                answers.accounted_answer(path, |folders, roots, budget| {
+                    policy
+                        .policy
+                        .read_fallback(&relative, folders, roots, |spelling| {
+                            budget.probe(Instant::now, || {
+                                policy.policy.check_candidate(spelling, false)
+                            })
+                        })
+                })
+            });
+            let left = MAX_MARKS.saturating_sub(found.len());
+            let disjoint = |mark: &ConfirmedMark| {
+                let first = mark.parts[0].line;
+                let last = mark.parts.last().map_or(first, |part| part.line);
+                let at = found.partition_point(|other| other.parts[0].line + 1 < first);
+                found[at..]
+                    .iter()
+                    .take_while(|other| other.parts[0].line <= last)
+                    .all(|other| !overlaps(mark, other))
+            };
+            let extra: Vec<_> = fallback
+                .into_iter()
+                .rev()
+                .filter(disjoint)
+                .take(left)
+                .collect();
+            found.extend(extra);
+            found.sort_by_key(|mark| (mark.parts[0].line, mark.parts[0].start));
+        }
         answers.budget.test_count();
         let (folders, files): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|mark| answers.folder_paths.contains(&mark.file.canonical));
-        let output =
-            source.map(|source| output::Window::new(source, format, context.revision, text));
-        table.publish_marks(files, folders, output)
+        table.publish_marks(files, folders, &new_rows)
     }
 }
 
@@ -605,6 +643,7 @@ struct ReadAnswers<'a> {
     folders: Arc<Folders>,
     seen: HashMap<Box<str>, Option<Arc<ListedFile>>>,
     roots: Arc<[PathBuf]>,
+    missing: HashMap<Box<str>, PathBuf>,
     include_folders: bool,
     folder_paths: HashSet<PathBuf>,
     budget: ReadBudget,
@@ -616,12 +655,16 @@ struct ReadBudget {
 }
 
 impl ReadBudget {
+    fn exhausted(&self) -> bool {
+        self.lookups_left == 0 || self.spent >= DISK_WORK_BUDGET
+    }
+
     fn probe<T>(
         &mut self,
         now: impl Fn() -> Instant,
         probe: impl FnOnce() -> T,
     ) -> Result<T, BudgetExhausted> {
-        if self.lookups_left == 0 || self.spent >= DISK_WORK_BUDGET {
+        if self.exhausted() {
             return Err(BudgetExhausted);
         }
         self.lookups_left -= 1;
@@ -655,6 +698,7 @@ impl<'a> ReadAnswers<'a> {
             folders,
             seen: HashMap::new(),
             roots: Arc::default(),
+            missing: HashMap::new(),
             include_folders: false,
             folder_paths: HashSet::new(),
             budget: ReadBudget {
@@ -672,7 +716,11 @@ impl<'a> ReadAnswers<'a> {
         resolve: impl FnOnce(&Folders) -> Option<ListedFile>,
     ) -> Result<Option<Arc<ListedFile>>, BudgetExhausted> {
         self.accounted_answer(path, |folders, _, budget| {
-            budget.probe(now, || resolve(folders).map(|file| (file, false)))
+            budget.probe(now, || {
+                resolve(folders).map_or(policy::Candidate::Refused, |file| {
+                    policy::Candidate::Found(file, false)
+                })
+            })
         })
     }
 
@@ -683,7 +731,7 @@ impl<'a> ReadAnswers<'a> {
             &Folders,
             &[PathBuf],
             &mut ReadBudget,
-        ) -> Result<Option<(ListedFile, bool)>, BudgetExhausted>,
+        ) -> Result<policy::Candidate, BudgetExhausted>,
     ) -> Result<Option<Arc<ListedFile>>, BudgetExhausted> {
         if let Some(answer) = self.seen.get(path) {
             return Ok(answer.clone());
@@ -702,20 +750,26 @@ impl<'a> ReadAnswers<'a> {
         let answer = if let Some(answer) = cached {
             answer
         } else {
-            let answer = resolve(&self.folders, &self.roots, &mut self.budget)?
-                .map(|(file, folder)| (Arc::new(file), folder));
+            let answer = resolve(&self.folders, &self.roots, &mut self.budget)?;
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remember(key, answer.clone());
             answer
         };
-        let answer = answer.map(|(file, folder)| {
-            if folder {
-                self.folder_paths.insert(file.canonical.clone());
+        let answer = match answer {
+            policy::Candidate::Found(file, folder) => {
+                if folder {
+                    self.folder_paths.insert(file.canonical.clone());
+                }
+                Some(Arc::new(file))
             }
-            file
-        });
+            policy::Candidate::Missing(relative) => {
+                self.missing.insert(path.into(), relative);
+                None
+            }
+            policy::Candidate::Refused => None,
+        };
         self.seen.insert(path.into(), answer.clone());
         Ok(answer)
     }
@@ -729,7 +783,7 @@ struct CacheKey {
     include_folders: bool,
 }
 
-type CachedPath = Option<(Arc<ListedFile>, bool)>;
+type CachedPath = policy::Candidate;
 
 #[derive(Default)]
 struct DiskAnswers {
@@ -835,20 +889,19 @@ impl PaneFiles {
 
     #[cfg(test)]
     fn publish(&self, found: Vec<ConfirmedMark>) -> Vec<NamedFileMark> {
-        self.publish_marks(found, Vec::new(), None).0
+        self.publish_marks(found, Vec::new(), &[]).0
     }
 
     fn publish_marks(
         &self,
         found: Vec<ConfirmedMark>,
         folders: Vec<ConfirmedMark>,
-        output: Option<output::Window>,
+        new_rows: &[bool],
     ) -> (Vec<NamedFileMark>, Vec<NamedFileMark>) {
         if self.is_retired() {
             return (Vec::new(), Vec::new());
         }
         let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        let new_rows = output.map_or_else(Vec::new, |output| table.seen_output.observe(output));
         let marks: Vec<_> = found
             .into_iter()
             .filter_map(

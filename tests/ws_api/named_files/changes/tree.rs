@@ -32,9 +32,22 @@ fn ask(fixture: &NamedFileServer, params: Value) -> Value {
         let result = &reply["result"];
         if result["partial"] == true {
             assert_eq!(result["retry_ms"], 500, "{reply}");
-            assert!(result.get("entries").is_none(), "{reply}");
         } else {
             assert!(result.get("retry_ms").is_none(), "{reply}");
+        }
+        if result["partial"] == true || result.get("reason").is_some() {
+            for key in [
+                "kind",
+                "folder",
+                "entries",
+                "files",
+                "total",
+                "more",
+                "hidden",
+                "truncated",
+            ] {
+                assert!(result.get(key).is_none(), "{reply}");
+            }
         }
     }
     reply

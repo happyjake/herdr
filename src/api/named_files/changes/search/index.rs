@@ -84,6 +84,7 @@ impl Index {
         &self,
         folder: &Path,
         allowed: &[bool],
+        alias: Option<&dyn Fn(&Path) -> bool>,
     ) -> LevelPaths {
         let mut prefix = Vec::new();
         for part in folder.components() {
@@ -119,7 +120,11 @@ impl Index {
                 let next = at
                     + self.entries[at..end]
                         .partition_point(|entry| bytes(entry) < upper.as_slice());
-                if allowed[at..next].contains(&true) {
+                let visible = match alias {
+                    Some(allows) => (at..next).any(|i| allowed[i] && allows(&self.entries[i].path)),
+                    None => allowed[at..next].contains(&true),
+                };
+                if visible {
                     if let Some(name) = entry
                         .path
                         .strip_prefix(folder)
@@ -133,7 +138,7 @@ impl Index {
                 }
                 at = next;
             } else {
-                if allowed[at] {
+                if allowed[at] && alias.is_none_or(|allows| allows(&entry.path)) {
                     if let Some(name) = entry.path.file_name() {
                         level.files.push(name.into());
                     }
@@ -404,7 +409,7 @@ mod level_tests {
         folder: &Path,
         allowed: &[bool],
     ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, bool) {
-        let level = index.level(folder, allowed);
+        let level = index.level(folder, allowed, None);
         (level.folders, level.files, level.hidden, level.truncated)
     }
 

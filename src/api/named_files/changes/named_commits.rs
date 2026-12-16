@@ -4,6 +4,7 @@ mod marks;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -686,14 +687,7 @@ impl Job {
 }
 
 fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBuf> {
-    if batch::local_setting(repo, "core", "bare")
-        .ok()?
-        .is_some_and(|value| {
-            ["true", "yes", "on", "1"]
-                .iter()
-                .any(|bare| value.eq_ignore_ascii_case(bare))
-        })
-    {
+    if bare(repo).ok()? {
         return policy.judge_place(&repo.common_dir).ok();
     }
     let root = repo
@@ -703,6 +697,16 @@ fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBu
         .flatten()?;
     let main = checkouts::may_give(root, policy).ok()?;
     (main.common_dir == repo.common_dir).then_some(main.root)
+}
+
+pub(super) fn bare(repo: &Repository) -> io::Result<bool> {
+    Ok(
+        batch::local_setting(repo, "core", "bare")?.is_some_and(|value| {
+            ["true", "yes", "on", "1"]
+                .iter()
+                .any(|bare| value.eq_ignore_ascii_case(bare))
+        }),
+    )
 }
 
 pub(super) fn reached(
@@ -940,6 +944,9 @@ pub(in crate::api) fn handle_named_commits(
                     if given != group.repo || main_root(&given, policy).is_none() {
                         continue;
                     }
+                    let Some(grant) = checkouts::Grant::check(&given, policy) else {
+                        continue;
+                    };
                     if !independent.contains(&reachable.repo.common_dir)
                         && !reachable.witnesses.iter().any(|witness| {
                             table
@@ -986,7 +993,7 @@ pub(in crate::api) fn handle_named_commits(
                         .collect();
                     groups.push((
                         newest,
-                        root,
+                        grant,
                         NamedCommitGroup {
                             checkout,
                             commits,
@@ -1001,7 +1008,7 @@ pub(in crate::api) fn handle_named_commits(
                     groups
                         .iter()
                         .take(GROUPS)
-                        .map(|(_, root, group)| (group.checkout.id.clone(), root.clone())),
+                        .map(|(_, grant, _)| grant.clone()),
                 );
             }
             Ok((

@@ -10,6 +10,12 @@ const WITNESSES: usize = 8;
 
 pub(super) type Candidates = BTreeMap<PathBuf, Arc<Checkout>>;
 
+#[derive(Default)]
+pub(super) struct Found {
+    pub(super) candidates: Candidates,
+    pub(super) repositories: Vec<Repository>,
+}
+
 pub(super) struct Checkout {
     pub(super) repo: Repository,
     // Indexed by checkout-relative path so membership reads the changed
@@ -118,7 +124,7 @@ struct Discovery {
 #[derive(Clone)]
 struct Completed {
     finished: Instant,
-    candidates: Arc<Candidates>,
+    found: Arc<Found>,
 }
 
 #[derive(Default)]
@@ -134,16 +140,16 @@ impl Flight {
             .take()
     }
 
-    fn finish(&self, candidates: Candidates) {
+    fn finish(&self, found: Found) {
         *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(Completed {
             finished: Instant::now(),
-            candidates: Arc::new(candidates),
+            found: Arc::new(found),
         });
     }
 }
 
 pub(super) struct Discovered {
-    pub(super) candidates: Option<Arc<Candidates>>,
+    pub(super) found: Option<Arc<Found>>,
     pub(super) pending: bool,
 }
 
@@ -174,7 +180,7 @@ impl NamedDiscovery {
                     let candidates = owner
                         .upgrade()
                         .filter(|table| !table.is_retired())
-                        .map_or_else(Candidates::new, |table| {
+                        .map_or_else(Found::default, |table| {
                             collect_named(reach, &table, &listing)
                         });
                     job.finish(candidates);
@@ -186,7 +192,7 @@ impl NamedDiscovery {
         }
         Discovered {
             pending: state.flight.is_some() && held.is_none(),
-            candidates: held.map(|ready| ready.candidates),
+            found: held.map(|ready| ready.found),
         }
     }
 }

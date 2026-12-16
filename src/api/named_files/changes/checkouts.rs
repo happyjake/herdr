@@ -45,6 +45,7 @@ pub(super) struct Reach {
     /// One checkout of each repository in reach: the own one first, then
     /// those of the most recently named files, at most eight.
     pub(super) repositories: Vec<Repository>,
+    pub(super) family: Vec<Repository>,
 }
 
 /// Reach starts with the pane, its family and their held written repositories.
@@ -109,7 +110,9 @@ pub(super) fn family_reach(
     family: &[(Repository, FamilyPane)],
     policy: &Policy,
 ) -> Reach {
-    let own = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok());
+    let own = cwd
+        .and_then(|cwd| Repository::discover(cwd, policy).ok())
+        .filter(|repo| main_checkout(repo, policy).is_ok());
     let mut repositories = Vec::new();
     let mut commons = HashSet::new();
     if let Some(own) = &own {
@@ -117,16 +120,23 @@ pub(super) fn family_reach(
         repositories.push(own.clone());
     }
     let mut family_roots: HashSet<_> = own.iter().map(|repo| &repo.root).collect();
+    let mut started = Vec::new();
     for (repo, _) in family {
         if family_roots.len() == super::work::SECTION_LIMIT && !family_roots.contains(&repo.root) {
             continue;
         }
-        family_roots.insert(&repo.root);
+        if family_roots.insert(&repo.root) {
+            started.push(repo.clone());
+        }
         if commons.insert(repo.common_dir.clone()) {
             repositories.push(repo.clone());
         }
     }
-    Reach { own, repositories }
+    Reach {
+        own,
+        repositories,
+        family: started,
+    }
 }
 
 pub(super) fn add_named_reach(
@@ -187,6 +197,21 @@ pub(super) fn add_named_reach(
                     break;
                 }
             }
+        }
+    }
+}
+
+pub(super) fn extend_named_reach(reach: &mut Reach, named: &[Repository]) {
+    for repo in named {
+        if reach.repositories.len() >= REPOSITORY_LIMIT {
+            break;
+        }
+        if !reach
+            .repositories
+            .iter()
+            .any(|held| held.common_dir == repo.common_dir)
+        {
+            reach.repositories.push(repo.clone());
         }
     }
 }
@@ -267,7 +292,7 @@ impl<'a> Walk<'a> {
         let policy = self.policy;
         self.resolved
             .entry(root.to_path_buf())
-            .or_insert_with(|| Repository::at(root, policy).ok())
+            .or_insert_with(|| may_give(root, policy).ok())
             .clone()
     }
 }
@@ -280,7 +305,39 @@ pub(super) fn may_give(root: &Path, policy: &Policy) -> Result<Repository, Disco
         Refusal::Gone => DiscoveryError::Missing,
         Refusal::Refused => DiscoveryError::Refused,
     })?;
-    Repository::at(&place, policy)
+    let repo = Repository::at(&place, policy)?;
+    main_checkout(&repo, policy)?;
+    Ok(repo)
+}
+
+/// A linked checkout can be given only when its main checkout can be given
+/// too. For a bare repository this is its administrative directory.
+pub(super) fn main_checkout(
+    repo: &Repository,
+    policy: &Policy,
+) -> Result<Option<Repository>, DiscoveryError> {
+    if repo.git_dir == repo.common_dir {
+        return Ok(Some(repo.clone()));
+    }
+    if super::named_commits::bare(repo).map_err(|_| DiscoveryError::Refused)? {
+        return policy
+            .judge_place(&repo.common_dir)
+            .map(|_| None)
+            .map_err(|_| DiscoveryError::Refused);
+    }
+    let main = repo
+        .common_dir
+        .parent()
+        .filter(|_| repo.common_dir.ends_with(".git"))
+        .ok_or(DiscoveryError::Refused)?;
+    let root = policy
+        .judge_place(main)
+        .map_err(|_| DiscoveryError::Refused)?;
+    let checked = Repository::at(&root, policy).map_err(|_| DiscoveryError::Refused)?;
+    if checked.common_dir != repo.common_dir || checked.git_dir != repo.common_dir {
+        return Err(DiscoveryError::Refused);
+    }
+    Ok(Some(checked))
 }
 
 /// The checkout at `root` when this pane may use it now: the pane's own
@@ -297,6 +354,7 @@ pub(super) fn reached(
 ) -> Option<Repository> {
     if let Some(own) = cwd.and_then(|cwd| Repository::discover(cwd, policy).ok()) {
         if own.root == root {
+            main_checkout(&own, policy).ok()?;
             return Some(own);
         }
     }
@@ -343,9 +401,39 @@ pub(in crate::api::named_files) struct Grants {
     sequence: u64,
 }
 
+/// An id and root whose checkout and main checkout have passed hand-over.
+#[derive(Clone)]
+pub(super) struct Grant {
+    id: String,
+    pub(super) root: PathBuf,
+    pub(super) main: Option<PathBuf>,
+}
+
+impl Grant {
+    pub(super) fn check(repo: &Repository, policy: &Policy) -> Option<Self> {
+        let place = policy.judge_place(&repo.root).ok()?;
+        if place != repo.root || Repository::at(&place, policy).ok().as_ref() != Some(repo) {
+            return None;
+        }
+        let main = main_checkout(repo, policy).ok()?.map(|main| main.root);
+        Some(Self {
+            main,
+            ..Self::given(repo)
+        })
+    }
+
+    fn given(repo: &Repository) -> Self {
+        Self {
+            id: checkout_id(&repo.root),
+            root: repo.root.clone(),
+            main: None,
+        }
+    }
+}
+
 impl Grants {
-    pub(super) fn grant(&mut self, given: &[(String, PathBuf)]) {
-        for (id, root) in given {
+    pub(super) fn grant(&mut self, given: &[Grant]) {
+        for Grant { id, root, .. } in given {
             self.sequence += 1;
             self.roots.insert(id.clone(), (root.clone(), self.sequence));
         }
@@ -353,7 +441,7 @@ impl Grants {
         if excess == 0 {
             return;
         }
-        let spared: HashSet<_> = given.iter().map(|(id, _)| id.as_str()).collect();
+        let spared: HashSet<_> = given.iter().map(|grant| grant.id.as_str()).collect();
         let mut oldest: Vec<_> = self
             .roots
             .iter()
@@ -386,7 +474,11 @@ pub(super) fn granted(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .root(id)?;
-    let repo = reached_given(table, context, cwd, &root, policy)?;
+    let judged_at = Instant::now();
+    let Some(repo) = reached_given(table, context, cwd, &root, policy) else {
+        table.tree.forget_checkout(&root, judged_at);
+        return None;
+    };
     (checkout_id(&repo.root) == id).then_some(repo)
 }
 
@@ -794,10 +886,11 @@ struct Job {
 
 struct Prepared {
     table: Arc<PaneFiles>,
-    own: Option<Repository>,
+    reach: Reach,
     jobs: Vec<Job>,
     work: HashSet<PathBuf>,
-    family: Vec<PathBuf>,
+    changed: Vec<PathBuf>,
+    judged_at: Instant,
 }
 
 fn prepare(
@@ -812,15 +905,17 @@ fn prepare(
         .filter(|table| !table.is_retired())
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
+    let judged_at = Instant::now();
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
-    let reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
+    let mut reach = reach(cwd.as_deref(), &family, &table, &policy.policy, &written);
     let family = family.into_iter().map(|(repo, _)| repo.root).collect();
     let work = super::work::marks(&context, &listing, lane);
     let jobs = reach
         .repositories
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|repo| {
             let submission = lane.submit(Work {
                 checkout_id: checkout_id(&repo.root),
@@ -838,10 +933,11 @@ fn prepare(
         .collect();
     Ok(Prepared {
         table,
-        own: reach.own,
+        reach,
         jobs,
         work,
-        family,
+        changed,
+        judged_at,
     })
 }
 
@@ -908,7 +1004,6 @@ pub(in crate::api) fn handle_checkouts(
     let mut age = 0;
     let mut took = 0;
     let mut rows = Vec::new();
-    let mut main = Vec::new();
     for (job, list) in prepared.jobs.iter().zip(&lists) {
         let Some((ready, cached)) = list else {
             return not_known(id);
@@ -931,6 +1026,7 @@ pub(in crate::api) fn handle_checkouts(
             continue;
         }
         let own_repo = prepared
+            .reach
             .own
             .as_ref()
             .is_some_and(|own| own.common_dir == job.repo.common_dir);
@@ -942,10 +1038,11 @@ pub(in crate::api) fn handle_checkouts(
             if repo.common_dir != job.repo.common_dir {
                 continue;
             }
-            let own = prepared.own.as_ref().is_some_and(|own| own.root == root);
-            if worktree.main {
-                main.push(root.clone());
-            }
+            let own = prepared
+                .reach
+                .own
+                .as_ref()
+                .is_some_and(|own| own.root == root);
             let name = folder_name(&root);
             rows.push(Row {
                 order: (
@@ -965,24 +1062,24 @@ pub(in crate::api) fn handle_checkouts(
     rows.sort_by(|left, right| left.order.cmp(&right.order));
     let more = rows.len().saturating_sub(limit());
     rows.truncate(limit());
-    prepared.table.tree.remember_checkouts(
-        policy.generation,
-        prepared.family,
-        main,
-        rows.iter()
-            .map(|row| {
-                (
-                    row.repo.root.clone(),
-                    crate::api::schema::ChangeCheckout {
-                        id: row.entry.id.clone(),
-                        name: row.entry.name.clone(),
-                        branch: row.entry.branch.clone(),
-                        default_branch: row.entry.default_branch.clone(),
-                        on_default: row.entry.on_default,
-                    },
-                )
-            })
-            .collect(),
+    super::tree::remember_reach(
+        &prepared.table,
+        &policy,
+        prepared.judged_at,
+        &prepared.reach,
+        prepared.changed,
+        rows.iter().map(|row| {
+            (
+                row.repo.root.clone(),
+                crate::api::schema::ChangeCheckout {
+                    id: row.entry.id.clone(),
+                    name: row.entry.name.clone(),
+                    branch: row.entry.branch.clone(),
+                    default_branch: row.entry.default_branch.clone(),
+                    on_default: row.entry.on_default,
+                },
+            )
+        }),
     );
     let refresh_after = count_refresh();
     // One pass: a count's age is judged as of the moment the pass started,
@@ -1050,10 +1147,7 @@ pub(in crate::api) fn handle_checkouts(
             COUNT_RESERVE,
         );
     }
-    let given: Vec<_> = rows
-        .iter()
-        .map(|row| (row.entry.id.clone(), row.repo.root.clone()))
-        .collect();
+    let given: Vec<_> = rows.iter().map(|row| Grant::given(&row.repo)).collect();
     prepared
         .table
         .checkouts
@@ -1129,9 +1223,13 @@ mod tests {
     #[test]
     fn grants_are_bounded_and_spare_the_ids_just_given() {
         let mut grants = Grants::default();
-        let batch = |range: std::ops::Range<usize>| -> Vec<(String, PathBuf)> {
+        let batch = |range: std::ops::Range<usize>| -> Vec<Grant> {
             range
-                .map(|n| (format!("c_{n}"), PathBuf::from(format!("/r{n}"))))
+                .map(|n| Grant {
+                    id: format!("c_{n}"),
+                    root: PathBuf::from(format!("/r{n}")),
+                    main: None,
+                })
                 .collect()
         };
         grants.grant(&batch(0..GRANTS_PER_PANE));
@@ -1140,12 +1238,12 @@ mod tests {
         assert_eq!(grants.roots.len(), GRANTS_PER_PANE);
         assert!(grants.root("c_0").is_none() && grants.root("c_2").is_none());
         assert_eq!(grants.root("c_3"), Some(PathBuf::from("/r3")));
-        for (id, root) in &newest {
+        for Grant { id, root, .. } in &newest {
             assert_eq!(grants.root(id).as_ref(), Some(root));
         }
         // A batch larger than the bound keeps every id it gave.
         let big = batch(1000..1000 + GRANTS_PER_PANE + 5);
         grants.grant(&big);
-        assert!(big.iter().all(|(id, _)| grants.root(id).is_some()));
+        assert!(big.iter().all(|grant| grants.root(&grant.id).is_some()));
     }
 }

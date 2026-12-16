@@ -113,6 +113,7 @@ fn chosen_checkout(
         DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
         DiscoveryError::Refused => PrepareError::RepositoryRefused,
     })?;
+    checkouts::main_checkout(&repo, policy).map_err(|_| PrepareError::RepositoryRefused)?;
     Ok((repo, cwd))
 }
 
@@ -147,12 +148,34 @@ impl PaneChangesCapture {
 struct ChangedPath {
     checkout: PathBuf,
     path: PathBuf,
+    spelling: Option<PathBuf>,
+}
+
+type ChangedKey = (PathBuf, PathBuf, bool, Option<PathBuf>);
+
+impl ChangedPath {
+    fn listed(&self) -> ListedFile {
+        let canonical = self.checkout.join(&self.path);
+        ListedFile {
+            spelling: self.spelling.clone().unwrap_or_else(|| canonical.clone()),
+            canonical,
+        }
+    }
+
+    fn key(&self, folder: bool) -> ChangedKey {
+        (
+            self.checkout.clone(),
+            self.path.clone(),
+            folder,
+            folder.then(|| self.spelling.clone()).flatten(),
+        )
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct IdTable {
     ids: HashMap<String, IdEntry>,
-    paths: HashMap<(PathBuf, PathBuf, bool), String>,
+    paths: HashMap<ChangedKey, String>,
     oldest: BTreeMap<u64, String>,
     sequence: u64,
 }
@@ -187,12 +210,7 @@ impl IdTable {
     }
 
     pub(super) fn named_file(&mut self, id: &str) -> Option<ListedFile> {
-        let path = self.lookup(id)?;
-        let spelling = path.checkout.join(path.path);
-        Some(ListedFile {
-            canonical: spelling.clone(),
-            spelling,
-        })
+        Some(self.lookup(id)?.listed())
     }
 
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
@@ -200,9 +218,14 @@ impl IdTable {
     }
 
     fn remember_kind(&mut self, path: ChangedPath, folder: bool) -> Option<String> {
-        let key = (path.checkout.clone(), path.path.clone(), folder);
+        let key = path.key(folder);
         if let Some(id) = self.paths.get(&key).cloned() {
-            if self.refresh(&id).is_some() {
+            if let Some(entry) = self.refresh(&id) {
+                // An independently issued file id may also use the ordinary
+                // checkout spelling. Opening an alias cannot grant that route.
+                if path.spelling.is_none() {
+                    entry.path.spelling = None;
+                }
                 return Some(id);
             }
         }
@@ -248,8 +271,7 @@ impl IdTable {
                 .remove(&used)
                 .and_then(|id| self.ids.remove(&id))
             {
-                self.paths
-                    .remove(&(entry.path.checkout, entry.path.path, entry.folder));
+                self.paths.remove(&entry.path.key(entry.folder));
             }
         }
     }
@@ -333,6 +355,7 @@ struct Prepared {
     cwd: PathBuf,
     table: Arc<PaneFiles>,
     submission: git_lane::Submission,
+    grant: Option<checkouts::Grant>,
 }
 
 fn handle(
@@ -373,6 +396,7 @@ fn handle(
         cwd,
         table,
         submission,
+        grant,
     } = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => {
@@ -423,13 +447,18 @@ fn handle(
         .as_ref()
         .filter(|_| cached)
         .map(|ready| ms(ready.finished.elapsed()));
-    if let (Some(Answer::Listed(report)), Some(policy)) = (
+    if let (Some(Answer::Listed(report)), Some(policy), Some(grant)) = (
         answer.as_ref().map(|ready| ready.answer.as_ref()),
         listing.policy.get(),
+        grant.as_ref(),
     ) {
-        table
-            .tree
-            .remember_checkout(policy.generation, &root, &report.checkout);
+        table.tree.remember_checkout(
+            policy.generation,
+            deadline - HOLD,
+            grant,
+            &report.checkout,
+            cwd.starts_with(&root),
+        );
     }
     match (answer.as_ref().map(|ready| &*ready.answer), params) {
         (Some(Answer::Listed(report)), QueryParams::List { count_only, .. }) => {
@@ -590,8 +619,18 @@ fn prepare(
         (None, _) => return Err(PrepareError::Error("change_unknown")),
     };
     let root = repo.root.clone();
+    let grant = match &params {
+        QueryParams::List { .. } => checkouts::Grant::check(&repo, &policy.policy),
+        _ => None,
+    };
     if listed.as_ref().is_some_and(|path| path.checkout != root) {
         return Err(PrepareError::Error("change_gone"));
+    }
+    if listed
+        .as_ref()
+        .is_some_and(|path| !policy.policy.allows_file_alias(&path.listed()))
+    {
+        return Err(PrepareError::Error("change_refused"));
     }
     let query = match (params, listed) {
         (QueryParams::List { count_only, .. }, _) => Query::List { count_only },
@@ -669,6 +708,7 @@ fn prepare(
         cwd,
         table,
         submission,
+        grant,
     })
 }
 
@@ -708,6 +748,7 @@ fn file_rows_from<'a>(
             let id = table.remember(ChangedPath {
                 checkout: root.to_path_buf(),
                 path: target.path.clone(),
+                spelling: None,
             })?;
             Some(ChangedFile {
                 id,

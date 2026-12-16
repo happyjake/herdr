@@ -676,10 +676,9 @@ async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending
     {
         let answers = first.answers.lock().unwrap();
         for path in ["report.md", "docs/guide.md"] {
-            assert!(answers
-                .by_key
-                .iter()
-                .any(|(key, answer)| { key.path.as_ref() == path && answer.is_some() }));
+            assert!(answers.by_key.iter().any(|(key, answer)| {
+                key.path.as_ref() == path && matches!(answer, super::Candidate::Found(_, _))
+            }));
         }
     }
 

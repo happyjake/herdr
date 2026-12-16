@@ -30,7 +30,7 @@ impl fmt::Debug for TreeState {
 pub(super) struct State {
     sequence: u64,
     names: HashMap<String, Named>,
-    by_path: HashMap<PathBuf, String>,
+    by_path: HashMap<(PathBuf, PathBuf), String>,
     oldest: BTreeMap<u64, String>,
     flats: HashMap<String, (u64, Arc<Job<FlatListing>>)>,
     levels: Vec<(LevelKey, Arc<Job<DiskLevel>>)>,
@@ -44,12 +44,14 @@ struct Named {
 }
 
 #[derive(Default)]
-struct Memory {
-    generation: u64,
-    family: Vec<PathBuf>,
-    changed: Vec<PathBuf>,
-    main: Vec<PathBuf>,
-    checkouts: Vec<(PathBuf, ChangeCheckout)>,
+pub(super) struct Memory {
+    pub(super) generation: u64,
+    pub(super) judged_at: Option<Instant>,
+    pub(super) own: Option<PathBuf>,
+    pub(super) family: Vec<PathBuf>,
+    pub(super) changed: Vec<PathBuf>,
+    pub(super) main: Vec<PathBuf>,
+    pub(super) checkouts: Vec<(PathBuf, ChangeCheckout)>,
 }
 
 pub(super) fn new_id(prefix: &str) -> Option<String> {
@@ -69,7 +71,8 @@ impl TreeState {
         newly_printed: bool,
     ) -> Option<String> {
         let mut state = self.lock();
-        let id = match state.by_path.get(&file.canonical) {
+        let key = (file.canonical.clone(), file.spelling.clone());
+        let id = match state.by_path.get(&key) {
             Some(id) if !newly_printed => return Some(id.clone()),
             Some(id) => id.clone(),
             None => new_id("d_named")?,
@@ -88,13 +91,15 @@ impl TreeState {
             state.oldest.remove(&previous.sequence);
             state.names.get_mut(&id)?.opened = previous.opened;
         } else {
-            state.by_path.insert(file.canonical.clone(), id.clone());
+            state.by_path.insert(key, id.clone());
         }
         state.oldest.insert(sequence, id.clone());
         if state.names.len() > NAMED_LIMIT {
             if let Some((_, evicted)) = state.oldest.pop_first() {
                 if let Some(named) = state.names.remove(&evicted) {
-                    state.by_path.remove(&named.file.canonical);
+                    state
+                        .by_path
+                        .remove(&(named.file.canonical.clone(), named.file.spelling.clone()));
                 }
                 state.flats.remove(&evicted);
             }
@@ -120,7 +125,13 @@ impl TreeState {
         let reach = &state.reach;
         let mut roots = Vec::new();
         if reach.generation == generation {
-            for root in reach.family.iter().chain(&reach.changed).chain(&reach.main) {
+            for root in reach
+                .own
+                .iter()
+                .chain(&reach.family)
+                .chain(&reach.changed)
+                .chain(&reach.main)
+            {
                 if !roots.contains(root) {
                     roots.push(root.clone());
                     if roots.len() == 8 {
@@ -154,48 +165,62 @@ impl TreeState {
         })
     }
 
-    pub(in crate::api::named_files) fn remember_checkouts(
-        &self,
-        generation: u64,
-        family: Vec<PathBuf>,
-        main: Vec<PathBuf>,
-        checkouts: Vec<(PathBuf, ChangeCheckout)>,
-    ) {
+    pub(super) fn replace_reach(&self, next: Memory) {
         let mut state = self.lock();
-        let reach = state.memory(generation);
-        reach.family = family;
-        reach.main = main;
-        reach
-            .changed
-            .retain(|root| checkouts.iter().any(|(held, _)| held == root));
-        reach.checkouts = checkouts;
-    }
-
-    pub(in crate::api::named_files) fn remember_checkout(
-        &self,
-        generation: u64,
-        root: &Path,
-        checkout: &ChangeCheckout,
-    ) {
-        let mut state = self.lock();
-        let reach = state.memory(generation);
-        if let Some((_, held)) = reach.checkouts.iter_mut().find(|(held, _)| held == root) {
-            *held = checkout.clone();
-        } else if reach.checkouts.len() < 40 {
-            reach.checkouts.push((root.to_path_buf(), checkout.clone()));
+        if next.generation >= state.reach.generation && next.judged_at >= state.reach.judged_at {
+            state.reach = next;
         }
     }
 
-    pub(in crate::api::named_files) fn remember_changed(
+    pub(in crate::api::named_files::changes) fn remember_checkout(
         &self,
         generation: u64,
-        family: Vec<PathBuf>,
-        changed: Vec<PathBuf>,
+        judged_at: Instant,
+        grant: &super::super::checkouts::Grant,
+        checkout: &ChangeCheckout,
+        own: bool,
     ) {
         let mut state = self.lock();
+        if generation < state.reach.generation
+            || state.reach.judged_at.is_some_and(|last| last > judged_at)
+        {
+            return;
+        }
         let reach = state.memory(generation);
-        reach.family = family;
-        reach.changed = changed;
+        let root = &grant.root;
+        if own {
+            reach.own = Some(root.clone());
+        }
+        if reach.main.len() < 40 {
+            if let Some(main) = grant
+                .main
+                .as_ref()
+                .filter(|main| !reach.main.contains(main))
+            {
+                reach.main.push(main.clone());
+            }
+        }
+        if let Some((_, held)) = reach.checkouts.iter_mut().find(|(held, _)| held == root) {
+            *held = checkout.clone();
+        } else if reach.checkouts.len() < 40 {
+            reach.checkouts.push((root.clone(), checkout.clone()));
+        }
+    }
+
+    pub(in crate::api::named_files) fn forget_checkout(&self, root: &Path, judged_at: Instant) {
+        let mut state = self.lock();
+        let reach = &mut state.reach;
+        if reach.judged_at.is_some_and(|last| last > judged_at) {
+            return;
+        }
+        if reach.own.as_deref() == Some(root) {
+            reach.own = None;
+        }
+        reach.family.retain(|held| held != root);
+        reach.changed.retain(|held| held != root);
+        reach.main.retain(|held| held != root);
+        reach.checkouts.retain(|(held, _)| held != root);
+        reach.judged_at = Some(judged_at);
     }
 
     pub(in crate::api::named_files) fn flat_file(&self, id: &str) -> Option<(ListedFile, PathBuf)> {
@@ -208,13 +233,14 @@ impl TreeState {
                 continue;
             }
             if let Some(path) = list.paths.get(id) {
-                let folder = &state.names.get(folder_id)?.file.canonical;
+                let folder = &state.names.get(folder_id)?.file;
+                let relative = path.strip_prefix(&folder.canonical).ok()?;
                 return Some((
                     ListedFile {
                         canonical: path.clone(),
-                        spelling: path.clone(),
+                        spelling: folder.spelling.join(relative),
                     },
-                    folder.clone(),
+                    folder.canonical.clone(),
                 ));
             }
         }
@@ -304,12 +330,14 @@ pub(super) struct LevelKey {
     pub(super) folder: PathBuf,
     pub(super) generation: u64,
     pub(super) directory: crate::platform::named_file::Facts,
+    pub(super) spelling: Option<PathBuf>,
 }
 
 impl LevelKey {
     fn same(&self, other: &Self) -> bool {
         self.generation == other.generation
             && self.directory == other.directory
+            && self.spelling == other.spelling
             && self.answer.ptr_eq(&other.answer)
             && self.folder == other.folder
     }

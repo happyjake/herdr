@@ -297,7 +297,7 @@ impl OpenState {
         let policy = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &policy.policy;
         if let super::FileScope::Flat(folder) = &listed.scope {
-            if !super::changes::flat_file_allowed(policy, folder, &listed.file.spelling) {
+            if !super::changes::flat_file_allowed(policy, folder, &listed.file) {
                 return Err(Failure::Refused);
             }
         }
@@ -307,7 +307,10 @@ impl OpenState {
         let judgment = if matches!(listed.scope, super::FileScope::Named | super::FileScope::WrittenOutside) {
             policy.judge_open(&listed.file.spelling)
         } else {
-            policy.judge_open_exact(&listed.file.spelling)
+            if !policy.allows_file_alias(&listed.file) {
+                return Err(Failure::Refused);
+            }
+            policy.judge_open_exact(&listed.file.canonical)
         };
         let judged = match judgment {
             Ok(judged) if wrong_place(&judged.canonical) => return Err(Failure::Unknown),

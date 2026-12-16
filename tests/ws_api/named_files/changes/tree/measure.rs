@@ -192,3 +192,52 @@ fn measure_tree_read_window() {
         elapsed
     });
 }
+
+#[test]
+#[ignore = "release benchmark"]
+fn measure_tree_read_with_two_hundred_misses() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_READ_COUNTS", "1")],
+    );
+    let own = checkout(&fixture, "own");
+    let pane = fixture.pane_at(&own);
+    let reporter = agent(&fixture, &pane);
+    for n in 0..4 {
+        let root = checkout(&fixture, &format!("child-{n}"));
+        started(&reporter, &pane, &root);
+    }
+    reporter.stop();
+    checkouts(&fixture, &pane);
+    let mut window = String::from("base.txt\n");
+    for n in 0..200 {
+        window.push_str(&format!("missing-{n:03}.txt\n"));
+    }
+    print(&fixture, &pane, &window);
+    let params = json!({"pane_id":pane,"source":"recent","named_files":true,"lines":240});
+    let (reply, cold) = timed(&fixture, "pane.read", &params);
+    assert_eq!(reply["result"]["type"], "pane_read", "{reply}");
+    let local = reply["result"]["read"]["files"]
+        .as_array()
+        .map_or(0, Vec::len);
+    eprintln!(
+        "200 misses, four roots, cold={:.3}ms local_marks={local}",
+        milliseconds(cold)
+    );
+    if let Ok(counts) = fs::read_to_string(fixture.home.join("named-read-counts")) {
+        eprintln!(
+            "200 misses, four roots, cold probes={}",
+            counts.lines().last().unwrap()
+        );
+    }
+    samples("200 misses, four roots", || {
+        let (reply, elapsed) = timed(&fixture, "pane.read", &params);
+        assert_eq!(
+            reply["result"]["read"]["files"].as_array().map(Vec::len),
+            Some(local)
+        );
+        elapsed
+    });
+}

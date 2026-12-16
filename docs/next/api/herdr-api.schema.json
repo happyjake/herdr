@@ -14061,6 +14061,7 @@
             },
             {}
           ],
+          "description": "Pending and failed replies omit the listing, its kind, folder, and counts.",
           "properties": {
             "age_ms": {
               "format": "uint64",
@@ -14094,6 +14095,7 @@
               ]
             },
             "partial": {
+              "description": "True only while the listing is being prepared. Carries retry_ms.",
               "type": "boolean"
             },
             "reason": {
@@ -14104,7 +14106,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "description": "A settled failure has a reason and omits the listing and retry_ms."
             },
             "retry_ms": {
               "format": "uint64",
@@ -18297,6 +18300,7 @@
         "TreeFolder": {
           "properties": {
             "id": {
+              "description": "Omitted at the checkout root, including when opened by a Named folder id.",
               "type": [
                 "string",
                 "null"

@@ -267,6 +267,7 @@ enum Request {
 
 struct Prepared {
     repo: Repository,
+    grant: Option<checkouts::Grant>,
     cwd: PathBuf,
     table: Arc<PaneFiles>,
     written: super::super::WrittenFamily,
@@ -303,7 +304,8 @@ fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + hold();
+    let began = Instant::now();
+    let deadline = began + hold();
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
@@ -489,11 +491,15 @@ fn handle(
                     })
                 })
                 .collect();
-            prepared.table.tree.remember_checkout(
-                policy.generation,
-                &prepared.repo.root,
-                &checkout,
-            );
+            if let Some(grant) = &prepared.grant {
+                prepared.table.tree.remember_checkout(
+                    policy.generation,
+                    began,
+                    grant,
+                    &checkout,
+                    prepared.cwd.starts_with(&prepared.repo.root),
+                );
+            }
             reply(
                 id,
                 ResponseResult::PaneFileSearch(PaneFileSearch {
@@ -592,6 +598,10 @@ fn prepare(
     let stamp = index::Stamp::read(&repo)
         .map_err(|_| PrepareError::NoCheckout(ChangeListReason::GitFailed))?;
     let changed = shared.changes.changed_list(&repo, &listing);
+    let grant = listing
+        .policy
+        .get()
+        .and_then(|policy| checkouts::Grant::check(&repo, &policy.policy));
     let checkout = shared.changes.known_checkout(&repo);
     let submission = shared
         .changes
@@ -625,6 +635,7 @@ fn prepare(
     };
     Ok(Prepared {
         repo,
+        grant,
         cwd,
         table,
         written: context.written,
@@ -656,6 +667,7 @@ pub(super) fn resolve_file(
 ) -> Result<ResolvedFile, PrepareError> {
     let source = table
         .lookup_for_open(file)
+        .filter(|lookup| !matches!(lookup.scope, super::super::FileScope::Flat(_)))
         .map(|lookup| lookup.file)
         .ok_or(PrepareError::Error("file_unknown"))?;
     let policy = listing
@@ -682,17 +694,25 @@ pub(super) fn resolve_file(
     };
     // A found file is judged as a row of the change list is. A missing file
     // is accepted only when no link lies on its path.
-    if changed_id && !checkout::allowed(policy, &source.spelling, false) {
+    if changed_id
+        && (!policy.allows_file_alias(&source)
+            || !checkout::allowed(policy, &source.canonical, false))
+    {
         return Err(PrepareError::Error("file_refused"));
     }
-    let source = match policy.judge_open(&source.spelling) {
-        Ok(_) if changed_id => source.spelling,
+    let spelling = if changed_id {
+        source.canonical
+    } else {
+        source.spelling
+    };
+    let source = match policy.judge_open(&spelling) {
+        Ok(_) if changed_id => spelling,
         Ok(judged) => judged.canonical,
         Err(rejected)
             if matches!(rejected.reason, Refusal::Gone)
-                && named_file::is_missing_without_links(&source.spelling) =>
+                && named_file::is_missing_without_links(&spelling) =>
         {
-            source.spelling
+            spelling
         }
         Err(_) => return Err(PrepareError::Error("file_refused")),
     };
@@ -924,6 +944,7 @@ impl<'a> Publisher<'a> {
             if let Some(id) = table.remember(ChangedPath {
                 checkout: prepared.repo.root.clone(),
                 path: path.to_path_buf(),
+                spelling: None,
             }) {
                 ids.insert(path, id);
             }

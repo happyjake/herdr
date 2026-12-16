@@ -21,6 +21,13 @@ pub(crate) enum Refusal {
     Refused,
 }
 
+#[derive(Clone)]
+pub(super) enum Candidate {
+    Found(ListedFile, bool),
+    Missing(PathBuf),
+    Refused,
+}
+
 pub(super) struct JudgedFile {
     pub(super) canonical: PathBuf,
     pub(super) facts: crate::platform::named_file::Facts,
@@ -184,39 +191,42 @@ impl Policy {
 
     #[cfg(test)]
     pub(super) fn resolve(&self, path: &str, folders: &Folders) -> Option<ListedFile> {
-        self.read_candidate(path, folders, &[], false, |spelling, folders| {
-            Ok::<_, std::convert::Infallible>(self.check_candidate(spelling, folders))
-        })
-        .ok()
-        .flatten()
-        .map(|(file, _)| file)
+        match self
+            .read_candidate(path, folders, false, |spelling, folders| {
+                Ok::<_, std::convert::Infallible>(self.check_candidate(spelling, folders))
+            })
+            .ok()?
+        {
+            Candidate::Found(file, _) => Some(file),
+            _ => None,
+        }
     }
 
     pub(super) fn read_candidate<E>(
         &self,
         path: &str,
         folders: &Folders,
-        roots: &[PathBuf],
         include_folders: bool,
         mut probe: impl FnMut(&Path, bool) -> Result<Result<(ListedFile, bool), Refusal>, E>,
-    ) -> Result<Option<(ListedFile, bool)>, E> {
+    ) -> Result<Candidate, E> {
         let Some(expanded) = expand(path, self.home.as_deref()) else {
-            return Ok(None);
+            return Ok(Candidate::Refused);
         };
         let trailing = path.ends_with('/') || cfg!(windows) && path.ends_with('\\');
         if trailing && !include_folders {
-            return Ok(None);
+            return Ok(Candidate::Refused);
         }
         if expanded.is_absolute() {
-            return Ok(probe(&expanded, include_folders)?
-                .ok()
-                .filter(|(_, folder)| !trailing || *folder));
+            return Ok(match probe(&expanded, include_folders)? {
+                Ok((file, folder)) if !trailing || folder => Candidate::Found(file, folder),
+                _ => Candidate::Refused,
+            });
         }
         if !matches!(
             expanded.components().next(),
             Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
         ) {
-            return Ok(None);
+            return Ok(Candidate::Refused);
         }
         let pane = folders
             .pane
@@ -224,25 +234,38 @@ impl Policy {
             .filter(|pane| folders.foreground.as_ref() != Some(*pane));
         for root in folders.foreground.iter().chain(pane) {
             match probe(&root.join(&expanded), include_folders)? {
-                Ok(place) => return Ok((!trailing || place.1).then_some(place)),
-                Err(Refusal::Refused) => return Ok(None),
+                Ok((file, folder)) if !trailing || folder => {
+                    return Ok(Candidate::Found(file, folder))
+                }
+                Ok(_) | Err(Refusal::Refused) => return Ok(Candidate::Refused),
                 Err(Refusal::Gone) => {}
             }
         }
-        if !trailing {
-            for root in roots {
-                if folders.foreground.as_ref() == Some(root) || folders.pane.as_ref() == Some(root)
-                {
-                    continue;
-                }
-                if let Ok((place, false)) = probe(&root.join(&expanded), false)? {
-                    if place.canonical.starts_with(root) {
-                        return Ok(Some((place, false)));
-                    }
+        Ok(if trailing {
+            Candidate::Refused
+        } else {
+            Candidate::Missing(expanded)
+        })
+    }
+
+    pub(super) fn read_fallback<E>(
+        &self,
+        relative: &Path,
+        folders: &Folders,
+        roots: &[PathBuf],
+        mut probe: impl FnMut(&Path) -> Result<Result<(ListedFile, bool), Refusal>, E>,
+    ) -> Result<Candidate, E> {
+        for root in roots {
+            if folders.foreground.as_ref() == Some(root) || folders.pane.as_ref() == Some(root) {
+                continue;
+            }
+            if let Ok((place, false)) = probe(&root.join(relative))? {
+                if place.canonical.starts_with(root) {
+                    return Ok(Candidate::Found(place, false));
                 }
             }
         }
-        Ok(None)
+        Ok(Candidate::Refused)
     }
 
     pub(super) fn check_candidate(
@@ -250,18 +273,41 @@ impl Policy {
         spelling: &Path,
         include_folders: bool,
     ) -> Result<(ListedFile, bool), Refusal> {
-        let resolved = self
-            .resolve_absolute(spelling)
-            .map_err(|rejected| rejected.reason)?;
+        if !include_folders {
+            return self.check_absolute(spelling).map(|file| (file, false));
+        }
+        let path = PathSpelling::new(spelling);
+        if !self.allows_lexical(spelling, &path.lexical, true)
+            && !self.allows_lexical(spelling, &path.lexical, false)
+        {
+            return Err(Refusal::Refused);
+        }
+        let canonical = path.canonical().map_err(refusal_for_io)?;
+        let resolved = ListedFile {
+            canonical,
+            spelling: spelling.to_owned(),
+        };
         let kind = resolved
             .canonical
             .symlink_metadata()
             .map_err(refusal_for_io)?;
-        if kind.is_file() {
+        if kind.is_file()
+            && self.allows_lexical(spelling, &path.lexical, true)
+            && self.allows_canonical(&resolved.canonical)
+        {
             return Ok((resolved, false));
         }
-        if include_folders && kind.is_dir() && self.may_name_folder(&resolved.canonical) {
-            return Ok((resolved, true));
+        if kind.is_dir()
+            && self.may_name_folder(&resolved.canonical)
+            && self.allows_folder(&resolved.canonical, spelling)
+        {
+            return Ok((
+                ListedFile {
+                    spelling: spelling.components().collect(),
+                    ..resolved
+                },
+                true,
+            ));
         }
         Err(Refusal::Refused)
     }
@@ -357,9 +403,36 @@ impl Policy {
         }
     }
 
+    pub(super) fn display_spelling(&self, spelling: &Path) -> String {
+        let path = PathSpelling::new(spelling).lexical;
+        match self
+            .home
+            .as_ref()
+            .and_then(|_| self.roots.first())
+            .and_then(|root| root.forms().find_map(|home| path.strip_prefix(home).ok()))
+        {
+            Some(relative) => Path::new("~").join(relative).to_string_lossy().into_owned(),
+            None => path.to_string_lossy().into_owned(),
+        }
+    }
+
     pub(super) fn allows_spelling(&self, spelling: &Path) -> bool {
         let path = PathSpelling::new(spelling);
-        self.allows_lexical(spelling, &path.lexical)
+        self.allows_lexical(spelling, &path.lexical, true)
+    }
+
+    pub(super) fn allows_folder(&self, canonical: &Path, spelling: &Path) -> bool {
+        self.allows_lexical(spelling, &PathSpelling::new(spelling).lexical, false)
+            && self.allows_canonical_kind(canonical, false)
+    }
+
+    /// Check an issued alias against the current policy and its expected
+    /// target before the caller opens the canonical path without links.
+    pub(super) fn allows_file_alias(&self, file: &ListedFile) -> bool {
+        file.spelling == file.canonical
+            || self
+                .resolve_absolute(&file.spelling)
+                .is_ok_and(|current| current.canonical == file.canonical)
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
@@ -368,7 +441,7 @@ impl Policy {
             .map_err(|rejected| rejected.reason)
     }
 
-    fn allows_lexical(&self, spelling: &Path, lexical: &Path) -> bool {
+    fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
         spelling.is_absolute()
             && lexical.is_absolute()
             && self
@@ -376,12 +449,12 @@ impl Policy {
                 .iter()
                 .flat_map(Root::forms)
                 .any(|root| ascii_prefix(lexical, root))
-            && !self.is_secret(spelling)
+            && !self.is_secret_kind(spelling, file)
     }
 
     fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
         let path = PathSpelling::new(spelling);
-        if !self.allows_lexical(spelling, &path.lexical) {
+        if !self.allows_lexical(spelling, &path.lexical, true) {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: None,
@@ -404,14 +477,23 @@ impl Policy {
     }
 
     pub(super) fn allows_canonical(&self, canonical: &Path) -> bool {
+        self.allows_canonical_kind(canonical, true)
+    }
+
+    fn allows_canonical_kind(&self, canonical: &Path, file: bool) -> bool {
         self.roots
             .iter()
             .filter_map(|root| root.canonical.as_ref())
             .any(|root| canonical.starts_with(root))
-            && !self.is_secret(canonical)
+            && !self.is_secret_kind(canonical, file)
     }
 
+    #[cfg(test)]
     fn is_secret(&self, path: &Path) -> bool {
+        self.is_secret_kind(path, true)
+    }
+
+    fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
         let Some(globs) = &self.extra_secrets else {
             return true;
         };
@@ -430,17 +512,18 @@ impl Policy {
                     .take(protected.len())
                     .copied()
                     .eq(protected.iter().map(String::as_str))
-        }) || self.agent_dirs.iter().any(|(dir, names)| {
-            (components.get(..parents.len()) == Some(dir) || parents == dir)
-                && names.contains(&name)
-        }) || AGENT_PROJECT_FILES
-            .iter()
-            .any(|(dir, files)| parents.ends_with(dir) && files.contains(&name))
-            || parents.contains(&".git") && matches!(name, "config" | "config.worktree")
+        }) || file
+            && (self.agent_dirs.iter().any(|(dir, names)| {
+                (components.get(..parents.len()) == Some(dir) || parents == dir)
+                    && names.contains(&name)
+            }) || AGENT_PROJECT_FILES
+                .iter()
+                .any(|(dir, files)| parents.ends_with(dir) && files.contains(&name))
+                || parents.contains(&".git") && matches!(name, "config" | "config.worktree"))
             || shapes
                 .iter()
                 .enumerate()
-                .any(|(index, part)| secret_component(part, index == parents.len()))
+                .any(|(index, part)| secret_component(part, file && index == parents.len()))
             || SECRET_TREES
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
@@ -449,7 +532,12 @@ impl Policy {
                 shapes.get(home.len()..).is_some_and(private_library_store)
                     && components.starts_with(home)
             })
-            || extra_secret(path, globs)
+            || if file || globs.is_empty() {
+                extra_secret(path, globs)
+            } else {
+                let plain: PathBuf = path.components().collect();
+                extra_secret(&plain, globs) || extra_secret(&plain.join(""), globs)
+            }
     }
 }
 

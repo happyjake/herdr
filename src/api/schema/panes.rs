@@ -1575,6 +1575,7 @@ pub struct PaneTreeParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// Pending and failed replies omit the listing, its kind, folder, and counts.
 pub struct PaneTree {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub listing: Option<TreeListing>,
@@ -1588,12 +1589,14 @@ pub struct PaneTree {
     pub hidden: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// True only while the listing is being prepared. Carries retry_ms.
     pub partial: bool,
     pub age_ms: u64,
     pub took_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// A settled failure has a reason and omits the listing and retry_ms.
     pub reason: Option<ChangeListReason>,
 }
 
@@ -1612,6 +1615,7 @@ pub enum TreeListing {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TreeFolder {
+    /// Omitted at the checkout root, including when opened by a Named folder id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub path: String,
