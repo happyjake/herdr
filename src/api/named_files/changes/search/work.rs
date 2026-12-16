@@ -115,7 +115,13 @@ impl RankJob {
             let indexed = match kept {
                 Some(kept) => kept.answer,
                 None => {
-                    let indexed = Arc::new(index::read_paths(work, git, self.stamp, checkout, Instant::now())?);
+                    let indexed = Arc::new(index::read_paths(
+                        work,
+                        git,
+                        self.stamp,
+                        checkout,
+                        Instant::now(),
+                    )?);
                     if matches!(indexed.as_ref(), Answer::Indexed(_)) {
                         *fetched = Some((self.stamp, indexed.clone()));
                     }
@@ -486,7 +492,15 @@ fn render(
                 return None;
             };
             let grant = checkouts::Grant::check(&group.checkout.repo, policy)?;
-            Some((checkout, group.checkout.repo, ready, failed, group.stamp, group.checkout.own, grant))
+            Some((
+                checkout,
+                group.checkout.repo,
+                ready,
+                failed,
+                group.stamp,
+                group.checkout.own,
+                grant,
+            ))
         })
         .collect();
     if unavailable {
@@ -499,7 +513,14 @@ fn render(
     };
     let mut partial = pending > 0;
     for (checkout, repo, ready, failed, stamp, own, grant) in eligible {
-        table.tree.remember_checkout(snapshot.generation, start, &grant, &checkout.checkout, own, None);
+        table.tree.remember_checkout(
+            snapshot.generation,
+            start,
+            &grant,
+            &checkout.checkout,
+            own,
+            None,
+        );
         grants.push(grant);
         let mut group = WorkSearchGroup {
             checkout,

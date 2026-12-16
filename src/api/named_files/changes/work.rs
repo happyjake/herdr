@@ -202,7 +202,11 @@ fn candidates(
         }
         if let Some(named) = discovered.found {
             for (root, checkout) in &named.candidates {
-                if !reach.repositories.iter().any(|repo| repo.common_dir == checkout.repo.common_dir) {
+                if !reach
+                    .repositories
+                    .iter()
+                    .any(|repo| repo.common_dir == checkout.repo.common_dir)
+                {
                     continue;
                 }
                 let candidate = candidates.entry(root.clone()).or_insert_with(|| Candidate {

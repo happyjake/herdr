@@ -209,11 +209,18 @@ fn walk_named_reach(
 ) -> usize {
     // Keep alternate witnesses for Named and Written reach. Independently
     // reached roots do not need a Named witness for this judgment.
-    let written: HashSet<_> = reach.written.iter().map(|repo| repo.common_dir.clone()).collect();
-    let mut commons: HashMap<_, _> = reach.repositories.iter().map(|repo| {
-        (repo.common_dir.clone(), written.contains(&repo.common_dir))
-    }).collect();
-    let mut witness_roots: HashSet<_> = reach.written.iter().map(|repo| repo.root.clone()).collect();
+    let written: HashSet<_> = reach
+        .written
+        .iter()
+        .map(|repo| repo.common_dir.clone())
+        .collect();
+    let mut commons: HashMap<_, _> = reach
+        .repositories
+        .iter()
+        .map(|repo| (repo.common_dir.clone(), written.contains(&repo.common_dir)))
+        .collect();
+    let mut witness_roots: HashSet<_> =
+        reach.written.iter().map(|repo| repo.root.clone()).collect();
     let mut walk = Walk::new(policy);
     let mut cut = HashSet::new();
     let mut extra_files = 0;
@@ -224,12 +231,17 @@ fn walk_named_reach(
         if wanted.is_some_and(|wanted| full || commons.contains_key(wanted)) {
             break;
         }
-        let count_this = full && count_cut && entry.is_file()
-            && extra_files < CUT_FILES && cut.len() < REPOSITORY_LIMIT;
+        let count_this = full
+            && count_cut
+            && entry.is_file()
+            && extra_files < CUT_FILES
+            && cut.len() < REPOSITORY_LIMIT;
         if count_this {
             extra_files += 1;
         }
-        let Some(folder) = entry.folder() else { continue };
+        let Some(folder) = entry.folder() else {
+            continue;
+        };
         // After admitting the last repository, only the checkouts admitted
         // by this judgment can supply more witnesses. The cut scan is the
         // sole exception that resolves additional repositories.
@@ -247,7 +259,9 @@ fn walk_named_reach(
         if !accepts(&repo) {
             continue;
         }
-        let Some(named) = entry.judge(&mut walk, repo) else { continue };
+        let Some(named) = entry.judge(&mut walk, repo) else {
+            continue;
+        };
         if !accepts(&named.repo) {
             continue;
         }
@@ -314,7 +328,9 @@ fn named_in_order(table: &PaneFiles) -> impl Iterator<Item = Naming> {
                 return files.next().map(Naming::File);
             }
         }
-        folders.next().map(|(_, id, folder)| Naming::Folder(id, folder))
+        folders
+            .next()
+            .map(|(_, id, folder)| Naming::Folder(id, folder))
     })
 }
 
@@ -322,7 +338,11 @@ fn log_reach_lookups(lookups: usize) {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HERDR_TEST_NAMED_REACH_LOG") {
         use std::io::Write as _;
-        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = writeln!(log, "{lookups}");
         }
     }

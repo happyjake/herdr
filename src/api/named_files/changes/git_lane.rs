@@ -586,12 +586,24 @@ impl Lane {
     pub(super) fn held_checkout(&self, repo: &Repository) -> Option<ChangeCheckout> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = state.checkouts.get(&repo.root)?;
-        entry.facts.as_ref().filter(|facts| facts.repo == *repo)
+        entry
+            .facts
+            .as_ref()
+            .filter(|facts| facts.repo == *repo)
             .map(|facts| facts.checkout.clone())
-            .or_else(|| entry.kept.iter().rev().filter(|kept| kept.repo == *repo).find_map(|kept| {
-                let Answer::Indexed(index) = kept.ready.answer.as_ref() else { return None };
-                index.checkout.clone()
-            }))
+            .or_else(|| {
+                entry
+                    .kept
+                    .iter()
+                    .rev()
+                    .filter(|kept| kept.repo == *repo)
+                    .find_map(|kept| {
+                        let Answer::Indexed(index) = kept.ready.answer.as_ref() else {
+                            return None;
+                        };
+                        index.checkout.clone()
+                    })
+            })
     }
 
     pub(super) fn resolve<T: Send + 'static>(

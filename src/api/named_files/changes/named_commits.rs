@@ -426,10 +426,18 @@ impl Job {
                         .any(|seen| seen.common_dir == repo.common_dir);
                 // Written reach may disappear before the next judgment.
                 // Keep Named file and opened-folder alternatives together.
-                let witnesses = reach.named.iter()
+                let witnesses = reach
+                    .named
+                    .iter()
                     .filter(|named| !independent && named.repo.common_dir == repo.common_dir)
-                    .take(WITNESSES).cloned().collect();
-                Some(Reachable { repo, group, witnesses })
+                    .take(WITNESSES)
+                    .cloned()
+                    .collect();
+                Some(Reachable {
+                    repo,
+                    group,
+                    witnesses,
+                })
             })
             .collect();
         Some(Arc::new(Judgment {
@@ -922,7 +930,8 @@ pub(in crate::api) fn handle_named_commits(
                     };
                     if !independent.contains(&reachable.repo.common_dir)
                         && !reachable.witnesses.iter().any(|witness| {
-                            witness.recheck(&mut walk, &table)
+                            witness
+                                .recheck(&mut walk, &table)
                                 .is_some_and(|repo| repo.common_dir == reachable.repo.common_dir)
                         })
                     {

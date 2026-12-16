@@ -4585,6 +4585,21 @@
           ],
           "type": "object"
         },
+        "PaneWorkSearchParams": {
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "query"
+          ],
+          "type": "object"
+        },
         "PaneZoomMode": {
           "enum": [
             "toggle",
@@ -7324,6 +7339,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.work.search",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneWorkSearchParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.commits",
               "type": "string"
             },
@@ -9901,6 +9932,13 @@
                 "null"
               ]
             },
+            "issue_repos": {
+              "description": "GitHub owners and repository names in current reach.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "landed": {
               "description": "True when the local default branch holds the commit.",
               "type": "boolean"
@@ -11646,6 +11684,10 @@
               "description": "The server supports `pane.work` and marks work checkouts in `pane.checkouts`.",
               "type": "boolean"
             },
+            "work_search": {
+              "description": "The server supports `pane.work.search`.",
+              "type": "boolean"
+            },
             "written": {
               "description": "File listings can mark writes from the pane family's session records.",
               "type": "boolean"
@@ -11961,6 +12003,15 @@
               },
               "type": [
                 "array",
+                "null"
+              ]
+            },
+            "cut": {
+              "description": "Further Named repositories beyond reach. Sixteen means sixteen or more.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
                 "null"
               ]
             },
@@ -14246,6 +14297,72 @@
           ],
           "type": "object"
         },
+        "PaneWorkSearch": {
+          "properties": {
+            "age_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "groups": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/WorkSearchGroup"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "more": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "partial": {
+              "type": "boolean"
+            },
+            "pending": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "retry_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "took_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "partial",
+            "age_ms",
+            "took_ms"
+          ],
+          "type": "object"
+        },
         "PaneZoomReason": {
           "enum": [
             "single_pane",
@@ -16397,6 +16514,19 @@
               "type": "object"
             },
             {
+              "$ref": "#/schemas/success_response/$defs/PaneWorkSearch",
+              "properties": {
+                "type": {
+                  "const": "pane_work_search",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
               "$ref": "#/schemas/success_response/$defs/PaneCommits",
               "properties": {
                 "type": {
@@ -18441,6 +18571,47 @@
             "written"
           ],
           "type": "string"
+        },
+        "WorkSearchGroup": {
+          "properties": {
+            "checkout": {
+              "$ref": "#/schemas/success_response/$defs/WorkCheckout"
+            },
+            "files": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FileSearchMatch"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ChangeListReason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "checkout"
+          ],
+          "type": "object"
         },
         "WorkSection": {
           "properties": {
