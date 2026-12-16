@@ -136,6 +136,108 @@ fn written_files_equivalent_record_hints_keep_marks_and_cursor() {
     assert!(!is_marked(&ready(&fixture, &pane, NAMED)));
 }
 
+#[test]
+fn written_files_unresolved_hint_stops_following_the_old_record() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let transcript = record(&fixture, "explicit");
+    let first = draft(&fixture, "first.txt");
+    let late = draft(&fixture, "late.txt");
+    write_record(&transcript, &claude_write(&first, "first", 1));
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    let initial = ready(&fixture, &pane, WORK);
+    assert_eq!(outside_names(&initial), ["first.txt"]);
+    let id = &initial["outside"]["files"][0]["id"];
+    let open = || {
+        reply(
+            &fixture,
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id}),
+        )
+    };
+    assert_eq!(open()["result"]["text"]["content"], "fixture");
+    let completed = job_bytes(&fixture).len();
+
+    let missing = record(&fixture, "missing");
+    report_session(&fixture, &pane, "claude", "session", Some(&missing), 2);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap()
+        .write_all(claude_write(&late, "late", 2).as_bytes())
+        .unwrap();
+    let settled = eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        let names = outside_names(&result);
+        (job_bytes(&fixture).len() > completed
+            && (state(&result) == "none" || names.contains(&"late.txt")))
+        .then_some(result)
+    });
+    assert!(
+        outside_names(&settled).is_empty(),
+        "an unresolved hint must leave no outside rows, got {:?}",
+        outside_names(&settled)
+    );
+    assert_eq!(state(&settled), "none");
+    assert_eq!(open()["error"]["code"], "file_unknown");
+}
+
+#[test]
+fn written_files_superseded_first_read_cannot_publish() {
+    let _lock = test_lock();
+    let fixture = fixture();
+    let pane = fixture.pane();
+    let first = record(&fixture, "first");
+    let next = record(&fixture, "next");
+    let old = draft(&fixture, "old.txt");
+    let new = draft(&fixture, "new.txt");
+    write_record(&first, &claude_write(&old, "old", 1));
+    write_record(&next, &claude_write(&new, "new", 2));
+    let gate = first.with_extension("hold");
+    fs::write(&gate, b"").unwrap();
+    report_session(&fixture, &pane, "claude", "session", Some(&first), 1);
+    assert_eq!(state(&ask(&fixture, &pane, WORK)), "reading");
+    expect_record_open(&fixture, 0);
+
+    report_session(&fixture, &pane, "claude", "session", Some(&next), 2);
+    assert_eq!(state(&ask(&fixture, &pane, WORK)), "reading");
+    fs::remove_file(gate).unwrap();
+    let replacement = eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        assert!(
+            !outside_names(&result).contains(&"old.txt"),
+            "the superseded read must never publish old.txt"
+        );
+        (state(&result) == "ready").then_some(result)
+    });
+    assert_eq!(outside_names(&replacement), ["new.txt"]);
+    let id = &replacement["outside"]["files"][0]["id"];
+
+    let last = record(&fixture, "last");
+    let final_file = draft(&fixture, "final.txt");
+    write_record(&last, &claude_write(&final_file, "final", 3));
+    let gate = last.with_extension("hold");
+    fs::write(&gate, b"").unwrap();
+    report_session(&fixture, &pane, "claude", "session", Some(&last), 3);
+    eventually(|| {
+        let result = ask(&fixture, &pane, WORK);
+        (state(&result) == "reading").then(|| {
+            assert!(outside_names(&result).is_empty());
+            assert_eq!(
+                reply(
+                    &fixture,
+                    "pane.file.open",
+                    json!({"pane_id":pane,"file_id":id})
+                )["error"]["code"],
+                "file_unknown"
+            );
+        })
+    });
+    fs::remove_file(gate).unwrap();
+    assert_eq!(outside_names(&ready(&fixture, &pane, WORK)), ["final.txt"]);
+}
+
 fn three_children(fixture: &NamedFileServer) -> (String, Vec<String>) {
     let parent = fixture.pane();
     let by = work::agent(fixture, &parent);

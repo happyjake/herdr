@@ -713,7 +713,7 @@ impl PartialEq for FileLookup {
 }
 
 impl PaneFiles {
-    pub(crate) fn retire(&self) {
+    pub(crate) fn retire(self: &Arc<Self>) {
         self.retired.store(true, Ordering::Release);
         self.named_commits.retire();
         self.update_written_session(None);
@@ -822,8 +822,8 @@ impl PaneFiles {
         })
     }
 
-    pub(crate) fn update_written_session(&self, session: Option<WrittenSession>) {
-        self.written.sync(session);
+    pub(crate) fn update_written_session(self: &Arc<Self>, session: Option<WrittenSession>) {
+        written::PaneWritten::sync(self, session);
     }
 }
 

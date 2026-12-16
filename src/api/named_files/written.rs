@@ -75,36 +75,43 @@ impl fmt::Debug for PaneWritten {
 #[derive(Default)]
 struct State {
     session: Option<Session>,
+    hint_pending: bool,
     records: records::Records,
     held: Option<Arc<Snapshot>>,
     running: Option<u64>,
     finished: Option<Instant>,
     settled: bool,
-    found: bool,
 }
 
 struct ReadCompletion<'a> {
-    pane: &'a PaneWritten,
+    owner: &'a Arc<PaneFiles>,
     generation: u64,
+    reading: bool,
 }
 
 impl Drop for ReadCompletion<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .pane
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let pane = &self.owner.written;
+        let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.running = None;
-        state.finished = Some(Instant::now());
-        if self.pane.generation.load(Ordering::Acquire) == self.generation {
-            state.settled = true;
-            if std::thread::panicking() {
-                let abandoned = (state.held.take(), std::mem::take(&mut state.records));
-                drop(state);
-                drop(abandoned);
-            }
+        if self.reading {
+            state.finished = Some(Instant::now());
         }
+        let abandoned = if std::thread::panicking()
+            && pane.generation.load(Ordering::Acquire) == self.generation
+        {
+            state.settled = true;
+            Some((state.held.take(), std::mem::take(&mut state.records)))
+        } else {
+            None
+        };
+        // A report can arrive after the worker's last check but before
+        // it releases the pane's slot.
+        if state.hint_pending {
+            PaneWritten::queue(self.owner, &mut state, None);
+        }
+        drop(state);
+        drop(abandoned);
     }
 }
 
@@ -134,19 +141,26 @@ struct Outside {
 }
 
 impl PaneWritten {
-    pub(super) fn sync(&self, session: Option<Session>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let same = match (&state.session, &session) {
-            (None, None) => true,
-            (Some(previous), Some(next)) => previous.same_conversation(next),
-            _ => false,
-        };
-        if same {
-            // The locator checks a changed hint against the current canonical
-            // path on the worker. A redundant hint leaves the held table intact.
+    pub(super) fn sync(owner: &Arc<PaneFiles>, session: Option<Session>) {
+        let pane = &owner.written;
+        let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.session == session {
+            return;
+        }
+        if state
+            .session
+            .as_ref()
+            .zip(session.as_ref())
+            .is_some_and(|(previous, next)| previous.same_conversation(next))
+        {
             state.session = session;
+            if state.running.is_some() || state.finished.is_some() {
+                state.hint_pending = true;
+                // Recheck the selection during cooldown without opening a record.
+                Self::queue(owner, &mut state, None);
+            }
         } else {
-            self.generation.fetch_add(1, Ordering::Release);
+            pane.generation.fetch_add(1, Ordering::Release);
             let old = std::mem::take(&mut *state);
             state.session = session;
             state.running = old.running;
@@ -163,28 +177,29 @@ impl PaneWritten {
     fn kick(owner: &Arc<PaneFiles>, listing: &Arc<Listing>) {
         let pane = &owner.written;
         let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.running.is_some()
-            || state
-                .finished
-                .is_some_and(|finished| finished.elapsed() < INTERVAL)
-            || owner.is_retired()
+        if state
+            .finished
+            .is_some_and(|finished| finished.elapsed() < INTERVAL)
         {
             return;
         }
-        let Some(session) = state.session.clone() else {
+        Self::queue(owner, &mut state, Some(listing.clone()));
+    }
+
+    fn queue(owner: &Arc<PaneFiles>, state: &mut State, listing: Option<Arc<Listing>>) {
+        if state.running.is_some() || state.session.is_none() || owner.is_retired() {
             return;
-        };
+        }
         let Some(lane) = lane() else {
             state.settled = true;
             return;
         };
+        let generation = owner.written.generation.load(Ordering::Acquire);
         let owner = Arc::downgrade(owner);
-        let listing = listing.clone();
-        let generation = pane.generation.load(Ordering::Acquire);
         state.running = lane
             .send(Box::new(move || {
                 if let Some(owner) = owner.upgrade() {
-                    Self::run(owner, listing, session, generation);
+                    Self::run(owner, listing, generation);
                 }
             }))
             .is_ok()
@@ -194,9 +209,13 @@ impl PaneWritten {
         }
     }
 
-    fn run(owner: Arc<PaneFiles>, listing: Arc<Listing>, session: Session, generation: u64) {
+    fn run(owner: Arc<PaneFiles>, mut listing: Option<Arc<Listing>>, generation: u64) {
         let pane = &owner.written;
-        let _completion = ReadCompletion { pane, generation };
+        let _completion = ReadCompletion {
+            owner: &owner,
+            generation,
+            reading: listing.is_some(),
+        };
         let active =
             || !owner.is_retired() && pane.generation.load(Ordering::Acquire) == generation;
         let mut records = {
@@ -207,59 +226,84 @@ impl PaneWritten {
             std::mem::take(&mut state.records)
         };
         let home = crate::worktree::home_dir().and_then(|home| home.canonicalize().ok());
-        let mut audit = Audit::new(home.as_deref());
-        let start = Instant::now();
-        let relocated = || {
+        let home = home.as_deref();
+        let mut selected = None;
+        let mut result = None;
+        loop {
             let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if active() {
-                state.settled = false;
-                let previous = state.held.take();
+            if !active() {
+                return;
+            }
+            let Some(session) = state.session.as_ref() else {
+                return;
+            };
+            if selected.as_ref() != Some(session) {
+                let session = session.clone();
                 drop(state);
-                drop(previous);
+                let main = records.locate(&session, home);
+                let missing = main.is_none();
+                let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if !active() {
+                    return;
+                }
+                if state.session.as_ref() != Some(&session) {
+                    continue;
+                }
+                let old_records = records.select(&session, main);
+                let previous = old_records.is_some().then(|| {
+                    state.settled = missing;
+                    (state.held.take(), result.take())
+                });
+                selected = Some(session);
+                drop(state);
+                drop((old_records, previous));
+                continue;
             }
-        };
-        let result = records.read(&session, home.as_deref(), &mut audit, active, relocated);
-        let found = result.as_ref().is_ok_and(Option::is_some);
-        let held = match result {
-            Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
-                facts, &listing, &mut audit, active,
-            ))),
-            Err(_) => {
-                records = records::Records::default();
-                None
+            let read = listing.take().map(|listing| (listing, session.clone()));
+            state.hint_pending = false;
+            if let Some((listing, session)) = read {
+                let previous = state.held.clone();
+                drop(state);
+                let mut audit = Audit::new(home);
+                let start = Instant::now();
+                let held = match records.read(&session, home, &mut audit, active) {
+                    Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
+                        facts, &listing, &mut audit, active,
+                    ))),
+                    Err(_) => {
+                        records = records::Records::default();
+                        None
+                    }
+                    _ => None,
+                };
+                audit.finish(start);
+                let changed = match (&previous, &held) {
+                    (Some(previous), Some(next)) => !previous.equivalent(next),
+                    (None, None) => false,
+                    _ => true,
+                };
+                result = Some((held, changed));
+                // Accept the read only after checking the latest report again.
+                continue;
             }
-            _ => None,
-        };
-        audit.finish(start);
-        let previous = pane
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .held
-            .clone();
-        let changed = match (&previous, &held) {
-            (Some(previous), Some(next)) => !previous.equivalent(next),
-            (None, None) => false,
-            _ => true,
-        };
-        let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !active() {
+            state.records = records;
+            if let Some((held, changed)) = result {
+                state.settled = true;
+                if changed {
+                    let old = std::mem::replace(&mut state.held, held);
+                    drop(state);
+                    drop(old);
+                    let watchers = pane
+                        .outside_watchers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    for watcher in watchers.into_iter().filter_map(|watcher| watcher.upgrade()) {
+                        watcher.written.refresh_outside();
+                    }
+                }
+            }
             return;
-        }
-        state.records = records;
-        state.found = found;
-        if changed {
-            let old = std::mem::replace(&mut state.held, held);
-            drop(state);
-            drop(old);
-            let watchers = pane
-                .outside_watchers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            for watcher in watchers.into_iter().filter_map(|watcher| watcher.upgrade()) {
-                watcher.written.refresh_outside();
-            }
         }
     }
 
@@ -414,7 +458,7 @@ impl Family {
         let mut panes = Vec::new();
         for (pane, session) in members {
             let has_session = session.is_some();
-            pane.written.sync(session);
+            PaneWritten::sync(pane, session);
             if has_session {
                 panes.push(Arc::downgrade(pane));
             }
@@ -498,7 +542,7 @@ impl Family {
             if !state.settled && state.session.is_some() {
                 view.reading = true;
             }
-            view.found |= state.found;
+            view.found |= state.held.is_some();
             if let Some(held) = state.held.as_ref().filter(|held| valid(held)) {
                 view.held.push((owner.clone(), held.clone()));
             }

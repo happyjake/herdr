@@ -27,7 +27,7 @@ const AGY_METADATA_LIMIT: u64 = 1024 * 1024;
 const AGY_PENDING: usize = 256;
 const AGY_RETRY_FOR: Duration = Duration::from_secs(60);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Session(AgentSessionInfo);
 
 impl Session {
@@ -183,18 +183,10 @@ pub(super) struct ReadFacts {
 }
 
 impl Records {
-    pub(super) fn read(
-        &mut self,
-        session: &Session,
-        home: Option<&Path>,
-        audit: &mut Audit,
-        active: impl Fn() -> bool,
-        relocated: impl FnOnce(),
-    ) -> io::Result<Option<ReadFacts>> {
+    pub(super) fn locate(&self, session: &Session, home: Option<&Path>) -> Option<PathBuf> {
         let session = &session.0;
-        let agent = prompt_trail::trail_agent(&session.agent).ok_or(io::ErrorKind::InvalidInput)?;
-        let resolved = self
-            .main
+        let agent = prompt_trail::trail_agent(&session.agent)?;
+        self.main
             .as_ref()
             .filter(|path| self.record_hint == session.record_path && path.is_file())
             .cloned()
@@ -213,19 +205,35 @@ impl Records {
                     return None;
                 }
                 Some(canonical)
-            });
-        let found = resolved.is_some();
-        if let Some(main) = resolved {
-            if self.main.as_ref().is_some_and(|previous| previous != &main) {
-                relocated();
-                *self = Self::default();
-            }
-            self.main = Some(main);
-            self.record_hint.clone_from(&session.record_path);
-        }
+            })
+    }
+
+    pub(super) fn select(&mut self, session: &Session, main: Option<PathBuf>) -> Option<Self> {
+        let previous = (self.main != main).then(|| {
+            std::mem::replace(
+                self,
+                Self {
+                    main,
+                    ..Self::default()
+                },
+            )
+        });
+        self.record_hint.clone_from(&session.0.record_path);
+        previous
+    }
+
+    pub(super) fn read(
+        &mut self,
+        session: &Session,
+        home: Option<&Path>,
+        audit: &mut Audit,
+        active: impl Fn() -> bool,
+    ) -> io::Result<Option<ReadFacts>> {
         let Some(main) = self.main.clone() else {
             return Ok(None);
         };
+        let session = &session.0;
+        let agent = prompt_trail::trail_agent(&session.agent).ok_or(io::ErrorKind::InvalidInput)?;
         let mut paths = vec![main.clone()];
         if let Some(home) = home {
             let children = match agent {
@@ -279,7 +287,7 @@ impl Records {
                 self.writes.forget(follower.index);
             }
         }
-        Ok((found || !readable.is_empty()).then(|| ReadFacts {
+        Ok(Some(ReadFacts {
             paths: readable,
             writes: self.writes.newest().collect(),
         }))
