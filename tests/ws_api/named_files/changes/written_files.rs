@@ -748,3 +748,49 @@ fn written_files_skips_an_oversize_line_and_keeps_following() {
     assert_eq!(listing["outside"]["total"], 1);
     assert_eq!(listing["outside"]["files"][0]["name"], "present.txt");
 }
+
+#[test]
+fn written_files_outside_combines_live_family_paths_once() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = &fixture.home;
+    let parent = fixture.pane();
+    let owner = work::agent(&fixture, &parent);
+    let first = work::started(&owner, &parent, root);
+    let second = work::started(&owner, &parent, root);
+    let common = root.join("common.txt");
+    let other = root.join("other.txt");
+    for path in [&common, &other] {
+        fs::write(path, b"regular").unwrap();
+    }
+    let first_record = record(&fixture, "first");
+    let second_record = record(&fixture, "second");
+    write_record(&first_record, &claude_write(&common, "first", 4));
+    write_record(
+        &second_record,
+        &(claude_write(&common, "second", 8) + &claude_write(&other, "other", 6)),
+    );
+    report_session(&fixture, &first, "claude", "first", Some(&first_record), 1);
+    report_session(
+        &fixture,
+        &second,
+        "claude",
+        "second",
+        Some(&second_record),
+        1,
+    );
+    let listing = ready(&fixture, &parent, WORK);
+    let rows = rows(&listing["outside"]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "common.txt");
+    assert_eq!(rows[0]["written_ms"], 1008);
+    assert_eq!(rows[1]["name"], "other.txt");
+    assert_eq!(
+        reply(&fixture, "pane.close", json!({"pane_id":second}))["result"]["type"],
+        "ok"
+    );
+    let after = ask(&fixture, &parent, WORK);
+    assert_eq!(after["outside"]["total"], 1);
+    assert_eq!(after["outside"]["files"][0]["written_ms"], 1004);
+    owner.stop();
+}

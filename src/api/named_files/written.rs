@@ -82,6 +82,7 @@ struct State {
 struct Snapshot {
     config: Weak<Listing>,
     policy: Option<Arc<PolicySnapshot>>,
+    session_generation: u64,
     records: HashSet<PathBuf>,
     paths: HashSet<PathBuf>,
     repos: Vec<WrittenRepo>,
@@ -165,9 +166,9 @@ impl PaneWritten {
         let result = records.read(&session, home.as_deref(), &mut audit, active);
         let found = records.has_main();
         let held = match result {
-            Ok(Some(facts)) if active() => {
-                Some(Arc::new(Snapshot::build(facts, &listing, &mut audit)))
-            }
+            Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
+                facts, &listing, generation, &mut audit,
+            ))),
             Err(_) => {
                 records = records::Records::default();
                 None
@@ -257,15 +258,23 @@ impl PaneWritten {
 impl Snapshot {
     fn equivalent(&self, other: &Self) -> bool {
         self.config.ptr_eq(&other.config)
-            && self.policy.as_ref().map(|policy| policy.generation)
-                == other.policy.as_ref().map(|policy| policy.generation)
+            && self.policy_generation() == other.policy_generation()
             && self.records == other.records
             && self.paths == other.paths
             && self.repos == other.repos
             && self.outside == other.outside
     }
 
-    fn build(facts: records::ReadFacts, listing: &Arc<Listing>, audit: &mut Audit) -> Self {
+    fn policy_generation(&self) -> Option<u64> {
+        self.policy.as_ref().map(|policy| policy.generation)
+    }
+
+    fn build(
+        facts: records::ReadFacts,
+        listing: &Arc<Listing>,
+        session_generation: u64,
+        audit: &mut Audit,
+    ) -> Self {
         let snapshot = listing.policy.get();
         let policy = snapshot.as_ref().map(|snapshot| &snapshot.policy);
         let mut paths = HashSet::new();
@@ -331,6 +340,7 @@ impl Snapshot {
             outside,
             config: Arc::downgrade(listing),
             policy: snapshot,
+            session_generation,
         }
     }
 }
@@ -583,7 +593,9 @@ struct FamilyOutside {
 }
 
 struct OutsideSummary {
-    inputs: Vec<Weak<Snapshot>>,
+    inputs: Vec<(Weak<PaneFiles>, u64)>,
+    config: Weak<Listing>,
+    policy_generation: Option<u64>,
     rows: Vec<Outside>,
     total: usize,
 }
@@ -612,8 +624,14 @@ impl OutsideSummary {
         Self {
             inputs: inputs
                 .iter()
-                .map(|(_, held)| Arc::downgrade(held))
+                .map(|(owner, held)| (owner.clone(), held.session_generation))
                 .collect(),
+            config: inputs
+                .first()
+                .map_or_else(Weak::new, |(_, held)| held.config.clone()),
+            policy_generation: inputs
+                .first()
+                .and_then(|(_, held)| held.policy_generation()),
             rows: rows.into_iter().cloned().collect(),
             total,
         }
@@ -625,7 +643,12 @@ impl OutsideSummary {
                 .inputs
                 .iter()
                 .zip(&view.held)
-                .all(|(input, (_, held))| input.ptr_eq(&Arc::downgrade(held)))
+                .all(|((input, session), (owner, held))| {
+                    input.ptr_eq(owner)
+                        && *session == held.session_generation
+                        && self.config.ptr_eq(&held.config)
+                        && self.policy_generation == held.policy_generation()
+                })
     }
 }
 
