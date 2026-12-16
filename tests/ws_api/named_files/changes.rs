@@ -193,6 +193,8 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             fi;;
         *' cat-file '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-message" ]; do sleep .04; done;;
+        *' --get remote.origin.url '*)
+            while [ -e "$cwd/.git/stall-origin" ]; do sleep .04; done;;
     esac
     case " $* " in
         *' --untracked-files=all '*|*' --others '*)

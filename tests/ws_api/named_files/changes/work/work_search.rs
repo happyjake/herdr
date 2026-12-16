@@ -1,0 +1,466 @@
+use super::*;
+use crate::named_files::changes::checkouts::{card, commits, name_files};
+
+fn search(fixture: &NamedFileServer, pane: &str, query: &str) -> Value {
+    let reply = fixture.request("pane.work.search", json!({"pane_id":pane,"query":query}));
+    assert_eq!(reply["result"]["type"], "pane_work_search", "{reply}");
+    reply["result"].clone()
+}
+
+fn groups(answer: &Value) -> &[Value] {
+    answer["groups"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn group<'a>(answer: &'a Value, name: &str) -> &'a Value {
+    groups(answer)
+        .iter()
+        .find(|group| group["checkout"]["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name}: {answer}"))
+}
+
+fn whole(fixture: &NamedFileServer, pane: &str, query: &str) -> Value {
+    until(|| {
+        let answer = search(fixture, pane, query);
+        (answer["partial"] == false).then_some(answer)
+    })
+}
+
+fn family(fixture: &NamedFileServer, matches: &[usize]) -> (String, Vec<String>, Vec<PathBuf>) {
+    let roots: Vec<_> = matches
+        .iter()
+        .enumerate()
+        .map(|(n, total)| {
+            let root = checkout(fixture, &format!("repo-{n:02}"));
+            for i in 0..*total {
+                fs::write(root.join(format!("needle-{i:03}.txt")), "tracked\n").unwrap();
+            }
+            commit(&root);
+            root
+        })
+        .collect();
+    let pane = fixture.pane_at(&roots[0]);
+    let by = agent(fixture, &pane);
+    let children = roots[1..]
+        .iter()
+        .map(|root| started(&by, &pane, root))
+        .collect();
+    by.stop();
+    (pane, children, roots)
+}
+
+fn index_starts(stand_in: &StandIn) -> Vec<String> {
+    lane_calls(stand_in)
+        .into_iter()
+        .filter(|line| line.contains(" ls-files --cached --deduplicate "))
+        .collect()
+}
+
+fn read_events(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn each_work_checkout_has_its_own_matches_and_row_limit() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let (pane, children, _) = family(&fixture, &[55, 7, 2]);
+    let work = counted(&fixture, &pane, 3);
+    let answer = whole(&fixture, &pane, "needle");
+    assert_eq!(groups(&answer).len(), 3, "{answer}");
+    assert_eq!(groups(&answer)[0]["checkout"]["name"], "repo-00");
+    for (section, group) in sections(&work).iter().zip(groups(&answer)) {
+        assert_eq!(section["checkout"], group["checkout"]);
+    }
+    for (name, total, rows) in [("repo-00", 55, 5), ("repo-01", 7, 5), ("repo-02", 2, 2)] {
+        let group = group(&answer, name);
+        assert_eq!(group["total"], total, "{group}");
+        assert_eq!(group["files"].as_array().unwrap().len(), rows, "{group}");
+        let rest = complete(
+            &fixture,
+            "pane.file.search",
+            json!({"pane_id":pane,"query":"needle","checkout_id":group["checkout"]["id"]}),
+        );
+        assert_eq!(rest["result"]["total"], total, "{rest}");
+        assert_eq!(
+            group["files"],
+            json!(&rest["result"]["files"].as_array().unwrap()[..rows])
+        );
+    }
+    for child in children {
+        close(&fixture, &child);
+    }
+    let single = whole(&fixture, &pane, "needle");
+    assert_eq!(groups(&single).len(), 1, "{single}");
+    assert_eq!(groups(&single)[0]["files"].as_array().unwrap().len(), 50);
+}
+
+#[test]
+fn a_stalled_work_search_group_leaves_other_groups_whole() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, roots) = family(fixture, &[2, 3, 4]);
+    counted(fixture, &pane, 3);
+    let stall = roots[1].join(".git/stall-index");
+    fs::write(&stall, "").unwrap();
+    let start = Instant::now();
+    let first = search(fixture, &pane, "needle");
+    assert!(start.elapsed() <= Duration::from_millis(300), "{first}");
+    assert_eq!(first["partial"], true);
+    let answer = until(|| {
+        let answer = search(fixture, &pane, "needle");
+        (groups(&answer).len() == 3
+            && group(&answer, "repo-00")["total"] == 2
+            && group(&answer, "repo-02")["total"] == 4)
+            .then_some(answer)
+    });
+    let waiting = group(&answer, "repo-01");
+    assert_eq!(waiting.as_object().unwrap().len(), 1, "{waiting}");
+    assert_eq!(answer["partial"], true, "{answer}");
+    assert_eq!(answer["retry_ms"], 500);
+    assert_eq!(answer["pending"], 0);
+    fs::remove_file(stall).unwrap();
+    let answer = whole(fixture, &pane, "needle");
+    assert_eq!(group(&answer, "repo-01")["total"], 3, "{answer}");
+    assert!(answer.get("retry_ms").is_none(), "{answer}");
+    fs::write(roots[1].join("another.txt"), "tracked\n").unwrap();
+    commit(&roots[1]);
+    fs::write(roots[1].join(".git/fail-index"), "").unwrap();
+    let answer = whole(fixture, &pane, "another");
+    let failed = group(&answer, "repo-01");
+    assert_eq!(failed["reason"], "git_failed", "{failed}");
+    assert!(failed.get("total").is_none(), "{failed}");
+    assert!(answer.get("retry_ms").is_none(), "{answer}");
+}
+
+#[test]
+fn a_new_question_stops_the_older_work_search_jobs() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("HERDR_TEST_SEARCH_HOLD_MS", "2000")]);
+    let fixture = &stand_in.fixture;
+    let ping = fixture.request("ping", json!({}));
+    assert_eq!(
+        ping["result"]["capabilities"]["named_files"]["work_search"],
+        true
+    );
+    let (pane, _, roots) = family(fixture, &[1, 1, 1]);
+    counted(fixture, &pane, 3);
+    for root in &roots[1..] {
+        fs::write(root.join(".git/stall-index"), "").unwrap();
+    }
+    let address = fixture.server.as_ref().unwrap().ws_addr;
+    let mut old = WsClient::connect(address, TEST_TOKEN);
+    let mut new = WsClient::connect(address, TEST_TOKEN);
+    let after = stand_in.calls().lines().count();
+    old.send(&request(
+        "pane.work.search",
+        json!({"pane_id":pane,"query":"needle"}),
+    ));
+    let stalled: Vec<_> = roots[1..]
+        .iter()
+        .map(|root| {
+            let name = root.file_name().unwrap().to_str().unwrap();
+            stand_in.child_matching(after, |line| {
+                line.contains(&format!("/{name} ")) && line.contains(" ls-files ")
+            })
+        })
+        .collect();
+    assert!(stalled.iter().all(|pid| alive(*pid)));
+    let start = Instant::now();
+    new.send(&request(
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"base"}),
+    ));
+    let answer: Value = serde_json::from_str(&old.read_raw(Duration::from_secs(2))).unwrap();
+    assert!(start.elapsed() < Duration::from_millis(450), "{answer}");
+    assert_eq!(answer["result"]["partial"], true, "{answer}");
+    until(|| stalled.iter().all(|pid| !alive(*pid)).then_some(()));
+    let reply: Value = serde_json::from_str(&new.read_raw(Duration::from_secs(2))).unwrap();
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
+}
+
+#[test]
+fn a_work_search_retry_reuses_ready_groups_without_git_or_ranking() {
+    let _lock = test_lock();
+    let temp = unique_test_dir();
+    let rank_log = temp.join("rank.log");
+    let stand_in = stand_in(&[
+        (
+            "HERDR_TEST_WORK_SEARCH_RANK_LOG",
+            rank_log.to_str().unwrap(),
+        ),
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, roots) = family(fixture, &[1, 1]);
+    counted(fixture, &pane, 2);
+    lane_quiet(&stand_in);
+    let offset = lane_calls(&stand_in).len();
+    let stall = roots[1].join(".git/stall-index");
+    fs::write(&stall, "").unwrap();
+    let answer = until(|| {
+        let answer = search(fixture, &pane, "needle");
+        (groups(&answer).len() == 2 && group(&answer, "repo-00")["total"] == 1).then_some(answer)
+    });
+    assert_eq!(answer["retry_ms"], 500);
+    assert_eq!(read_events(&rank_log).len(), 1);
+    fs::remove_file(stall).unwrap();
+    let expected = whole(fixture, &pane, "needle");
+    assert_eq!(read_events(&rank_log).len(), 2);
+    let calls = lane_calls(&stand_in);
+    assert_eq!(index_starts(&stand_in).len(), 2);
+    assert!(!calls[offset..].iter().any(|call| call.contains(" status ")));
+    thread::sleep(Duration::from_millis(500));
+    let answer = search(fixture, &pane, "needle");
+    assert_eq!(answer["groups"], expected["groups"]);
+    assert_eq!(lane_calls(&stand_in), calls);
+    assert_eq!(read_events(&rank_log).len(), 2);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn work_search_excludes_secret_rows_and_drops_kept_groups_outside_reach() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, _) = family(fixture, &[1]);
+    let old = checkout(fixture, "displaced");
+    fs::write(old.join("needle.env"), "local\n").unwrap();
+    fs::write(old.join("needle-visible.txt"), "tracked\n").unwrap();
+    commit(&old);
+    fs::write(old.join("base.txt"), "changed again\n").unwrap();
+    fixture.reload("extra_secrets = ['needle.env']");
+    name_file(fixture, &pane, &old.join("base.txt"));
+    counted(fixture, &pane, 2);
+    let before = whole(fixture, &pane, "needle");
+    let held = group(&before, "displaced");
+    assert_eq!(held["total"], 1, "{held}");
+    assert_eq!(held["files"][0]["path"], "needle-visible.txt", "{held}");
+    assert!(!before.to_string().contains("needle.env"));
+    let id = &held["checkout"]["id"];
+
+    let newer: Vec<_> = (0..16)
+        .map(|n| {
+            let root = fixture.home.join(format!("new-{n:02}"));
+            repo(&root, "main");
+            root.join("base.txt").display().to_string()
+        })
+        .collect();
+    name_files(fixture, &pane, &newer);
+    let answer = search(fixture, &pane, "needle");
+    assert!(
+        !answer.to_string().contains(id.as_str().unwrap()),
+        "{answer}"
+    );
+    assert_eq!(
+        code(&fixture.request(
+            "pane.file.search",
+            json!({"pane_id":pane,"query":"needle","checkout_id":id})
+        )),
+        "checkout_unknown"
+    );
+}
+
+#[test]
+fn work_search_limits_work_to_twelve_path_lists() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, _) = family(fixture, &[1; 13]);
+    let work = counted(fixture, &pane, 12);
+    assert_eq!(work["more"], 1, "{work}");
+    let answer = whole(fixture, &pane, "needle");
+    assert_eq!(answer["more"], 1, "{answer}");
+    assert_eq!(groups(&answer).len(), 12, "{answer}");
+    let calls = index_starts(&stand_in);
+    assert_eq!(calls.len(), 12, "{calls:#?}");
+    for group in groups(&answer) {
+        let name = group["checkout"]["name"].as_str().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|line| line.contains(&format!("/{name} ")))
+                .count(),
+            1,
+            "{name}: {calls:#?}"
+        );
+    }
+    assert_eq!(search(fixture, &pane, "needle")["groups"], answer["groups"]);
+    assert_eq!(index_starts(&stand_in), calls);
+}
+
+#[test]
+fn only_checkouts_counts_past_sixteen_and_printing_again_moves_reach() {
+    let _lock = test_lock();
+    let temp = unique_test_dir();
+    let log = temp.join("reach.log");
+    let stand_in = stand_in(&[("HERDR_TEST_NAMED_REACH_LOG", log.to_str().unwrap())]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let pane = fixture.pane_at(&own);
+    let roots: Vec<_> = (0..17)
+        .map(|n| checkout(fixture, &format!("named-{n:02}")))
+        .collect();
+    name_file(fixture, &pane, &roots[2].join("base.txt"));
+    let granted = checkouts(fixture, &pane);
+    let row = |list: &Value, name: &str| {
+        list["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .cloned()
+    };
+    let id = row(&granted, "named-02").unwrap()["id"].clone();
+    for root in &roots {
+        name_file(fixture, &pane, &root.join("base.txt"));
+    }
+    let list = checkouts(fixture, &pane);
+    assert_eq!(list["cut"], 2, "{list}");
+    assert_eq!(list["checkouts"].as_array().unwrap().len(), 16);
+    for n in 0..17 {
+        assert_eq!(
+            row(&list, &format!("named-{n:02}")).is_some(),
+            n >= 2,
+            "{list}"
+        );
+    }
+    name_file(fixture, &pane, &roots[0].join("base.txt"));
+    let list = checkouts(fixture, &pane);
+    assert_eq!(list["cut"], 2, "{list}");
+    assert!(row(&list, "named-00").is_some(), "{list}");
+    assert!(row(&list, "named-02").is_none(), "{list}");
+
+    let before = read_events(&log).len();
+    let reply = fixture.request("pane.changes", json!({"pane_id":pane,"checkout_id":id}));
+    assert_eq!(code(&reply), "checkout_unknown", "{reply}");
+    assert_eq!(read_events(&log).len() - before, 15);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+fn origin(root: &Path, url: &str) {
+    git(root, &["config", "--local", "remote.origin.url", url]);
+}
+
+#[test]
+fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let own = checkout(fixture, "own");
+    let other = checkout(fixture, "other");
+    let outside = checkout(fixture, "outside");
+    origin(&own, "git@github.com:Main/Project.git");
+    origin(
+        &other,
+        "https://private-user:private-token@github.com/Other/Project.git",
+    );
+    origin(&outside, "git@github.com:Outside/Project.git");
+    git(
+        &own,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "See other/project#42 and outside/project#5",
+        ],
+    );
+    let pane = fixture.pane_at(&own);
+    name_file(fixture, &pane, &other.join("base.txt"));
+    let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+    let origin_calls = || {
+        lane_calls(&stand_in)
+            .into_iter()
+            .filter(|call| call.contains(" --get remote.origin.url"))
+            .collect::<Vec<_>>()
+    };
+    let before = Instant::now();
+    let answer = card(fixture, &pane, &id);
+    let cold = before.elapsed();
+    let repos = answer["result"]["issue_repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 2, "{answer}");
+    assert!(repos.contains(&json!("Main/Project")), "{answer}");
+    assert!(repos.contains(&json!("Other/Project")), "{answer}");
+    assert_eq!(
+        answer["result"]["issue_base"],
+        "https://github.com/Main/Project/issues/"
+    );
+    let calls = origin_calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.contains("/other ")).count(),
+        1,
+        "{calls:#?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("/outside ")),
+        "{calls:#?}"
+    );
+    assert_eq!(
+        card(fixture, &pane, &id)["result"]["issue_repos"],
+        json!(repos)
+    );
+    assert_eq!(origin_calls(), calls);
+    for forbidden in ["private-user", "private-token"] {
+        assert!(!answer.to_string().contains(forbidden));
+        let log = server_log_path(&fixture.server.as_ref().unwrap().config_home);
+        for path in [log.with_file_name("named-files.log"), log] {
+            assert!(!fs::read_to_string(path)
+                .unwrap_or_default()
+                .contains(forbidden));
+        }
+    }
+
+    let slow = checkout(fixture, "slow");
+    origin(&slow, "git@github.com:Slow/Project.git");
+    git(
+        &own,
+        &["commit", "--allow-empty", "-qm", "See slow/project#80"],
+    );
+    name_file(fixture, &pane, &slow.join("base.txt"));
+    let id = until(|| {
+        let list = commits(fixture, &pane);
+        (list["landed"][0]["subject"] == "See slow/project#80")
+            .then(|| list["landed"][0]["id"].clone())
+    });
+    let stall = slow.join(".git/stall-origin");
+    fs::write(&stall, "").unwrap();
+    let before = Instant::now();
+    let answer = card(fixture, &pane, &id);
+    assert!(
+        before.elapsed() <= cold + Duration::from_millis(550),
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["type"], "pane_commit", "{answer}");
+    assert!(!answer["result"]["issue_repos"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("Slow/Project")));
+    let started = origin_calls();
+    assert_eq!(
+        started
+            .iter()
+            .filter(|call| call.contains("/slow "))
+            .count(),
+        1
+    );
+    fs::remove_file(stall).unwrap();
+    let answer = card(fixture, &pane, &id);
+    assert!(
+        answer["result"]["issue_repos"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Slow/Project")),
+        "{answer}"
+    );
+    assert_eq!(
+        origin_calls()
+            .iter()
+            .filter(|call| call.contains("/slow "))
+            .count(),
+        2
+    );
+}
