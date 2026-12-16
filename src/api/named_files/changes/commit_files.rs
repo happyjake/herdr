@@ -31,6 +31,8 @@ pub(super) use diff::{read_files, read_patch, Diff, Files, PatchQuery};
 const FILES_LIMIT: usize = 200;
 const IDS_LIMIT: usize = 2048;
 const ID_PREFIX: &str = "g_commit_";
+// Leave time in the hold for the connection to serialize and start writing.
+const WAIT: Duration = HOLD.saturating_sub(Duration::from_millis(30));
 
 pub(in crate::api) fn is_commit_file(id: &str) -> bool {
     id.starts_with(ID_PREFIX) && id.len() != "g_".len() + 22
@@ -262,7 +264,7 @@ pub(in crate::api) fn handle_commit_files(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + HOLD;
+    let deadline = Instant::now() + WAIT;
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");
@@ -516,7 +518,7 @@ fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + HOLD;
+    let deadline = Instant::now() + WAIT;
     let listing = shared.current();
     if !listing.config.enabled {
         return failure(id, "named_files_off");

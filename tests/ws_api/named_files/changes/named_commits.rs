@@ -471,9 +471,8 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
     let stall = stand_in.log.with_file_name("stall-message");
     fs::write(&stall, "").unwrap();
     let before = lane_calls(&stand_in).len();
-    let started = Instant::now();
-    let pending = fixture.request("pane.file.open", args.clone());
-    assert!(started.elapsed() < Duration::from_millis(300));
+    let (pending, _, elapsed) = socket(fixture, "pane.file.open", args.clone());
+    assert!(elapsed < 300_000, "stalled commit open took {elapsed} us");
     assert_eq!(code(&pending), "file_busy");
     assert!(alive(
         stand_in.child_matching(before, |line| line.contains(" cat-file "))
@@ -578,11 +577,15 @@ fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
     let stall = root.join(".git/stall-diff-tree");
     fs::write(&stall, "").unwrap();
     let before = lane_calls(&stand_in).len();
-    let start = Instant::now();
-    let reply = fixture.request("pane.commit.files", json!({"pane_id":pane,"id":id}));
-    let elapsed = start.elapsed();
-    eprintln!("stalled commit files held for {} ms", elapsed.as_millis());
-    assert!(elapsed < Duration::from_millis(300));
+    let (reply, _, elapsed) = socket(
+        fixture,
+        "pane.commit.files",
+        json!({"pane_id":pane,"id":id}),
+    );
+    if elapsed >= 300_000 {
+        eprintln!("error: stalled commit files took {elapsed} us");
+    }
+    assert!(elapsed < 300_000, "stalled commit files took {elapsed} us");
     assert_eq!(reply["result"]["type"], "pane_commit_files", "{reply}");
     assert_eq!(reply["result"]["pending"], true, "{reply}");
     assert_eq!(reply["result"]["retry_ms"], 500);
