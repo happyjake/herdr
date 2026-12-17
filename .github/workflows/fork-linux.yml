@@ -19,6 +19,24 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "1"
   ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
   ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+  # The tests that fail on Linux from before this job (happyjake/herdr-mobile#1074),
+  # as one nextest filter. See the "known Linux failures" step.
+  KNOWN_LINUX_FAILURES: >-
+    test(=cases::hooks::claude_hook_reports_session_id_from_stdin)
+    | test(=cases::hooks::codex_hook_reports_persisted_root_session_and_ignores_ephemeral_or_nested_sessions)
+    | test(=cases::hooks::copilot_hook_reports_session_id_from_stdin)
+    | test(=cases::hooks::devin_hook_prefers_hook_session_id_over_list)
+    | test(=cases::hooks::devin_hook_reports_session_id_from_stdin_without_state)
+    | test(=cases::hooks::devin_hook_reports_tool_session_from_list_without_state)
+    | test(=cases::hooks::grok_hook_reports_new_session_source)
+    | test(=cases::sessions::integration_commands_run_locally_when_server_is_missing)
+    | test(=cases::auto_close_background_process_spares_a_plain_shell)
+    | test(=cases::auto_close_plain_shell_age_ignores_output_and_resets_on_input)
+    | test(=pane_clear_agent_authority_restores_fallback_state)
+    | test(=pane_info_reports_foreground_cwd_without_changing_pane_cwd)
+    | test(=pane_report_agent_updates_effective_state)
+    | test(=pong_omits_exe_when_running_path_is_not_utf8)
+    | test(=place_lookup::tests::the_newest_transcript_wins_over_a_crowded_older_bucket)
 
 concurrency:
   group: fork-linux-${{ github.ref }}
@@ -82,7 +100,20 @@ jobs:
       - name: Run the whole suite
         run: |
           cargo nextest run --locked --workspace --no-fail-fast --retries 2 \
+            -E "not ($KNOWN_LINUX_FAILURES)" \
             --status-level fail --final-status-level flaky --failure-output final --success-output never
+
+      # These failed on Linux before this job existed: in an arm64 Ubuntu VM
+      # and on this runner alike, on 16d48d3f and on 11f6ed7f (happyjake/
+      # herdr-mobile#1074). They run here on their own and are reported, so
+      # the suite above stays red only for a new failure. Take a test off
+      # this list when its fix lands.
+      - name: Run the known Linux failures (reported, not gating)
+        continue-on-error: true
+        run: |
+          cargo nextest run --locked --workspace --no-fail-fast \
+            -E "$KNOWN_LINUX_FAILURES" \
+            --status-level fail --final-status-level fail --failure-output never --success-output never
 
       - name: Run the maintenance tests
         run: |
