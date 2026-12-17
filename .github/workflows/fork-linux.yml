@@ -137,6 +137,10 @@ jobs:
           just ui-hot-path-architecture-test
           just integration-assets-test
 
+      # `just lint`'s two checks, with --keep-going so one crate's warning
+      # does not hide the next crate's (the first lint run named only one).
       - name: Lint
         if: ${{ !cancelled() }}
-        run: just lint
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked --keep-going -- -D warnings
