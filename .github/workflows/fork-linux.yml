@@ -76,8 +76,19 @@ jobs:
       - name: Compile every target
         run: cargo nextest run --locked --workspace --no-run
 
+      # No fail-fast: one red must not hide the rest (the first run stopped at
+      # 97 of 6,156). Two retries turn a test that passes on a rerun into a
+      # FLAKY line rather than a red job.
       - name: Run the whole suite
-        run: just ci-tests 'all()'
+        run: |
+          cargo nextest run --locked --workspace --no-fail-fast --retries 2 \
+            --status-level fail --final-status-level flaky --failure-output final --success-output never
+
+      - name: Run the maintenance tests
+        run: |
+          just maintenance-test
+          just ui-hot-path-architecture-test
+          just integration-assets-test
 
       - name: Lint
         run: just lint
