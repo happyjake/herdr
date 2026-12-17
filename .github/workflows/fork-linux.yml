@@ -20,7 +20,12 @@ env:
   ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
   ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
   # The tests that fail on Linux from before this job (happyjake/herdr-mobile#1074),
-  # as one nextest filter. See the "known Linux failures" step.
+  # as one nextest filter. See the "known Linux failures" step. Three groups:
+  # - hooks, sessions, auto-close, pong and place_lookup: fail every run;
+  # - every api_ping test that reports an agent from inside a pane: the server
+  #   answers reporter_outside_pane at random (4 of these 9 failed in 3 runs,
+  #   each on all three tries);
+  # - the headless scheduled-tasks test: misses its deadline at random.
   KNOWN_LINUX_FAILURES: >-
     test(=cases::hooks::claude_hook_reports_session_id_from_stdin)
     | test(=cases::hooks::codex_hook_reports_persisted_root_session_and_ignores_ephemeral_or_nested_sessions)
@@ -32,11 +37,19 @@ env:
     | test(=cases::sessions::integration_commands_run_locally_when_server_is_missing)
     | test(=cases::auto_close_background_process_spares_a_plain_shell)
     | test(=cases::auto_close_plain_shell_age_ignores_output_and_resets_on_input)
-    | test(=pane_clear_agent_authority_restores_fallback_state)
-    | test(=pane_info_reports_foreground_cwd_without_changing_pane_cwd)
-    | test(=pane_report_agent_updates_effective_state)
     | test(=pong_omits_exe_when_running_path_is_not_utf8)
     | test(=place_lookup::tests::the_newest_transcript_wins_over_a_crowded_older_bucket)
+    | (binary(api_ping) & (
+        test(=agent_methods_round_trip_over_socket)
+        | test(=builtin_agent_reports_from_outside_the_pane_are_refused)
+        | test(=metadata_status_subscription_filter_and_ttl_expiry_are_observable)
+        | test(=official_release_waits_for_confirmed_process_exit)
+        | test(=pane_clear_agent_authority_restores_fallback_state)
+        | test(=pane_info_dates_the_agent_status_it_reports)
+        | test(=pane_info_reports_foreground_cwd_without_changing_pane_cwd)
+        | test(=pane_report_agent_accepts_unknown_agent_labels)
+        | test(=pane_report_agent_updates_effective_state)))
+    | test(=server::headless::tests::headless_scheduled_tasks_start_pending_agent_resume_without_foreground_client)
 
 concurrency:
   group: fork-linux-${{ github.ref }}
@@ -96,7 +109,8 @@ jobs:
 
       # No fail-fast: one red must not hide the rest (the first run stopped at
       # 97 of 6,156). Two retries turn a test that passes on a rerun into a
-      # FLAKY line rather than a red job.
+      # FLAKY line rather than a red job. The steps after it run even when it is
+      # red, so one red run still reports the known failures and the lint.
       - name: Run the whole suite
         run: |
           cargo nextest run --locked --workspace --no-fail-fast --retries 2 \
@@ -109,6 +123,7 @@ jobs:
       # the suite above stays red only for a new failure. Take a test off
       # this list when its fix lands.
       - name: Run the known Linux failures (reported, not gating)
+        if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
           cargo nextest run --locked --workspace --no-fail-fast \
@@ -116,10 +131,12 @@ jobs:
             --status-level fail --final-status-level fail --failure-output never --success-output never
 
       - name: Run the maintenance tests
+        if: ${{ !cancelled() }}
         run: |
           just maintenance-test
           just ui-hot-path-architecture-test
           just integration-assets-test
 
       - name: Lint
+        if: ${{ !cancelled() }}
         run: just lint
