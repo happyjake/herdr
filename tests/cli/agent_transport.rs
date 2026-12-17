@@ -282,6 +282,22 @@ fn prompt_wait_is_sent_as_one_agent_request() {
     cleanup_test_base(&base);
 }
 
+/// The agent record the fake server answers `agent.prompt` with, for the pane
+/// the tests below address as `reviewer`.
+fn sample_agent_json(status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "pane_id": "w1:p1",
+        "terminal_id": "term_1",
+        "name": "reviewer",
+        "agent": "pi",
+        "agent_status": status,
+        "workspace_id": "w1",
+        "tab_id": "w1:t1",
+        "focused": true,
+        "revision": 0
+    })
+}
+
 fn accept_fake_cli_operation_with_prompt_expectations(
     listener: &UnixListener,
 ) -> (UnixStream, String) {
