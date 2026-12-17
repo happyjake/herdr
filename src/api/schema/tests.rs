@@ -2264,6 +2264,7 @@ fn success_response_round_trips() {
         result: ResponseResult::Pong {
             version: "0.1.2".into(),
             protocol: 6,
+            build_committed_at: std::num::NonZeroU64::new(1700000000),
             capabilities: Some(ServerCapabilities {
                 input_activity: false,
                 live_handoff: true,
@@ -2312,6 +2313,7 @@ fn pong_declarations_are_additive_for_older_peers() {
     let restored: SuccessResponse = serde_json::from_str(old_pong).unwrap();
     match restored.result {
         ResponseResult::Pong {
+            build_committed_at,
             name,
             reach,
             advertised_endpoint,
@@ -2319,6 +2321,7 @@ fn pong_declarations_are_additive_for_older_peers() {
             exe,
             ..
         } => {
+            assert_eq!(build_committed_at, None);
             assert_eq!(name, None);
             assert_eq!(reach, None);
             assert_eq!(advertised_endpoint, None);
@@ -2346,6 +2349,7 @@ fn session_snapshot_request_and_response_round_trip() {
             snapshot: Box::new(SessionSnapshot {
                 version: "0.1.2".into(),
                 protocol: 16,
+                build_committed_at: std::num::NonZeroU64::new(1700000000),
                 focused_workspace_id: None,
                 focused_tab_id: None,
                 focused_pane_id: None,

@@ -1,5 +1,7 @@
 //! Build identity helpers.
 
+use std::num::NonZeroU64;
+
 pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn channel() -> &'static str {
@@ -8,6 +10,14 @@ pub fn channel() -> &'static str {
 
 pub fn build_id() -> Option<&'static str> {
     non_empty(option_env!("HERDR_BUILD_ID"))
+}
+
+pub fn committed_at() -> Option<NonZeroU64> {
+    let stamp = option_env!("HERDR_BUILD_COMMITTED_AT")?;
+    if !stamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    stamp.parse().ok()
 }
 
 pub fn version() -> String {

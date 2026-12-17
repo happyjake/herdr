@@ -927,6 +927,7 @@ fn handle_request(
             result: ResponseResult::Pong {
                 version: crate::build_info::version(),
                 protocol: crate::protocol::PROTOCOL_VERSION,
+                build_committed_at: crate::build_info::committed_at(),
                 capabilities,
                 name: Some(server_name.current()),
                 reach: server_reach.current(),

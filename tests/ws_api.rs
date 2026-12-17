@@ -965,6 +965,39 @@ fn ping_response_is_identical_over_unix_socket_and_websocket() {
     cleanup_spawned_herdr(server.child, server.base);
 }
 
+#[tokio::test]
+async fn build_commit_time_is_reported_in_pong_and_snapshot_only_when_stamped() {
+    let (pong, snapshot) = tokio::task::spawn_blocking(|| {
+        let _lock = test_lock();
+        // A runtime value must have no effect on a compile-time stamp.
+        let server = start_ws_test_server_with_env(&[("HERDR_BUILD_COMMITTED_AT", "1")]);
+        let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+        let pong = ws.request(r#"{"id":"build_ping","method":"ping","params":{}}"#);
+        let snapshot =
+            ws.request(r#"{"id":"build_snapshot","method":"session.snapshot","params":{}}"#);
+        drop(ws);
+        cleanup_spawned_herdr(server.child, server.base);
+        (pong, snapshot)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(pong["result"]["type"], "pong");
+    assert_eq!(snapshot["result"]["type"], "session_snapshot");
+    let expected = option_env!("HERDR_BUILD_COMMITTED_AT")
+        .filter(|stamp| stamp.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|stamp| stamp.parse::<std::num::NonZeroU64>().ok())
+        .map(|stamp| serde_json::Value::from(stamp.get()));
+    assert_eq!(
+        [
+            pong["result"].get("build_committed_at"),
+            snapshot["result"]["snapshot"].get("build_committed_at"),
+        ],
+        [expected.as_ref(); 2],
+        "unexpected build commit time in {pong} or {snapshot}"
+    );
+}
+
 /// A unix-socket pong as the websocket would report it. An SSH agent
 /// registration is a lease held by one local connection, so only the unix
 /// socket can offer it; everything else must match across transports.

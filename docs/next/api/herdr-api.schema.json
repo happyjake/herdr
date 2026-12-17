@@ -15474,6 +15474,12 @@
                     }
                   ]
                 },
+                "build_committed_at": {
+                  "description": "Git committer time in Unix seconds, omitted for unstamped builds.",
+                  "format": "uint64",
+                  "minimum": 1,
+                  "type": "integer"
+                },
                 "capabilities": {
                   "anyOf": [
                     {
@@ -18007,6 +18013,12 @@
                 "$ref": "#/schemas/success_response/$defs/AgentInfo"
               },
               "type": "array"
+            },
+            "build_committed_at": {
+              "description": "Git committer time in Unix seconds, omitted for unstamped builds.",
+              "format": "uint64",
+              "minimum": 1,
+              "type": "integer"
             },
             "focused_pane_id": {
               "type": [

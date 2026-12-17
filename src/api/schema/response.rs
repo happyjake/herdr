@@ -29,7 +29,7 @@ use super::server::{
     AgyAgentSettings, ClaudeAgentSettings, CodexAgentSettings, PiAgentSettings, PlaceInfo,
     ServerCapabilities,
 };
-use super::session::SessionSnapshot;
+use super::session::{deserialize_build_committed_at, SessionSnapshot};
 use super::tabs::TabInfo;
 use super::workspaces::WorkspaceInfo;
 use super::worktrees::{WorktreeInfo, WorktreeSourceInfo};
@@ -64,6 +64,14 @@ pub enum ResponseResult {
     Pong {
         version: String,
         protocol: u32,
+        /// Git committer time in Unix seconds, omitted for unstamped builds.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_build_committed_at"
+        )]
+        #[schemars(with = "std::num::NonZeroU64")]
+        build_committed_at: Option<std::num::NonZeroU64>,
         #[serde(default)]
         capabilities: Option<ServerCapabilities>,
         /// Display name the server declares (`websocket_api.name`, falling

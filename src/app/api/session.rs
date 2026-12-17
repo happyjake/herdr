@@ -79,6 +79,7 @@ impl App {
         SessionSnapshot {
             version: crate::build_info::version(),
             protocol: crate::protocol::PROTOCOL_VERSION,
+            build_committed_at: crate::build_info::committed_at(),
             focused_workspace_id,
             focused_tab_id,
             focused_pane_id,
