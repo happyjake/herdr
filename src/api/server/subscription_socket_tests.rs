@@ -270,6 +270,7 @@ fn reply_to_probe_with_flag(
                 files: None,
                 commits: None,
                 folders: None,
+                issue_base: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

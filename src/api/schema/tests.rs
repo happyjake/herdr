@@ -451,6 +451,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
                     "name":"report.txt","path":"~/report.txt","size":2,"modified_ms":10,
                     "version":"v_test","kind":"text","media_type":"text/plain","exportable":true
                 },
+                "issue_base":"https://github.com/o/n/issues/",
                 "text":{"content":"b","start_byte":1,"end_byte":2,"first_line":1,
                     "more_before":true,"more_after":false}
             }),
@@ -573,12 +574,21 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
         .unwrap();
     let fields = file_reply["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 8);
+    assert_eq!(fields.len(), 9);
     for field in [
-        "type", "file", "text", "image", "original", "archive", "head_b64", "checkout",
+        "type",
+        "file",
+        "text",
+        "image",
+        "original",
+        "archive",
+        "head_b64",
+        "checkout",
+        "issue_base",
     ] {
         assert!(fields.contains_key(field), "missing {field}");
     }
+    assert_eq!(fields["issue_base"]["type"], "string");
     let named_file_docs = docs.split_once("**Named files.**").unwrap().1;
     for field in [
         "original",
@@ -2152,6 +2162,7 @@ fn subscription_event_envelope_round_trips() {
                 files: None,
                 commits: None,
                 folders: None,
+                issue_base: None,
                 revision: 0,
                 truncated: false,
                 effective_offset: None,

@@ -2102,15 +2102,8 @@ fields with the checkout. `checkout: null` with a `reason`, and
 
 **Commit card.** Call `pane.commit.card` with `{pane_id, id}` using a
 commit id from `pane.commits` for the same pane. The `pane_commit` reply
-has `id`, `short`, `subject`, `message`, `at`, `landed`, and, for an
-origin whose address is on github.com, `issue_base`:
-`https://github.com/OWNER/NAME/issues/`, built from the host, owner and
-name alone. `issue_repos` lists the known GitHub `OWNER/NAME` pairs of
-repositories the pane reaches, including the card's own origin when
-`issue_base` is present. A message that references an issue in another
-repository can trigger origin reads within the card's reply budget.
-Successful reads are kept for ten minutes or until local config changes.
-Credentials and remote addresses never appear in `issue_repos`.
+has `id`, `short`, `subject`, `message`, `at`, `landed`, and an optional
+`issue_base` for the commit's checkout.
 `message` is the whole commit message, cut at a line end to
 65,536 bytes with `truncated: true`, with bytes that are not UTF-8
 replaced. `landed` is true while the local default branch holds the
@@ -2120,6 +2113,16 @@ of a checkout the pane may no longer use returns `commit_unknown`, and a commit 
 `commit_gone`. Each pane keeps up to 2,048 commit ids, dropping the least
 recently used. The card calls also return the pane errors,
 `named_files_off`, `changes_busy`, and `git_failed`.
+
+**Issue tracker.** `pane.read` carries `result.read.issue_base` for the
+pane's working checkout, and `pane.file.open` carries `result.issue_base`
+for the opened file's checkout. A checkout can set its GitHub tracker with
+`git config --local herdr.issueTracker OWNER/NAME`. Linked worktrees share
+that setting. A missing or malformed setting falls back to the checkout's
+github.com origin. The server caches the result for ten minutes or until
+local config changes. The URL has the form
+`https://github.com/OWNER/NAME/issues/` and is omitted when the checkout or
+its GitHub tracker cannot be resolved.
 
 **Named commits.** When the pong includes
 `capabilities.named_files.named_commits: true`, send `named_commits: true`

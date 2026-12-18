@@ -86,6 +86,31 @@ fn working_folder(probe: Option<&PaneProcessProbe>, cwd: Option<&Path>) -> Optio
         .and_then(|folder| folder.canonicalize().ok())
 }
 
+pub(super) fn read_issue_base(
+    shared: &SharedNamedFiles,
+    listing: &Arc<Listing>,
+    context: &super::ReadContext,
+) -> Option<String> {
+    let cwd = working_folder(Some(&context.folders), context.initial_cwd.as_deref())?;
+    issue_base_at(shared, listing, &context.table, &cwd)
+}
+
+pub(super) fn issue_base_at(
+    shared: &SharedNamedFiles,
+    listing: &Arc<Listing>,
+    table: &Weak<PaneFiles>,
+    folder: &Path,
+) -> Option<String> {
+    let table = table.upgrade()?;
+    let policy = listing.policy.get()?;
+    let repo = Repository::discover(folder, &policy.policy).ok()?;
+    shared
+        .changes
+        .cards
+        .origins
+        .issue_base(shared, listing, &table, &repo, Instant::now() + HOLD)
+}
+
 impl Context {
     /// The pane's working folder, canonical.
     fn working_folder(&self) -> Option<PathBuf> {

@@ -8822,6 +8822,10 @@
                 "null"
               ]
             },
+            "issue_base": {
+              "description": "GitHub issues URL prefix for the pane's working checkout.",
+              "type": "string"
+            },
             "pane_id": {
               "type": "string"
             },
@@ -9926,18 +9930,8 @@
               "type": "integer"
             },
             "issue_base": {
-              "description": "`https://github.com/OWNER/NAME/issues/` for a github.com origin.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "issue_repos": {
-              "description": "GitHub owners and repository names in current reach.",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
+              "description": "GitHub issues URL prefix for the commit's checkout.",
+              "type": "string"
             },
             "landed": {
               "description": "True when the local default branch holds the commit.",
@@ -13838,6 +13832,10 @@
                 "null"
               ]
             },
+            "issue_base": {
+              "description": "GitHub issues URL prefix for the pane's working checkout.",
+              "type": "string"
+            },
             "pane_id": {
               "type": "string"
             },
@@ -16750,6 +16748,10 @@
                       "type": "null"
                     }
                   ]
+                },
+                "issue_base": {
+                  "description": "GitHub issues URL prefix for the opened file's checkout.",
+                  "type": "string"
                 },
                 "original": {
                   "anyOf": [

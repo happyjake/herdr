@@ -1,16 +1,12 @@
-//! The only retained facts from an origin are the GitHub owner and name.
-use std::sync::{OnceLock, Weak};
+//! Cache the checkout's GitHub issue tracker by its shared Git directory.
+use std::sync::Weak;
 use std::time::Duration;
 
-use super::super::checkouts;
 use super::super::git_lane::Flight;
-use super::super::named_commits::main_root;
 use super::*;
 
 pub(super) const KEPT_FOR: Duration = Duration::from_secs(600);
 const KEPT_ORIGINS: usize = 64;
-// Leave time to judge reach again and write the card in its ordinary hold.
-const REJUDGE_MARGIN: Duration = Duration::from_millis(40);
 
 #[derive(Clone)]
 pub(in crate::api::named_files::changes) struct IssueRepository(pub(super) String);
@@ -164,124 +160,28 @@ impl Origins {
         }
     }
 
-    pub(super) fn has_others(&self, repo: &Repository) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|(common, slot)| {
-                common != &repo.common_dir
-                    && slot
-                        .origin
-                        .as_ref()
-                        .is_some_and(|origin| origin.fresh() && origin.name.is_some())
-            })
-    }
-
-    fn held(&self, repo: &Repository) -> Option<IssueRepository> {
-        let config = config_facts(repo);
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&repo.common_dir)?
-            .origin
-            .as_ref()?
-            .current(config)
-            .flatten()
-    }
-}
-
-pub(super) fn want_others(message: &str, own: Option<&IssueRepository>) -> bool {
-    static REFERENCES: OnceLock<regex::Regex> = OnceLock::new();
-    let references = REFERENCES
-        .get_or_init(|| regex::Regex::new(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]{1,9}").unwrap());
-    for reference in references.find_iter(message) {
-        let prefix = message[..reference.start()].chars().next_back();
-        let suffix = message[reference.end()..].chars().next();
-        if prefix.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '#' | '&'))
-            || suffix.is_some_and(|c| c.is_alphanumeric() || c == '_')
-        {
-            continue;
+    pub(in crate::api::named_files) fn issue_base(
+        &self,
+        shared: &SharedNamedFiles,
+        listing: &Arc<Listing>,
+        table: &Arc<super::super::PaneFiles>,
+        repo: &Repository,
+        deadline: Instant,
+    ) -> Option<String> {
+        if table.is_retired() {
+            return None;
         }
-        let names = reference.as_str().rsplit_once('#').unwrap().0;
-        if names.split_once('/').is_some_and(|(owner, name)| {
-            super::github_segment(owner) && super::github_segment(name)
-        }) && own.is_none_or(|own| !own.0.eq_ignore_ascii_case(names))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn scope(context: &Context, table: &super::super::PaneFiles, listing: &Listing) -> Vec<Repository> {
-    let Some(policy) = listing.policy.get() else {
-        return Vec::new();
-    };
-    let policy = &policy.policy;
-    let cwd = context.working_folder();
-    let family = checkouts::resolve_family(context, policy);
-    let written = context.written.view_for_policy(policy);
-    checkouts::reach(cwd.as_deref(), &family, table, policy, &written)
-        .repositories
-        .into_iter()
-        .filter(|repo| {
-            checkouts::may_give(&repo.root, policy).ok().as_ref() == Some(repo)
-                && main_root(repo, policy).is_some()
-        })
-        .collect()
-}
-
-pub(super) fn issue_repositories(
-    pane: String,
-    api_tx: &ApiRequestSender,
-    table: &Arc<super::super::PaneFiles>,
-    card_repo: &Repository,
-    wants_reads: bool,
-    shared: &SharedNamedFiles,
-    listing: &Arc<Listing>,
-    deadline: Instant,
-) -> Vec<IssueRepository> {
-    let origins = &shared.changes.cards.origins;
-    let Some(context) = lookup_pane(String::new(), pane.clone(), api_tx)
-        .ok()
-        .filter(|context| context.table.ptr_eq(&Arc::downgrade(table)))
-    else {
-        return Vec::new();
-    };
-    let mut reach = scope(&context, table, listing);
-    let until = (deadline - REJUDGE_MARGIN).min(Instant::now() + Duration::from_millis(500));
-    if wants_reads && Instant::now() < until {
-        let flights: Vec<_> = reach
-            .iter()
-            .filter(|repo| repo.common_dir != card_repo.common_dir)
-            .filter_map(
-                |repo| match origins.read(shared, listing, table, repo, until) {
-                    OriginRead::Reading(flight) => Some(flight),
+        let tracker = match self.read(shared, listing, table, repo, deadline) {
+            OriginRead::Held(tracker) => tracker,
+            OriginRead::Reading(flight) => {
+                let ready = flight.wait(remaining(deadline))?;
+                match ready.answer.as_ref() {
+                    Answer::IssueOrigin(tracker) => tracker.clone(),
                     _ => None,
-                },
-            )
-            .collect();
-        if !flights.is_empty() {
-            while Instant::now() < until
-                && flights
-                    .iter()
-                    .any(|flight| flight.wait(Duration::ZERO).is_none())
-            {
-                std::thread::sleep(remaining(until).min(Duration::from_millis(2)));
+                }
             }
-            let Some(context) = lookup_pane(String::new(), pane, api_tx)
-                .ok()
-                .filter(|context| context.table.ptr_eq(&Arc::downgrade(table)))
-            else {
-                return Vec::new();
-            };
-            reach = scope(&context, table, listing);
-        }
+            OriginRead::Busy => None,
+        }?;
+        (!table.is_retired() && Arc::ptr_eq(listing, &shared.current())).then(|| tracker.base())
     }
-    reach
-        .iter()
-        .filter(|repo| repo.common_dir != card_repo.common_dir)
-        .filter_map(|repo| origins.held(repo))
-        .collect()
 }

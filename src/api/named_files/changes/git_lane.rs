@@ -1266,6 +1266,7 @@ pub(super) enum Command {
     Message,
     IsAncestor,
     OriginUrl,
+    IssueTracker,
     Blame,
     FileLog,
     Unlanded,
@@ -1494,6 +1495,13 @@ impl Command {
                 "--get",
                 "remote.origin.url",
             ],
+            Self::IssueTracker => &[
+                "config",
+                "--local",
+                "--no-includes",
+                "--get",
+                "herdr.issueTracker",
+            ],
             // The line range, `--` and the path follow.
             Self::Blame => &[
                 "blame",
@@ -1715,14 +1723,26 @@ impl Git<'_> {
         self.run(root, operation, args, excludes, read_metadata)
     }
 
-    /// Local config uses the pinned Git directory and never reads includes,
-    /// objects or paths from the repository.
-    pub(super) fn issue_origin(
+    pub(super) fn issue_tracker(
         &self,
     ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
-        use super::commits::{issue_repository, ORIGIN_URL_BYTES};
+        use super::commits::{configured_issue_repository, issue_repository};
 
-        self.run_pinned(Command::OriginUrl, &[], None, |_, stdout| {
+        match self.issue_config(Command::IssueTracker, configured_issue_repository)? {
+            Some(tracker) => Ok(Some(tracker)),
+            None => self.issue_config(Command::OriginUrl, issue_repository),
+        }
+    }
+
+    /// Local config uses the pinned Git directory and never reads includes.
+    fn issue_config(
+        &self,
+        command: Command,
+        parse: fn(&str) -> Option<super::commits::origins::IssueRepository>,
+    ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
+        use super::commits::ORIGIN_URL_BYTES;
+
+        self.run_pinned(command, &[], None, |_, stdout| {
             // Git adds one newline. One more byte distinguishes a full
             // value from a prefix, even if the value itself ends in a newline.
             let mut output = Vec::new();
@@ -1732,10 +1752,10 @@ impl Git<'_> {
             if output.len() > ORIGIN_URL_BYTES + 1 {
                 return Ok((None, true));
             }
-            let origin = output
+            let repository = output
                 .strip_suffix(b"\n")
-                .and_then(|url| issue_repository(std::str::from_utf8(url).ok()?));
-            Ok((origin, false))
+                .and_then(|value| parse(std::str::from_utf8(value).ok()?));
+            Ok((repository, false))
         })
         .map(Option::flatten)
     }
@@ -1957,6 +1977,7 @@ impl Git<'_> {
                         | Command::MergeBase
                         | Command::IsAncestor
                         | Command::OriginUrl
+                        | Command::IssueTracker
                         | Command::Grep
                 )
             {

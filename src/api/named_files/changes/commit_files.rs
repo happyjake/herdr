@@ -600,10 +600,10 @@ fn handle(
                         .as_deref()
                         .filter(|_| entry.row.new_mode != "160000")
                         .ok_or(PrepareError::Error("file_gone"))?;
-                    let version = version(&entry.commit, oid, &entry.row.target.path);
                     let slice = match &request {
                         Request::Chunk(params) => {
-                            if params.version != version {
+                            if params.version != version(&entry.commit, oid, &entry.row.target.path)
+                            {
                                 return Err(PrepareError::Error("invalid_params"));
                             }
                             blob::Slice::Chunk(params.offset)
@@ -628,7 +628,7 @@ fn handle(
                             &shared,
                             &listing,
                             &table,
-                            repo,
+                            repo.clone(),
                             Query::CommitBlob(Box::new(query.clone())),
                             deadline,
                         )
@@ -640,12 +640,18 @@ fn handle(
                     };
                     match request {
                         Request::Open(params) => {
+                            let issue_base = shared
+                                .changes
+                                .cards
+                                .origins
+                                .issue_base(&shared, &listing, &table, &repo, deadline);
                             let key = blob::PreviewKey::new(
                                 query.clone(),
                                 entry.row.target.path.clone(),
                                 &listing,
                                 &params,
                                 &response_id,
+                                issue_base.clone(),
                             );
                             let preview = if let Some(preview) = cache.preview(&key) {
                                 preview
@@ -662,7 +668,7 @@ fn handle(
                                             &policy.policy,
                                             &entry,
                                             &params,
-                                            version,
+                                            issue_base,
                                             bytes,
                                         )
                                     })

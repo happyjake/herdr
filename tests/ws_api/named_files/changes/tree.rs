@@ -592,7 +592,16 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
     let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
     let fixture = &probe.fixture;
     let own = checkout(fixture, "own");
-    checkout(fixture, "other");
+    let other = checkout(fixture, "other");
+    git(
+        &other,
+        &[
+            "config",
+            "--local",
+            "remote.origin.url",
+            "git@github.com:Fixture/Other.git",
+        ],
+    );
     write(&fixture.home, "outside.txt", "outside\n");
     let pane = fixture.pane_at(&own);
     print(fixture, &pane, "~/other/base.txt\n~/outside.txt");
@@ -608,6 +617,17 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
         json!({"id":checkout["id"],"name":"other","branch":"main"}),
         "{reply}"
     );
+    assert_eq!(
+        reply["result"]["issue_base"],
+        "https://github.com/Fixture/Other/issues/"
+    );
+    let cold_calls = settled_calls(&probe, offset);
+    assert_eq!(cold_calls.len(), 2, "{cold_calls:#?}");
+    assert!(cold_calls[0].ends_with(" config --local --no-includes --get herdr.issueTracker"));
+    assert!(cold_calls[1].ends_with(" config --local --no-includes --get remote.origin.url"));
+
+    let offset = lane_calls(&probe).len();
+    assert_eq!(file_open(fixture, &pane, &inside), reply);
     let reply = file_open(fixture, &pane, &outside);
     assert_eq!(reply["result"]["text"]["content"], "outside\n");
     assert!(reply["result"].get("checkout").is_none(), "{reply}");

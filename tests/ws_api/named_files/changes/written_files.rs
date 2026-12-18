@@ -816,19 +816,6 @@ fn written_files_work_search_keeps_written_reach_ahead_of_named_reach() {
     repo(&root, "main");
     let other = fixture.home.join("written");
     let path = edited(&other);
-    git(
-        &root,
-        &["commit", "--allow-empty", "-qm", "See Fixture/Written#1"],
-    );
-    git(
-        &other,
-        &[
-            "config",
-            "--local",
-            "remote.origin.url",
-            "git@github.com:Fixture/Written.git",
-        ],
-    );
     let pane = fixture.pane_at(&root);
     let transcript = record(&fixture, "session");
     write_record(&transcript, &claude_write(&path, "write", 1));
@@ -868,10 +855,4 @@ fn written_files_work_search_keeps_written_reach_ahead_of_named_reach() {
     assert_eq!(group["files"][0]["path"], "base.txt");
     assert_eq!(group["files"][0]["written"], true);
     assert_eq!(group["files"][0]["changed"], true);
-
-    let id = super::checkouts::commits(&fixture, &pane)["landed"][0]["id"].clone();
-    eventually(|| {
-        let card = super::checkouts::card(&fixture, &pane, &id);
-        (card["result"]["issue_repos"] == json!(["Fixture/Written"])).then_some(())
-    });
 }

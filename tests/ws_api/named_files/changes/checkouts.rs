@@ -1822,13 +1822,13 @@ fn a_card_whose_git_work_ends_between_two_asks_is_answered_by_the_next() {
         (second, data_commands(&calls))
     };
 
-    // Each git process takes 100 ms more: the card's check and three data
-    // commands end past the hold and before the next ask.
+    // Each git process takes 100 ms more. The card's reads finish
+    // after the first reply and before the next ask.
     fs::write(&delay, "0.1").unwrap();
     let (reply, ran) = ask("cold");
     assert_eq!(reply["result"]["message"], "Subject\n\nbody\n");
     assert_eq!(reply["result"]["landed"], true);
-    assert_eq!(ran, ["cat-file", "merge-base", "config"], "cold");
+    assert_eq!(ran, ["cat-file", "merge-base", "config", "config"], "cold");
 
     // The default tip moves: only whether the commit landed is read again.
     fs::remove_file(&delay).unwrap();

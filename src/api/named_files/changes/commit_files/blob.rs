@@ -350,7 +350,7 @@ pub(super) fn preview(
     policy: &Policy,
     entry: &Entry,
     params: &PaneFileOpenParams,
-    version: String,
+    issue_base: Option<String>,
     bytes: Arc<Bytes>,
 ) -> Result<String, &'static str> {
     #[cfg(debug_assertions)]
@@ -371,8 +371,10 @@ pub(super) fn preview(
         }
     }
     let path = entry.root.join(&entry.row.target.path);
+    let oid = entry.row.new.as_deref().ok_or("file_gone")?;
     let file = PaneFileInfo {
         checkout: None,
+        issue_base,
         name: path
             .file_name()
             .ok_or("change_refused")?
@@ -381,7 +383,7 @@ pub(super) fn preview(
         path: policy.display_path(&path),
         size: bytes.size,
         modified_ms: entry.at.saturating_mul(1000),
-        version,
+        version: super::version(&entry.commit, oid, &entry.row.target.path),
         kind: PaneFileKind::Other,
         media_type: "application/octet-stream".into(),
         exportable: bytes.size <= shared.access.max_bytes,

@@ -381,7 +381,7 @@ impl Work {
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
             Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
             Query::Card(card) => commits::card(git, &self.repo, card),
-            Query::IssueOrigin(_) => git.issue_origin().map(Answer::IssueOrigin),
+            Query::IssueOrigin(_) => git.issue_tracker().map(Answer::IssueOrigin),
             Query::NamedBatch { words, .. } => named_commits::read_batch(git, words)
                 .map(|batch| Answer::NamedBatch(Box::new(batch))),
             Query::CommitFiles { oid, .. } => commit_files::read_files(git, &self.repo, oid),

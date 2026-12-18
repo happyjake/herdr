@@ -1003,7 +1003,9 @@ fn handle_request(
         );
     }
     match request.method {
-        Method::PaneRead(params) if params.named_files && live.named_files.enabled() => {
+        Method::PaneRead(params)
+            if (cfg!(unix) || params.named_files) && live.named_files.enabled() =>
+        {
             super::named_files::handle_read(request.id, params, api_tx, &live.named_files)
         }
         Method::PaneFiles(params) => {
@@ -2609,6 +2611,7 @@ mod tests {
                                     files: None,
                                     commits: None,
                                     folders: None,
+                                    issue_base: None,
                                     revision: 0,
                                     truncated: false,
                                     effective_offset: None,
@@ -2987,6 +2990,7 @@ mod tests {
                             files: None,
                             commits: None,
                             folders: None,
+                            issue_base: None,
                             revision: 0,
                             truncated: false,
                             effective_offset: Some(0),

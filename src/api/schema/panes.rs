@@ -1245,6 +1245,10 @@ pub struct PaneReadResult {
     /// Complete folder mark list for the full read window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folders: Option<Vec<NamedFileMark>>,
+    /// GitHub issues URL prefix for the pane's working checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub issue_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_px: Option<[u32; 2]>,
 }
@@ -1966,12 +1970,10 @@ pub struct CommitCard {
     pub at: i64,
     /// True when the local default branch holds the commit.
     pub landed: bool,
-    /// `https://github.com/OWNER/NAME/issues/` for a github.com origin.
+    /// GitHub issues URL prefix for the commit's checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     pub issue_base: Option<String>,
-    /// GitHub owners and repository names in current reach.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub issue_repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2253,6 +2255,9 @@ pub struct PaneFileInfo {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) checkout: Option<Box<FileCheckout>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) issue_base: Option<String>,
     pub name: String,
     pub path: String,
     pub size: u64,

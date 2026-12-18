@@ -255,14 +255,25 @@ impl OpenState {
             lookup,
             trace,
             |path, policy, opened, trace, listed| {
-                let checkout = shared.current().policy.get().and_then(|snapshot| {
-                    listed
-                        .pane
-                        .upgrade()?
-                        .tree
-                        .file_checkout(snapshot.generation, path)
-                });
-                self.preview(id, params, path, policy, opened, trace, checkout)
+                let listing = shared.current();
+                let mut file = self.file_info(path, policy, opened.facts)?;
+                file.checkout = listing
+                    .policy
+                    .get()
+                    .and_then(|snapshot| {
+                        listed
+                            .pane
+                            .upgrade()?
+                            .tree
+                            .file_checkout(snapshot.generation, path)
+                    })
+                    .map(Box::new);
+                if cfg!(unix) {
+                    file.issue_base = path.parent().and_then(|folder| {
+                        super::changes::issue_base_at(shared, &listing, &listed.pane, folder)
+                    });
+                }
+                self.preview(id, params, path, opened, trace, file)
             },
         )
     }
@@ -341,14 +352,11 @@ impl OpenState {
         id: &str,
         params: &PaneFileOpenParams,
         path: &Path,
-        policy: &Policy,
         mut opened: OpenedFile,
         trace: &mut OpenFacts,
-        checkout: Option<crate::api::schema::FileCheckout>,
+        mut file: PaneFileInfo,
     ) -> Result<String, Failure> {
         let prefix = opened.sniff_prefix()?;
-        let mut file = self.file_info(path, policy, opened.facts)?;
-        file.checkout = checkout.map(Box::new);
 
         let level_two = params.preview == Some(2);
         let kind = if level_two {
@@ -434,6 +442,7 @@ impl OpenState {
     ) -> Result<PaneFileInfo, Failure> {
         Ok(PaneFileInfo {
             checkout: None,
+            issue_base: None,
             name: path
                 .file_name()
                 .ok_or(Failure::Refused)?
@@ -832,6 +841,7 @@ fn encode_with(
         id,
         ResponseResult::PaneFile {
             checkout: file.checkout.take().map(|checkout| *checkout),
+            issue_base: file.issue_base.take(),
             file,
             text,
             image,

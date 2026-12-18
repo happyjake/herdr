@@ -423,7 +423,7 @@ fn origin(root: &Path, url: &str) {
 }
 
 #[test]
-fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
+fn a_commit_card_reads_only_its_own_issue_tracker() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
@@ -454,34 +454,16 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
             .filter(|call| call.contains(" --get remote.origin.url"))
             .collect::<Vec<_>>()
     };
-    let (answer, cold) = until(|| {
-        let before = Instant::now();
-        let answer = card(fixture, &pane, &id);
-        (answer["result"]["issue_repos"].as_array()?.len() == 2).then(|| (answer, before.elapsed()))
-    });
-    let repos = answer["result"]["issue_repos"].as_array().unwrap();
-    assert_eq!(repos.len(), 2, "{answer}");
-    assert!(repos.contains(&json!("Main/Project")), "{answer}");
-    assert!(repos.contains(&json!("Other/Project")), "{answer}");
+    let answer = card(fixture, &pane, &id);
     assert_eq!(
         answer["result"]["issue_base"],
         "https://github.com/Main/Project/issues/"
     );
     let calls = origin_calls();
-    assert_eq!(
-        calls.iter().filter(|call| call.contains("/other ")).count(),
-        1,
-        "{calls:#?}"
-    );
-    assert!(
-        !calls.iter().any(|call| call.contains("/outside ")),
-        "{calls:#?}"
-    );
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert!(calls[0].contains("/own "), "{calls:#?}");
     let warm_calls = lane_calls(&stand_in);
-    assert_eq!(
-        card(fixture, &pane, &id)["result"]["issue_repos"],
-        json!(repos)
-    );
+    assert_eq!(card(fixture, &pane, &id), answer);
     assert_eq!(lane_calls(&stand_in), warm_calls);
     assert_eq!(origin_calls(), calls);
     for forbidden in ["private-user", "private-token"] {
@@ -493,66 +475,6 @@ fn a_commit_card_uses_only_finished_origins_of_reached_repositories() {
                 .contains(forbidden));
         }
     }
-    fs::remove_file(other.join("base.txt")).unwrap();
-    let answer = card(fixture, &pane, &id);
-    assert_eq!(answer["result"]["issue_repos"], json!(["Main/Project"]));
-    assert_eq!(origin_calls(), calls);
-
-    let slow = checkout(fixture, "slow");
-    origin(&slow, "git@github.com:Slow/Project.git");
-    git(
-        &own,
-        &["commit", "--allow-empty", "-qm", "See slow/project#80"],
-    );
-    name_file(fixture, &pane, &slow.join("base.txt"));
-    let id = until(|| {
-        let list = commits(fixture, &pane);
-        (list["landed"][0]["subject"] == "See slow/project#80")
-            .then(|| list["landed"][0]["id"].clone())
-    });
-    let stall = slow.join(".git/stall-origin");
-    fs::write(&stall, "").unwrap();
-    let answer = until(|| {
-        let before = Instant::now();
-        let answer = card(fixture, &pane, &id);
-        assert!(
-            before.elapsed() <= cold + Duration::from_millis(550),
-            "{answer}"
-        );
-        origin_calls()
-            .iter()
-            .any(|call| call.contains("/slow "))
-            .then_some(answer)
-    });
-    assert_eq!(answer["result"]["type"], "pane_commit", "{answer}");
-    assert!(!answer["result"]["issue_repos"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("Slow/Project")));
-    let started = origin_calls();
-    assert_eq!(
-        started
-            .iter()
-            .filter(|call| call.contains("/slow "))
-            .count(),
-        1
-    );
-    fs::remove_file(stall).unwrap();
-    let answer = card(fixture, &pane, &id);
-    assert!(
-        answer["result"]["issue_repos"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("Slow/Project")),
-        "{answer}"
-    );
-    assert_eq!(
-        origin_calls()
-            .iter()
-            .filter(|call| call.contains("/slow "))
-            .count(),
-        2
-    );
 }
 
 #[test]
@@ -713,7 +635,6 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
         let answer = card(fixture, &pane, &id);
         assert_eq!(answer["result"]["type"], "pane_commit");
         assert!(answer["result"].get("issue_base").is_none());
-        assert!(answer["result"].get("issue_repos").is_none());
         root.join("base.txt").display().to_string()
     })
     .collect();
@@ -727,7 +648,6 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
     let reply = card(fixture, &pane, &id);
     assert_eq!(reply["result"]["type"], "pane_commit");
     assert!(reply["result"].get("issue_base").is_none());
-    assert!(reply["result"].get("issue_repos").is_none());
     assert_eq!(origin_reads(&stand_in), 5);
 
     let longest_owner = "a".repeat(39);
@@ -749,7 +669,6 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
             reply["result"]["issue_base"],
             format!("https://github.com/{names}/issues/")
         );
-        assert_eq!(reply["result"]["issue_repos"], json!([names]));
     }
     for url in [
         format!("https://github.com/a{longest_owner}/Repo"),
@@ -763,7 +682,6 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
         let reply = card(fixture, &pane, &id);
         assert_eq!(reply["result"]["type"], "pane_commit");
         assert!(reply["result"].get("issue_base").is_none());
-        assert!(reply["result"].get("issue_repos").is_none());
     }
 }
 
@@ -852,7 +770,6 @@ fn work_search_cards_bound_oversized_origin_reads_and_replies() {
         let (reply, bytes) = bounded_card(&fixture, &pane, &id);
         assert_eq!(reply["result"]["type"], "pane_commit");
         assert!(reply["result"].get("issue_base").is_none());
-        assert!(reply["result"].get("issue_repos").is_none());
         size = size.max(bytes);
     }
     let resident = server_rss_kib(&fixture);
@@ -884,8 +801,8 @@ fn work_search_cards_keep_the_newest_sixty_four_origins() {
         let id = commits(fixture, &pane)["landed"][0]["id"].clone();
         let reply = card(fixture, &pane, &id);
         assert_eq!(
-            reply["result"]["issue_repos"],
-            json!([format!("Fixture/Repo{n:02}")])
+            reply["result"]["issue_base"],
+            format!("https://github.com/Fixture/Repo{n:02}/issues/")
         );
     };
     for n in 0..65 {

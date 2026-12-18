@@ -4589,6 +4589,7 @@ fn terminal_control_rejects_attach_during_alt_screen_read() {
                     files: None,
                     commits: None,
                     folders: None,
+                    issue_base: None,
                     revision: 0,
                     truncated: false,
                     effective_offset: None,

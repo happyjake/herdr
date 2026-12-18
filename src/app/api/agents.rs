@@ -440,6 +440,7 @@ impl App {
                     files: None,
                     commits: None,
                     folders: None,
+                    issue_base: None,
                     revision: 0,
                     truncated,
                     effective_offset,

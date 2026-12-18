@@ -1823,7 +1823,12 @@ impl App {
                 .and_then(|terminal| self.state.terminals.get(terminal))
                 .map(|terminal| terminal.cwd.clone());
             let table = self.named_file_panes.entry(pane_id).or_default();
-            capture.record(text.clone(), revision, folders, initial_cwd, table);
+            let full_text = if params.named_files {
+                text.clone()
+            } else {
+                String::new()
+            };
+            capture.record(full_text, revision, folders, initial_cwd, table);
         }
         let pictures = pictures.and_then(crate::pane::PictureReadSamples::finish);
         let continuity = if super::read_continuity::honored_for(params.format, params.source) {
@@ -1850,6 +1855,7 @@ impl App {
                     files: None,
                     commits: None,
                     folders: None,
+                    issue_base: None,
                     revision: 0,
                     truncated,
                     effective_offset,

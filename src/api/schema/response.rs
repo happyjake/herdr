@@ -317,6 +317,10 @@ pub enum ResponseResult {
         file: PaneFileInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkout: Option<super::FileCheckout>,
+        /// GitHub issues URL prefix for the opened file's checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String")]
+        issue_base: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<PaneFileText>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

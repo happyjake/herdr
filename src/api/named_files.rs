@@ -206,6 +206,7 @@ pub(super) fn handle_read(
 ) -> String {
     let capture = ReadCapture::default();
     params.named_files_capture = Some(capture.clone());
+    let named_files = params.named_files;
     let named_commits = params.named_commits && cfg!(unix);
     let named_folders = params.named_folders && cfg!(unix);
     // A text read can wait for alternate-screen harvesting and restoration.
@@ -230,6 +231,16 @@ pub(super) fn handle_read(
     let listing = shared.current();
     if !listing.config.enabled {
         return response;
+    }
+    if cfg!(unix) {
+        read.issue_base = changes::read_issue_base(shared, &listing, context);
+    }
+    if !named_files {
+        return if read.issue_base.is_some() {
+            serde_json::to_string(&reply).unwrap_or(response)
+        } else {
+            response
+        };
     }
     // Alternate-screen harvesting can replace the original window before
     // replying. In that case it clears continuity and supplies its own text.

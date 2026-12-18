@@ -6,6 +6,8 @@ use std::process::Command;
 mod checkouts;
 #[path = "changes/fixes.rs"]
 mod fixes;
+#[path = "changes/issue_tracker.rs"]
+mod issue_tracker;
 #[path = "changes/lines_and_names.rs"]
 mod lines_and_names;
 #[path = "changes/marks.rs"]

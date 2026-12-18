@@ -440,6 +440,13 @@ fn github_segment(part: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+pub(super) fn configured_issue_repository(value: &str) -> Option<IssueRepository> {
+    let names = value.trim();
+    let (owner, name) = names.split_once('/')?;
+    (github_segment(owner) && !owner.starts_with(['.', '-']) && github_segment(name))
+        .then(|| IssueRepository(names.to_owned()))
+}
+
 /// The card answers the server keeps, each with the inputs it holds for.
 #[derive(Default)]
 pub(in crate::api::named_files::changes) struct Cards {
@@ -768,7 +775,6 @@ pub(in crate::api) fn handle_commit_card(
         return failure(id, "named_files_off");
     }
     let commit = params.id.clone();
-    let pane = params.pane_id.clone();
     let resolver = {
         let listing = listing.clone();
         let api_tx = api_tx.clone();
@@ -876,44 +882,6 @@ pub(in crate::api) fn handle_commit_card(
         }
         OriginRead::Busy => return pending_card(id, commit),
     };
-    let wants_reads = origins::want_others(&message.text, origin.as_ref());
-    let mut issue_repos: Vec<_> = origin.iter().map(|origin| origin.0.clone()).collect();
-    if wants_reads || shared.changes.cards.origins.has_others(&repo) {
-        let deadline = deadline - Duration::from_millis(15);
-        let resolver = {
-            let api_tx = api_tx.clone();
-            let listing = listing.clone();
-            let shared = shared.clone();
-            let table = table.clone();
-            let repo = repo.clone();
-            move || {
-                origins::issue_repositories(
-                    pane,
-                    &api_tx,
-                    &table,
-                    &repo,
-                    wants_reads,
-                    &shared,
-                    &listing,
-                    deadline,
-                )
-            }
-        };
-        if let Some(others) = shared
-            .changes
-            .resolve(resolver)
-            .and_then(|receiver| receiver.recv_timeout(remaining(deadline)).ok())
-        {
-            for other in others {
-                if !issue_repos
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&other.0))
-                {
-                    issue_repos.push(other.0);
-                }
-            }
-        }
-    }
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
@@ -936,7 +904,6 @@ pub(in crate::api) fn handle_commit_card(
                 at: entry.at,
                 landed,
                 issue_base: origin.as_ref().map(IssueRepository::base),
-                issue_repos,
             })),
         }),
     )
@@ -945,6 +912,36 @@ pub(in crate::api) fn handle_commit_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_issue_tracker_accepts_one_owner_and_name() {
+        let base = |value| configured_issue_repository(value).map(|repo| repo.base());
+        assert_eq!(
+            base(" \tExample-Owner_1/Example.name.git\n "),
+            Some("https://github.com/Example-Owner_1/Example.name.git/issues/".into())
+        );
+        for invalid in [
+            "",
+            "  ",
+            "Owner",
+            "/Name",
+            "Owner/",
+            "Owner/Name/Extra",
+            "Owner/Name\nOther/Repo",
+            "https://github.com/Owner/Name",
+            "./Name",
+            "../Name",
+            ".Owner/Name",
+            "-Owner/Name",
+            "Owner/.",
+            "Owner/..",
+            "Owner /Name",
+            "Owner/Náme",
+            "Owner/Name?query",
+        ] {
+            assert_eq!(base(invalid), None, "{invalid:?}");
+        }
+    }
 
     #[test]
     fn issue_base_is_built_from_a_github_origin_only() {
