@@ -5,6 +5,7 @@ const GITHUB_ORIGIN: &str = "https://github.com/Fixture/Source.git";
 const ORIGIN_BASE: &str = "https://github.com/Fixture/Source/issues/";
 const TRACKER: &str = "Board-Owner/Issues_Repo.git";
 const TRACKER_BASE: &str = "https://github.com/Board-Owner/Issues_Repo/issues/";
+const POLL_INTERVAL: Duration = Duration::from_millis(1100);
 
 fn local_config(root: &Path, key: &str, value: &str) {
     git(root, &["config", "--local", key, value]);
@@ -183,6 +184,29 @@ fn issue_tracker_changes_refresh_a_cached_commit_file_preview() {
 }
 
 #[test]
+fn issue_tracker_survives_normal_polling_intervals() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    local_config(&root, "herdr.issueTracker", TRACKER);
+    let pane = fixture.pane_at(&root);
+
+    let first = read(&fixture, &pane, false);
+    assert_eq!(first["result"]["type"], "pane_read", "{first}");
+    assert_base(&first["result"]["read"], None);
+    let trackers: Vec<_> = (0..8)
+        .map(|_| {
+            thread::sleep(POLL_INTERVAL);
+            let reply = read(&fixture, &pane, false);
+            assert_eq!(reply["result"]["type"], "pane_read", "{reply}");
+            reply["result"]["read"].get("issue_base").cloned()
+        })
+        .collect();
+    assert_eq!(trackers, vec![Some(json!(TRACKER_BASE)); 8]);
+}
+
+#[test]
 fn polling_reads_share_a_stalled_issue_tracker_lookup() {
     let _lock = test_lock();
     let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
@@ -258,22 +282,34 @@ fn checkout_created_in_pane_folder(previous: Option<&str>) {
 
     git(&folder, &["init", "-q", "-b", "main"]);
     local_config(&folder, "herdr.issueTracker", TRACKER);
-    // Let the pane's next poll request a refresh, then hold the new config read.
-    thread::sleep(Duration::from_millis(1100));
+    // Keep the new lookup in flight through the second poll.
     let delay = base(&probe).join("delay-every");
-    fs::write(&delay, "0.4").unwrap();
+    fs::write(&delay, "1.5").unwrap();
     let before = lane_calls(&probe).len();
+    thread::sleep(POLL_INTERVAL);
     let refreshing = read(fixture, &pane, false);
     assert_eq!(refreshing["result"]["type"], "pane_read", "{refreshing}");
-    assert_base(&refreshing["result"]["read"], None);
-    until(|| {
+    assert_base(&refreshing["result"]["read"], previous);
+
+    thread::sleep(POLL_INTERVAL);
+    assert!(
         lane_calls(&probe)[before..]
             .iter()
-            .any(|call| call.ends_with(" --get-all herdr.issueTracker"))
-            .then_some(())
-    });
+            .any(|call| call.ends_with(" --get-all herdr.issueTracker")),
+        "the first poll did not start a tracker refresh"
+    );
+    let awaiting = read(fixture, &pane, false);
+    assert_eq!(awaiting["result"]["type"], "pane_read", "{awaiting}");
+    let tracker = awaiting["result"]["read"].get("issue_base");
+    assert!(
+        tracker.is_none() || tracker == Some(&json!(TRACKER_BASE)),
+        "{awaiting}"
+    );
+
     fs::remove_file(delay).unwrap();
-    let refreshed = read_with_base(fixture, &pane, false, Some(TRACKER_BASE));
+    thread::sleep(POLL_INTERVAL);
+    let refreshed = read(fixture, &pane, false);
+    assert_eq!(refreshed["result"]["type"], "pane_read", "{refreshed}");
     assert_base(&refreshed["result"]["read"], Some(TRACKER_BASE));
     let opened = fixture.request("pane.file.open", json!({"pane_id":pane,"file_id":id}));
     assert_eq!(opened["result"]["text"]["content"], "note\n", "{opened}");

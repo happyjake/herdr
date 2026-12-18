@@ -17,7 +17,7 @@ const KEPT_FOR: Duration = Duration::from_secs(600);
 const KEPT_FOLDERS: usize = 64;
 const WORKERS: usize = 4;
 const WAIT: Duration = Duration::from_millis(120);
-// A polled read can reuse a recently checked association between refreshes.
+// Interval between background checks requested by polling reads.
 const POLL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -105,23 +105,25 @@ impl Trackers {
             return Lookup::default();
         };
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let previous = state.kept.get(folder).filter(|kept| {
-            kept.generation == policy.generation && kept.resolved.elapsed() < KEPT_FOR
-        });
+        let kept = state
+            .kept
+            .get(folder)
+            .filter(|kept| kept.generation == policy.generation);
+        let previous = kept.filter(|kept| kept.resolved.elapsed() < KEPT_FOR);
         let mut lookup = Lookup {
             generation: policy.generation,
             ..Lookup::default()
         };
+        if !check_now {
+            lookup.cached = kept.and_then(|kept| kept.value.clone());
+            if previous.is_some_and(|kept| kept.checked.elapsed() < POLL_CHECK_INTERVAL) {
+                return lookup;
+            }
+        }
         if let Some(flight) = state.running.get(folder) {
             if flight.generation == policy.generation {
                 lookup.flight = Some(flight.clone());
             }
-            return lookup;
-        }
-        if let Some(kept) =
-            previous.filter(|kept| !check_now && kept.checked.elapsed() < POLL_CHECK_INTERVAL)
-        {
-            lookup.cached.clone_from(&kept.value);
             return lookup;
         }
         if state.running.len() >= WORKERS {
