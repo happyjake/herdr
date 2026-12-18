@@ -18,7 +18,6 @@ pub(in crate::api::named_files::changes::commit_files) struct PreviewKey {
     level: Option<u32>,
     width: Option<u32>,
     id_bytes: usize,
-    issue_base: Option<String>,
 }
 
 impl PreviewKey {
@@ -28,7 +27,6 @@ impl PreviewKey {
         listing: &Arc<Listing>,
         params: &PaneFileOpenParams,
         id: &str,
-        issue_base: Option<String>,
     ) -> Self {
         // Most clients can share one preview regardless of their request ids.
         // Leave room for the escaped id when the response reaches its cap.
@@ -41,7 +39,6 @@ impl PreviewKey {
             level: params.preview,
             width: params.width_px,
             id_bytes: id_bytes.max(256),
-            issue_base,
         }
     }
 
@@ -53,7 +50,6 @@ impl PreviewKey {
             && self.level == other.level
             && self.width == other.width
             && self.id_bytes == other.id_bytes
-            && self.issue_base == other.issue_base
     }
 }
 

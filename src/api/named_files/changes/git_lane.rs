@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::super::{Listing, PaneFiles};
+use super::super::{policy::Policy, Listing, PaneFiles};
 use super::checkout::{Answer, CheckoutFactsStamp, Query, Work};
 use super::commits::Cards;
 use super::repository::Repository;
@@ -47,6 +47,7 @@ pub(in crate::api::named_files) struct Lane {
     confirming: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
     pub(super) cards: Arc<Cards>,
+    pub(super) trackers: Arc<super::issue_tracker::Trackers>,
     pub(super) commit_bytes: Arc<super::commit_files::BytesCache>,
 }
 
@@ -276,7 +277,6 @@ impl Flight {
     fn wanted(&self) -> bool {
         if self.cancelled.load(Ordering::Acquire)
             || matches!(self.work.query, Query::NamedBatch { deadline, .. } if Instant::now() >= deadline)
-            || matches!(&self.work.query, Query::IssueOrigin(query) if Instant::now() >= query.until)
         {
             return false;
         }
@@ -939,7 +939,6 @@ impl CheckoutSlot {
                 commit_bytes: &self.lane.commit_bytes,
                 deadline: match flight.work.query {
                     Query::NamedBatch { deadline, .. } => deadline,
-                    Query::IssueOrigin(ref query) => query.until,
                     Query::WorkSearch(_) => Instant::now() + work_search_job_limit(),
                     _ => Instant::now() + JOB_LIMIT,
                 },
@@ -989,14 +988,6 @@ impl CheckoutSlot {
             if let (Query::Card(query), Answer::Card(parts)) = (&flight.work.query, answer.as_ref())
             {
                 self.lane.cards.keep(&flight.work.repo, query, parts);
-            }
-            if let (Query::IssueOrigin(query), Answer::IssueOrigin(origin)) =
-                (&flight.work.query, answer.as_ref())
-            {
-                self.lane
-                    .cards
-                    .origins
-                    .keep(&flight.work.repo, query, origin.clone());
             }
             if let (Query::CommitBlob(query), Answer::CommitBytes(bytes)) =
                 (&flight.work.query, answer.as_ref())
@@ -1086,10 +1077,7 @@ impl CheckoutSlot {
                         ) | (Query::Index(_), Answer::RepositoryRefused)
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
-                } else if matches!(
-                    flight.work.query,
-                    Query::WorkSearch(_) | Query::IssueOrigin(_)
-                ) {
+                } else if matches!(flight.work.query, Query::WorkSearch(_)) {
                     false
                 } else {
                     !matches!(ready.answer.as_ref(), Answer::Superseded)
@@ -1499,7 +1487,8 @@ impl Command {
                 "config",
                 "--local",
                 "--no-includes",
-                "--get",
+                "--null",
+                "--get-all",
                 "herdr.issueTracker",
             ],
             // The line range, `--` and the path follow.
@@ -1723,43 +1712,6 @@ impl Git<'_> {
         self.run(root, operation, args, excludes, read_metadata)
     }
 
-    pub(super) fn issue_tracker(
-        &self,
-    ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
-        use super::commits::{configured_issue_repository, issue_repository};
-
-        match self.issue_config(Command::IssueTracker, configured_issue_repository)? {
-            Some(tracker) => Ok(Some(tracker)),
-            None => self.issue_config(Command::OriginUrl, issue_repository),
-        }
-    }
-
-    /// Local config uses the pinned Git directory and never reads includes.
-    fn issue_config(
-        &self,
-        command: Command,
-        parse: fn(&str) -> Option<super::commits::origins::IssueRepository>,
-    ) -> io::Result<Option<super::commits::origins::IssueRepository>> {
-        use super::commits::ORIGIN_URL_BYTES;
-
-        self.run_pinned(command, &[], None, |_, stdout| {
-            // Git adds one newline. One more byte distinguishes a full
-            // value from a prefix, even if the value itself ends in a newline.
-            let mut output = Vec::new();
-            stdout
-                .take((ORIGIN_URL_BYTES + 2) as u64)
-                .read_to_end(&mut output)?;
-            if output.len() > ORIGIN_URL_BYTES + 1 {
-                return Ok((None, true));
-            }
-            let repository = output
-                .strip_suffix(b"\n")
-                .and_then(|value| parse(std::str::from_utf8(value).ok()?));
-            Ok((repository, false))
-        })
-        .map(Option::flatten)
-    }
-
     pub(super) fn run<T: Send>(
         &self,
         root: &Path,
@@ -1820,8 +1772,6 @@ impl Git<'_> {
         excludes: Option<&OsStr>,
         read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
-        self.check()?;
-        let repo = &self.flight.work.repo;
         let policy = self
             .flight
             .work
@@ -1829,7 +1779,84 @@ impl Git<'_> {
             .policy
             .get()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        repo.recheck(&policy.policy)?;
+        PinnedGit {
+            repo: &self.flight.work.repo,
+            policy: &policy.policy,
+            check: &|| self.check(),
+        }
+        .run(operation, args, excludes, read)
+    }
+}
+
+pub(super) fn issue_tracker(repo: &Repository, policy: &Policy) -> io::Result<Option<String>> {
+    use super::commits::{configured_issue_repository, issue_repository};
+
+    let deadline = Instant::now() + JOB_LIMIT;
+    let git = PinnedGit {
+        repo,
+        policy,
+        check: &|| {
+            if Instant::now() < deadline {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        },
+    };
+    let tracker =
+        match git.issue_config(Command::IssueTracker, b'\0', configured_issue_repository)? {
+            Some(tracker) => Some(tracker),
+            None => git.issue_config(Command::OriginUrl, b'\n', issue_repository)?,
+        };
+    Ok(tracker.map(|repo| repo.base()))
+}
+
+struct PinnedGit<'a> {
+    repo: &'a Repository,
+    policy: &'a Policy,
+    check: &'a dyn Fn() -> io::Result<()>,
+}
+
+impl PinnedGit<'_> {
+    fn issue_config(
+        &self,
+        operation: Command,
+        delimiter: u8,
+        parse: fn(&str) -> Option<super::commits::IssueRepository>,
+    ) -> io::Result<Option<super::commits::IssueRepository>> {
+        use super::commits::ORIGIN_URL_BYTES;
+
+        self.run(operation, &[], None, |_, stdout| {
+            // Read one extra byte to distinguish a complete value from a prefix.
+            let mut output = Vec::new();
+            stdout
+                .take((ORIGIN_URL_BYTES + 2) as u64)
+                .read_to_end(&mut output)?;
+            if output.len() > ORIGIN_URL_BYTES + 1 {
+                return Ok((None, true));
+            }
+            let repository = output.strip_suffix(&[delimiter]).and_then(|value| {
+                // NUL framing distinguishes duplicate values from whitespace in one value.
+                if delimiter == 0 && value.contains(&0) {
+                    return None;
+                }
+                parse(std::str::from_utf8(value).ok()?)
+            });
+            Ok((repository, false))
+        })
+        .map(Option::flatten)
+    }
+
+    fn run<T: Send>(
+        &self,
+        operation: Command,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
+        read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
+    ) -> io::Result<Option<T>> {
+        (self.check)()?;
+        let repo = self.repo;
+        repo.recheck(self.policy)?;
         let mut command = crate::noninteractive_process::command("git");
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
@@ -1936,7 +1963,7 @@ impl Git<'_> {
             let mut reader = Some(reader);
             let mut joined = None;
             let status = loop {
-                self.check()?;
+                (self.check)()?;
                 // A descendant holding stdout open must remain in the killable group.
                 if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
                     if let Some(reader) = reader.take() {

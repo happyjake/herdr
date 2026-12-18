@@ -1814,11 +1814,11 @@ same policy, refusals, hold, and Git lane limits apply as for the patch.
 
 With this capability, pass a changed-file id from the same pane as
 `file_id` to `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, or
-`pane.file.ticket`. These calls use the named-file limits and recheck the
-working file under the same policy without running Git. An id outside the
-pane's table returns `file_unknown`, and a missing working file returns
-`file_gone`. Release a ticket with `pane.file.ticket.drop` using the
-ticket alone.
+`pane.file.ticket`. These calls use the named-file limits and validate the
+working file on disk under the same policy. File opens may run `git config`
+in the background to resolve the Issue tracker. An id outside the pane's
+table returns `file_unknown`, and a missing working file returns `file_gone`.
+Release a ticket with `pane.file.ticket.drop` using the ticket alone.
 
 **Checkout tree and Named folders.** With `capabilities.named_files.tree:
 true`, call `pane.tree` with `{pane_id}` for the pane's checkout root,
@@ -2118,11 +2118,12 @@ recently used. The card calls also return the pane errors,
 pane's working checkout, and `pane.file.open` carries `result.issue_base`
 for the opened file's checkout. A checkout can set its GitHub tracker with
 `git config --local herdr.issueTracker OWNER/NAME`. Linked worktrees share
-that setting. A missing or malformed setting falls back to the checkout's
-github.com origin. The server caches the result for ten minutes or until
-local config changes. The URL has the form
-`https://github.com/OWNER/NAME/issues/` and is omitted when the checkout or
-its GitHub tracker cannot be resolved.
+that setting. A missing, malformed, or repeated setting falls back to the
+checkout's github.com origin. The server resolves the tracker in the
+background and caches the result for ten minutes or until local config
+changes. The URL has the form `https://github.com/OWNER/NAME/issues/`.
+Replies omit the field while waiting for a tracker or when the checkout
+has none.
 
 **Named commits.** When the pong includes
 `capabilities.named_files.named_commits: true`, send `named_commits: true`

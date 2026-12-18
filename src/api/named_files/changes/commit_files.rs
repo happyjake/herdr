@@ -557,6 +557,7 @@ fn handle(
                 return Err(PrepareError::Error("change_refused"));
             }
             let stamp = ObjectStamp::read(&repo, &entry.commit);
+            let mut tracker_folder = None;
             let result = match request {
                 Request::Diff { id, hunks } => {
                     let ready = submit(
@@ -600,10 +601,10 @@ fn handle(
                         .as_deref()
                         .filter(|_| entry.row.new_mode != "160000")
                         .ok_or(PrepareError::Error("file_gone"))?;
+                    let version = version(&entry.commit, oid, &entry.row.target.path);
                     let slice = match &request {
                         Request::Chunk(params) => {
-                            if params.version != version(&entry.commit, oid, &entry.row.target.path)
-                            {
+                            if params.version != version {
                                 return Err(PrepareError::Error("invalid_params"));
                             }
                             blob::Slice::Chunk(params.offset)
@@ -640,18 +641,13 @@ fn handle(
                     };
                     match request {
                         Request::Open(params) => {
-                            let issue_base = shared
-                                .changes
-                                .cards
-                                .origins
-                                .issue_base(&shared, &listing, &table, &repo, deadline);
+                            tracker_folder = Some(repo.root.clone());
                             let key = blob::PreviewKey::new(
                                 query.clone(),
                                 entry.row.target.path.clone(),
                                 &listing,
                                 &params,
                                 &response_id,
-                                issue_base.clone(),
                             );
                             let preview = if let Some(preview) = cache.preview(&key) {
                                 preview
@@ -668,7 +664,7 @@ fn handle(
                                             &policy.policy,
                                             &entry,
                                             &params,
-                                            issue_base,
+                                            version,
                                             bytes,
                                         )
                                     })
@@ -695,7 +691,7 @@ fn handle(
             if !Arc::ptr_eq(&listing, &shared.current()) {
                 return Err(PrepareError::Pending);
             }
-            Ok(result)
+            Ok((result, tracker_folder.map(|folder| (folder, table))))
         }
     };
     match shared
@@ -703,7 +699,12 @@ fn handle(
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
-        Some(Ok(result)) => result,
+        Some(Ok((result, tracker))) => {
+            let issue_base = tracker.and_then(|(folder, table)| {
+                super::wait_for_issue_base(shared, &listing, &table, &folder)
+            });
+            super::super::open::add_issue_base(result, issue_base)
+        }
         Some(Err(PrepareError::Api(response))) => response,
         Some(Err(PrepareError::Error(code))) => failure(id, code),
         _ => request.pending(id),

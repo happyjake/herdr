@@ -3,6 +3,7 @@ pub(super) mod checkouts;
 mod commit_files;
 mod commits;
 mod git_lane;
+mod issue_tracker;
 mod named_commits;
 mod past;
 pub(super) mod repository;
@@ -91,24 +92,41 @@ pub(super) fn read_issue_base(
     listing: &Arc<Listing>,
     context: &super::ReadContext,
 ) -> Option<String> {
-    let cwd = working_folder(Some(&context.folders), context.initial_cwd.as_deref())?;
-    issue_base_at(shared, listing, &context.table, &cwd)
+    let table = context.table.upgrade()?;
+    if table.is_retired() {
+        return None;
+    }
+    let cwd = context
+        .folders
+        .working_folder()
+        .or_else(|| context.initial_cwd.clone())?;
+    let issue_base = shared
+        .changes
+        .trackers
+        .lookup(listing, &cwd, false)
+        .cached();
+    if Arc::ptr_eq(listing, &shared.current()) {
+        issue_base
+    } else {
+        None
+    }
 }
 
-pub(super) fn issue_base_at(
+pub(super) fn wait_for_issue_base(
     shared: &SharedNamedFiles,
     listing: &Arc<Listing>,
-    table: &Weak<PaneFiles>,
+    table: &PaneFiles,
     folder: &Path,
 ) -> Option<String> {
-    let table = table.upgrade()?;
-    let policy = listing.policy.get()?;
-    let repo = Repository::discover(folder, &policy.policy).ok()?;
-    shared
+    if table.is_retired() || !Arc::ptr_eq(listing, &shared.current()) {
+        return None;
+    }
+    let base = shared
         .changes
-        .cards
-        .origins
-        .issue_base(shared, listing, &table, &repo, Instant::now() + HOLD)
+        .trackers
+        .lookup(listing, folder, true)
+        .wait(listing)?;
+    (!table.is_retired() && Arc::ptr_eq(listing, &shared.current())).then_some(base)
 }
 
 impl Context {

@@ -2255,9 +2255,6 @@ pub struct PaneFileInfo {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) checkout: Option<Box<FileCheckout>>,
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub(crate) issue_base: Option<String>,
     pub name: String,
     pub path: String,
     pub size: u64,

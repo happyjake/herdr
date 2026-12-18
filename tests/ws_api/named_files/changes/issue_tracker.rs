@@ -1,10 +1,10 @@
-use super::checkouts::{card, commits, complete};
+use super::checkouts::{base, card, commits, complete, lane_calls, stand_in};
 use super::*;
 
 const GITHUB_ORIGIN: &str = "https://github.com/Fixture/Source.git";
 const ORIGIN_BASE: &str = "https://github.com/Fixture/Source/issues/";
 const TRACKER: &str = "Board-Owner/Issues_Repo.git";
-const TRACKER_BASE: &str = "https://github.com/Board-Owner/Issues_Repo.git/issues/";
+const TRACKER_BASE: &str = "https://github.com/Board-Owner/Issues_Repo/issues/";
 
 fn local_config(root: &Path, key: &str, value: &str) {
     git(root, &["config", "--local", key, value]);
@@ -25,37 +25,65 @@ fn assert_base(result: &Value, expected: Option<&str>) {
     );
 }
 
+fn read_with_base(
+    fixture: &NamedFileServer,
+    pane: &str,
+    named_files: bool,
+    expected: Option<&str>,
+) -> Value {
+    if expected.is_some() {
+        until(|| {
+            let reply = read(fixture, pane, named_files);
+            reply["result"]["read"]
+                .get("issue_base")
+                .is_some()
+                .then_some(reply)
+        })
+    } else {
+        read(fixture, pane, named_files)
+    }
+}
+
 #[test]
 fn checkout_issue_tracker_is_used_by_read_open_and_card() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
-    for (name, origin, tracker, expected) in [
-        ("origin", GITHUB_ORIGIN, None, Some(ORIGIN_BASE)),
-        ("override", GITHUB_ORIGIN, Some(TRACKER), Some(TRACKER_BASE)),
-        ("absent", "https://example.invalid/team/source", None, None),
+    for (name, origin, trackers, expected) in [
+        ("origin", GITHUB_ORIGIN, &[][..], Some(ORIGIN_BASE)),
+        ("override", GITHUB_ORIGIN, &[TRACKER], Some(TRACKER_BASE)),
+        ("absent", "https://example.invalid/team/source", &[], None),
         (
             "local",
             "https://example.invalid/team/source",
-            Some(TRACKER),
+            &[TRACKER],
             Some(TRACKER_BASE),
         ),
         (
             "malformed",
             GITHUB_ORIGIN,
-            Some("../Issues"),
+            &["../Issues"],
+            Some(ORIGIN_BASE),
+        ),
+        (
+            "duplicate",
+            GITHUB_ORIGIN,
+            &["First/Board", "Second/Board"],
             Some(ORIGIN_BASE),
         ),
     ] {
         let root = fixture.home.join(name);
         repo(&root, "main");
         local_config(&root, "remote.origin.url", origin);
-        if let Some(tracker) = tracker {
-            local_config(&root, "herdr.issueTracker", tracker);
+        for tracker in trackers {
+            git(
+                &root,
+                &["config", "--local", "--add", "herdr.issueTracker", tracker],
+            );
         }
         let pane = fixture.pane_at(&root);
         fixture.print(&pane, "base.txt\nrows ready\n");
-        let plain = read(&fixture, &pane, false);
-        let marked = read(&fixture, &pane, true);
+        let plain = read_with_base(&fixture, &pane, false, expected);
+        let marked = read_with_base(&fixture, &pane, true, expected);
         assert_eq!(plain["result"]["type"], "pane_read", "{plain}");
         assert_eq!(marked["result"]["type"], "pane_read", "{marked}");
         assert_base(&plain["result"]["read"], expected);
@@ -71,6 +99,7 @@ fn checkout_issue_tracker_is_used_by_read_open_and_card() {
         assert_eq!(card["result"]["type"], "pane_commit", "{card}");
         assert_base(&card["result"], expected);
         assert!(card["result"].get("issue_repos").is_none(), "{card}");
+        assert_base(&read(&fixture, &pane, false)["result"]["read"], expected);
     }
 }
 
@@ -111,7 +140,7 @@ fn issue_tracker_follows_the_pane_folder_and_the_opened_file() {
     assert_base(&open["result"], Some(TRACKER_BASE));
 
     let pane = fixture.pane_at(&linked);
-    let result = read(&fixture, &pane, false);
+    let result = read_with_base(&fixture, &pane, false, Some(TRACKER_BASE));
     assert_eq!(result["result"]["type"], "pane_read", "{result}");
     assert_base(&result["result"]["read"], Some(TRACKER_BASE));
 }
@@ -151,4 +180,119 @@ fn issue_tracker_changes_refresh_a_cached_commit_file_preview() {
         before["result"]["file"]["version"]
     );
     assert_base(&after["result"], Some(TRACKER_BASE));
+}
+
+#[test]
+fn polling_reads_share_a_stalled_issue_tracker_lookup() {
+    let _lock = test_lock();
+    let probe = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &probe.fixture;
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    local_config(&root, "remote.origin.url", GITHUB_ORIGIN);
+    let pane = fixture.pane_at(&root);
+    let stall = root.join(".git/stall-origin");
+    fs::write(&stall, "").unwrap();
+    let origin_reads = || {
+        lane_calls(&probe)
+            .iter()
+            .filter(|call| call.ends_with(" --get remote.origin.url"))
+            .count()
+    };
+
+    let start = Instant::now();
+    let first = read(fixture, &pane, false);
+    assert!(start.elapsed() < Duration::from_millis(200), "{first}");
+    assert_eq!(first["result"]["type"], "pane_read", "{first}");
+    assert_base(&first["result"]["read"], None);
+    until(|| (origin_reads() == 1).then_some(()));
+    for _ in 1..20 {
+        thread::sleep(Duration::from_millis(15));
+        let reply = read(fixture, &pane, false);
+        assert_eq!(reply["result"]["type"], "pane_read", "{reply}");
+        assert_base(&reply["result"]["read"], None);
+    }
+    assert_eq!(origin_reads(), 1);
+    fs::remove_file(stall).unwrap();
+    let healed = until(|| {
+        let reply = read(fixture, &pane, false);
+        reply["result"]["read"]
+            .get("issue_base")
+            .is_some()
+            .then_some(reply)
+    });
+    assert_base(&healed["result"]["read"], Some(ORIGIN_BASE));
+    assert_eq!(origin_reads(), 1);
+}
+
+#[test]
+fn a_delayed_tracker_keeps_a_cached_commit_file_preview_available() {
+    let _lock = test_lock();
+    let probe = stand_in(&[
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+        ("HERDR_TEST_COMMIT_STALL_PREVIEW", "1"),
+    ]);
+    let fixture = &probe.fixture;
+    let root = fixture.home.join("repo");
+    repo(&root, "main");
+    local_config(&root, "remote.origin.url", GITHUB_ORIGIN);
+    let pane = fixture.pane_at(&root);
+    let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+    let files = complete(
+        fixture,
+        "pane.commit.files",
+        json!({"pane_id":pane,"id":id}),
+    );
+    let file_id = &files["result"]["files"][0]["id"];
+    let open = || fixture.request("pane.file.open", json!({"pane_id":pane,"file_id":file_id}));
+    let stall = root.join(".git/stall-origin");
+    fs::write(&stall, "").unwrap();
+    assert_base(&read(fixture, &pane, false)["result"]["read"], None);
+    until(|| {
+        lane_calls(&probe)
+            .iter()
+            .any(|call| call.ends_with(" --get remote.origin.url"))
+            .then_some(())
+    });
+    let cold = open();
+    assert_eq!(cold["result"]["text"]["content"], "original\n", "{cold}");
+    assert_base(&cold["result"], None);
+    fs::remove_file(stall).unwrap();
+    let original = until(|| {
+        let reply = open();
+        assert_eq!(reply["result"]["type"], "pane_file", "{reply}");
+        reply["result"].get("issue_base").is_some().then_some(reply)
+    });
+    assert_eq!(
+        original["result"]["text"]["content"], "original\n",
+        "{original}"
+    );
+    assert_base(&original["result"], Some(ORIGIN_BASE));
+
+    local_config(
+        &root,
+        "remote.origin.url",
+        "https://github.com/Fixture/Updated.git",
+    );
+    let delay = base(&probe).join("delay-every");
+    fs::write(&delay, "0.1").unwrap();
+    let reply = open();
+    assert_eq!(reply["result"]["text"]["content"], "original\n", "{reply}");
+    assert_eq!(
+        reply["result"]["file"]["version"],
+        original["result"]["file"]["version"]
+    );
+    assert_base(&reply["result"], None);
+    fs::remove_file(delay).unwrap();
+    let updated = until(|| {
+        let reply = open();
+        assert_eq!(reply["result"]["type"], "pane_file", "{reply}");
+        reply["result"].get("issue_base").is_some().then_some(reply)
+    });
+    assert_base(
+        &updated["result"],
+        Some("https://github.com/Fixture/Updated/issues/"),
+    );
+    let renders = fs::read_to_string(base(&probe).join("preview-renders")).unwrap();
+    assert_eq!(renders.lines().count(), 1, "{renders}");
 }

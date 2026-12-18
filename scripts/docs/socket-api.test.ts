@@ -10,5 +10,6 @@ test('the socket API lists the named-file methods together', async () => {
   const methods = Array.from(paneMethods?.matchAll(/`(pane\.files|pane\.file\.[a-z.]+)`/g) ?? [], match => match[1]);
   expect(methods).toEqual([
     'pane.files', 'pane.file.open', 'pane.file.stat', 'pane.file.chunk', 'pane.file.ticket', 'pane.file.ticket.drop',
+    'pane.file.search', 'pane.file.related', 'pane.file.history',
   ]);
 });

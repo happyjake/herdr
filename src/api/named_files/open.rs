@@ -250,7 +250,7 @@ impl OpenState {
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
-        self.with_file(
+        let (response, folder, listing, pane) = self.with_file(
             shared,
             lookup,
             trace,
@@ -268,14 +268,20 @@ impl OpenState {
                             .file_checkout(snapshot.generation, path)
                     })
                     .map(Box::new);
-                if cfg!(unix) {
-                    file.issue_base = path.parent().and_then(|folder| {
-                        super::changes::issue_base_at(shared, &listing, &listed.pane, folder)
-                    });
-                }
-                self.preview(id, params, path, opened, trace, file)
+                let response = self.preview(id, params, path, opened, trace, file)?;
+                let folder = path.parent().map(Path::to_path_buf);
+                Ok((response, folder, listing, listed.pane))
             },
-        )
+        )?;
+        let issue_base = if cfg!(unix) {
+            folder.and_then(|folder| {
+                let pane = pane.upgrade()?;
+                super::changes::wait_for_issue_base(shared, &listing, &pane, &folder)
+            })
+        } else {
+            None
+        };
+        Ok(add_issue_base(response, issue_base))
     }
 
     fn with_file<T>(
@@ -442,7 +448,6 @@ impl OpenState {
     ) -> Result<PaneFileInfo, Failure> {
         Ok(PaneFileInfo {
             checkout: None,
-            issue_base: None,
             name: path
                 .file_name()
                 .ok_or(Failure::Refused)?
@@ -841,7 +846,7 @@ fn encode_with(
         id,
         ResponseResult::PaneFile {
             checkout: file.checkout.take().map(|checkout| *checkout),
-            issue_base: file.issue_base.take(),
+            issue_base: None,
             file,
             text,
             image,
@@ -861,6 +866,22 @@ fn encode_result(id: &str, result: ResponseResult) -> Result<String, Failure> {
     (reply.len() < MAX_INITIAL_REQUEST_BYTES)
         .then_some(reply)
         .ok_or(Failure::Refused)
+}
+
+/// Add checkout metadata to an encoded preview without decoding its content.
+pub(super) fn add_issue_base(mut reply: String, issue_base: Option<String>) -> String {
+    const FIELD: &str = ",\"issue_base\":";
+    let encoded = issue_base.and_then(|base| serde_json::to_string(&base).ok());
+    if let Some(encoded) = encoded.filter(|encoded| {
+        reply.ends_with("}}")
+            && reply.len() + FIELD.len() + encoded.len() < MAX_INITIAL_REQUEST_BYTES
+    }) {
+        reply.truncate(reply.len() - 2);
+        reply.push_str(FIELD);
+        reply.push_str(&encoded);
+        reply.push_str("}}");
+    }
+    reply
 }
 
 #[cfg(test)]

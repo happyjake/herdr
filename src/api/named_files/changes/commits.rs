@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::api::schema::{
     ChangeCheckout, ChangeListReason, CommitCard, CommitCardResult, LandedCommit, PaneCommit,
@@ -32,9 +32,6 @@ const COMMITS_PER_PANE: usize = 2_048;
 const KEPT_PER_REPOSITORY: usize = 512;
 const KEPT_REPOSITORIES: usize = 64;
 const PATHS_THEN: usize = 4_096;
-
-pub(super) mod origins;
-use origins::{IssueRepository, OriginRead, Origins};
 
 // Commit ids are unique across panes, so one pane's id is unknown to another.
 static NEXT_COMMIT: AtomicU64 = AtomicU64::new(1);
@@ -375,7 +372,16 @@ fn message(object: &[u8]) -> Message {
     }
 }
 
-/// The owner and name of a github.com origin.
+/// The owner and name of a GitHub issue tracker.
+pub(super) struct IssueRepository(String);
+
+impl IssueRepository {
+    pub(super) fn base(&self) -> String {
+        format!("https://github.com/{}/issues/", self.0)
+    }
+}
+
+/// Resolve the GitHub repository named by an origin URL.
 pub(super) fn issue_repository(url: &str) -> Option<IssueRepository> {
     if url.len() > ORIGIN_URL_BYTES
         || url.bytes().any(|byte| byte.is_ascii_control())
@@ -426,6 +432,10 @@ pub(super) fn issue_repository(url: &str) -> Option<IssueRepository> {
     };
     let path = path.strip_suffix('/').unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
+    github_repository(owner, name)
+}
+
+fn github_repository(owner: &str, name: &str) -> Option<IssueRepository> {
     let name = name.strip_suffix(".git").unwrap_or(name);
     (owner.len() <= 39 && name.len() <= 100 && github_segment(owner) && github_segment(name))
         .then(|| IssueRepository(format!("{owner}/{name}")))
@@ -441,17 +451,17 @@ fn github_segment(part: &str) -> bool {
 }
 
 pub(super) fn configured_issue_repository(value: &str) -> Option<IssueRepository> {
-    let names = value.trim();
-    let (owner, name) = names.split_once('/')?;
-    (github_segment(owner) && !owner.starts_with(['.', '-']) && github_segment(name))
-        .then(|| IssueRepository(names.to_owned()))
+    let (owner, name) = value.trim().split_once('/')?;
+    if owner.starts_with(['.', '-']) {
+        return None;
+    }
+    github_repository(owner, name)
 }
 
 /// The card answers the server keeps, each with the inputs it holds for.
 #[derive(Default)]
 pub(in crate::api::named_files::changes) struct Cards {
     repositories: Mutex<HashMap<PathBuf, Kept>>,
-    pub(super) origins: Origins,
 }
 
 #[derive(Default)]
@@ -472,10 +482,6 @@ impl ObjectStamp {
         let packs = packs.map(|meta| Some((meta.modified().ok()?, meta.len())));
         Some(Self(loose, packs.flatten()))
     }
-}
-
-fn config_facts(repo: &Repository) -> Option<Option<Facts>> {
-    index::facts(&repo.common_dir.join("config")).ok()
 }
 
 struct Needed {
@@ -832,13 +838,7 @@ pub(in crate::api) fn handle_commit_card(
             })
         })
         .flatten();
-    let origin = shared.changes.cards.origins.read(
-        shared,
-        &listing,
-        &table,
-        &repo,
-        Instant::now() + Duration::from_secs(30),
-    );
+    let tracker = shared.changes.trackers.lookup(&listing, &repo.root, true);
     if needs_git {
         let Some((ready, _)) = wait(submission, deadline) else {
             return pending_card(id, commit);
@@ -855,33 +855,10 @@ pub(in crate::api) fn handle_commit_card(
             _ => return pending_card(id, commit),
         }
     }
-    if table.is_retired() {
-        return failure(id, "pane_not_found");
-    }
-    if !shared.current().config.enabled {
-        return failure(id, "named_files_off");
-    }
-    if !Arc::ptr_eq(&listing, &shared.current()) {
-        return pending_card(id, commit);
-    }
     let (Some(message), Some(landed)) = (parts.message, parts.landed) else {
         return pending_card(id, commit);
     };
-    let origin = match origin {
-        OriginRead::Held(origin) => origin,
-        OriginRead::Reading(flight) => {
-            let Some(ready) = flight.wait(remaining(deadline)) else {
-                return pending_card(id, commit);
-            };
-            match ready.answer.as_ref() {
-                Answer::IssueOrigin(origin) => origin.clone(),
-                Answer::GitFailed(_) => return failure(id, "git_failed"),
-                Answer::RepositoryRefused => return failure(id, "commit_gone"),
-                _ => return pending_card(id, commit),
-            }
-        }
-        OriginRead::Busy => return pending_card(id, commit),
-    };
+    let issue_base = tracker.wait(&listing);
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
@@ -903,7 +880,7 @@ pub(in crate::api) fn handle_commit_card(
                 truncated: message.truncated,
                 at: entry.at,
                 landed,
-                issue_base: origin.as_ref().map(IssueRepository::base),
+                issue_base,
             })),
         }),
     )
@@ -915,10 +892,10 @@ mod tests {
 
     #[test]
     fn configured_issue_tracker_accepts_one_owner_and_name() {
-        let base = |value| configured_issue_repository(value).map(|repo| repo.base());
+        let base = |value: &str| configured_issue_repository(value).map(|repo| repo.base());
         assert_eq!(
             base(" \tExample-Owner_1/Example.name.git\n "),
-            Some("https://github.com/Example-Owner_1/Example.name.git/issues/".into())
+            Some("https://github.com/Example-Owner_1/Example.name/issues/".into())
         );
         for invalid in [
             "",
@@ -935,12 +912,22 @@ mod tests {
             "-Owner/Name",
             "Owner/.",
             "Owner/..",
+            "Owner/.git",
+            "Owner/..git",
             "Owner /Name",
             "Owner/Náme",
             "Owner/Name?query",
         ] {
             assert_eq!(base(invalid), None, "{invalid:?}");
         }
+        let owner = "a".repeat(39);
+        let name = "b".repeat(100);
+        assert_eq!(
+            base(&format!("{owner}/{name}.git")),
+            Some(format!("https://github.com/{owner}/{name}/issues/"))
+        );
+        assert_eq!(base(&format!("a{owner}/{name}")), None);
+        assert_eq!(base(&format!("{owner}/b{name}.git")), None);
     }
 
     #[test]

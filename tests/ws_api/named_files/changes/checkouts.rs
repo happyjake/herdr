@@ -1828,7 +1828,9 @@ fn a_card_whose_git_work_ends_between_two_asks_is_answered_by_the_next() {
     let (reply, ran) = ask("cold");
     assert_eq!(reply["result"]["message"], "Subject\n\nbody\n");
     assert_eq!(reply["result"]["landed"], true);
-    assert_eq!(ran, ["cat-file", "merge-base", "config", "config"], "cold");
+    let (config, card): (Vec<_>, Vec<_>) = ran.into_iter().partition(|call| *call == "config");
+    assert_eq!(card, ["cat-file", "merge-base"], "cold");
+    assert_eq!(config, ["config", "config"], "cold");
 
     // The default tip moves: only whether the commit landed is read again.
     fs::remove_file(&delay).unwrap();

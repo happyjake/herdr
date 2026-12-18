@@ -79,7 +79,6 @@ pub(super) enum Query {
     },
     /// What a commit card still needs.
     Card(Box<commits::CardQuery>),
-    IssueOrigin(commits::origins::OriginQuery),
     NamedBatch {
         words: Vec<String>,
         deadline: Instant,
@@ -255,7 +254,6 @@ pub(super) enum Answer {
     Worktrees(Box<checkouts::Worktrees>),
     Landed(Box<commits::Landed>),
     Card(Box<commits::CardParts>),
-    IssueOrigin(Option<commits::origins::IssueRepository>),
     NamedBatch(Box<named_commits::Batch>),
     CommitFiles(Arc<commit_files::Files>),
     CommitBytes(Arc<commit_files::Bytes>),
@@ -381,7 +379,6 @@ impl Work {
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
             Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
             Query::Card(card) => commits::card(git, &self.repo, card),
-            Query::IssueOrigin(_) => git.issue_tracker().map(Answer::IssueOrigin),
             Query::NamedBatch { words, .. } => named_commits::read_batch(git, words)
                 .map(|batch| Answer::NamedBatch(Box::new(batch))),
             Query::CommitFiles { oid, .. } => commit_files::read_files(git, &self.repo, oid),

@@ -531,7 +531,7 @@ fn tree_slice_tries_relative_paths_in_started_checkout_order_after_the_pane() {
 }
 
 #[test]
-fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
+fn tree_slice_read_counts_disk_probes_without_git_for_file_marks() {
     let _lock = test_lock();
     let probe = stand_in(&[
         ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
@@ -578,12 +578,22 @@ fn tree_slice_read_counts_each_disk_probe_and_never_starts_git() {
         .parse()
         .unwrap();
     assert_eq!(count, 120, "40 local folders plus 40 two-root files");
+    assert_tracker_config_calls(&settled_calls(&probe, offset));
+
+    let offset = lane_calls(&probe).len();
+    read(fixture, &pane, true, 110);
     assert!(
         settled_calls(&probe, offset).is_empty(),
         "{}",
         probe.calls()
     );
     fs::remove_file(stall).unwrap();
+}
+
+fn assert_tracker_config_calls(calls: &[String]) {
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert!(calls[0].ends_with(" config --local --no-includes --null --get-all herdr.issueTracker"));
+    assert!(calls[1].ends_with(" config --local --no-includes --get remote.origin.url"));
 }
 
 #[test]
@@ -621,10 +631,7 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
         reply["result"]["issue_base"],
         "https://github.com/Fixture/Other/issues/"
     );
-    let cold_calls = settled_calls(&probe, offset);
-    assert_eq!(cold_calls.len(), 2, "{cold_calls:#?}");
-    assert!(cold_calls[0].ends_with(" config --local --no-includes --get herdr.issueTracker"));
-    assert!(cold_calls[1].ends_with(" config --local --no-includes --get remote.origin.url"));
+    assert_tracker_config_calls(&settled_calls(&probe, offset));
 
     let offset = lane_calls(&probe).len();
     assert_eq!(file_open(fixture, &pane, &inside), reply);
