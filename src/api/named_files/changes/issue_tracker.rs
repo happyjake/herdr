@@ -17,7 +17,7 @@ const KEPT_FOR: Duration = Duration::from_secs(600);
 const KEPT_FOLDERS: usize = 64;
 const WORKERS: usize = 4;
 const WAIT: Duration = Duration::from_millis(120);
-// A polled read can reuse the last tracker while a worker checks the config.
+// A polled read can reuse a recently checked association between refreshes.
 const POLL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -32,20 +32,29 @@ struct State {
 #[derive(Clone)]
 struct Kept {
     generation: u64,
-    config: Option<(PathBuf, Option<Facts>)>,
+    checkout: Option<CheckoutStamp>,
     value: Option<String>,
     resolved: Instant,
     checked: Instant,
 }
 
-impl Kept {
-    fn recheck(mut self) -> Option<Self> {
-        let (path, stamp) = self.config.as_ref()?;
-        if &index::facts(path).ok()? != stamp {
-            return None;
+#[derive(Clone, PartialEq, Eq)]
+struct CheckoutStamp {
+    repo: Repository,
+    config: Option<Facts>,
+}
+
+impl CheckoutStamp {
+    fn discover(folder: &Path, policy: &PolicySnapshot) -> Option<Option<Self>> {
+        let folder = folder.canonicalize().ok()?;
+        match Repository::discover(&folder, &policy.policy) {
+            Ok(repo) => {
+                let config = index::facts(&repo.common_dir.join("config")).ok()?;
+                Some(Some(Self { repo, config }))
+            }
+            Err(DiscoveryError::Missing | DiscoveryError::Refused) => Some(None),
+            Err(DiscoveryError::Invalid) => None,
         }
-        self.checked = Instant::now();
-        Some(self)
     }
 }
 
@@ -103,20 +112,16 @@ impl Trackers {
             generation: policy.generation,
             ..Lookup::default()
         };
-        if let Some(kept) = previous {
-            let checked = kept.config.is_none()
-                || (!check_now && kept.checked.elapsed() < POLL_CHECK_INTERVAL);
-            if checked || !check_now {
-                lookup.cached.clone_from(&kept.value);
-            }
-            if checked {
-                return lookup;
-            }
-        }
         if let Some(flight) = state.running.get(folder) {
             if flight.generation == policy.generation {
                 lookup.flight = Some(flight.clone());
             }
+            return lookup;
+        }
+        if let Some(kept) =
+            previous.filter(|kept| !check_now && kept.checked.elapsed() < POLL_CHECK_INTERVAL)
+        {
+            lookup.cached.clone_from(&kept.value);
             return lookup;
         }
         if state.running.len() >= WORKERS {
@@ -133,18 +138,7 @@ impl Trackers {
         let folder = folder.to_path_buf();
         let request_folder = folder.clone();
         if crate::thread_spawn::spawn_named("herdr-issue-tracker", move || {
-            let kept = match previous.and_then(Kept::recheck) {
-                Some(kept) => Some(kept),
-                None => {
-                    cache
-                        .0
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .kept
-                        .remove(&request_folder);
-                    resolve(&request_folder, &policy)
-                }
-            };
+            let kept = cache.refresh(&request_folder, &policy, previous);
             let mut state = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
             let value = kept.as_ref().and_then(|kept| kept.value.clone());
             if let Some(kept) = kept {
@@ -161,6 +155,45 @@ impl Trackers {
         }
         lookup
     }
+
+    fn refresh(
+        &self,
+        folder: &Path,
+        policy: &PolicySnapshot,
+        previous: Option<Kept>,
+    ) -> Option<Kept> {
+        let discovered = CheckoutStamp::discover(folder, policy);
+        if let Some(mut kept) = previous.filter(|kept| discovered.as_ref() == Some(&kept.checkout))
+        {
+            kept.checked = Instant::now();
+            return Some(kept);
+        }
+
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .kept
+            .remove(folder);
+        let checkout = discovered?;
+        let value = if let Some(stamp) = &checkout {
+            let value = git_lane::issue_tracker(&stamp.repo, &policy.policy).ok()?;
+            // The folder can move into another checkout while Git is running.
+            if CheckoutStamp::discover(folder, policy).as_ref() != Some(&checkout) {
+                return None;
+            }
+            value
+        } else {
+            None
+        };
+        let now = Instant::now();
+        Some(Kept {
+            generation: policy.generation,
+            checkout,
+            value,
+            resolved: now,
+            checked: now,
+        })
+    }
 }
 
 impl State {
@@ -174,29 +207,4 @@ impl State {
             }
         }
     }
-}
-
-fn resolve(folder: &Path, policy: &PolicySnapshot) -> Option<Kept> {
-    let folder = folder.canonicalize().ok()?;
-    let (config, value) = match Repository::discover(&folder, &policy.policy) {
-        Ok(repo) => {
-            let path = repo.common_dir.join("config");
-            let stamp = index::facts(&path).ok()?;
-            let value = git_lane::issue_tracker(&repo, &policy.policy).ok()?;
-            if index::facts(&path).ok().as_ref() != Some(&stamp) {
-                return None;
-            }
-            (Some((path, stamp)), value)
-        }
-        Err(DiscoveryError::Missing | DiscoveryError::Refused) => (None, None),
-        Err(DiscoveryError::Invalid) => return None,
-    };
-    let now = Instant::now();
-    Some(Kept {
-        generation: policy.generation,
-        config,
-        value,
-        resolved: now,
-        checked: now,
-    })
 }

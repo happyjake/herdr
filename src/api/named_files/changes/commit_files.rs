@@ -699,12 +699,21 @@ fn handle(
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
-        Some(Ok((result, tracker))) => {
-            let issue_base = tracker.and_then(|(folder, table)| {
-                super::wait_for_issue_base(shared, &listing, &table, &folder)
-            });
+        Some(Ok((result, Some((folder, table))))) => {
+            let issue_base = super::wait_for_issue_base(shared, &listing, &table, &folder);
+            if table.is_retired() {
+                return failure(id, "pane_not_found");
+            }
+            if !Arc::ptr_eq(&listing, &shared.current()) {
+                return if shared.enabled() {
+                    request.pending(id)
+                } else {
+                    failure(id, "named_files_off")
+                };
+            }
             super::super::open::add_issue_base(result, issue_base)
         }
+        Some(Ok((result, None))) => result,
         Some(Err(PrepareError::Api(response))) => response,
         Some(Err(PrepareError::Error(code))) => failure(id, code),
         _ => request.pending(id),
