@@ -380,12 +380,8 @@ fn change_review_hashes_agree_move_and_survive_restart() {
         .unwrap()
         .set_len(9 * 1024 * 1024)
         .unwrap();
-    let start = || {
-        let fixture = NamedFileServer::start();
-        let pane = fixture.pane_at(&root);
-        (fixture, pane)
-    };
-    let (fixture, pane) = start();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane_at(&root);
     let hashes = |fixture: &NamedFileServer, pane: &str, list: &Value| {
         let mut hashes = Vec::new();
         for path in [
@@ -441,9 +437,9 @@ fn change_review_hashes_agree_move_and_survive_restart() {
         assert_eq!(row["hash"] == first[index], index > 1, "{path}");
     }
     let second = hashes(&fixture, &pane, &changed);
-    drop(fixture);
 
-    let (fixture, pane) = start();
+    // The pane is not made again: the state the first run saved holds it.
+    let fixture = fixture.restart();
     let restarted = listed(&fixture, &pane);
     assert_eq!(restarted["checkout"]["id"], original_list["checkout"]["id"]);
     assert_eq!(hashes(&fixture, &pane, &restarted), second);

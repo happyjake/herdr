@@ -231,6 +231,20 @@ impl NamedFileServer {
         }
     }
 
+    /// Stops the server and starts it again on the same home, configuration
+    /// and saved state.
+    fn restart(mut self) -> Self {
+        let server = self.server.take().unwrap();
+        unix_request(&server.socket_path, &request("server.stop", json!({})));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.socket_path.exists() {
+            assert!(Instant::now() < deadline, "the server did not stop");
+            thread::sleep(Duration::from_millis(25));
+        }
+        drop(server.child);
+        Self::start_with(server.base, "", &[])
+    }
+
     fn request(&self, method: &str, params: Value) -> Value {
         unix_request(
             &self.server.as_ref().unwrap().socket_path,
