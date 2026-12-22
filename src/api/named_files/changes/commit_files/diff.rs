@@ -7,7 +7,7 @@ use crate::api::schema::{ChangeHunks, ChangeKind, ChangeOpenResult};
 
 use super::super::checkout::{self, invalid, oid, Target};
 use super::super::commits::ObjectStamp;
-use super::super::git_lane::{path_from_git, Command, Git};
+use super::super::git_lane::{path_from_git, Command, Git, GitFailure};
 use super::super::past::header_names_only;
 use super::super::repository::Repository;
 use super::super::Answer;
@@ -42,7 +42,7 @@ pub(in crate::api::named_files::changes) fn read_files(
         None,
     ) {
         Ok(Some(raw)) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Answer::CommitGone),
+        Err(error) if GitFailure::is_missing(&error) => return Ok(Answer::CommitGone),
         Err(error) => return Err(error),
         Ok(None) => return Err(invalid()),
     };
@@ -240,7 +240,7 @@ pub(in crate::api::named_files::changes) fn read_patch(
     match read {
         Ok(Some(diff)) => Ok(Answer::CommitFilePatch(Box::new(diff))),
         Ok(None) => Err(invalid()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Answer::CommitGone),
+        Err(error) if GitFailure::is_missing(&error) => Ok(Answer::CommitGone),
         Err(error) => Err(error),
     }
 }

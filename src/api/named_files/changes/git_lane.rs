@@ -2023,41 +2023,37 @@ impl PinnedGit<'_> {
         read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
         let result = self.run_command(operation, args, excludes, read);
-        // Each of these names its commit first.
-        if matches!(
-            operation,
-            Command::CommitPatch
-                | Command::CommitPatchAlone
-                | Command::Message
-                | Command::IsAncestor
-        ) && result.as_ref().is_err_and(GitFailure::is_missing)
-            && !self.commit_missing(args)
-        {
-            let kind = io::ErrorKind::InvalidData;
-            return Err(io::Error::new(kind, GitFailure { kind }));
-        }
-        if !matches!(operation, Command::Blame)
-            || !result.as_ref().is_err_and(GitFailure::is_missing)
-        {
+        if !result.as_ref().is_err_and(GitFailure::is_missing) {
             return result;
         }
-        let path = args.last().ok_or(io::ErrorKind::InvalidInput)?;
-        let held = self.run_command(Command::BlamePath, &[path], None, |_, stdout| {
-            read_metadata(stdout).map(|output| (output, false))
-        });
-        let kind = match held {
-            Ok(Some(entry)) if !is_file_entry(&entry) => io::ErrorKind::NotFound,
-            Ok(_) | Err(_) => io::ErrorKind::InvalidData,
+        // Git exits the same way for all it cannot do, so ask it whether it
+        // holds what the command names.
+        let missing = if matches!(operation, Command::Blame) {
+            let path = args.last().ok_or(io::ErrorKind::InvalidInput)?;
+            let held = self.run_command(Command::BlamePath, &[path], None, |_, stdout| {
+                read_metadata(stdout).map(|output| (output, false))
+            });
+            matches!(held, Ok(Some(entry)) if !is_file_entry(&entry))
+        } else {
+            self.commit_missing(args)
+        };
+        let kind = if missing {
+            io::ErrorKind::NotFound
+        } else {
+            io::ErrorKind::InvalidData
         };
         Err(io::Error::new(kind, GitFailure { kind }))
     }
 
+    /// Whether git says it does not hold the commit `args` name: the first
+    /// object id, which options can precede and `--` ends.
     fn commit_missing(&self, args: &[&OsStr]) -> bool {
         use std::io::Write as _;
 
         let Some(oid) = args
-            .first()
-            .and_then(|arg| super::checkout::oid(arg.as_encoded_bytes()).ok())
+            .iter()
+            .take_while(|arg| arg.as_encoded_bytes() != b"--")
+            .find_map(|arg| super::checkout::oid(arg.as_encoded_bytes()).ok())
         else {
             return false;
         };
@@ -2229,13 +2225,11 @@ impl PinnedGit<'_> {
                     | Command::CommitPatch
                     | Command::CommitPatchAlone
                     | Command::Message
-                    | Command::IsAncestor => {
+                    | Command::IsAncestor
+                    | Command::CommitFiles
+                    | Command::CommitFilePatch { .. } => {
                         let kind = io::ErrorKind::NotFound;
                         return Err(io::Error::new(kind, GitFailure { kind }));
-                    }
-                    // Git knows no such commit.
-                    Command::CommitFiles | Command::CommitFilePatch { .. } => {
-                        return Err(io::ErrorKind::NotFound.into());
                     }
                     _ => {}
                 }
@@ -2513,6 +2507,38 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert!(GitFailure::is_missing(&error));
         }
+    }
+
+    #[test]
+    fn a_failed_commit_file_command_asks_whether_the_commit_is_missing() {
+        let repo = TestRepository::new();
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+        let (head, tree) = (head.trim(), tree.trim());
+        let none = "1".repeat(head.len());
+        let missing = |oid: &str| {
+            let patch = |hunks| Command::CommitFilePatch { hunks };
+            [
+                (Command::CommitFiles, vec![oid, "--"]),
+                (patch(false), vec![oid, "--", "old.txt", "first.txt"]),
+                // A file that was not renamed has an option before its commit.
+                (patch(false), vec!["--no-renames", oid, "--", "first.txt"]),
+                (patch(true), vec!["--no-renames", oid, "--", "first.txt"]),
+            ]
+            .map(|(command, args)| {
+                let args: Vec<_> = args.into_iter().map(OsStr::new).collect();
+                GitFailure::is_missing(&repo.run(command, &args).unwrap_err())
+            })
+        };
+        assert_eq!(missing(&none), [true; 4]);
+        // Git holds the commit, and not the files it names.
+        let object = repo
+            .0
+            .join(".git/objects")
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        std::fs::remove_file(object).unwrap();
+        assert_eq!(missing(head), [false; 4]);
     }
 
     fn listed_work(folder: &str, query: Query, owner: &Arc<PaneFiles>) -> Work {

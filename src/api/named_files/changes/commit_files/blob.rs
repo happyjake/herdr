@@ -177,7 +177,12 @@ pub(in crate::api::named_files::changes) fn read_blob(
     let bytes = git.batch(Command::CommitBlob, |mut input, output| {
         let mut read = BufReader::new(output);
         writeln!(input, "info {}", query.commit)?;
-        let (kind, _) = batch_header(&mut read, &query.commit)?;
+        let (kind, _) = match batch_header(&mut read, &query.commit) {
+            // Git does not hold the commit. A missing blob, and a git that
+            // cannot be started, fail with the same kind of error.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, true)),
+            header => header?,
+        };
         if kind != "commit" {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -188,17 +193,15 @@ pub(in crate::api::named_files::changes) fn read_blob(
         }
         let size = size as u64;
         if query.slice == Slice::Metadata {
-            return Ok((
-                Arc::new(Bytes {
-                    size,
-                    start: 0,
-                    before_lines: 0,
-                    data: Vec::new(),
-                    prefix: Vec::new(),
-                    reservation: None,
-                }),
-                false,
-            ));
+            let metadata = Bytes {
+                size,
+                start: 0,
+                before_lines: 0,
+                data: Vec::new(),
+                prefix: Vec::new(),
+                reservation: None,
+            };
+            return Ok((Some(Arc::new(metadata)), false));
         }
         let requested = if size <= CACHE as u64 {
             size as usize
@@ -239,12 +242,12 @@ pub(in crate::api::named_files::changes) fn read_blob(
         }
         reservation.shrink(bytes.cost());
         bytes.reservation = Some(reservation);
-        Ok((Arc::new(bytes), early))
+        Ok((Some(Arc::new(bytes)), early))
     });
     match bytes {
-        Ok(Some(bytes)) => Ok(Answer::CommitBytes(bytes)),
+        Ok(Some(Some(bytes))) => Ok(Answer::CommitBytes(bytes)),
+        Ok(Some(None)) => Ok(Answer::CommitGone),
         Ok(None) => Err(io::ErrorKind::InvalidData.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Answer::CommitGone),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Answer::Superseded),
         Err(error) => Err(error),
     }

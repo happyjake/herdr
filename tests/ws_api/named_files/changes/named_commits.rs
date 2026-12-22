@@ -605,6 +605,58 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
 }
 
 #[test]
+fn commit_files_git_fails_to_read_are_gone_only_when_their_commit_is() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "own");
+    fs::write(root.join("base.txt"), "first\n").unwrap();
+    commit(&root);
+    fs::write(root.join("base.txt"), "second\n").unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    // The files of the first commit are not asked for yet.
+    let oid = |revision: &str| git(&root, &["rev-parse", revision]).trim().to_owned();
+    let unread = show(&fixture, &pane, &oid("HEAD~1"));
+    let read = show(&fixture, &pane, &oid("HEAD"));
+    let id = file(&files(&fixture, &pane, &read), "base.txt")["id"].clone();
+    let object = |revision: &str| {
+        let oid = oid(revision);
+        root.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+    };
+    // What each request answers while git does not hold `object`.
+    let without = |object: &Path, method: &str| {
+        let params = match method {
+            "pane.commit.files" => json!({"pane_id":pane,"id":unread}),
+            "pane.file.open" => json!({"pane_id":pane,"file_id":id}),
+            _ => json!({"pane_id":pane,"id":id}),
+        };
+        let away = root.join(".git/object-away");
+        fs::rename(object, &away).unwrap();
+        let reply = match method {
+            "pane.file.open" => file_read(&fixture, method, params),
+            _ => complete(&fixture, method, params),
+        };
+        fs::rename(&away, object).unwrap();
+        (method.to_owned(), code(&reply).to_owned())
+    };
+    let answers = [
+        without(&object("HEAD~1^{tree}"), "pane.commit.files"),
+        without(&object("HEAD^{tree}"), "pane.change.open"),
+        without(&object("HEAD^{tree}"), "pane.change.hunks"),
+        without(&object("HEAD:base.txt"), "pane.file.open"),
+    ];
+    let gone = [
+        without(&object("HEAD~1"), "pane.commit.files"),
+        without(&object("HEAD"), "pane.change.open"),
+        without(&object("HEAD"), "pane.change.hunks"),
+        without(&object("HEAD"), "pane.file.open"),
+    ];
+    let all = |code: &str| answers.clone().map(|(method, _)| (method, code.to_owned()));
+    assert_eq!(gone, all("commit_gone"));
+    assert_eq!(answers, all("git_failed"));
+}
+
+#[test]
 fn commit_files_remain_readable_when_a_directory_replaces_the_file() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
