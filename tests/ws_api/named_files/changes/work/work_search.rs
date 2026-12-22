@@ -172,6 +172,63 @@ fn work_search_links_named_files_only_in_their_own_worktree() {
 }
 
 #[test]
+fn searches_drop_a_named_id_after_its_alias_moves_to_another_worktree() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    let sibling = linked(&root, "sibling");
+    let path = "base.txt";
+    let alias = fixture.home.join("alias.txt");
+    std::os::unix::fs::symlink(root.join(path), &alias).unwrap();
+    let pane = fixture.pane_at(&root);
+    let reporter = agent(&fixture, &pane);
+    started(&reporter, &pane, &sibling);
+    reporter.stop();
+    counted(&fixture, &pane, 2);
+    name_files(&fixture, &pane, &["~/alias.txt".into()]);
+
+    let named =
+        || fixture.request("pane.files", json!({"pane_id":pane}))["result"]["files"][0].clone();
+    let before = named();
+    assert_eq!(before["path"], "~/checkout/base.txt", "{before}");
+    let search_rows = || {
+        let scoped = complete(
+            &fixture,
+            "pane.file.search",
+            json!({"pane_id":pane,"query":"base"}),
+        );
+        let grouped = whole(&fixture, &pane, "base");
+        [
+            ("pane.file.search", file(&scoped["result"], path).clone()),
+            (
+                "pane.work.search",
+                file(group(&grouped, "checkout"), path).clone(),
+            ),
+        ]
+    };
+    let previous = search_rows();
+    for (method, row) in &previous {
+        assert_eq!(row["named"], before["id"], "{method}: {row}");
+    }
+
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(sibling.join(path), &alias).unwrap();
+    let after = named();
+    assert_eq!(after["id"], before["id"], "{after}");
+    assert_eq!(after["path"], "~/sibling/base.txt", "{after}");
+
+    let current = search_rows();
+    for ((method, row), (_, previous)) in current.iter().zip(previous) {
+        assert_eq!(row["id"], previous["id"], "{method}: {row}");
+    }
+    let stale: Vec<_> = current
+        .iter()
+        .filter(|(_, row)| row.get("named").is_some())
+        .collect();
+    assert!(stale.is_empty(), "stale Named IDs: {stale:?}");
+}
+
+#[test]
 fn each_work_checkout_has_its_own_matches_and_row_limit() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

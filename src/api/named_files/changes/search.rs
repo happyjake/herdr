@@ -32,7 +32,7 @@ use super::super::{
     written, Listing, PaneFiles, SharedNamedFiles,
 };
 use super::checkout::{self, ms, Answer, Query, Work};
-use super::git_lane::{Ready, Submission};
+use super::git_lane::{Lane, Ready, Submission};
 use super::repository::DiscoveryError;
 use super::{
     checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, Context,
@@ -514,7 +514,17 @@ fn handle(
             let paths = matches.iter().map(|found| found.path);
             let published = Publisher::new(&prepared, &policy.policy, paths);
             let written = prepared.written.view(&listing);
-            let files = published.search_matches(&prepared.table, matches, &written);
+            let files = published.search_matches(
+                &prepared.table,
+                matches,
+                &written,
+                &shared.changes,
+                &policy,
+                hold,
+            );
+            if cancelled() || !Arc::ptr_eq(&shared.current(), &listing) {
+                return pending(id, &request, Some(checkout));
+            }
             if let Some(grant) = &prepared.grant {
                 prepared.table.tree.remember_checkout(
                     policy.generation,
@@ -1024,21 +1034,67 @@ impl<'a> Publisher<'a> {
         pane: &PaneFiles,
         matches: Vec<ranking::Match<'_>>,
         written: &written::View,
+        lane: &Lane,
+        policy: &Arc<PolicySnapshot>,
+        hold: Hold<'_>,
     ) -> Vec<FileSearchMatch> {
-        let named = pane.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        matches
-            .into_iter()
-            .filter_map(|found| {
-                let file = self.file(found.path)?;
-                let path = self.root.join(found.path);
-                Some(FileSearchMatch {
-                    file,
-                    named: named.by_path.get(&path).cloned(),
-                    changed: found.changed,
-                    written: written.contains(&path),
+        let mut files = Vec::with_capacity(matches.len());
+        let mut candidates = Vec::new();
+        let named = hold
+            .check()
+            .is_ok()
+            .then(|| pane.ids.lock().unwrap_or_else(PoisonError::into_inner));
+        for found in matches {
+            let Some(file) = self.file(found.path) else {
+                continue;
+            };
+            let path = self.root.join(found.path);
+            let position = files.len();
+            files.push(FileSearchMatch {
+                file,
+                named: None,
+                changed: found.changed,
+                written: written.contains(&path),
+            });
+            if let Some((id, entry)) = named.as_ref().and_then(|table| {
+                let id = table.by_path.get(&path)?;
+                Some((id.clone(), table.by_id.get(id)?.clone()))
+            }) {
+                candidates.push((position, path, id, entry));
+            }
+        }
+        drop(named);
+        if candidates.is_empty() || hold.check().is_err() {
+            return files;
+        }
+
+        // A stalled file judgment can use the rest of the hold without delaying the rows.
+        let policy = policy.clone();
+        let deadline = hold.deadline;
+        let Some(checked) = lane.resolve(move || {
+            candidates
+                .into_iter()
+                .take_while(|_| Instant::now() < deadline)
+                .filter_map(|(position, path, id, entry)| {
+                    let file = entry.judged(&policy.policy)??;
+                    (file.canonical == path).then_some((position, id))
                 })
+                .collect::<Vec<_>>()
+        }) else {
+            return files;
+        };
+        let found = hold
+            .wait(|step| match checked.recv_timeout(step) {
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                result => Some(result.ok()),
             })
-            .collect()
+            .flatten();
+        if hold.check().is_ok() {
+            for (position, id) in found.into_iter().flatten() {
+                files[position].named = Some(id);
+            }
+        }
+        files
     }
 }
 

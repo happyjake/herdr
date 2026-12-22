@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::api::schema::{PaneWorkSearch, PaneWorkSearchParams, WorkCheckout, WorkSearchGroup};
 
-use super::super::git_lane::{Flight, Git, Lane};
+use super::super::git_lane::{Flight, Git};
 use super::super::work::{search_checkouts, SearchCheckout, SearchCheckouts};
 use super::*;
 
@@ -408,7 +408,7 @@ pub(in crate::api) fn handle_work_search(
                 pending,
                 more,
                 start,
-                deadline,
+                Hold { deadline, ..wait },
             );
             if response.groups.is_some() {
                 response.took_ms += ms(work_end.duration_since(start) + render_start.elapsed());
@@ -445,7 +445,7 @@ pub(in crate::api) fn handle_work_search(
 fn render(
     table: &PaneFiles,
     cwd: Option<&Path>,
-    snapshot: &PolicySnapshot,
+    snapshot: &Arc<PolicySnapshot>,
     written: &written::View,
     lane: &Lane,
     listing: &Arc<Listing>,
@@ -453,9 +453,13 @@ fn render(
     mut pending: usize,
     more: usize,
     start: Instant,
-    deadline: Instant,
+    hold: Hold<'_>,
 ) -> PaneWorkSearch {
     let policy = &snapshot.policy;
+    let named_hold = Hold {
+        deadline: hold.deadline - WRITE_MARGIN,
+        ..hold
+    };
     let mut rendered = Vec::new();
     let mut grants = Vec::new();
     let mut unavailable = false;
@@ -523,7 +527,7 @@ fn render(
         };
         match ready.as_ref().map(|ready| ready.answer.as_ref()) {
             Some(Answer::Ranked(ranked))
-                if Instant::now() < deadline && index::Stamp::read(&repo).ok() == stamp =>
+                if Instant::now() < hold.deadline && index::Stamp::read(&repo).ok() == stamp =>
             {
                 let disk = OnDisk::new(policy, &repo.root);
                 let changes = lane.changed_list(&repo, listing);
@@ -536,7 +540,9 @@ fn render(
                     policy,
                     matches.iter().map(|found| found.path),
                 );
-                group.files = Some(published.search_matches(table, matches, written));
+                group.files = Some(
+                    published.search_matches(table, matches, written, lane, snapshot, named_hold),
+                );
                 group.total = Some(ranked.matches.total());
                 group.truncated = ranked.truncated;
                 if let Some(ready) = &ready {
