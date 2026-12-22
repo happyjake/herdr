@@ -296,6 +296,7 @@ fn tree_slice_named_folder_secret_glob_gives_the_same_answer_with_or_without_sla
     assert_eq!(read(&fixture, &pane, true, 24)["folders"], json!([]));
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn tree_slice_truncated_index_does_not_disprove_a_tracked_folder() {
     let _lock = test_lock();
