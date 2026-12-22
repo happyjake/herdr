@@ -723,16 +723,30 @@ fn queue_listing(
     })
 }
 
-fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>, String) {
+/// The place of a checkout in the list. A change without a time, such as a
+/// deletion, comes after the dated ones and before the clean checkouts.
+fn order(
+    entry: &Entry,
+) -> (
+    bool,
+    bool,
+    bool,
+    Reverse<Option<u64>>,
+    bool,
+    Reverse<u32>,
+    String,
+) {
     let answer = entry
         .evidence
         .latest
         .as_ref()
         .map(|ready| ready.answer.as_ref());
     let counted = matches!(answer, Some(Answer::Listed(_) | Answer::GitFailed(_)));
+    let changed = matches!(answer, Some(Answer::Listed(report)) if report.total > 0);
     (
         !entry.candidate.own,
         !counted,
+        !changed,
         Reverse(entry.evidence.changed_ms()),
         !counted && !entry.candidate.started(),
         Reverse(if counted {
