@@ -368,8 +368,10 @@ impl InPaneReporter {
         let stop = dir.join(format!("{agent}-stop"));
         let script = dir.join(agent);
         let body = r#"#!/bin/sh
-[ "$#" -eq 0 ] || exit 0
 export HERDR_AGENT=@AGENT@
+if [ "$HERDR_AGENT" = pi ] && [ "$#" -eq 1 ] && [ "$1" = --list-models ]; then
+  exit 0
+fi
 inbox=@INBOX@
 [ -n @SCREEN@ ] && printf '%s\n' @SCREEN@
 echo started > @STARTED@

@@ -81,6 +81,23 @@ fn in_pane_reporter_does_not_start_for_model_listing() {
     );
 }
 
+#[test]
+fn in_pane_reporter_starts_for_session_resume() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let pi =
+        support::InPaneReporter::write_showing(&base, "pi", &base.join("herdr.sock"), "Working...");
+    pi.stop();
+    let output = std::process::Command::new(pi.command())
+        .arg("--session")
+        .arg(base.join("session.jsonl"))
+        .output()
+        .unwrap();
+    cleanup_test_base(&base);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Working...\n");
+}
+
 fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -1095,6 +1112,24 @@ fn new_terminal_cwd_follow_ignores_nonleader_group_member_cwd() {
         fs::read_link(format!("/proc/{helper_pid}/cwd")).unwrap(),
         helper_cwd
     );
+
+    let process_info = send_request(
+        &socket_path,
+        &format!(
+            r#"{{"id":"member_process_info","method":"pane.process_info","params":{{"pane_id":"{}"}}}}"#,
+            pane_id
+        ),
+    );
+    let process_info = &process_info["result"]["process_info"];
+    assert_eq!(process_info["foreground_process_group_id"], leader_pid);
+    let members = process_info["foreground_processes"].as_array().unwrap();
+    for (pid, cwd) in [(leader_pid, &base), (helper_pid, &helper_cwd)] {
+        let member = members
+            .iter()
+            .find(|process| process["pid"] == pid)
+            .unwrap_or_else(|| panic!("foreground group member {pid} missing from {members:?}"));
+        assert_eq!(member["cwd"], cwd.display().to_string());
+    }
 
     let pane = send_request(
         &socket_path,
