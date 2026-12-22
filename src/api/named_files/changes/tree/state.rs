@@ -202,18 +202,25 @@ impl TreeState {
         if state.reach.generation != generation {
             return None;
         }
-        let (_, header) = state
+        let (root, header) = state
             .work_headers
             .iter()
             .chain(&state.checkout_headers)
             .chain(&state.scoped_headers)
             .filter(|(root, header)| header.generation == generation && path.starts_with(root))
             .max_by_key(|(root, header)| (root.as_os_str().len(), header.at))?;
+        let relative = path.strip_prefix(root).ok()?;
+        let path = relative
+            .iter()
+            .map(|component| component.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         let checkout = &header.checkout;
         Some(FileCheckout {
             id: checkout.id.clone(),
             name: checkout.name.clone(),
             branch: checkout.branch.clone(),
+            path: Some(path),
         })
     }
 

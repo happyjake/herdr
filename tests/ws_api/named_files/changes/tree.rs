@@ -612,11 +612,17 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
             "git@github.com:Fixture/Other.git",
         ],
     );
+    write(&other, "src/nested/leaf.txt", "nested\n");
     write(&fixture.home, "outside.txt", "outside\n");
     let pane = fixture.pane_at(&own);
-    print(fixture, &pane, "~/other/base.txt\n~/outside.txt");
+    print(
+        fixture,
+        &pane,
+        "~/other/src/nested/leaf.txt\n~/other/base.txt\n~/outside.txt",
+    );
     let names = read(fixture, &pane, false, 24);
-    let inside = mark(&names, "files", "~/other/base.txt");
+    let inside = mark(&names, "files", "~/other/src/nested/leaf.txt");
+    let at_root = mark(&names, "files", "~/other/base.txt");
     let outside = mark(&names, "files", "~/outside.txt");
     let held = checkouts(fixture, &pane);
     let checkout = entry(&held, "other");
@@ -624,7 +630,7 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
     let reply = file_open(fixture, &pane, &inside);
     assert_eq!(
         reply["result"]["checkout"],
-        json!({"id":checkout["id"],"name":"other","branch":"main"}),
+        json!({"id":checkout["id"],"name":"other","branch":"main","path":"src/nested/leaf.txt"}),
         "{reply}"
     );
     assert_eq!(
@@ -642,6 +648,10 @@ fn tree_slice_file_open_names_the_checkout_from_memory() {
         settled_calls(&probe, offset).is_empty(),
         "{}",
         probe.calls()
+    );
+    assert_eq!(
+        file_open(fixture, &pane, &at_root)["result"]["checkout"]["path"],
+        "base.txt"
     );
 }
 

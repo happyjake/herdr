@@ -1858,8 +1858,12 @@ two replies omit `kind`, `folder`, all rows, and all listing counts.
 A checkout outside the pane's current reach returns `checkout_unknown`.
 An unknown folder id returns `folder_unknown`.
 
-`pane.file.open` includes `checkout: {id, name, branch}` when the server's
-last reach judgment places the file in a checkout the pane reaches.
+`pane.file.open` includes `checkout: {id, name, branch, path}` when the server's
+last reach judgment places the file in a checkout the pane reaches. The `path`
+inside `checkout` is relative to that checkout's root, uses `/` separators,
+and represents non-UTF-8 bytes with replacement characters. Older servers may
+omit `checkout.path`. Older clients can ignore it and keep their existing
+behavior.
 
 **Search tracked files.** When the pong includes
 `capabilities.named_files.file_search: true`, call `pane.file.search` with

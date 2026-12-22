@@ -10967,6 +10967,10 @@
             },
             "name": {
               "type": "string"
+            },
+            "path": {
+              "description": "The opened file's slash-separated path relative to this checkout.",
+              "type": "string"
             }
           },
           "required": [

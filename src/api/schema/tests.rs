@@ -434,6 +434,26 @@ fn named_file_ticket_schema_explains_the_exclusive_inputs() {
 }
 
 #[test]
+fn file_checkout_path_is_an_optional_wire_string() {
+    let schema = protocol_schema_document();
+    let checkout = &schema["schemas"]["success_response"]["$defs"]["FileCheckout"];
+    assert_eq!(checkout["properties"]["path"]["type"], "string");
+    assert!(!checkout["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|key| key == "path"));
+
+    let legacy = serde_json::json!({"id":"c_test","name":"repo","branch":"main"});
+    let mut current = legacy.clone();
+    current["path"] = "src/report.txt".into();
+    for wire in [legacy, current] {
+        let checkout: FileCheckout = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(checkout).unwrap(), wire);
+    }
+}
+
+#[test]
 fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     use serde_json::json;
 
