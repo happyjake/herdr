@@ -274,8 +274,8 @@ impl IdTable {
             if let Some(entry) = self.refresh(&id) {
                 // An independently issued file id may also use the ordinary
                 // checkout spelling. Opening an alias cannot grant that route.
-                if path.spelling.is_none() {
-                    entry.path.spelling = None;
+                if entry.path.spelling.is_some() {
+                    entry.path.spelling = path.spelling;
                 }
                 return Some(id);
             }

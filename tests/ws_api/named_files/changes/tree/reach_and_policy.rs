@@ -297,6 +297,79 @@ fn tree_slice_named_folder_secret_glob_gives_the_same_answer_with_or_without_sla
 }
 
 #[test]
+fn tree_slice_truncated_index_does_not_disprove_a_tracked_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_SEARCH_PATH_LIMIT", "2")],
+    );
+    let root = checkout(&fixture, "checkout");
+    write(&root, "z-folder/leaf.txt", "tracked");
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let initial = root_level(&fixture, &pane);
+    assert!(initial.get("truncated").is_none(), "{initial}");
+    assert_eq!(initial["entries"][0]["name"], "z-folder");
+    let params = json!({"pane_id":pane,"folder_id":initial["entries"][0]["id"]});
+    assert_eq!(
+        rows(&level(&fixture, params.clone()), "entries"),
+        ["leaf.txt"]
+    );
+
+    git(&root, &["rm", "--cached", "z-folder/leaf.txt"]);
+    let missing = until(|| {
+        let reply = ask(&fixture, params.clone());
+        (reply["result"]["partial"] != true).then_some(reply)
+    });
+    assert_eq!(result_code(&missing), Some("folder_unknown"));
+
+    write(&root, "a.txt", "sorts before the folder");
+    git(&root, &["add", "--", "a.txt", "z-folder/leaf.txt"]);
+    let truncated = level(&fixture, params);
+    assert_eq!(truncated["kind"], "tree", "{truncated}");
+    assert_eq!(truncated["truncated"], true);
+    assert_eq!(truncated["entries"], json!([]));
+}
+
+#[test]
+fn tree_slice_relisted_file_id_uses_the_current_folder_alias() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    write(&root, "src/leaf.txt", "tracked");
+    commit(&root);
+    let first = fixture.home.join("first-link");
+    let second = fixture.home.join("second-link");
+    symlink(root.join("src"), &first).unwrap();
+    symlink(root.join("src"), &second).unwrap();
+    let pane = fixture.pane_at(&root);
+    let folder = name_folder(&fixture, &pane, "~/first-link/");
+    let list = |folder: &Value| level(&fixture, json!({"pane_id":pane,"folder_id":folder}));
+    let file = list(&folder)["entries"][0]["id"].clone();
+    let assert_opens = |id: &Value| {
+        let reply = file_open(&fixture, &pane, id);
+        assert_eq!(reply["result"]["text"]["content"], "tracked", "{reply}");
+    };
+    assert_opens(&file);
+
+    fs::remove_file(first).unwrap();
+    assert_eq!(
+        result_code(&file_open(&fixture, &pane, &file)),
+        Some("file_refused")
+    );
+    let next = name_folder(&fixture, &pane, "~/second-link/");
+    assert_eq!(list(&next)["entries"][0]["id"], file);
+    assert_opens(&file);
+
+    let direct = root_level(&fixture, &pane)["entries"][0]["id"].clone();
+    assert_eq!(list(&direct)["entries"][0]["id"], file);
+    assert_eq!(list(&next)["entries"][0]["id"], file);
+    fs::remove_file(second).unwrap();
+    assert_opens(&file);
+}
+
+#[test]
 fn tree_slice_tree_gives_source_folders_with_file_only_secret_names() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

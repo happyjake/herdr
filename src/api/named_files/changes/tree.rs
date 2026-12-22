@@ -622,7 +622,7 @@ impl CheckoutLevel<'_> {
         if judged.directory != Some(self.directory) {
             return Ok(result);
         }
-        if !judged.has_tracked && self.tracked_id {
+        if !judged.has_tracked && self.tracked_id && !judged.truncated {
             return Err("folder_unknown");
         }
         if remaining(self.deadline).is_zero() {
