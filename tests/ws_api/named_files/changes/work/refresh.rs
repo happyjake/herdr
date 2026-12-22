@@ -1,4 +1,6 @@
 use super::*;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 
 fn refreshes_after_edit(count_only: bool, own: bool, poll: Duration) {
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
@@ -94,13 +96,6 @@ fn work_expired_started_count_catches_the_edit_on_the_retry() {
     refreshes_after_edit(true, false, Duration::from_secs(15));
 }
 
-fn status_reads(stand_in: &StandIn, name: &str) -> usize {
-    calls_to(stand_in, 0, name)
-        .iter()
-        .filter(|call| call.contains(" status "))
-        .count()
-}
-
 #[test]
 fn work_list_reads_a_newly_named_checkout_once() {
     let _lock = test_lock();
@@ -180,4 +175,97 @@ fn work_list_takes_the_place_of_a_waiting_count() {
         "{:#?}",
         calls_to(&stand_in, 0, waiting)
     );
+}
+
+fn send(fixture: &NamedFileServer, method: &str, params: Value) -> UnixStream {
+    let mut socket = UnixStream::connect(&fixture.server.as_ref().unwrap().socket_path).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    writeln!(socket, "{}", request(method, params)).unwrap();
+    socket
+}
+
+fn receive(socket: UnixStream) -> Value {
+    let mut reply = String::new();
+    BufReader::new(socket).read_line(&mut reply).unwrap();
+    serde_json::from_str::<Value>(&reply).unwrap()["result"].take()
+}
+
+// A client refuses a whole reply that shows an uncounted section `pending`
+// leaves out, so a read stopped during the request must not produce one.
+#[test]
+fn work_counts_a_section_whose_read_was_stopped_as_pending() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane_at(&checkout(fixture, "own"));
+    let by = agent(fixture, &pane);
+    let child = started(&by, &pane, &checkout(fixture, "child"));
+    by.stop();
+    let others = ["one", "two"].map(|name| {
+        let root = checkout(fixture, name);
+        (fixture.pane_at(&root), root.join(".git/stall"))
+    });
+    let count = base(&stand_in).join("stall-status-child");
+    let own_facts = base(&stand_in).join("stall-worktrees-own");
+    let list = |pane: &str| send(fixture, "pane.changes", json!({"pane_id":pane}));
+    let end = Instant::now() + Duration::from_secs(40);
+    for attempt in 1.. {
+        assert!(
+            Instant::now() < end,
+            "no reply overlapped the stop in {attempt} attempts"
+        );
+        // A new configuration makes every kept answer stale, so each request
+        // waits for the facts of its own checkout.
+        fixture.reload(&format!("extra_secrets = ['unused-{attempt}']"));
+        let stalls = [&count, &own_facts, &others[0].1, &others[1].1];
+        for stall in stalls {
+            fs::write(stall, "").unwrap();
+        }
+        let before = lane_calls(&stand_in).len();
+        work(fixture, &pane, true);
+        let read = until(|| {
+            calls_to(&stand_in, before, "child")
+                .iter()
+                .find(|call| call.contains(" status "))
+                .and_then(|call| call.split('\t').next()?.parse::<i32>().ok())
+        });
+        // Two lists take the last places in the lane.
+        let mut lists: Vec<_> = others.iter().map(|(pane, _)| list(pane)).collect();
+        until(|| {
+            ["one", "two"]
+                .iter()
+                .all(|name| !calls_to(&stand_in, before, name).is_empty())
+                .then_some(())
+        });
+
+        // While this request waits for its own checkout, the child's list
+        // takes the place of the count that has shown its header.
+        let start = Instant::now();
+        let asked = send(
+            fixture,
+            "pane.work",
+            json!({"pane_id":pane,"count_only":true}),
+        );
+        thread::sleep(Duration::from_millis(60));
+        let running = alive(read);
+        lists.push(list(&child));
+        while alive(read) && start.elapsed() < Duration::from_millis(220) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let stopped = running && !alive(read);
+        thread::sleep(Duration::from_millis(5));
+        fs::remove_file(&own_facts).unwrap();
+        let reply = receive(asked);
+        checked(&reply);
+        if stopped && uncounted(&reply).contains(&"child") {
+            break;
+        }
+        lists.into_iter().for_each(|list| drop(receive(list)));
+        for stall in &stalls {
+            let _ = fs::remove_file(stall);
+        }
+        super::super::checkouts::settled_calls(&stand_in, 0);
+    }
 }

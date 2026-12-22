@@ -1086,8 +1086,10 @@ fn render(
                 section.hidden = Some(withheld);
             }
             Some(Answer::GitFailed(_)) => section.reason = Some(ChangeListReason::GitFailed),
+            // Its count is outstanding even when the read was stopped a
+            // moment ago: the next request starts another.
             _ => {
-                pending += usize::from(running);
+                pending += 1;
                 partial = true;
             }
         }

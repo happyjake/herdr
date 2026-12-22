@@ -86,7 +86,33 @@ fn linked(root: &Path, name: &str) -> PathBuf {
 fn work(fixture: &NamedFileServer, pane: &str, count_only: bool) -> Value {
     let reply = fixture.request("pane.work", json!({"pane_id":pane,"count_only":count_only}));
     assert_eq!(reply["result"]["type"], "pane_work", "{reply}");
-    reply["result"].clone()
+    checked(&reply["result"]).clone()
+}
+
+/// A client refuses a reply with more uncounted sections than `pending`.
+fn checked(result: &Value) -> &Value {
+    let uncounted = uncounted(result).len() as u64;
+    assert!(
+        result["sections"].is_null() || Some(uncounted) <= result["pending"].as_u64(),
+        "{uncounted} sections wait for a count: {result}"
+    );
+    result
+}
+
+/// The sections that show no more than their header.
+fn uncounted(result: &Value) -> Vec<&str> {
+    sections(result)
+        .iter()
+        .filter(|section| section.get("total").is_none() && section.get("reason").is_none())
+        .map(|section| section["checkout"]["name"].as_str().unwrap())
+        .collect()
+}
+
+fn status_reads(stand_in: &StandIn, name: &str) -> usize {
+    calls_to(stand_in, 0, name)
+        .iter()
+        .filter(|call| call.contains(" status "))
+        .count()
 }
 
 fn sections(result: &Value) -> &[Value] {
