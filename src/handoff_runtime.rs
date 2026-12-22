@@ -31,6 +31,8 @@ pub(crate) struct HandoffRuntimeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_osc_progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_osc_owner: Option<HandoffOscOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_history_ansi: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_state: Option<crate::terminal::state::HandoffAgentState>,
@@ -44,6 +46,13 @@ pub(crate) struct HandoffRuntimeState {
     /// Present only while a caller is reading output from a captured position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_capture: Option<crate::pty::output::OutputCapture>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffOscOwner {
+    pub agent: String,
+    pub pid: u32,
 }
 
 #[cfg(unix)]

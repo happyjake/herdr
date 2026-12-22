@@ -952,6 +952,7 @@ fn spawn_basic_detection_task(
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     mut handoff_working_agent: Option<Agent>,
+    mut handoff_osc_owner: Option<(Agent, u32)>,
     state_events: mpsc::Sender<AppEvent>,
 ) -> (
     tokio::task::AbortHandle,
@@ -1002,6 +1003,9 @@ fn spawn_basic_detection_task(
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
                     handoff_working_agent = None;
+                    if handoff_osc_owner.take().is_some() {
+                        terminal.ghostty.resolve_handoff_osc_state(false);
+                    }
                     last_visible_idle = false;
                     last_visible_blocker = false;
                     last_visible_working = false;
@@ -1094,6 +1098,13 @@ fn spawn_basic_detection_task(
                         new_agent = None;
                     } else if let Ok(mut pending_release) = pending_release_for_task.lock() {
                         *pending_release = None;
+                    }
+                }
+                if let Some((agent, pid)) = handoff_osc_owner.take() {
+                    let same_agent = new_agent == Some(agent) && probe.agent_pid == Some(pid);
+                    terminal.ghostty.resolve_handoff_osc_state(same_agent);
+                    if !same_agent {
+                        handoff_working_agent = None;
                     }
                 }
                 let previous_agent = agent_presence.current_agent();
@@ -2638,11 +2649,28 @@ impl PaneRuntime {
     pub fn handoff_runtime_state(
         &self,
         pane_id: u32,
+        active_agent: Option<Agent>,
     ) -> crate::handoff_runtime::HandoffRuntimeState {
         let child_pid = self.child_pid.load(Ordering::Acquire);
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
-        let (terminal_title, agent_osc_title, agent_osc_progress) =
+        let (terminal_title, mut agent_osc_title, mut agent_osc_progress) =
             self.terminal.ghostty.handoff_osc_state();
+        let agent_osc_owner = active_agent.and_then(|agent| {
+            if child_pid == 0 || (agent_osc_title.is_none() && agent_osc_progress.is_none()) {
+                return None;
+            }
+            let foreground = crate::detect::foreground_process_group_id(child_pid);
+            let probe = probe_foreground_process(child_pid, foreground);
+            let pid = probe.agent_pid.filter(|_| probe.agent == Some(agent))?;
+            Some(crate::handoff_runtime::HandoffOscOwner {
+                agent: crate::detect::agent_label(agent).to_owned(),
+                pid,
+            })
+        });
+        if agent_osc_owner.is_none() {
+            agent_osc_title = None;
+            agent_osc_progress = None;
+        }
         crate::handoff_runtime::HandoffRuntimeState {
             pane_id,
             child_pid,
@@ -2659,6 +2687,7 @@ impl PaneRuntime {
             terminal_title,
             agent_osc_title,
             agent_osc_progress,
+            agent_osc_owner,
             initial_history_ansi: None,
             agent_state: None,
             last_agent_state_change_seq: None,
@@ -2899,6 +2928,7 @@ impl PaneRuntime {
             terminal_title,
             agent_osc_title,
             agent_osc_progress,
+            agent_osc_owner,
             initial_history_ansi,
             agent_state: _,
             last_agent_state_change_seq: _,
@@ -2927,6 +2957,14 @@ impl PaneRuntime {
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
+        let handoff_osc_owner = agent_osc_owner.and_then(|owner| {
+            crate::detect::parse_agent_label(&owner.agent).map(|agent| (agent, owner.pid))
+        });
+        let (agent_osc_title, agent_osc_progress) = if handoff_osc_owner.is_some() {
+            (agent_osc_title, agent_osc_progress)
+        } else {
+            (None, None)
+        };
         pane_terminal.seed_handoff_osc_state(terminal_title, agent_osc_title, agent_osc_progress);
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
@@ -3056,6 +3094,7 @@ impl PaneRuntime {
             sequence_baseline
                 .as_ref()
                 .and_then(crate::terminal::state::HandoffSequenceBaseline::working_agent),
+            handoff_osc_owner,
             events,
         );
 
@@ -4638,6 +4677,7 @@ impl PaneRuntime {
             self.full_lifecycle_authority_active.clone(),
             self.self_reported_agent_active.clone(),
             None,
+            None,
             events,
         );
         self.detect_handle = Some(handle);
@@ -4978,7 +5018,7 @@ mod tests {
             .unwrap();
         let import = crate::handoff_runtime::ImportedHandoffRuntime {
             master_fd: runtime.duplicate_handoff_fd().unwrap(),
-            state: runtime.handoff_runtime_state(42),
+            state: runtime.handoff_runtime_state(42, None),
         };
         runtime.preserve_for_handoff();
         let (events, mut rx) = mpsc::channel(64);
@@ -6230,12 +6270,15 @@ mod tests {
         );
 
         runtime.test_process_pty_bytes("\x1b]2;✳ 修复🙂标题\x1b\\".as_bytes());
-        runtime.terminal.clear_agent_osc_state();
-        assert_eq!(runtime.agent_osc_title(), "");
-        let pane = runtime.handoff_runtime_state(12);
+        runtime.test_process_pty_bytes(b"\x1b]9;4;3;\x07");
+        assert!(!runtime.agent_osc_title().is_empty());
+        assert_eq!(runtime.agent_osc_progress(), "4;3;");
+        let pane = runtime.handoff_runtime_state(12, None);
 
         assert_eq!(pane.keyboard_protocol_flags, 5);
         assert_eq!(pane.terminal_title.as_deref(), Some("✳ 修复🙂标题"));
+        assert_eq!(pane.agent_osc_title, None);
+        assert_eq!(pane.agent_osc_progress, None);
         assert_eq!(
             pane.input_state,
             Some(InputState {

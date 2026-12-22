@@ -1294,6 +1294,7 @@ mod tests {
             terminal_title: None,
             agent_osc_title: None,
             agent_osc_progress: None,
+            agent_osc_owner: None,
             input_state: Some(crate::pane::InputState {
                 alternate_screen,
                 application_cursor: false,

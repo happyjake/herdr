@@ -2537,6 +2537,162 @@ fn live_handoff_keeps_the_title_only_grace_for_an_idle_agent() {
     live_handoff_with_title_only_working("idle", Duration::from_secs(8));
 }
 
+#[test]
+fn live_handoff_drops_osc_evidence_when_the_agent_exits_before_import() {
+    live_handoff_does_not_revive_previous_agent_osc(false);
+}
+
+#[test]
+fn live_handoff_drops_osc_evidence_on_a_replacement_of_the_same_agent_kind() {
+    live_handoff_does_not_revive_previous_agent_osc(true);
+}
+
+fn live_handoff_does_not_revive_previous_agent_osc(replacement_before_import: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let agent = bin.join("pi");
+    fs::write(
+        &agent,
+        "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\n\
+         if [ ! -f \"$FIXTURE_STOP\" ]; then\n\
+             printf '\\033]2;previous-title\\007\\033]9;4;3;\\007'\n\
+             while [ ! -f \"$FIXTURE_STOP\" ]; do sleep 0.05; done\n\
+         else\n\
+             : > \"$FIXTURE_RETURNED\"\n\
+             IFS= read -r line\n\
+         fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    let importer = base.join("import");
+    // The exporter has taken its snapshot by the time it runs the import
+    // executable. Let the old agent exit before the replacement can probe.
+    fs::write(
+        &importer,
+        "#!/bin/sh\n: > \"$FIXTURE_STOP\"\n\
+         for attempt in $(seq 100); do\n\
+             if [ -f \"$FIXTURE_RETURNED\" ]; then exec \"$FIXTURE_IMPORTER\" \"$@\"; fi\n\
+             sleep 0.05\n\
+         done\n\
+         exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&importer, fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = r#"
+id = "pi"
+
+[[rules]]
+id = "previous_title"
+region = "osc_title"
+state = "blocked"
+visible_blocker = true
+contains = ["previous-title"]
+
+[[rules]]
+id = "previous_progress"
+region = "osc_progress"
+state = "blocked"
+visible_blocker = true
+contains = ["4;3;"]
+"#;
+    for dir in ["herdr", "herdr-dev"] {
+        let overrides = config_home.join(dir).join("agent-detection");
+        fs::create_dir_all(&overrides).unwrap();
+        fs::write(overrides.join("pi.toml"), manifest).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let stop = base.join("stop");
+    let returned = base.join("returned");
+    let spawned = spawn_server_with_config_and_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n",
+        &[
+            ("PATH", &path),
+            ("HOME", base.to_str().unwrap()),
+            ("FIXTURE_STOP", stop.to_str().unwrap()),
+            ("FIXTURE_RETURNED", returned.to_str().unwrap()),
+            ("FIXTURE_IMPORTER", env!("CARGO_BIN_EXE_herdr")),
+        ],
+    );
+    let _stop_import_on_failure = StopTestServerOnDrop(api_socket.clone());
+    register_runtime_dir(&runtime_dir);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id":"create", "method":"workspace.create", "params":{"cwd":base,"focus":true}
+        }),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let enter = |text: &str| {
+        assert_ok(request(
+            &api_socket,
+            serde_json::json!({
+                "id":"input", "method":"pane.send_input",
+                "params":{"pane_id":pane_id,"text":text,"keys":["Enter"]}
+            }),
+        ));
+    };
+    if replacement_before_import {
+        enter("pi; pi");
+    } else {
+        enter(r#"pi; : > "$FIXTURE_RETURNED""#);
+    }
+    wait_for_pane_status(&api_socket, pane_id, "blocked");
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id":"handoff","method":"server.live_handoff","params":{"import_exe":importer}
+        }),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    if !replacement_before_import {
+        // Leave the shell in the foreground over the first probe.
+        thread::sleep(Duration::from_millis(750));
+        enter("pi");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = request(
+            &api_socket,
+            serde_json::json!({
+                "id":"explain", "method":"agent.explain", "params":{"target":pane_id}
+            }),
+        );
+        let explain = &response["result"]["explain"];
+        if explain["agent"] == "pi" {
+            assert_eq!(explain["state"], "idle", "{response}");
+            assert_eq!(
+                explain["matched_rule"],
+                serde_json::Value::Null,
+                "{response}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement agent not detected: {response}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    wait_for_pane_status(&api_socket, pane_id, "idle");
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    cleanup_test_base(&base);
+}
+
 fn live_handoff_with_title_only_working(captured_status: &str, observation: Duration) {
     use std::os::unix::fs::PermissionsExt;
 

@@ -81,8 +81,9 @@ impl TerminalRuntime {
     pub fn handoff_runtime_state(
         &self,
         pane_id: u32,
+        active_agent: Option<crate::detect::Agent>,
     ) -> crate::handoff_runtime::HandoffRuntimeState {
-        self.0.handoff_runtime_state(pane_id)
+        self.0.handoff_runtime_state(pane_id, active_agent)
     }
 
     #[cfg(unix)]

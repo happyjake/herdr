@@ -496,6 +496,9 @@ pub(super) struct AgentOscStateTracker {
     latest_title: Option<String>,
     terminal_title: Option<String>,
     latest_progress: Option<String>,
+    /// Kept out of detection until the importing server probes the foreground.
+    #[cfg(unix)]
+    handoff_evidence: (Option<String>, Option<String>),
 }
 
 impl AgentOscStateTracker {
@@ -507,6 +510,8 @@ impl AgentOscStateTracker {
             &mut self.latest_progress,
         );
         let mut terminal_title_changed = false;
+        #[cfg(unix)]
+        let handoff_evidence = &mut self.handoff_evidence;
         collector.observe(bytes, |body| {
             let Some((command, payload)) = parse_agent_osc_body(body) else {
                 return;
@@ -518,10 +523,18 @@ impl AgentOscStateTracker {
                     terminal_title_changed |= *terminal_title != title;
                     *terminal_title = title.clone();
                     *latest_title = title;
+                    #[cfg(unix)]
+                    {
+                        handoff_evidence.0 = None;
+                    }
                 }
                 b"9" => {
                     *latest_progress =
                         Some(sanitize_agent_osc_string(payload, AGENT_OSC_MAX_CHARS));
+                    #[cfg(unix)]
+                    {
+                        handoff_evidence.1 = None;
+                    }
                 }
                 _ => {}
             }
@@ -550,8 +563,16 @@ impl AgentOscStateTracker {
         agent_progress: Option<String>,
     ) {
         self.terminal_title = terminal_title;
-        self.latest_title = agent_title;
-        self.latest_progress = agent_progress;
+        self.handoff_evidence = (agent_title, agent_progress);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn resolve_handoff_osc_state(&mut self, same_agent: bool) {
+        let (title, progress) = std::mem::take(&mut self.handoff_evidence);
+        if same_agent {
+            self.latest_title = title.or(self.latest_title.take());
+            self.latest_progress = progress.or(self.latest_progress.take());
+        }
     }
 
     /// Returns the latest retained OSC title, or `""` if none has been seen or
@@ -574,6 +595,10 @@ impl AgentOscStateTracker {
     pub(super) fn clear_retained(&mut self) {
         self.latest_title = None;
         self.latest_progress = None;
+        #[cfg(unix)]
+        {
+            self.handoff_evidence = (None, None);
+        }
     }
 }
 
@@ -1077,6 +1102,9 @@ mod tests {
         );
 
         assert_eq!(tracker.terminal_title(), Some("display title"));
+        assert_eq!(tracker.latest_title(), "");
+        assert_eq!(tracker.latest_progress(), "");
+        tracker.resolve_handoff_osc_state(true);
         assert_eq!(tracker.latest_title(), "agent title");
         assert_eq!(tracker.latest_progress(), "4;3;");
 
@@ -1095,6 +1123,24 @@ mod tests {
         assert_eq!(tracker.terminal_title(), Some("display title"));
         assert_eq!(tracker.latest_title(), "");
         assert_eq!(tracker.latest_progress(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_osc_takes_precedence_over_pending_handoff_evidence() {
+        let mut tracker = AgentOscStateTracker::default();
+        tracker.seed_handoff_osc_state(
+            Some("saved title".into()),
+            Some("saved agent title".into()),
+            Some("4;3;".into()),
+        );
+
+        tracker.observe(b"\x1b]2;\x07\x1b]9;4;1;\x07");
+        tracker.resolve_handoff_osc_state(true);
+
+        assert_eq!(tracker.terminal_title(), None);
+        assert_eq!(tracker.latest_title(), "");
+        assert_eq!(tracker.latest_progress(), "4;1;");
     }
 
     #[test]

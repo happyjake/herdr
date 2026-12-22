@@ -1572,6 +1572,13 @@ impl GhosttyPaneTerminal {
         }
     }
 
+    #[cfg(unix)]
+    pub(super) fn resolve_handoff_osc_state(&self, same_agent: bool) {
+        if let Ok(mut core) = self.core.lock() {
+            core.agent_osc_state.resolve_handoff_osc_state(same_agent);
+        }
+    }
+
     /// Returns the latest OSC 0/2 title retained for agent detection, or `""`
     /// if no title has been seen or the last update was an empty clear.
     pub fn agent_osc_title(&self) -> String {

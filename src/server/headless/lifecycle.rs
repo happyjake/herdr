@@ -88,8 +88,10 @@ impl HeadlessServer {
             let Some(pane_id) = pane_by_terminal.get(terminal_id).copied() else {
                 continue;
             };
-            let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
-            if let Some(terminal) = self.app.state.terminals.get(terminal_id) {
+            let terminal = self.app.state.terminals.get(terminal_id);
+            let mut handoff_runtime = runtime
+                .handoff_runtime_state(pane_id, terminal.and_then(|t| t.effective_known_agent()));
+            if let Some(terminal) = terminal {
                 handoff_runtime.agent_state = terminal.handoff_agent_state();
                 handoff_runtime.last_agent_state_change_seq = terminal.last_agent_state_change_seq;
                 handoff_runtime.last_agent_completion_seq = terminal.last_agent_completion_seq;

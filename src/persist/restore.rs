@@ -3892,7 +3892,7 @@ mod tests {
                 .pause_handoff_reader(std::time::Duration::from_secs(2))
                 .unwrap();
             let mut encoded =
-                serde_json::to_value(runtime.handoff_runtime_state(pane_id.raw())).unwrap();
+                serde_json::to_value(runtime.handoff_runtime_state(pane_id.raw(), None)).unwrap();
             encoded["last_agent_state_change_seq"] = serde_json::json!(23);
             encoded["last_agent_completion_seq"] = serde_json::json!(completion);
             let state = serde_json::from_value(encoded).unwrap();
@@ -3994,7 +3994,7 @@ mod tests {
             runtime
                 .pause_handoff_reader(std::time::Duration::from_secs(2))
                 .unwrap();
-            let mut state = runtime.handoff_runtime_state(pane_id.raw());
+            let mut state = runtime.handoff_runtime_state(pane_id.raw(), None);
             state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
             let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
             let mut imports = HashMap::from([(
@@ -4108,7 +4108,7 @@ mod tests {
         runtime
             .pause_handoff_reader(std::time::Duration::from_secs(2))
             .unwrap();
-        let mut state = runtime.handoff_runtime_state(pane_id.raw());
+        let mut state = runtime.handoff_runtime_state(pane_id.raw(), None);
         state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
         assert_eq!(state.agent_state.is_some(), hook_state.is_some());
         let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
@@ -4323,7 +4323,7 @@ mod tests {
         runtime
             .pause_handoff_reader(std::time::Duration::from_secs(2))
             .unwrap();
-        let mut state = runtime.handoff_runtime_state(pane_id.raw());
+        let mut state = runtime.handoff_runtime_state(pane_id.raw(), None);
         state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
         let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
         let mut imports = HashMap::from([(
