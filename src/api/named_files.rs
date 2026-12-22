@@ -957,26 +957,7 @@ impl PaneFiles {
             .collect();
         table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
         drop(table);
-        let skip = folders.len().saturating_sub(128);
-        let folder_marks = folders
-            .into_iter()
-            .skip(skip)
-            .filter_map(|mark| {
-                let newly_printed = mark
-                    .parts
-                    .iter()
-                    .any(|part| new_rows.get(part.line) == Some(&true));
-                Some(NamedFileMark {
-                    id: self.tree.name(
-                        mark.file,
-                        newly_printed,
-                        NamedAt::printed(read_at, &mark.parts),
-                    )?,
-                    parts: mark.parts,
-                    at: None,
-                })
-            })
-            .collect();
+        let folder_marks = self.tree.name_marks(folders, new_rows, read_at);
         (marks, folder_marks)
     }
 

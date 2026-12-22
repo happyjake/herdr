@@ -8,9 +8,9 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile};
+use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile, NamedFileMark};
 
-use super::super::super::NamedAt;
+use super::super::super::{ConfirmedMark, NamedAt};
 use super::super::{checkout::Answer, checkouts::NamedReach, Lane, ListedFile};
 use super::{flat::FlatLists, DiskLevel};
 
@@ -90,55 +90,38 @@ impl TreeState {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(in crate::api::named_files) fn name(
+    pub(in crate::api::named_files) fn name_marks(
         &self,
-        file: Arc<ListedFile>,
-        newly_printed: bool,
-        printed_at: NamedAt,
-    ) -> Option<String> {
+        folders: Vec<ConfirmedMark>,
+        new_rows: &[bool],
+        read_at: Instant,
+    ) -> Vec<NamedFileMark> {
+        if folders.is_empty() {
+            return Vec::new();
+        }
+        let skip = folders.len().saturating_sub(128);
         let mut state = self.lock();
-        let key = (file.canonical.clone(), file.spelling.clone());
-        let id = match state.by_path.get(&key) {
-            Some(id) if !newly_printed => return Some(id.clone()),
-            Some(id) => id.clone(),
-            None => new_id("d_named")?,
-        };
-        state.sequence += 1;
-        let sequence = state.sequence;
-        let previous = state.names.insert(
-            id.clone(),
-            Named {
-                file: file.clone(),
-                sequence,
-                opened_at: None,
-            },
-        );
-        if let Some(previous) = previous {
-            state.oldest.remove(&previous.sequence);
-            if let Some(at) = previous.opened_at {
-                state.opened.remove(&(at, previous.sequence));
-                let at = at.max(printed_at);
-                state.names.get_mut(&id)?.opened_at = Some(at);
-                state.opened.insert((at, sequence), id.clone());
-            }
-        } else {
-            state.by_path.insert(key, id.clone());
-        }
-        state.oldest.insert(sequence, id.clone());
-        if state.names.len() > NAMED_LIMIT {
-            if let Some((_, evicted)) = state.oldest.pop_first() {
-                if let Some(named) = state.names.remove(&evicted) {
-                    if let Some(at) = named.opened_at {
-                        state.opened.remove(&(at, named.sequence));
-                    }
-                    state
-                        .by_path
-                        .remove(&(named.file.canonical.clone(), named.file.spelling.clone()));
-                }
-                state.flats.drop_folder(&evicted);
-            }
-        }
-        Some(id)
+        let marks: Vec<_> = folders
+            .into_iter()
+            .skip(skip)
+            .filter_map(|mark| {
+                let newly_printed = mark
+                    .parts
+                    .iter()
+                    .any(|part| new_rows.get(part.line) == Some(&true));
+                Some(NamedFileMark {
+                    id: state.name(
+                        mark.file,
+                        newly_printed,
+                        NamedAt::printed(read_at, &mark.parts),
+                    )?,
+                    parts: mark.parts,
+                    at: None,
+                })
+            })
+            .collect();
+        state.evict_names_except(&marks);
+        marks
     }
 
     pub(in crate::api::named_files) fn opened_folders(
@@ -367,6 +350,70 @@ impl TreeState {
 }
 
 impl State {
+    fn name(
+        &mut self,
+        file: Arc<ListedFile>,
+        newly_printed: bool,
+        printed_at: NamedAt,
+    ) -> Option<String> {
+        let key = (file.canonical.clone(), file.spelling.clone());
+        let id = match self.by_path.get(&key) {
+            Some(id) if !newly_printed => return Some(id.clone()),
+            Some(id) => id.clone(),
+            None => new_id("d_named")?,
+        };
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let previous = self.names.insert(
+            id.clone(),
+            Named {
+                file,
+                sequence,
+                opened_at: None,
+            },
+        );
+        if let Some(previous) = previous {
+            self.oldest.remove(&previous.sequence);
+            if let Some(at) = previous.opened_at {
+                self.opened.remove(&(at, previous.sequence));
+                let at = at.max(printed_at);
+                self.names.get_mut(&id)?.opened_at = Some(at);
+                self.opened.insert((at, sequence), id.clone());
+            }
+        } else {
+            self.by_path.insert(key, id.clone());
+        }
+        self.oldest.insert(sequence, id.clone());
+        Some(id)
+    }
+
+    fn evict_names_except(&mut self, marks: &[NamedFileMark]) {
+        let excess = self.names.len().saturating_sub(NAMED_LIMIT);
+        if excess == 0 {
+            return;
+        }
+        let published: HashSet<_> = marks.iter().map(|mark| mark.id.as_str()).collect();
+        let evicted: Vec<_> = self
+            .oldest
+            .iter()
+            .filter(|(_, id)| !published.contains(id.as_str()))
+            .take(excess)
+            .map(|(&sequence, _)| sequence)
+            .collect();
+        for sequence in evicted {
+            if let Some(id) = self.oldest.remove(&sequence) {
+                if let Some(named) = self.names.remove(&id) {
+                    if let Some(at) = named.opened_at {
+                        self.opened.remove(&(at, named.sequence));
+                    }
+                    self.by_path
+                        .remove(&(named.file.canonical.clone(), named.file.spelling.clone()));
+                }
+                self.flats.drop_folder(&id);
+            }
+        }
+    }
+
     fn memory(&mut self, generation: u64) -> &mut Memory {
         if self.reach.generation != generation {
             self.reach = Memory {

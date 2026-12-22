@@ -1006,39 +1006,63 @@ mod tests {
     use super::*;
     use crate::api::{named_files::ConfirmedMark, schema::NamedFilePart};
 
+    fn batch(names: impl IntoIterator<Item = usize>) -> Vec<ConfirmedMark> {
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(line, index)| {
+                let name = format!("folder-{index}/");
+                ConfirmedMark {
+                    file: Arc::new(ListedFile {
+                        canonical: name.as_str().into(),
+                        spelling: name.as_str().into(),
+                    }),
+                    parts: vec![NamedFilePart {
+                        line,
+                        start: 0,
+                        end: name.len(),
+                        text: name.clone(),
+                    }],
+                    at: None,
+                    printed: name.into(),
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn named_folders_evict_the_first_printed_folder_in_a_read() {
         let pane = PaneFiles::default();
-        let batch = |start, count| {
-            (0..count)
-                .map(|line| {
-                    let name = format!("folder-{}/", start + line);
-                    ConfirmedMark {
-                        file: Arc::new(ListedFile {
-                            canonical: name.as_str().into(),
-                            spelling: name.as_str().into(),
-                        }),
-                        parts: vec![NamedFilePart {
-                            line,
-                            start: 0,
-                            end: name.len(),
-                            text: name.clone(),
-                        }],
-                        at: None,
-                        printed: name.into(),
-                    }
-                })
-                .collect()
-        };
-        let (_, first) = pane.publish_marks(Vec::new(), batch(0, 129), &[]);
+        let (_, first) = pane.publish_marks(Vec::new(), batch(0..129), &[]);
         assert_eq!(first.len(), 128);
         assert_eq!(first[0].parts[0].text, "folder-1/");
         for start in [129, 257, 385] {
-            pane.publish_marks(Vec::new(), batch(start, 128), &[]);
+            pane.publish_marks(Vec::new(), batch(start..start + 128), &[]);
         }
-        pane.publish_marks(Vec::new(), batch(513, 1), &[]);
+        pane.publish_marks(Vec::new(), batch([513]), &[]);
         let tree = pane.tree.lock();
         assert!(tree.named_folder(&first[0].id).is_none());
         assert!(tree.named_folder(&first[1].id).is_some());
+    }
+
+    #[test]
+    fn named_folders_keep_every_id_published_in_a_full_table_batch() {
+        let pane = PaneFiles::default();
+        let (_, first) = pane.publish_marks(Vec::new(), batch(0..128), &[]);
+        for start in [128, 256, 384] {
+            pane.publish_marks(Vec::new(), batch(start..start + 128), &[]);
+        }
+        let (_, marks) = pane.publish_marks(Vec::new(), batch([0, 512, 2, 513, 0]), &[]);
+        assert_eq!(marks.len(), 5);
+        assert_eq!(marks[0].id, first[0].id);
+        assert_eq!(marks[2].id, first[2].id);
+        assert_eq!(marks[4].id, first[0].id);
+        let tree = pane.tree.lock();
+        assert!(marks
+            .iter()
+            .all(|mark| tree.named_folder(&mark.id).is_some()));
+        for index in [1, 3] {
+            assert!(tree.named_folder(&first[index].id).is_none());
+        }
     }
 }
