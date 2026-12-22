@@ -1,4 +1,4 @@
-use super::super::checkouts::{checkouts, complete, entry};
+use super::super::checkouts::{checkouts, complete, entry, settled_calls};
 use super::*;
 
 fn open_relative(fixture: &NamedFileServer, pane: &str, path: &str) -> Value {
@@ -100,6 +100,49 @@ fn written_files_unreadable_child_keeps_parent_mark_and_cursor() {
         job_bytes(&fixture).get(count).copied()
     });
     assert_eq!(bytes, 64, "only the parent checkpoint is read");
+}
+
+#[test]
+fn written_files_unchanged_config_reload_keeps_marks_and_git_results() {
+    let _lock = test_lock();
+    let probe = stand_in(&[AUDIT, ("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let fixture = &probe.fixture;
+    let root = fixture.home.join("checkout");
+    let file = edited(&root);
+    let pane = fixture.pane_at(&root);
+    name_file(fixture, &pane, &file);
+    let transcript = record(fixture, "session");
+    write_record(&transcript, &claude_write(&file, "write", 1));
+    report_session(fixture, &pane, "claude", "session", Some(&transcript), 1);
+
+    let marked_base = |result: &Value| {
+        rows(result)
+            .iter()
+            .any(|row| row["name"] == "base.txt" && row["written"] == true)
+    };
+    assert!(marked_base(&ready(fixture, &pane, NAMED)));
+    let tree = || complete(fixture, "pane.tree", json!({"pane_id":pane}));
+    let before = tree();
+    let entry = &before["result"]["entries"][0];
+    assert_eq!(entry["name"], "base.txt", "{before}");
+    assert!(settled_calls(&probe, 0)
+        .iter()
+        .any(|call| call.contains(" ls-files ")));
+
+    // A fresh record job can't republish the marks while we check the reload.
+    let gate = hold(fixture);
+    let offset = lane_calls(&probe).len();
+    fixture.reload("");
+    let after = ask(fixture, &pane, NAMED);
+    fs::remove_file(gate).unwrap();
+    assert!(
+        marked_base(&after),
+        "the reload dropped a settled mark: {after}"
+    );
+    let after = tree();
+    assert_eq!(after["result"]["entries"][0], *entry, "{after}");
+    let calls = settled_calls(&probe, offset);
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[test]

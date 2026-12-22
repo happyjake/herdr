@@ -683,6 +683,13 @@ async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending
     }
 
     shared.apply_reloaded_config(&config);
+    assert!(Arc::ptr_eq(&current, &shared.current()));
+
+    let changed = NamedFilesConfig {
+        extra_secrets: vec!["other.txt".into()],
+        ..config
+    };
+    shared.apply_reloaded_config(&changed);
     builds.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(shared.current().policy.get().is_none());
     release.send(()).unwrap();

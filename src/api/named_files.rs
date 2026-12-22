@@ -101,6 +101,9 @@ impl SharedNamedFiles {
 
     pub(crate) fn apply_reloaded_config(&self, config: &NamedFilesConfig) {
         let mut current = self.listing.write().unwrap_or_else(PoisonError::into_inner);
+        if current.config == *config {
+            return;
+        }
         if !config.enabled {
             self.access.invalidate_tickets();
         }
