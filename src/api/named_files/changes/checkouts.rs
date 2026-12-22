@@ -833,20 +833,25 @@ impl Worktrees {
         policy: &Policy,
     ) -> io::Result<crate::api::schema::WorkCheckout> {
         let facts = self.work_header(repo, policy)?;
-        let checkout = facts
-            .checkout
-            .or_else(|| {
-                let row = self.checkouts.iter().find(|row| row.root == repo.git_dir)?;
-                Some(crate::api::schema::ChangeCheckout {
+        let checkout = match facts.checkout {
+            Some(checkout) => checkout,
+            None => {
+                let branch = match self.checkouts.iter().find(|row| row.root == repo.git_dir) {
+                    Some(row) => row.branch.clone(),
+                    // A linked worktree moved by hand is still listed at its
+                    // old place. Its own HEAD names the branch.
+                    None => checkout::index_branch(repo)?,
+                };
+                crate::api::schema::ChangeCheckout {
                     id: checkout_id(&repo.root),
                     name: folder_name(&repo.root),
-                    branch: row.branch.clone(),
-                    default_branch: self.default_branch().map(str::to_owned),
                     on_default: self.default_ref.is_some()
-                        && row.branch.as_deref() == self.default_branch(),
-                })
-            })
-            .ok_or(io::ErrorKind::PermissionDenied)?;
+                        && branch.as_deref() == self.default_branch(),
+                    branch,
+                    default_branch: self.default_branch().map(str::to_owned),
+                }
+            }
+        };
         Ok(crate::api::schema::WorkCheckout {
             repo: facts.repo,
             checkout,

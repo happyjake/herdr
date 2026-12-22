@@ -1018,3 +1018,53 @@ fn work_search_takes_a_place_from_a_work_read_when_the_lane_is_full() {
     assert_eq!(group(&answer, "searched")["total"], 1, "{answer}");
     fs::remove_file(stall).unwrap();
 }
+
+#[test]
+fn work_search_reads_past_refused_paths_to_an_allowed_match() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let (pane, _, roots) = family(&fixture, &[0, 1]);
+    let refused = fixture.home.join(".ssh");
+    fs::create_dir(&refused).unwrap();
+    for folder in ["a", "later"] {
+        fs::create_dir(roots[0].join(folder)).unwrap();
+    }
+    for n in 0..21 {
+        let name = format!("needle-{n:02}.txt");
+        fs::write(roots[0].join("a").join(&name), "tracked\n").unwrap();
+        fs::write(refused.join(name), "fixture\n").unwrap();
+    }
+    let allowed = "later/needle-allowed.txt";
+    fs::write(roots[0].join(allowed), "tracked\n").unwrap();
+    commit(&roots[0]);
+    fs::remove_dir_all(roots[0].join("a")).unwrap();
+    std::os::unix::fs::symlink(refused, roots[0].join("a")).unwrap();
+
+    let answer = whole(&fixture, &pane, "needle");
+    let group = group(&answer, "repo-00");
+    assert_eq!(group["total"], 22, "{group}");
+    let files = group["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{group}");
+    assert_eq!(files[0]["path"], allowed, "{group}");
+}
+
+#[test]
+fn work_search_finds_files_in_a_moved_linked_worktree_before_work_is_read() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = checkout(&fixture, "original");
+    commit(&own);
+    let moved = fixture.home.join("moved");
+    fs::rename(linked(&own, "topic"), &moved).unwrap();
+    let pane = fixture.pane_at(&moved);
+    let answer = whole(&fixture, &pane, "base");
+    let group = group(&answer, "moved");
+    assert_eq!(group["total"], 1, "{answer}");
+    let header = &group["checkout"];
+    assert_eq!(header["repo"], "original", "{answer}");
+    assert_eq!(header["branch"], "topic", "{answer}");
+    assert_eq!(header["default_branch"], "main", "{answer}");
+    assert_eq!(header["on_default"], false, "{answer}");
+    let known = counted(&fixture, &pane, 1);
+    assert_eq!(&section(&known, "moved")["checkout"], header);
+}

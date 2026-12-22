@@ -98,8 +98,9 @@ impl<'a> OnDisk<'a> {
         }
     }
 
-    /// The first `limit` items whose paths pass, judging at most
-    /// `limit + SURPLUS` of them in order.
+    /// The first `limit` items whose paths pass. However short the list, it
+    /// looks at as many candidates as a search keeps: a folder replaced by a
+    /// link can refuse a whole run of them.
     fn keep<T>(
         &self,
         items: impl IntoIterator<Item = T>,
@@ -108,7 +109,7 @@ impl<'a> OnDisk<'a> {
     ) -> Vec<T> {
         items
             .into_iter()
-            .take(limit + ranking::SURPLUS)
+            .take(ranking::SEARCH_LIMIT + ranking::SURPLUS)
             .filter(|item| {
                 self.judged.set(self.judged.get() + 1);
                 checkout::allowed(self.policy, &self.root.join(path(item)), false)
