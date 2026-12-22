@@ -28,7 +28,7 @@ use super::{
     PrepareError, HOLD, RETRY_MS,
 };
 
-pub(super) const CHECKOUT_LIMIT: usize = 40;
+const CHECKOUT_LIMIT: usize = 40;
 pub(super) const REPOSITORY_LIMIT: usize = 16;
 const CUT_FILES: usize = 256;
 const GRANTS_PER_PANE: usize = 256;
@@ -1085,7 +1085,7 @@ fn count_refresh() -> Duration {
     COUNT_REFRESH
 }
 
-fn limit() -> usize {
+pub(super) fn limit() -> usize {
     // Lets a test reach the cap with a handful of worktrees.
     #[cfg(debug_assertions)]
     if let Some(limit) = std::env::var_os("HERDR_TEST_CHECKOUTS_LIMIT")

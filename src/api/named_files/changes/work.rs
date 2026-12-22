@@ -613,23 +613,27 @@ fn refresh_needed(
     beyond: bool,
     named_at: Option<Instant>,
 ) -> bool {
-    let Some(kept) = &entry.evidence.latest else {
+    let candidate = &entry.candidate;
+    let Some(read) = entry.evidence.work_read else {
         return true;
     };
-    let candidate = &entry.candidate;
-    if section
-        && matches!(kept.answer.as_ref(), Answer::Listed(_))
-        && (entry.evidence.header.is_none() || (!count_only && kept.count_only))
-    {
-        return true;
-    }
     if section && !beyond {
-        (candidate.own && matches!(kept.answer.as_ref(), Answer::RepositoryRefused))
-            || kept.finished.elapsed() >= section_fresh_for(candidate.own)
+        let Some(kept) = &entry.evidence.latest else {
+            return true;
+        };
+        match kept.answer.as_ref() {
+            Answer::RepositoryRefused if candidate.own => return true,
+            Answer::Listed(_)
+                if entry.evidence.header.is_none() || (!count_only && kept.count_only) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+        read.elapsed() >= section_fresh_for(candidate.own)
     } else {
         let age = read_number("HERDR_TEST_WORK_NAMED_REFRESH_MS", NAMED_REFRESH_MS);
-        kept.finished.elapsed() >= Duration::from_millis(age)
-            || named_at.is_some_and(|at| at > kept.finished)
+        read.elapsed() >= Duration::from_millis(age) || named_at.is_some_and(|at| at > read)
     }
 }
 
@@ -667,7 +671,7 @@ fn queue(
         // A section beyond the limit is only counted, and less often. The
         // time of its last change decides whether it takes another's place.
         let beyond = section && work > section_limit();
-        if beyond && work > checkouts::CHECKOUT_LIMIT {
+        if beyond && work > checkouts::limit() {
             continue;
         }
         let named_at = candidate

@@ -24,6 +24,8 @@ const CHECKOUTS: usize = 64;
 const INDEX_CHECKOUTS: usize = 16;
 const INDEX_PATHS: usize = 1_600_000;
 const HISTORIES_PER_CHECKOUT: usize = 16;
+// The ends of work reads that are remembered longer than their answers.
+const WORK_READS: usize = 1024;
 // A list of worktrees read where the ref store has no witness on disk is
 // used for this long.
 const UNSTAMPED_KEPT: Duration = Duration::from_secs(2);
@@ -63,6 +65,15 @@ struct State {
     checkouts: HashMap<PathBuf, Checkout>,
     work_queue: VecDeque<Arc<Flight>>,
     foreground_queue: VecDeque<Arc<Flight>>,
+    work_reads: HashMap<PathBuf, WorkRead>,
+}
+
+/// When a work read of a checkout last ended. This outlives the answer, so a
+/// checkout whose answer had to make room is not taken for one never read.
+struct WorkRead {
+    repo: Repository,
+    listing: Arc<Listing>,
+    finished: Instant,
 }
 
 #[derive(Default)]
@@ -144,6 +155,9 @@ pub(super) struct WorkEvidence {
     pub(super) listed: Option<Ready>,
     pub(super) header: Option<(WorkCheckout, Option<u64>)>,
     running_header: Option<(WorkCheckout, Option<u64>)>,
+    /// When the last work read ended. A list or count for another request
+    /// does not look at the change times, so it does not count as one.
+    pub(super) work_read: Option<Instant>,
     work_changed_ms: Option<u64>,
 }
 
@@ -459,11 +473,20 @@ impl Lane {
 
     pub(super) fn work_evidence(&self, repo: &Repository, listing: &Arc<Listing>) -> WorkEvidence {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let work_read = state
+            .work_reads
+            .get(&repo.root)
+            .filter(|read| read.repo == *repo && Arc::ptr_eq(listing, &read.listing))
+            .map(|read| read.finished);
         let Some(slot) = state.checkouts.get(&repo.root) else {
-            return WorkEvidence::default();
+            return WorkEvidence {
+                work_read,
+                ..WorkEvidence::default()
+            };
         };
         let matches = |item: &Kept| item.repo == *repo && Arc::ptr_eq(listing, &item.listing);
         WorkEvidence {
+            work_read,
             latest: slot
                 .kept
                 .iter()
@@ -1002,8 +1025,22 @@ impl State {
             .cloned()
     }
 
+    fn remember_work_read(&mut self, root: &Path, read: WorkRead) {
+        if self.work_reads.len() >= WORK_READS && !self.work_reads.contains_key(root) {
+            let oldest = self
+                .work_reads
+                .iter()
+                .min_by_key(|(_, read)| read.finished)
+                .map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                self.work_reads.remove(&oldest);
+            }
+        }
+        self.work_reads.insert(root.to_owned(), read);
+    }
+
     fn make_room(&mut self, root: &Path) {
-        if self.checkouts.len() >= CHECKOUTS && !self.checkouts.contains_key(root) {
+        if self.checkouts.len() >= checkouts_kept() && !self.checkouts.contains_key(root) {
             let oldest = self
                 .checkouts
                 .iter()
@@ -1015,6 +1052,18 @@ impl State {
             }
         }
     }
+}
+
+fn checkouts_kept() -> usize {
+    // Lets a test reach the bound with a handful of checkouts.
+    #[cfg(debug_assertions)]
+    if let Some(kept) = std::env::var("HERDR_TEST_KEPT_CHECKOUTS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return kept.clamp(1, CHECKOUTS);
+    }
+    CHECKOUTS
 }
 
 struct CheckoutSlot {
@@ -1140,6 +1189,7 @@ impl CheckoutSlot {
                 });
             }
             let mut index_inserted = false;
+            let mut work_read = None;
             // A completed, stamp-checked index belongs to the checkout even
             // if a newer question withdrew the rank that requested it.
             if let Some((stamp, indexed)) = fetched {
@@ -1234,6 +1284,13 @@ impl CheckoutSlot {
                         listing: flight.work.listing.clone(),
                         ready: ready.clone(),
                     };
+                    if matches!(kept.query, Query::WorkList { .. }) {
+                        work_read = Some(WorkRead {
+                            repo: kept.repo.clone(),
+                            listing: kept.listing.clone(),
+                            finished,
+                        });
+                    }
                     if matches!(ready.answer.as_ref(), Answer::Listed(_)) {
                         entry.last_listed = Some(kept.clone());
                     }
@@ -1260,6 +1317,9 @@ impl CheckoutSlot {
             let idle = entry.running.is_none();
             if index_inserted {
                 trim_indexes(&mut state);
+            }
+            if let Some(read) = work_read {
+                state.remember_work_read(&self.root, read);
             }
             if idle {
                 state.running -= 1;
