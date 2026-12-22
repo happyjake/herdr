@@ -1191,7 +1191,7 @@ fn websocket_prompt_trail_serves_the_first_two_agy_opening_pictures() {
     let logs = conversation.join(".system_generated/logs");
     fs::create_dir_all(&uploads).unwrap();
     fs::create_dir_all(&logs).unwrap();
-    let media: Vec<_> = [10, 6, 15]
+    let mut media: Vec<_> = [10, 6, 15, 20]
         .into_iter()
         .map(|width| {
             let uri = uploads.canonicalize().unwrap().join(format!("{width}.jpg"));
@@ -1206,13 +1206,17 @@ fn websocket_prompt_trail_serves_the_first_two_agy_opening_pictures() {
             json!({"mime_type":"image/jpeg","uri":uri})
         })
         .collect();
+    let later = json!({
+        "type":"USER_INPUT", "source":"USER_EXPLICIT", "step_index":1, "status":"DONE",
+        "content":"<USER_REQUEST>\nCompare the samples.\n</USER_REQUEST>", "media":[media.pop().unwrap()]
+    });
+    let opening = json!({
+        "type":"USER_INPUT", "source":"USER_EXPLICIT", "step_index":0, "status":"DONE",
+        "content":"<USER_REQUEST>\n</USER_REQUEST>", "media":media
+    });
     fs::write(
         logs.join("transcript_full.jsonl"),
-        json!({
-            "type":"USER_INPUT", "source":"USER_EXPLICIT", "step_index":0, "status":"DONE",
-            "content":"<USER_REQUEST>\nCompare the samples.\n</USER_REQUEST>", "media":media
-        })
-        .to_string(),
+        format!("{opening}\n{later}\n"),
     )
     .unwrap();
 
@@ -1231,10 +1235,6 @@ fn websocket_prompt_trail_serves_the_first_two_agy_opening_pictures() {
         json!({"pane_id":server.pane}),
     ));
     assert_eq!(
-        text["result"]["trail"]["opening"]["head"],
-        "Compare the samples."
-    );
-    assert_eq!(
         text["result"]["trail"].get("pictures"),
         Some(&Value::Null),
         "{text}"
@@ -1252,4 +1252,10 @@ fn websocket_prompt_trail_serves_the_first_two_agy_opening_pictures() {
         let jpeg = STANDARD.decode(picture["data"].as_str().unwrap()).unwrap();
         assert_eq!(jpeg_dimensions(&jpeg), [width, 1]);
     }
+    assert_eq!(text["result"]["trail"]["opening"]["head"], "");
+    assert_eq!(text["result"]["trail"]["count"], 2);
+    assert_eq!(
+        pictured["result"]["trail"]["opening"],
+        text["result"]["trail"]["opening"]
+    );
 }

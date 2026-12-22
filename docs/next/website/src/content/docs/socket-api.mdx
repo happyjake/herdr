@@ -239,7 +239,10 @@ the validated transcript path and accepts a bare filename or an absolute
 path with that directory prefix and a single filename. It opens regular
 files without following symbolic links. The picture worker reads them under
 the request deadline and applies the same 20,000,000-byte and
-64,000,000-pixel source limits as for inline pictures. Missing or refused
+64,000,000-pixel source limits as for inline pictures. A picture-only agy
+opening turn has empty text. Agy attachments declared as non-image are
+skipped before the two-picture limit is applied. The file bytes determine
+the image format, including when the MIME type is absent. Missing or refused
 files are omitted from the picture list.
 
 `summary` is `{ text, at, kind }` from the newest Claude, pi, or agy compaction

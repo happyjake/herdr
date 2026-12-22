@@ -45,16 +45,12 @@ impl OpeningPictures {
     }
 
     fn start_agy(&mut self, record: &Path, line: &Value) {
-        let Some(media) = line.get("media").and_then(Value::as_array) else {
-            return;
-        };
         let Some(directory) = super::agy_upload_dir(record) else {
             return;
         };
         let prefix = directory.to_str();
         self.entries
-            .extend(media.iter().take(MAX_PICTURES).filter_map(|entry| {
-                let uri = entry.get("uri")?.as_str()?;
+            .extend(agy_picture_uris(line).take(MAX_PICTURES).filter_map(|uri| {
                 // An absolute reference must start in this conversation's upload directory.
                 let name = prefix
                     .and_then(|prefix| uri.strip_prefix(prefix))
@@ -122,6 +118,20 @@ impl OpeningPictures {
             .flatten()
         })
     }
+}
+
+pub(super) fn agy_picture_uris(line: &Value) -> impl Iterator<Item = &str> {
+    line["media"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["mime_type"].as_str().is_none_or(|mime| {
+                mime.split_once('/')
+                    .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("image"))
+            })
+        })
+        .filter_map(|entry| entry["uri"].as_str().filter(|uri| !uri.is_empty()))
 }
 
 fn read_upload(path: &Path) -> Option<Vec<u8>> {

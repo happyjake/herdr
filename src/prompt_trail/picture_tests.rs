@@ -1126,3 +1126,43 @@ fn agy_opening_pictures_ignore_attachments_on_later_prompts() {
     assert_eq!(trail.count, 2);
     assert_eq!(agy_picture_widths(trail), [7]);
 }
+
+#[test]
+fn agy_picture_only_opening_keeps_later_pictures_out() {
+    let fixture = AgyPictureRecord::new();
+    let opening = fixture.image("opening.png", 7);
+    let later = fixture.image("later.png", 5);
+    let mut later = agy_picture_row("Compare this one too.", &[&later]);
+    later["step_index"] = json!(1);
+    let path = fixture.write(&[agy_picture_row("", &[&opening]), later]);
+
+    let mut trail = pictured(&path, PromptTrailAgent::Agy);
+    let pictures = trail.pictures.take().unwrap();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].width, 7);
+    assert_eq!(trail.count, 2);
+    assert_eq!(trail.opening.as_ref().unwrap().head, "");
+    assert_eq!(trail.recent[1].text, "Compare this one too.");
+    assert_eq!(read(&path, PromptTrailAgent::Agy).unwrap(), trail);
+
+    std::fs::remove_file(opening).unwrap();
+    assert_eq!(
+        pictured(&path, PromptTrailAgent::Agy).pictures,
+        Some(vec![])
+    );
+}
+
+#[test]
+fn agy_opening_pictures_skip_non_image_media_before_taking_two() {
+    let fixture = AgyPictureRecord::new();
+    let pdf = fixture.image("attachment.pdf", 5);
+    let first = fixture.image("first.png", 7);
+    let second = fixture.image("second.png", 11);
+    let mut row = agy_picture_row("Compare the samples.", &[&pdf, &first, &second]);
+    row["media"][0]["mime_type"] = json!("application/pdf");
+    row["media"][2].as_object_mut().unwrap().remove("mime_type");
+    let path = fixture.write(&[row]);
+
+    let trail = pictured_without_opening_path(&path, PromptTrailAgent::Agy, &pdf);
+    assert_eq!(agy_picture_widths(trail), [7, 11]);
+}

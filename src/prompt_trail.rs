@@ -315,12 +315,14 @@ fn read_lines_with_sources(
         if let Some(text) = compaction_text(agent, &parsed) {
             newest_compaction = Some((text, at));
         }
-        let text = prompt_text(agent, &parsed).or_else(|| {
-            if agent == PromptTrailAgent::Claude {
-                claude_queued_prompt(&parsed).map(|(_, text)| text)
-            } else {
-                None
+        let text = prompt_text(agent, &parsed).or_else(|| match agent {
+            PromptTrailAgent::Claude => claude_queued_prompt(&parsed).map(|(_, text)| text),
+            PromptTrailAgent::Agy if first.is_none() && agy_user_input(&parsed) => {
+                pictures::agy_picture_uris(&parsed)
+                    .next()
+                    .map(|_| String::new())
             }
+            _ => None,
         });
         let Some(text) = text else { continue };
 
@@ -771,10 +773,12 @@ pub(crate) fn prompt_text(agent: PromptTrailAgent, line: &Value) -> Option<Strin
     }
 }
 
+fn agy_user_input(line: &Value) -> bool {
+    block_kind(line) == Some("USER_INPUT") && line["source"] == "USER_EXPLICIT"
+}
+
 fn agy_prompt(line: &Value) -> Option<String> {
-    if line.get("type")?.as_str()? != "USER_INPUT"
-        || line.get("source")?.as_str()? != "USER_EXPLICIT"
-    {
+    if !agy_user_input(line) {
         return None;
     }
     let content = line.get("content")?.as_str()?;
