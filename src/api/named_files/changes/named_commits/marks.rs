@@ -235,22 +235,23 @@ mod tests {
                 .map(|i| format!("abcdef{i:034x} "))
                 .collect::<String>()
         };
-        let rows = [row(1000), row(2000)];
-        let mut times = [[Duration::ZERO; 5]; 2];
-        let [small, large] = &mut times;
-        for (small, large) in small.iter_mut().zip(large) {
-            for (text, elapsed) in rows.iter().zip([small, large]) {
-                let start = Instant::now();
-                std::hint::black_box(scan(text, ReadFormat::Text, None, &[]));
-                *elapsed = start.elapsed();
-            }
+        let small = row(512);
+        let large = row(4096);
+        let measure = |text: &str| {
+            let start = Instant::now();
+            std::hint::black_box(scan(text, ReadFormat::Text, None, &[]));
+            start.elapsed()
+        };
+        let (mut small_time, mut large_time) = (Duration::MAX, Duration::MAX);
+        for _ in 0..7 {
+            small_time = small_time.min(measure(&small));
+            large_time = large_time.min(measure(&large));
         }
-        times.iter_mut().for_each(|samples| samples.sort_unstable());
+        // The best samples limit scheduling noise. With 8× as many words,
+        // linear work grows 8× and quadratic work grows 64×.
         assert!(
-            times[1][2] < times[0][2] * 3,
-            "medians: {:?}, {:?}",
-            times[0][2],
-            times[1][2]
+            large_time < small_time * 24,
+            "{small_time:?} vs {large_time:?} for 8× as many words"
         );
     }
 }
