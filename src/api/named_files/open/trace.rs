@@ -125,6 +125,8 @@ impl Trace {
         ids: Option<(&str, &str)>,
         facts: OpenFacts,
     ) {
+        let hide_path_and_id =
+            ids.is_some_and(|(_, file_id)| file_id.starts_with("g_") || file_id.starts_with("ff_"));
         let line = Line {
             ts: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
@@ -134,11 +136,9 @@ impl Trace {
             actor,
             pane_id: ids.map(|(pane_id, _)| pane_id),
             file_id: ids
-                .filter(|(_, file_id)| outcome == "file_unknown" && !file_id.starts_with("g_"))
+                .filter(|_| outcome == "file_unknown" && !hide_path_and_id)
                 .map(|(_, file_id)| file_id),
-            path: if ids
-                .is_some_and(|(_, file_id)| file_id.starts_with("g_") || file_id.starts_with("ff_"))
-            {
+            path: if hide_path_and_id {
                 None
             } else {
                 facts.path.map(|path| path.to_string_lossy().into_owned())

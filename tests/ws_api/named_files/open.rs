@@ -575,6 +575,25 @@ fn named_file_open_omits_line_numbers_above_export_ceiling() {
 }
 
 #[test]
+fn named_file_open_trace_omits_unknown_tree_file_ids() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let mut client = Client::new(&fixture);
+    for id in ["f_unknown", "g_unknown", "ff_unknown"] {
+        let reply = client.open(&pane, id, Value::Null);
+        assert_eq!(reply["error"]["code"], "file_unknown");
+    }
+    let events = client.trace();
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[0]["file_id"], "f_unknown");
+    for event in &events[2..] {
+        assert_eq!(event["outcome"], "file_unknown");
+        assert!(event.get("file_id").is_none(), "{event}");
+    }
+}
+
+#[test]
 fn named_file_open_survives_trace_failure_and_warns_once() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
