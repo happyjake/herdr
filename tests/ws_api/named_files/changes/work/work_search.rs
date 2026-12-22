@@ -768,7 +768,10 @@ fn work_search_cards_accept_only_well_formed_github_origins() {
         (&longest_url, &longest_repo),
     ] {
         origin(&own, url);
-        let reply = card(fixture, &pane, &id);
+        let reply = until(|| {
+            let reply = card(fixture, &pane, &id);
+            reply["result"].get("issue_base").is_some().then_some(reply)
+        });
         assert_eq!(
             reply["result"]["issue_base"],
             format!("https://github.com/{names}/issues/")

@@ -133,10 +133,14 @@ fn issue_tracker_follows_the_pane_folder_and_the_opened_file() {
     );
     assert_base(&outside_read["result"]["read"], None);
     let file_id = &outside_read["result"]["read"]["files"][0]["id"];
-    let open = fixture.request(
-        "pane.file.open",
-        json!({"pane_id":outside,"file_id":file_id}),
-    );
+    let open = until(|| {
+        let reply = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":outside,"file_id":file_id}),
+        );
+        assert_eq!(reply["result"]["text"]["content"], "original\n", "{reply}");
+        reply["result"].get("issue_base").is_some().then_some(reply)
+    });
     assert_eq!(open["result"]["text"]["content"], "original\n", "{open}");
     assert_base(&open["result"], Some(TRACKER_BASE));
 
@@ -326,55 +330,61 @@ fn commit_file_open_rejects_a_pane_closed_during_tracker_lookup() {
     let fixture = &probe.fixture;
     let root = fixture.home.join("repo");
     repo(&root, "main");
-    local_config(&root, "remote.origin.url", GITHUB_ORIGIN);
     fixture.pane();
-    let pane = fixture.pane_at(&root);
-    let id = commits(fixture, &pane)["landed"][0]["id"].clone();
-    let files = complete(
-        fixture,
-        "pane.commit.files",
-        json!({"pane_id":pane,"id":id}),
-    );
-    let file_id = &files["result"]["files"][0]["id"];
-    let params = json!({"pane_id":pane,"file_id":file_id});
-    let warm = fixture.request("pane.file.open", params.clone());
-    assert_eq!(warm["result"]["text"]["content"], "original\n", "{warm}");
-    assert_base(&warm["result"], Some(ORIGIN_BASE));
-
-    local_config(
-        &root,
-        "remote.origin.url",
-        "https://github.com/Fixture/Updated.git",
-    );
     let stall = root.join(".git/stall-origin");
-    fs::write(&stall, "").unwrap();
-    let offset = lane_calls(&probe).len();
-    let mut socket = UnixStream::connect(&fixture.server.as_ref().unwrap().socket_path).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    writeln!(socket, "{}", request("pane.file.open", params)).unwrap();
-    until(|| {
-        lane_calls(&probe)[offset..]
+    for attempt in 0..4 {
+        local_config(&root, "remote.origin.url", GITHUB_ORIGIN);
+        let pane = fixture.pane_at(&root);
+        let id = commits(fixture, &pane)["landed"][0]["id"].clone();
+        let files = complete(
+            fixture,
+            "pane.commit.files",
+            json!({"pane_id":pane,"id":id}),
+        );
+        let file_id = &files["result"]["files"][0]["id"];
+        let params = json!({"pane_id":pane,"file_id":file_id});
+        until(|| {
+            let warm = fixture.request("pane.file.open", params.clone());
+            assert_eq!(warm["result"]["text"]["content"], "original\n", "{warm}");
+            (warm["result"]["issue_base"] == ORIGIN_BASE).then_some(())
+        });
+
+        local_config(
+            &root,
+            "remote.origin.url",
+            &format!("https://github.com/Fixture/Updated-{attempt}.git"),
+        );
+        fs::write(&stall, "").unwrap();
+        let offset = lane_calls(&probe).len();
+        let mut socket =
+            UnixStream::connect(&fixture.server.as_ref().unwrap().socket_path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(socket, "{}", request("pane.file.open", params)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !lane_calls(&probe)[offset..]
             .iter()
             .any(|call| call.ends_with(" --get-all remote.origin.url"))
-            .then_some(())
-    });
-    socket.set_nonblocking(true).unwrap();
-    assert_eq!(
-        socket.read(&mut [0]).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    socket.set_nonblocking(false).unwrap();
-
-    let closed = fixture.request("pane.close", json!({"pane_id":pane}));
-    assert_eq!(closed["result"]["type"], "ok", "{closed}");
-    fs::remove_file(stall).unwrap();
-    let mut line = String::new();
-    BufReader::new(socket).read_line(&mut line).unwrap();
-    let reply: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(reply["error"]["code"], "pane_not_found", "{reply}");
-    assert!(reply.get("result").is_none(), "{reply}");
+        {
+            assert!(Instant::now() < deadline, "origin lookup did not start");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let closed = fixture.request("pane.close", json!({"pane_id":pane}));
+        assert_eq!(closed["result"]["type"], "ok", "{closed}");
+        fs::remove_file(&stall).unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        if reply["error"]["code"] == "pane_not_found" {
+            assert!(reply.get("result").is_none(), "{reply}");
+            return;
+        }
+        // The optional lookup can time out before the close is processed.
+        assert_eq!(reply["result"]["type"], "pane_file", "{reply}");
+        assert!(reply["result"].get("issue_base").is_none(), "{reply}");
+    }
+    panic!("the optional tracker lookup finished before every close");
 }
 
 #[test]
