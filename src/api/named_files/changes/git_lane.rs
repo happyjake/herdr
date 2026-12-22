@@ -281,6 +281,16 @@ impl Flight {
             .retain(|(waiter, _)| !waiter.ptr_eq(owner));
     }
 
+    /// Whether no other pane's request still waits for this flight.
+    fn waits_only_for(&self, owner: &Weak<PaneFiles>) -> bool {
+        let now = Instant::now();
+        self.waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .all(|(waiter, until)| waiter.ptr_eq(owner) || *until <= now)
+    }
+
     fn wanted(&self) -> bool {
         if self.cancelled.load(Ordering::Acquire)
             || matches!(self.work.query, Query::NamedBatch { deadline, .. } if Instant::now() >= deadline)
@@ -517,7 +527,13 @@ impl Lane {
             existing.renew(&work);
             return Some(existing.clone());
         }
-        if state.work_queue.len() >= 256 {
+        // A list answers the count this pane asked for as well, so a count
+        // that has not started gives up its place in the queue.
+        let count = state
+            .work_queue
+            .iter()
+            .position(|job| work.covers(&job.work) && job.waits_only_for(&work.owner));
+        if count.is_none() && state.work_queue.len() >= 256 {
             return None;
         }
         let reclaimed_confirmation = if matches!(work.query, Query::WorkList { .. }) {
@@ -543,8 +559,13 @@ impl Lane {
         };
         let mut flight = Flight::new(work);
         flight.reclaimed_confirmation = reclaimed_confirmation;
+        let place = count.unwrap_or(state.work_queue.len());
+        if let Some(count) = count.and_then(|index| state.work_queue.remove(index)) {
+            flight.reclaimed_confirmation |= count.reclaimed_confirmation;
+            count.abandon();
+        }
         let flight = Arc::new(flight);
-        state.work_queue.push_back(flight.clone());
+        state.work_queue.insert(place, flight.clone());
         drop(state);
         self.start_queued();
         Some(flight)
@@ -2453,6 +2474,45 @@ mod tests {
             }
             let wanted: Vec<_> = wanted.into_iter().map(PathBuf::from).collect();
             assert_eq!(stopped(&lane), wanted);
+        }
+    }
+
+    #[test]
+    fn a_work_list_replaces_only_a_waiting_count_of_its_own_pane() {
+        let pane = Arc::new(PaneFiles::default());
+        let other = Arc::new(PaneFiles::default());
+        let list = || Query::WorkList { count_only: false };
+        let count = || Query::WorkList { count_only: true };
+        let held = || Query::List { count_only: false };
+        let lane = full_lane(
+            [
+                ("/0", held()),
+                ("/1", held()),
+                ("/2", held()),
+                ("/3", held()),
+            ],
+            &pane,
+        );
+        let queue = |folder, query, owner| lane.queue_work(listed_work(folder, query, owner));
+        let asked = queue("/asked", count(), &pane).unwrap();
+        let shared = queue("/shared", count(), &pane).unwrap();
+        queue("/shared", count(), &other);
+        let next = queue("/next", count(), &pane).unwrap();
+
+        let first = queue("/asked", list(), &pane).unwrap();
+        let second = queue("/shared", list(), &pane).unwrap();
+        let superseded = |flight: &Flight| {
+            flight
+                .wait(Duration::ZERO)
+                .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::Superseded))
+        };
+        assert!(superseded(&asked));
+        assert!(!superseded(&shared));
+        let state = lane.state.lock().unwrap();
+        let expected = [&first, &shared, &next, &second];
+        assert_eq!(state.work_queue.len(), expected.len());
+        for (queued, expected) in state.work_queue.iter().zip(expected) {
+            assert!(Arc::ptr_eq(queued, expected));
         }
     }
 }

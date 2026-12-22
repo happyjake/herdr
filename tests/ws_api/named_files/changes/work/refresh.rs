@@ -93,3 +93,91 @@ fn work_expired_started_count_catches_the_edit_on_the_retry() {
     let _lock = test_lock();
     refreshes_after_edit(true, false, Duration::from_secs(15));
 }
+
+fn status_reads(stand_in: &StandIn, name: &str) -> usize {
+    calls_to(stand_in, 0, name)
+        .iter()
+        .filter(|call| call.contains(" status "))
+        .count()
+}
+
+#[test]
+fn work_list_reads_a_newly_named_checkout_once() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane();
+    let root = checkout(fixture, "named");
+    name_file(fixture, &pane, &root.join("base.txt"));
+    let list = listed_work(fixture, &pane, 1);
+    assert_eq!(section(&list, "named")["files"][0]["path"], "base.txt");
+    lane_quiet(&stand_in);
+    assert_eq!(
+        status_reads(&stand_in, "named"),
+        1,
+        "{:#?}",
+        lane_calls(&stand_in)
+    );
+}
+
+#[test]
+fn work_list_read_of_a_named_checkout_ends_with_the_list_lease() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane();
+    let root = checkout(fixture, "named");
+    name_file(fixture, &pane, &root.join("base.txt"));
+    let stall = base(&stand_in).join("stall-status-named");
+    fs::write(&stall, "").unwrap();
+    work_until(fixture, &pane, false, |_| {
+        status_reads(&stand_in, "named") > 0
+    });
+    let child = stand_in.child_matching(0, |line| {
+        line.contains("/named ") && line.contains(" status ")
+    });
+    // A list request holds its read for five seconds, a count for eighteen.
+    let start = Instant::now();
+    while alive(child) {
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "the read outlived the list request's lease"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(stall).unwrap();
+}
+
+#[test]
+fn work_list_takes_the_place_of_a_waiting_count() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let pane = fixture.pane_at(&checkout(fixture, "own"));
+    let by = agent(fixture, &pane);
+    for name in ["first", "second"] {
+        started(&by, &pane, &checkout(fixture, name));
+    }
+    by.stop();
+    let stall = base(&stand_in).join("stall-status");
+    fs::write(&stall, "").unwrap();
+    // Work reads use two places, so one of the three counts has to wait.
+    work(fixture, &pane, true);
+    let waiting = until(|| {
+        let idle: Vec<_> = ["own", "first", "second"]
+            .into_iter()
+            .filter(|name| status_reads(&stand_in, name) == 0)
+            .collect();
+        (idle.len() == 1).then(|| idle[0])
+    });
+    work(fixture, &pane, false);
+    fs::remove_file(stall).unwrap();
+    listed_work(fixture, &pane, 3);
+    lane_quiet(&stand_in);
+    assert_eq!(
+        status_reads(&stand_in, waiting),
+        1,
+        "{:#?}",
+        calls_to(&stand_in, 0, waiting)
+    );
+}

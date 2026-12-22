@@ -690,7 +690,7 @@ fn queue(
                 &prepared.table,
                 shared,
                 listing,
-                count_only || !section,
+                count_only,
             );
         }
     }
