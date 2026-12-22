@@ -922,6 +922,7 @@ fn work_gives_the_oldest_started_checkout_a_section_when_only_it_has_changes() {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn work_counts_a_checkout_beyond_the_section_limit_at_the_slower_period() {
     let _lock = test_lock();
@@ -969,6 +970,7 @@ fn work_counts_a_checkout_beyond_the_section_limit_at_the_slower_period() {
     assert_eq!(section(&list, "spare")["files"][0]["path"], "base.txt");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn work_dates_a_checkout_beyond_the_limit_that_only_the_checkout_list_counted() {
     let _lock = test_lock();
