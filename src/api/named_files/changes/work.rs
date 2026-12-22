@@ -730,15 +730,11 @@ fn order(entry: &Entry) -> (bool, bool, Reverse<Option<u64>>, bool, Reverse<u32>
         .latest
         .as_ref()
         .map(|ready| ready.answer.as_ref());
-    let changed = match answer {
-        Some(Answer::Listed(report)) => report.changed_ms,
-        _ => None,
-    };
     let counted = matches!(answer, Some(Answer::Listed(_) | Answer::GitFailed(_)));
     (
         !entry.candidate.own,
         !counted,
-        Reverse(changed),
+        Reverse(entry.evidence.changed_ms()),
         !counted && !entry.candidate.started(),
         Reverse(if counted {
             0
@@ -1031,7 +1027,7 @@ fn render(
                 let mut shown = report.total;
                 let mut withheld = report.hidden;
                 section.ahead = ahead;
-                section.changed_ms = report.changed_ms;
+                section.changed_ms = entry.evidence.changed_ms();
                 section.age_ms = held.map(|ready| ms(ready.finished.elapsed()));
                 if !count_only {
                     if written.status() == Some(WrittenState::Ready) {

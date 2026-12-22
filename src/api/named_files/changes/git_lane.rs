@@ -142,9 +142,22 @@ pub(super) struct WorkEvidence {
     pub(super) listed: Option<Ready>,
     pub(super) header: Option<(WorkCheckout, Option<u64>)>,
     running_header: Option<(WorkCheckout, Option<u64>)>,
+    work_changed_ms: Option<u64>,
 }
 
 impl WorkEvidence {
+    /// When the checkout last changed. Only a work read looks at the times,
+    /// so a later list or count of its changes leaves the last one standing
+    /// for as long as it finds any.
+    pub(super) fn changed_ms(&self) -> Option<u64> {
+        let Answer::Listed(report) = self.latest.as_ref()?.answer.as_ref() else {
+            return None;
+        };
+        report
+            .changed_ms
+            .or(self.work_changed_ms.filter(|_| report.total > 0))
+    }
+
     pub(super) fn display_header(
         &self,
         in_flight: Option<&(WorkCheckout, Option<u64>)>,
@@ -462,6 +475,16 @@ impl Lane {
                 })
                 .and_then(|flight| flight.work_header())
                 .cloned(),
+            work_changed_ms: slot
+                .kept
+                .iter()
+                .rev()
+                .filter(|item| matches!(item.query, Query::WorkList { .. }) && matches(item))
+                .find_map(|item| match item.ready.answer.as_ref() {
+                    Answer::Listed(report) => Some(report.changed_ms),
+                    _ => None,
+                })
+                .flatten(),
         }
     }
 

@@ -84,3 +84,70 @@ fn work_failed_refresh_keeps_named_membership_until_a_successful_read() {
     let recovered = work_until(fixture, &pane, true, |reply| reply["total"] == 1);
     assert_eq!(names(&recovered), ["failing"]);
 }
+
+#[test]
+fn work_keeps_changed_times_and_order_after_other_change_reads() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("HERDR_TEST_COUNT_REFRESH_MS", "1500")]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(fixture, &pane);
+    let edited_at = 1_700_000_000_u64;
+    for (index, name) in ["older", "newer"].into_iter().enumerate() {
+        let root = checkout(fixture, name);
+        let time = UNIX_EPOCH + Duration::from_secs(edited_at + index as u64);
+        fs::File::open(root.join("base.txt"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+        started(&by, &pane, &root);
+    }
+    by.stop();
+    let check = |reply: &Value| {
+        assert_eq!(names(reply), ["own", "newer", "older"], "{reply}");
+        assert_eq!(
+            section(reply, "newer")["changed_ms"],
+            (edited_at + 1) * 1000,
+            "{reply}"
+        );
+        assert_eq!(
+            section(reply, "older")["changed_ms"],
+            edited_at * 1000,
+            "{reply}"
+        );
+    };
+    let first = counted(fixture, &pane, 3);
+    check(&first);
+
+    let newer = &section(&first, "newer")["checkout"]["id"];
+    let changes = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"checkout_id":newer}),
+    );
+    assert_eq!(changes["result"]["total"], 1, "{changes}");
+    check(&work(fixture, &pane, true));
+
+    // Every count the checkout list gives is then younger than the work reads.
+    thread::sleep(Duration::from_millis(1600));
+    let catalog = checkouts(fixture, &pane);
+    assert_eq!(catalog["checkouts"].as_array().unwrap().len(), 3);
+    check(&work(fixture, &pane, true));
+
+    // A newer read that finds the checkout clean has no change to date.
+    let root = fixture.home.join("newer");
+    git(&root, &["checkout", "-q", "--", "base.txt"]);
+    until(|| {
+        let params = json!({"pane_id":pane,"checkout_id":newer});
+        let changes = fixture.request("pane.changes", params);
+        (changes["result"]["total"] == 0).then_some(())
+    });
+    let clean = work(fixture, &pane, true);
+    assert_eq!(names(&clean), ["own", "older", "newer"], "{clean}");
+    assert!(
+        section(&clean, "newer").get("changed_ms").is_none(),
+        "{clean}"
+    );
+}
