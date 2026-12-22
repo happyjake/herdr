@@ -903,8 +903,10 @@ fn change_review_feature_off_and_named_file_wire_bytes_are_preserved() {
     );
     let open_after = raw_reply(&mut ws, "pane.file.open", named_params);
     let checkout = &list["checkout"];
+    // A known checkout in a disk file preview includes the file's path relative
+    // to that checkout. Remove the exact header to compare every other wire byte.
     let added = format!(
-        r#","checkout":{{"id":{},"name":{},"branch":{}}}"#,
+        r#","checkout":{{"id":{},"name":{},"branch":{},"path":"base.txt"}}"#,
         checkout["id"], checkout["name"], checkout["branch"]
     );
     assert!(open_after.contains(&added), "{open_after}");
