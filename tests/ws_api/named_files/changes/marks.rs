@@ -80,6 +80,17 @@ fn oracle(root: &Path, base: &str, paths: &[&str]) -> (Vec<Value>, usize) {
     (expected, removed_bytes)
 }
 
+/// Whether git compares `path` as binary: it then counts no lines. A patch
+/// does not say so when the mode alone changed.
+fn binary_to_git(root: &Path, base: &str, path: &str) -> bool {
+    let counts = git(root, &["diff", "--numstat", base, "--", path]);
+    match counts.split('\t').next().unwrap() {
+        "-" => true,
+        "0" => false,
+        _ => panic!("unexpected counts for {path}: {counts:?}"),
+    }
+}
+
 #[test]
 fn hunks_for_changed_links_do_not_mark_the_target_file() {
     let _lock = test_lock();
@@ -216,6 +227,8 @@ fn change_review_hunks_match_git_zero_context() {
     fs::write(root.join("before.txt"), &rename).unwrap();
     fs::write(root.join("deleted.txt"), "deleted\n").unwrap();
     fs::write(root.join("binary.dat"), b"before\0binary").unwrap();
+    fs::write(root.join("mode.dat"), b"same\0binary").unwrap();
+    fs::write(root.join("mode.txt"), "same text\n").unwrap();
     commit(&root);
 
     git(&root, &["switch", "-qc", "topic"]);
@@ -243,6 +256,9 @@ fn change_review_hunks_match_git_zero_context() {
     fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
     fs::remove_file(root.join("deleted.txt")).unwrap();
     fs::write(root.join("binary.dat"), b"after\0binary").unwrap();
+    for path in ["mode.dat", "mode.txt"] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let module = root.join("module");
     fs::write(module.join("base.txt"), "new submodule commit\n").unwrap();
     git(
@@ -261,7 +277,7 @@ fn change_review_hunks_match_git_zero_context() {
 
     let pane = fixture.pane_at(&root);
     let list = listed(&fixture, &pane);
-    assert_eq!(list["total"], cases.len() + 6, "{list}");
+    assert_eq!(list["total"], cases.len() + 8, "{list}");
     assert!(!list.to_string().contains("default-only.txt"));
     for (path, from) in cases
         .into_iter()
@@ -303,9 +319,30 @@ fn change_review_hunks_match_git_zero_context() {
         assert_eq!(result["truncated"], false, "{path}");
         assert_eq!(result.get("version").is_some(), kind == "new", "{path}");
     }
-    let binary = hunks(&fixture, &pane, &file(&list, "binary.dat")["id"]);
-    assert_eq!(binary["binary"], true);
-    assert!(binary.get("hunks").is_none());
+    for (path, binary) in [
+        ("binary.dat", true),
+        ("mode.dat", true),
+        ("mode.txt", false),
+    ] {
+        assert_eq!(binary_to_git(&root, base.trim(), path), binary, "{path}");
+        let (expected, _) = oracle(&root, base.trim(), &[path]);
+        assert!(expected.is_empty(), "{path}: {expected:?}");
+        let row = file(&list, path);
+        let result = hunks(&fixture, &pane, &row["id"]);
+        for reply in [row, &result] {
+            assert_eq!(reply["binary"] == true, binary, "{path}: {reply}");
+            assert_eq!(reply["kind"], "edited", "{path}: {reply}");
+        }
+        let marks = (!binary).then(|| json!(expected));
+        assert_eq!(result.get("hunks"), marks.as_ref(), "{path}: {result}");
+        assert!(row["hash"].is_string(), "{path}: {row}");
+        assert_eq!(result["hash"], row["hash"], "{path}");
+        assert_eq!(
+            open(&fixture, &pane, &row["id"])["result"]["hash"],
+            row["hash"],
+            "{path}"
+        );
+    }
     let row = file(&list, "module");
     assert!(row.get("hash").is_none());
     let submodule = hunks(&fixture, &pane, &row["id"]);

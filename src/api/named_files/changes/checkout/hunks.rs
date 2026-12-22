@@ -22,8 +22,11 @@ pub(super) fn tracked(
     let whole = matches!(target.kind, ChangeKind::New | ChangeKind::Deleted);
     let symbolic_link = delta.symbolic_link();
     let mut args = target.diff_args(base);
-    if target.kind == ChangeKind::Renamed && delta.old_id == delta.new_id {
-        // A rename with identical bytes has no binary marker in its patch.
+    if matches!(target.kind, ChangeKind::Edited | ChangeKind::Renamed)
+        && (delta.old_id == delta.new_id || delta.old_mode != delta.new_mode)
+    {
+        // A new name or mode alone has no binary marker in its patch. The id
+        // of a working file whose mode changed is not known here.
         args.insert(0, OsStr::new("--numstat"));
     }
     let output = git
