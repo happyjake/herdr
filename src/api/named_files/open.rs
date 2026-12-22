@@ -78,7 +78,7 @@ impl Default for OpenState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(super) enum Failure {
     Off,
     Unknown,
     Gone,
@@ -87,6 +87,7 @@ enum Failure {
     Changed,
     TooLarge,
     BadOffset,
+    BadLinkWindow,
     BadTicketParams,
     TicketRefused,
     TicketUnknown,
@@ -103,6 +104,7 @@ impl Failure {
             Self::Changed => "file_changed",
             Self::TooLarge => "file_too_large",
             Self::BadOffset => "invalid_params",
+            Self::BadLinkWindow => "invalid_params",
             Self::BadTicketParams => "invalid_params",
             Self::TicketRefused => "ticket_refused",
             Self::TicketUnknown => "ticket_unknown",
@@ -119,10 +121,15 @@ impl Failure {
             Self::Changed => "the file version has changed",
             Self::TooLarge => "the file exceeds the export ceiling",
             Self::BadOffset => "offset must be a chunk boundary or the end of the file",
+            Self::BadLinkWindow => "provide the byte range of one text preview window",
             Self::BadTicketParams => "provide exactly one of version and ticket",
             Self::TicketRefused => "the file kind does not support tickets",
             Self::TicketUnknown => "the file ticket is unknown or expired",
         }
+    }
+
+    pub(super) fn response(self, id: String) -> String {
+        error_response_json(id, self.code(), self.message().into())
     }
 }
 
@@ -233,6 +240,86 @@ pub(in crate::api) fn handle_stat(
 }
 
 impl OpenState {
+    pub(super) fn validate_link(
+        &self,
+        pane: &str,
+        file: &str,
+        api_tx: &ApiRequestSender,
+        shared: &SharedNamedFiles,
+    ) -> Result<(), Failure> {
+        self.with_file(
+            shared,
+            || lookup(api_tx, pane, file),
+            &mut OpenFacts::default(),
+            |_, _, _, _, _| Ok(()),
+        )
+    }
+
+    pub(super) fn read_links_window(
+        &self,
+        params: &crate::api::schema::PaneFileLinksParams,
+        api_tx: &ApiRequestSender,
+        shared: &SharedNamedFiles,
+        snapshot: &super::policy_cache::PolicySnapshot,
+        len: usize,
+    ) -> Result<super::links::Window, Failure> {
+        self.with_file(
+            shared,
+            || lookup(api_tx, &params.pane_id, &params.file_id),
+            &mut OpenFacts::default(),
+            |path, policy, mut opened, _, source| {
+                if policy != &snapshot.policy {
+                    return Err(Failure::Refused);
+                }
+                if self.version(opened.facts)? != params.version {
+                    return Err(Failure::Changed);
+                }
+                if params.end_byte > opened.facts.size {
+                    return Err(Failure::BadLinkWindow);
+                }
+                let pane = source
+                    .pane
+                    .upgrade()
+                    .filter(|pane| !pane.is_retired())
+                    .ok_or(Failure::Unknown)?;
+                let prefix = opened.sniff_prefix()?;
+                if !matches!(sniff(&prefix, opened.facts.size), Sniffed::Text) {
+                    return Err(Failure::BadLinkWindow);
+                }
+                let mut file = self.file_info(path, policy, opened.facts)?;
+                file.kind = PaneFileKind::Text;
+                file.media_type = text_media_type(path).into();
+                file.checkout = pane
+                    .tree
+                    .file_checkout(snapshot.generation, path)
+                    .map(Box::new);
+                let bytes = text::read_at(&mut opened.file, params.start_byte, len);
+                let after =
+                    named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
+                if self.version(after)? != params.version {
+                    return Err(Failure::Changed);
+                }
+                let bytes = bytes.map_err(|_| Failure::Refused)?;
+                if bytes.contains(&0)
+                    || bytes
+                        .iter()
+                        .map(|&byte| text::escape_cost(byte))
+                        .sum::<usize>()
+                        > content_budget("", &file)?
+                {
+                    return Err(Failure::BadLinkWindow);
+                }
+                let content = String::from_utf8(bytes).map_err(|_| Failure::BadLinkWindow)?;
+                Ok(super::links::Window {
+                    pane: source.pane,
+                    path: path.to_owned(),
+                    content,
+                    markdown: file.media_type == "text/markdown",
+                })
+            },
+        )
+    }
+
     pub(super) fn working_version(&self, policy: &Policy, path: &Path) -> Option<String> {
         let judged = policy.judge_open(path).ok()?;
         self.version(judged.facts).ok()
@@ -311,8 +398,11 @@ impl OpenState {
         if !current.config.enabled {
             return Err(Failure::Off);
         }
-        let policy = current.policy.get().ok_or(Failure::Refused)?;
-        let policy = &policy.policy;
+        let snapshot = current.policy.get().ok_or(Failure::Refused)?;
+        if listed.scope == super::FileScope::Link {
+            super::links::check_reach(&listed, snapshot.generation)?;
+        }
+        let policy = &snapshot.policy;
         if let super::FileScope::Flat(folder) = &listed.scope {
             if !super::changes::flat_file_allowed(policy, folder, &listed.file) {
                 return Err(Failure::Refused);

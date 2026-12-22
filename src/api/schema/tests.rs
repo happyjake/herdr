@@ -498,6 +498,15 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.file.links",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test","start_byte":0,"end_byte":8}),
+            json!({
+                "type":"pane_file_links","version":"v_test","partial":false,
+                "links":[{"id":"fl_test","line":0,"start":0,"end":8,"text":"doc.md:2",
+                    "at":{"line":2}}]
+            }),
+        ),
+        (
             "pane.file.stat",
             json!({"pane_id":"w1:p1","file_id":"f_test"}),
             json!({
@@ -599,7 +608,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     let schema_replies = schema["schemas"]["success_response"]["$defs"]["ResponseResult"]["oneOf"]
         .as_array()
         .unwrap();
-    let reply_kinds = cases[..5]
+    let reply_kinds = cases[..6]
         .iter()
         .map(|(_, _, result)| result["type"].as_str().unwrap())
         .collect::<Vec<_>>();

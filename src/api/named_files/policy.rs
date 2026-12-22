@@ -95,6 +95,10 @@ impl Root {
 }
 
 impl Policy {
+    pub(super) fn expand_path(&self, path: &str) -> Option<PathBuf> {
+        expand(path, self.home.as_deref())
+    }
+
     pub(crate) fn for_server(config: &crate::config::NamedFilesConfig) -> Self {
         use crate::api::agent_settings::{claude_config_dir, codex_config_dir, pi_agent_dir};
 
@@ -209,7 +213,7 @@ impl Policy {
         include_folders: bool,
         mut probe: impl FnMut(&Path, bool) -> Result<Result<(ListedFile, bool), Refusal>, E>,
     ) -> Result<Candidate, E> {
-        let Some(expanded) = expand(path, self.home.as_deref()) else {
+        let Some(expanded) = self.expand_path(path) else {
             return Ok(Candidate::Refused);
         };
         let trailing = path.ends_with('/') || cfg!(windows) && path.ends_with('\\');

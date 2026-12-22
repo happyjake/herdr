@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -2489,6 +2489,39 @@ and closes it without reading file content.
 A successful probe writes no trace line. Refusals are traced as opens.
 Poll at most once every three seconds per visible preview, and stop
 polling after a refusal.
+
+## Links in a file preview
+
+When the pong advertises `capabilities.named_files.file_links: true`, call
+`pane.file.links` with `{pane_id, file_id, version, start_byte, end_byte}`
+from one text preview. Use the version from `file` and the offsets from
+`text`. Request links after displaying the preview and while it is visible.
+The server returns `file_changed` for a stale version and `invalid_params`
+for a range larger than a single window. If a link scan is already running,
+the server can return `file_busy`.
+
+A `pane_file_links` result carries `version`, `links`, and `partial`.
+Each link has an opaque `id`, a zero-based `line` in the window's
+`content`, inclusive `start` and exclusive `end` UTF-16 offsets in that
+line, and the exact printed `text` at those offsets. A plain path with a
+line or column suffix also carries the usual one-based `at` location.
+Markdown marks cover the printed destination up to its fragment, with
+angle brackets excluded. Percent escapes remain in `text` and are decoded
+when resolving the path. Commit previews return an empty list.
+
+Relative paths are tried in the previewed file's directory, then at its
+checkout root. Relative, absolute and home-relative destinations all need
+to resolve to a regular file within a checkout in the pane's current
+relative-root list and pass the file policy. Missing and refused targets
+are omitted. `partial: true` means a scan or reply limit was reached.
+
+Pass a link's `id` as `file_id` to the same calls that accept a Named
+file id. The server checks the target against current reach and file
+policy on reuse. If a Named id still resolves to the target, the server
+returns that id.
+The server remembers up to 4,096 other link ids separately per pane,
+discarding the least recently returned ids when the table fills.
+These ids do not appear in `pane.files` or grant access to new checkouts.
 
 ## Exporting a named file
 

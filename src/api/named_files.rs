@@ -1,6 +1,7 @@
 mod changes;
 mod files;
 mod finder;
+pub(super) mod links;
 mod open;
 mod output;
 pub(crate) mod policy;
@@ -76,6 +77,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         ticket_ttl_ms: None,
         stat: true,
         byte_places: true,
+        file_links: cfg!(unix),
     }
 }
 
@@ -86,6 +88,7 @@ pub(crate) struct SharedNamedFiles {
     policy_worker: PolicyWorker,
     ticket_listener: Arc<RwLock<Weak<AtomicBool>>>,
     changes: changes::Lane,
+    link_reads: links::Reads,
 }
 
 impl SharedNamedFiles {
@@ -851,6 +854,7 @@ impl DiskAnswers {
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
     ids: Mutex<IdTable>,
+    link_ids: Mutex<links::Ids>,
     changed_ids: Mutex<changes::IdTable>,
     // The checkout ids this pane was given, and its commit ids.
     checkouts: Mutex<changes::Grants>,
@@ -877,6 +881,7 @@ pub(crate) struct FileLookup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FileScope {
     Named,
+    Link,
     WrittenOutside,
     Checkout,
     Flat(PathBuf),
@@ -1025,6 +1030,14 @@ impl PaneFiles {
             (file, FileScope::Flat(root))
         } else if file_id.starts_with("w_") {
             (self.written.open(file_id)?, FileScope::WrittenOutside)
+        } else if links::is_link(file_id) {
+            (
+                self.link_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .lookup(file_id)?,
+                FileScope::Link,
+            )
         } else {
             (self.lookup(file_id)?, FileScope::Named)
         };

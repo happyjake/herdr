@@ -55,6 +55,16 @@ pub(super) trait ApiTransport {
     /// the stream alive.
     fn pump_inbound(&mut self) -> std::io::Result<PeerState>;
 
+    /// A file scan on an otherwise idle connection can yield to a prompt,
+    /// including its optional wait. A scan interleaved into an existing
+    /// stream uses that stream's ordinary dispatch rules.
+    fn pump_during_file_links(
+        &mut self,
+        _prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
+    ) -> io::Result<PeerState> {
+        self.pump_inbound()
+    }
+
     /// Optional local-process diagnostics for a direct stop request.
     /// Remote transports have no local process identity to report.
     fn peer_description(&self) -> Option<String> {
@@ -718,6 +728,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
             advertised_endpoint,
             live,
             credentials,
+            Some((event_hub, running)),
         ),
     }
 }
@@ -764,10 +775,34 @@ fn serve_simple_request<T: ApiTransport>(
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
     live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
+    prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
 ) -> std::io::Result<()> {
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
     let changes_ui = request_changes_ui(&request);
+    if let Method::PaneFileLinks(params) = request.method {
+        let response = if server_stop.is_some_and(ServerStop::is_requested) {
+            Some(error_response_json(
+                request_id.clone(),
+                "server_unavailable",
+                "server is shutting down".into(),
+            ))
+        } else {
+            super::named_files::links::serve(
+                &request_id,
+                params,
+                api_tx,
+                &live.named_files,
+                || transport.pump_during_file_links(prompt),
+            )?
+        };
+        return match response {
+            Some(response) => {
+                write_and_log_response(transport, &response, &request_id, method, changes_ui)
+            }
+            None => Ok(()),
+        };
+    }
     let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
     let stop_caller = matches!(&request.method, Method::ServerStop(_))
         .then(|| transport.peer_description())
@@ -808,10 +843,29 @@ pub(super) fn serve_interleaved_request<T: ApiTransport>(
     advertised_endpoint: &crate::api::SharedAdvertisedEndpoint,
     live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
+    prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
 ) -> std::io::Result<()> {
     let Some(request) = parse_api_request(transport, text)? else {
         return Ok(());
     };
+    if let Some((event_hub, running)) = prompt {
+        if matches!(request.method, Method::AgentPrompt(_)) {
+            return handle_parsed_request(
+                request,
+                transport,
+                api_tx,
+                event_hub,
+                running,
+                capabilities,
+                server_stop,
+                server_name,
+                server_reach,
+                advertised_endpoint,
+                live,
+                credentials,
+            );
+        }
+    }
 
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
@@ -852,6 +906,7 @@ pub(super) fn serve_interleaved_request<T: ApiTransport>(
         advertised_endpoint,
         live,
         credentials,
+        None,
     )
 }
 
@@ -1001,6 +1056,17 @@ fn handle_request(
             api_tx,
             &live.named_files,
         );
+    }
+    let link = match &request.method {
+        Method::PaneCommitChange(params) => Some((&params.pane_id, &params.file_id)),
+        _ => unsupported,
+    };
+    if let Some((pane, file)) = link.filter(|(_, file)| super::named_files::links::is_link(file)) {
+        if let Some(response) =
+            super::named_files::links::refusal(&request.id, pane, file, api_tx, &live.named_files)
+        {
+            return response;
+        }
     }
     match request.method {
         Method::PaneRead(params)

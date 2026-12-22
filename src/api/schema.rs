@@ -140,6 +140,7 @@ operations::define_operations! {
     PaneLineChange(PaneLineChangeParams) => "pane.line.change", false, false;
     PanePicture(PanePictureParams) => "pane.picture", false, false;
     PaneFileOpen(PaneFileOpenParams) => "pane.file.open", false, false;
+    PaneFileLinks(PaneFileLinksParams) => "pane.file.links", false, false;
     PaneFileStat(PaneFileStatParams) => "pane.file.stat", false, false;
     PaneFileChunk(PaneFileChunkParams) => "pane.file.chunk", false, false;
     PaneFileTicket(PaneFileTicketParams) => "pane.file.ticket", false, false;

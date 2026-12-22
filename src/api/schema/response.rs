@@ -16,7 +16,7 @@ use super::panes::{
 };
 use super::panes::{
     PaneChange, PaneChangeHunks, PaneChangeList, PaneCheckouts, PaneCommit, PaneCommitChange,
-    PaneCommitFiles, PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileOriginal,
+    PaneCommitFiles, PaneCommits, PaneFileArchive, PaneFileHistory, PaneFileLink, PaneFileOriginal,
     PaneFileRelated, PaneFileSearch, PaneFilesEntry, PaneLineChange, PaneNameFind,
     PaneNamedCommits, PaneWork, PaneWorkSearch, WrittenState,
 };
@@ -331,6 +331,11 @@ pub enum ResponseResult {
         archive: Option<PaneFileArchive>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_b64: Option<String>,
+    },
+    PaneFileLinks {
+        version: String,
+        links: Vec<PaneFileLink>,
+        partial: bool,
     },
     PaneFileStat {
         version: String,

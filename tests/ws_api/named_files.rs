@@ -10,6 +10,8 @@ use super::*;
 mod changes;
 #[path = "named_files/files.rs"]
 mod files;
+#[path = "named_files/links.rs"]
+mod links;
 #[path = "named_files/open.rs"]
 mod open;
 
@@ -792,7 +794,7 @@ fn named_files_capability_and_listing_follow_live_config() {
     );
     let limits = json!({
         "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
-        "ticket_ttl_ms":600000,"stat":true,"byte_places":true
+        "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true
     });
     assert_eq!(
         ws.request(&ping)["result"]["capabilities"]["named_files"],

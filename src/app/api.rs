@@ -1569,6 +1569,7 @@ impl App {
                 );
             }
             Method::PaneFileOpen(_)
+            | Method::PaneFileLinks(_)
             | Method::PaneChangeOpen(_)
             | Method::PaneChangeHunks(_)
             | Method::PaneFileStat(_)

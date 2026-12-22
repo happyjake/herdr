@@ -39,22 +39,25 @@ fn git_command(cwd: &Path) -> Command {
     command
 }
 
-fn git(cwd: &Path, args: &[&str]) -> String {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> String {
     let output = git_command(cwd).args(args).output().unwrap();
     assert!(output.status.success(), "{args:?}: {:?}", output);
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn repo(root: &Path, branch: &str) {
+pub(super) fn repo(root: &Path, branch: &str) {
     fs::create_dir_all(root).unwrap();
     git(root, &["init", "-q", "-b", branch]);
-    git(root, &["config", "user.name", "Test"]);
-    git(root, &["config", "user.email", "test@example.invalid"]);
+    git(root, &["config", "--local", "user.name", "Test"]);
+    git(
+        root,
+        &["config", "--local", "user.email", "test@example.invalid"],
+    );
     fs::write(root.join("base.txt"), "original\n").unwrap();
     commit(root);
 }
 
-fn commit(root: &Path) {
+pub(super) fn commit(root: &Path) {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "snapshot"]);
 }
@@ -65,7 +68,7 @@ fn changes(fixture: &NamedFileServer, pane: &str) -> Value {
     reply["result"].clone()
 }
 
-fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
+pub(super) fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Some(value) = check() {

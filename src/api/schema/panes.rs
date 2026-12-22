@@ -1483,6 +1483,24 @@ pub struct PaneFileOpenParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileLinksParams {
+    pub pane_id: String,
+    pub file_id: String,
+    pub version: String,
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileLink {
+    pub id: String,
+    #[serde(flatten)]
+    pub part: NamedFilePart,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<NamedFileLocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileStatParams {
     pub pane_id: String,
     pub file_id: String,

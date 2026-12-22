@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Socket clients can request file links for a text preview, then open the returned ids within the pane's existing checkout reach and file policy.
 - `PaneInfo.ended_agent` keeps the last agent's kind after it exits to the shell and clears when a new agent is detected. It is always present as a kind string or `null`, survives cold restores and live handoffs, and appears in pane responses, snapshots, and updates. Older snapshots keep their saved pane history.
 - Added `PaneInfo.started_by` to record which agent pane created a tab, split, workspace, or worktree. Attribution requires a verified local caller inside the agent pane; other callers create roots. The field is always present, survives cold restarts and live handoffs, and is included in pane creation, list, snapshot, and update payloads.
 - The scrollback editor (`prefix+e`) opens at the line you were looking at instead of the top of the dump: the copy-mode cursor while copy mode is on the pane, the bottom of a scrolled-back view, or the live cursor row. `pane.edit_scrollback` takes an optional 1-based `line`, passed to `$EDITOR` as the vi-family `+N` argument and clamped to the dump; omitted, the dump opens as before. Windows accepts and ignores the line.

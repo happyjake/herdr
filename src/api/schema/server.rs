@@ -426,4 +426,7 @@ pub struct NamedFilesCapability {
     /// The server supports the two byte places in `pane.file.open`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub byte_places: bool,
+    /// The server supports `pane.file.links` for text previews.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_links: bool,
 }

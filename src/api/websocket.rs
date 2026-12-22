@@ -1431,6 +1431,13 @@ impl ApiTransport for WsTransport {
     }
 
     fn pump_inbound(&mut self) -> io::Result<PeerState> {
+        self.pump_during_file_links(None)
+    }
+
+    fn pump_during_file_links(
+        &mut self,
+        prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
+    ) -> io::Result<PeerState> {
         // Revoking a credential must end the streams it already holds, not
         // only refuse its next request: a subscribed browser that kept its
         // events would stay lit after the phone logged it out. It is told
@@ -1471,6 +1478,7 @@ impl ApiTransport for WsTransport {
                         &dispatch.advertised_endpoint,
                         &dispatch.live,
                         &dispatch.credentials,
+                        prompt,
                     )?;
                 }
                 InboundFrame::Binary => {

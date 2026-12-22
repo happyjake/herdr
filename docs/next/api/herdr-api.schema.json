@@ -3267,6 +3267,37 @@
           ],
           "type": "object"
         },
+        "PaneFileLinksParams": {
+          "properties": {
+            "end_byte": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "start_byte": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id",
+            "version",
+            "start_byte",
+            "end_byte"
+          ],
+          "type": "object"
+        },
         "PaneFileOpenParams": {
           "properties": {
             "file_id": {
@@ -7483,6 +7514,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.links",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileLinksParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.file.stat",
               "type": "string"
             },
@@ -11631,6 +11678,10 @@
               "minimum": 0,
               "type": "integer"
             },
+            "file_links": {
+              "description": "The server supports `pane.file.links` for text previews.",
+              "type": "boolean"
+            },
             "file_search": {
               "description": "The server supports `pane.file.search` and `pane.file.related`.",
               "type": "boolean"
@@ -12535,6 +12586,52 @@
             "archive"
           ],
           "type": "string"
+        },
+        "PaneFileLink": {
+          "properties": {
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/NamedFileLocation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "end": {
+              "description": "Exclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "line": {
+              "description": "Zero-based line in the plain full read window.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "start": {
+              "description": "Inclusive UTF-16 offset on the line.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "line",
+            "start",
+            "end",
+            "text"
+          ],
+          "type": "object"
         },
         "PaneFileOriginal": {
           "properties": {
@@ -16789,6 +16886,33 @@
               "required": [
                 "type",
                 "file"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "links": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PaneFileLink"
+                  },
+                  "type": "array"
+                },
+                "partial": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "pane_file_links",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "version",
+                "links",
+                "partial"
               ],
               "type": "object"
             },
