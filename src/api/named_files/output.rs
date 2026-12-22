@@ -14,6 +14,7 @@ impl Window {
     pub(super) fn new(source: ReadSource, format: ReadFormat, revision: u64, text: &str) -> Self {
         let rows = text
             .split('\n')
+            .filter(|_| !text.is_empty())
             .map(|row| {
                 let mut hash = DefaultHasher::new();
                 row.hash(&mut hash);
@@ -50,12 +51,12 @@ impl Seen {
             }
             return Vec::new();
         }
-        let (mut old_start, forward_match) = prefix_in(&previous.rows, &next.rows);
+        let (mut old_start, forward_match) = prefix_in(&previous.rows, &next.rows, None);
         let mut new_start = 0;
         let extra_rows = next.rows.len().saturating_sub(previous.rows.len());
         if extra_rows > 0 {
-            let (start, reverse_match) = prefix_in(&next.rows, &previous.rows);
-            if start <= extra_rows && reverse_match > forward_match {
+            let (start, reverse_match) = prefix_in(&next.rows, &previous.rows, Some(extra_rows));
+            if reverse_match > 0 && reverse_match >= forward_match {
                 old_start = 0;
                 new_start = start;
             }
@@ -75,9 +76,10 @@ impl Seen {
 }
 
 /// Find the offset and length of the longest prefix of `pattern` in `rows`.
+/// With a latest start, ties favor the match closest to that start.
 /// The prefix table handles repeated terminal rows in linear time.
-fn prefix_in(rows: &[u64], pattern: &[u64]) -> (usize, usize) {
-    if pattern.is_empty() {
+fn prefix_in(rows: &[u64], pattern: &[u64], latest_start: Option<usize>) -> (usize, usize) {
+    if rows.is_empty() || pattern.is_empty() {
         return (0, 0);
     }
     let mut prefix = vec![0; pattern.len()];
@@ -96,12 +98,19 @@ fn prefix_in(rows: &[u64], pattern: &[u64]) -> (usize, usize) {
         }
         if pattern[matched] == *row {
             matched += 1;
-            if matched > best {
+            let start = line + 1 - matched;
+            if latest_start.is_some_and(|last| start > last) {
+                break;
+            }
+            if matched > best || (latest_start.is_some() && matched == best) {
                 best = matched;
-                offset = line + 1 - matched;
+                offset = start;
             }
             if matched == pattern.len() {
-                break;
+                if latest_start.is_none() {
+                    break;
+                }
+                matched = prefix[matched - 1];
             }
         }
     }
@@ -146,5 +155,48 @@ mod tests {
                 "{previous:?} -> {next:?}"
             );
         }
+    }
+
+    #[test]
+    fn wider_output_window_prefers_the_bottom_matching_history() {
+        let cases: &[(&str, &str, &str, &[bool])] = &[
+            (
+                "repeated blocks",
+                "pass\ndone",
+                "banner\npass\ndone\nhistory\npass\ndone\nnew row",
+                &[false, false, false, false, false, false, true],
+            ),
+            (
+                "blank rows",
+                "\n\nediting",
+                "banner\n\n\nhistory\n\n\nedited\nnew row",
+                &[false, false, false, false, false, false, true, true],
+            ),
+            (
+                "equal top and bottom",
+                "pass\ndone",
+                "pass\ndone\nhistory\npass\ndone",
+                &[false, false, false, false, false],
+            ),
+            (
+                "longer match in new rows",
+                "first\nsecond\nthird\nfourth",
+                "banner\nfirst\nsecond\nedited\ntail\nfirst\nsecond\nthird",
+                &[false, false, false, true, true, true, true, true],
+            ),
+            ("empty before", "", "report.md\n", &[true, true]),
+        ];
+        let window =
+            |revision, text| Window::new(ReadSource::Recent, ReadFormat::Text, revision, text);
+        let mut failures = Vec::new();
+        for &(case, before, after, expected) in cases {
+            let mut seen = Seen::default();
+            assert!(seen.observe(window(1, before)).is_empty());
+            let actual = seen.observe(window(2, after));
+            if actual != expected {
+                failures.push(format!("{case}: got {actual:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }
