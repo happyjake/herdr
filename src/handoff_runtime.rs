@@ -25,6 +25,11 @@ pub(crate) struct HandoffRuntimeState {
     pub input_state: Option<crate::pane::InputState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_title: Option<String>,
+    /// Detection evidence can be cleared independently of the display title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_osc_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_osc_progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_history_ansi: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

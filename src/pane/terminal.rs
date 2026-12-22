@@ -1549,9 +1549,26 @@ impl GhosttyPaneTerminal {
     }
 
     #[cfg(unix)]
-    pub fn seed_terminal_title(&self, title: Option<String>) {
+    pub(super) fn handoff_osc_state(&self) -> (Option<String>, Option<String>, Option<String>) {
+        self.core
+            .lock()
+            .map(|core| core.agent_osc_state.handoff_osc_state())
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn seed_handoff_osc_state(
+        &self,
+        terminal_title: Option<String>,
+        agent_title: Option<String>,
+        agent_progress: Option<String>,
+    ) {
         if let Ok(mut core) = self.core.lock() {
-            core.agent_osc_state.seed_terminal_title(title);
+            core.agent_osc_state.seed_handoff_osc_state(
+                terminal_title,
+                agent_title,
+                agent_progress,
+            );
         }
     }
 

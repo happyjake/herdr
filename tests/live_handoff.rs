@@ -2528,6 +2528,137 @@ fn wait_for_pane_status(socket_path: &Path, pane_id: &str, status: &str) -> u64 
 }
 
 #[test]
+fn live_handoff_preserves_osc_detection_evidence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let agent = bin.join("pi");
+    // Wait for the pane to be detected before emitting the signals. The
+    // neutral screen update ends the title-only startup grace period.
+    fs::write(
+        &agent,
+        "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\nIFS= read -r line\n\
+         printf '\\033]2;busy-marker\\007\\033]9;4;3;\\007turn started\\n'\n\
+         IFS= read -r line\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = r#"
+id = "pi"
+
+[[rules]]
+id = "test_title_busy"
+region = "osc_title"
+state = "working"
+visible_working = true
+priority = 10
+contains = ["busy-marker"]
+
+[[rules]]
+id = "test_progress"
+region = "osc_progress"
+state = "idle"
+contains = ["4;3;"]
+"#;
+    for dir in ["herdr", "herdr-dev"] {
+        let overrides = config_home.join(dir).join("agent-detection");
+        fs::create_dir_all(&overrides).unwrap();
+        fs::write(overrides.join("pi.toml"), manifest).unwrap();
+    }
+    let path = format!("{}:/bin:/usr/bin", bin.display());
+    let spawned = spawn_server_with_config_and_env(
+        &config_home,
+        &runtime_dir,
+        &api_socket,
+        "onboarding = false\n",
+        &[("PATH", &path), ("HOME", base.to_str().unwrap())],
+    );
+    let _stop_import_on_failure = StopTestServerOnDrop(api_socket.clone());
+    register_runtime_dir(&runtime_dir);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    let created = request(
+        &api_socket,
+        serde_json::json!({
+            "id": "create", "method": "workspace.create", "params": {"cwd": base, "focus": true}
+        }),
+    );
+    let pane_id = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "start",
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": "pi", "keys": ["Enter"]}
+        }),
+    ));
+    let explain = || {
+        request(
+            &api_socket,
+            serde_json::json!({
+                "id": "explain", "method": "agent.explain", "params": {"target": pane_id}
+            }),
+        )
+    };
+    let assert_evidence = || {
+        // The replacement starts accepting requests before its independent
+        // process probe has identified the still-running agent.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let response = loop {
+            let response = explain();
+            if response["result"]["explain"]["agent"] == "pi" {
+                break response;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "agent not identified: {response}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let result = &response["result"]["explain"];
+        assert_eq!(result["working_from_title_only"], true, "{response}");
+        assert!(
+            result["evaluated_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| { rule["id"] == "test_progress" && rule["matched"] == true }),
+            "{response}"
+        );
+    };
+    wait_for_pane_status(&api_socket, pane_id, "idle");
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "turn",
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": "start", "keys": ["Enter"]}
+        }),
+    ));
+    wait_for_pane_status(&api_socket, pane_id, "working");
+    assert_evidence();
+
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"handoff","method":"server.live_handoff","params":{}}),
+    ));
+    drop(spawned);
+    wait_for_api(&api_socket, Duration::from_secs(10));
+    assert_evidence();
+    assert_eq!(pane_status_and_date(&api_socket, pane_id).0, "working");
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_keeps_the_date_of_a_working_agent_with_a_resumable_session() {
     let _lock = test_lock();
     let base = unique_test_dir();

@@ -2634,6 +2634,8 @@ impl PaneRuntime {
     ) -> crate::handoff_runtime::HandoffRuntimeState {
         let child_pid = self.child_pid.load(Ordering::Acquire);
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
+        let (terminal_title, agent_osc_title, agent_osc_progress) =
+            self.terminal.ghostty.handoff_osc_state();
         crate::handoff_runtime::HandoffRuntimeState {
             pane_id,
             child_pid,
@@ -2647,7 +2649,9 @@ impl PaneRuntime {
             },
             keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
             input_state: self.input_state(),
-            terminal_title: self.terminal_title(),
+            terminal_title,
+            agent_osc_title,
+            agent_osc_progress,
             initial_history_ansi: None,
             agent_state: None,
             last_agent_state_change_seq: None,
@@ -2886,6 +2890,8 @@ impl PaneRuntime {
             keyboard_protocol_ansi,
             input_state,
             terminal_title,
+            agent_osc_title,
+            agent_osc_progress,
             initial_history_ansi,
             agent_state: _,
             last_agent_state_change_seq: _,
@@ -2914,7 +2920,7 @@ impl PaneRuntime {
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
-        pane_terminal.seed_terminal_title(terminal_title);
+        pane_terminal.seed_handoff_osc_state(terminal_title, agent_osc_title, agent_osc_progress);
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
         }

@@ -1292,6 +1292,8 @@ mod tests {
             keyboard_protocol_flags: 0,
             keyboard_protocol_ansi: None,
             terminal_title: None,
+            agent_osc_title: None,
+            agent_osc_progress: None,
             input_state: Some(crate::pane::InputState {
                 alternate_screen,
                 application_cursor: false,

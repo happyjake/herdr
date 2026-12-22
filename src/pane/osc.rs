@@ -534,8 +534,24 @@ impl AgentOscStateTracker {
     }
 
     #[cfg(unix)]
-    pub(super) fn seed_terminal_title(&mut self, title: Option<String>) {
-        self.terminal_title = title;
+    pub(super) fn handoff_osc_state(&self) -> (Option<String>, Option<String>, Option<String>) {
+        (
+            self.terminal_title.clone(),
+            self.latest_title.clone(),
+            self.latest_progress.clone(),
+        )
+    }
+
+    #[cfg(unix)]
+    pub(super) fn seed_handoff_osc_state(
+        &mut self,
+        terminal_title: Option<String>,
+        agent_title: Option<String>,
+        agent_progress: Option<String>,
+    ) {
+        self.terminal_title = terminal_title;
+        self.latest_title = agent_title;
+        self.latest_progress = agent_progress;
     }
 
     /// Returns the latest retained OSC title, or `""` if none has been seen or
@@ -1051,13 +1067,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn handoff_seed_does_not_restore_agent_detection_evidence() {
+    fn handoff_seed_preserves_agent_detection_evidence_separately_from_display_title() {
         let mut tracker = AgentOscStateTracker::default();
 
-        tracker.seed_terminal_title(Some("✳ restored title".into()));
+        tracker.seed_handoff_osc_state(
+            Some("display title".into()),
+            Some("agent title".into()),
+            Some("4;3;".into()),
+        );
 
-        assert_eq!(tracker.terminal_title(), Some("✳ restored title"));
+        assert_eq!(tracker.terminal_title(), Some("display title"));
+        assert_eq!(tracker.latest_title(), "agent title");
+        assert_eq!(tracker.latest_progress(), "4;3;");
+
+        tracker.clear_retained();
+        assert_eq!(
+            tracker.handoff_osc_state(),
+            (Some("display title".into()), None, None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_seed_accepts_a_display_title_without_detection_evidence() {
+        let mut tracker = AgentOscStateTracker::default();
+        tracker.seed_handoff_osc_state(Some("display title".into()), None, None);
+        assert_eq!(tracker.terminal_title(), Some("display title"));
         assert_eq!(tracker.latest_title(), "");
+        assert_eq!(tracker.latest_progress(), "");
     }
 
     #[test]
