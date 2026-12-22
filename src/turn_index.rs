@@ -1021,6 +1021,8 @@ mod tests {
     }
     #[test]
     fn turn_index_cache_detects_same_size_rewrite_with_restored_mtime() {
+        use std::time::{Duration, Instant};
+
         let fixture = Fixture::new();
         let first = record(&[message("u", None, "user", "First", "")]);
         let second = record(&[message("u", None, "user", "Other", "")]);
@@ -1029,18 +1031,29 @@ mod tests {
         let cache = Cache::default();
         let old = cache.read(&path).unwrap();
         let before = Fingerprint::at(&path).unwrap();
-        std::fs::write(&path, second).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(before.modified))
-            .unwrap();
-        let after = Fingerprint::at(&path).unwrap();
+        // A rewrite can share the original change time on a coarse filesystem clock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after = loop {
+            std::fs::write(&path, &second).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before.modified)
+                .unwrap();
+            let after = Fingerprint::at(&path).unwrap();
+            if after.changed_ns != before.changed_ns || Instant::now() >= deadline {
+                break after;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(before.identity, after.identity);
         assert_eq!(before.bytes, after.bytes);
         assert_eq!(before.modified, after.modified);
-        assert_ne!(before.changed_ns, after.changed_ns);
+        assert_ne!(
+            before.changed_ns, after.changed_ns,
+            "filesystem change time did not advance after repeated rewrites"
+        );
         let rewritten = cache.read(&path).unwrap();
         assert_eq!(rewritten.turns[0].prompt.as_deref(), Some("Other"));
         assert_ne!(rewritten.revision, old.revision);
