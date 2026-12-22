@@ -676,3 +676,28 @@ fn file_search_after_a_rename_shares_the_comparison_of_a_running_count() {
     );
     one_comparison(&settled_calls(&stand_in, offset));
 }
+
+#[test]
+fn file_search_reads_a_failed_path_list_again_after_two_seconds() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("one");
+    let fixture = &stand_in.fixture;
+    let fail = root.join(".git/fail-index");
+    fs::write(&fail, "").unwrap();
+    let start = Instant::now();
+    let failed = search(fixture, &pane, "base");
+    assert_eq!(failed["reason"], "git_failed", "{failed}");
+    fs::remove_file(fail).unwrap();
+    let calls = lane_calls(&stand_in);
+    let again = search(fixture, &pane, "base");
+    if start.elapsed() < Duration::from_secs(2) {
+        assert_eq!(again["reason"], "git_failed", "{again}");
+        assert_eq!(lane_calls(&stand_in), calls);
+    }
+
+    thread::sleep(Duration::from_millis(2100));
+    let found = search(fixture, &pane, "base");
+    assert_eq!(found["total"], 1, "{found}");
+    assert!(found.get("reason").is_none(), "{found}");
+}

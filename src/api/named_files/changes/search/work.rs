@@ -3,7 +3,7 @@ use std::fmt;
 
 use crate::api::schema::{PaneWorkSearch, PaneWorkSearchParams, WorkCheckout, WorkSearchGroup};
 
-use super::super::git_lane::{Flight, Git};
+use super::super::git_lane::{Flight, Git, FAILED_INDEX_KEPT};
 use super::super::work::{search_checkouts, SearchCheckout, SearchCheckouts};
 use super::*;
 
@@ -260,10 +260,13 @@ fn queue(
             job.query == query
                 && job.repo == *repo
                 && job.listing.ptr_eq(&listing_ref)
-                && !job
-                    .flight
-                    .wait(Duration::ZERO)
-                    .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::Superseded))
+                && !job.flight.wait(Duration::ZERO).is_some_and(|ready| {
+                    match ready.answer.as_ref() {
+                        Answer::Superseded => true,
+                        Answer::GitFailed(_) => ready.finished.elapsed() >= FAILED_INDEX_KEPT,
+                        _ => false,
+                    }
+                })
         }) {
             job.flight.renew(&work);
             group.flight = Some(job.flight.clone());

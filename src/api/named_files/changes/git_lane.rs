@@ -31,6 +31,9 @@ const JOB_LIMIT: Duration = Duration::from_secs(30);
 // A failed history read is a file's answer for this long, so a retry does
 // not start the same failing read again at once.
 const FAILED_HISTORY_KEPT: Duration = Duration::from_secs(30);
+// A path list serves every search of its checkout, so one failed read must
+// not hold them all up for that long.
+pub(super) const FAILED_INDEX_KEPT: Duration = Duration::from_secs(2);
 // A name search reads working text, which changes without a stamp: its
 // answer serves this long after it was read.
 const FIND_KEPT: Duration = Duration::from_secs(10);
@@ -676,6 +679,11 @@ impl Lane {
                     .cloned()
             })
             .flatten();
+        let failure_kept = if matches!(work.query, Query::Index(_)) {
+            FAILED_INDEX_KEPT
+        } else {
+            FAILED_HISTORY_KEPT
+        };
         let mut kept = None;
         if let Some(entry) = state.checkouts.get_mut(&root) {
             entry.used = Some(Instant::now());
@@ -704,7 +712,7 @@ impl Lane {
                                 item.ready.answer.as_ref(),
                                 Answer::GitFailed(_) | Answer::RepositoryRefused
                             )
-                            || item.ready.finished.elapsed() < FAILED_HISTORY_KEPT)
+                            || item.ready.finished.elapsed() < failure_kept)
                         && (item.query != Query::Worktrees(None)
                             || item.ready.finished.elapsed() < UNSTAMPED_KEPT)
                         && (!matches!(item.query, Query::Find(_))

@@ -922,3 +922,32 @@ fn work_search_cards_keep_the_newest_sixty_four_origins() {
     ask(0);
     assert_eq!(origin_reads(&stand_in), 66);
 }
+
+#[test]
+fn work_search_reads_a_failed_group_again_after_two_seconds() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, roots) = family(fixture, &[1, 1]);
+    counted(fixture, &pane, 2);
+    let fail = roots[1].join(".git/fail-index");
+    fs::write(&fail, "").unwrap();
+    let start = Instant::now();
+    let failed = whole(fixture, &pane, "needle");
+    assert_eq!(group(&failed, "repo-01")["reason"], "git_failed");
+    fs::remove_file(fail).unwrap();
+    let calls = index_starts(&stand_in);
+    let again = search(fixture, &pane, "needle");
+    if start.elapsed() < Duration::from_secs(2) {
+        assert_eq!(again["groups"], failed["groups"]);
+        assert_eq!(index_starts(&stand_in), calls);
+    }
+
+    thread::sleep(Duration::from_millis(2100));
+    let answer = until(|| {
+        let answer = search(fixture, &pane, "needle");
+        (group(&answer, "repo-01")["total"] == 1).then_some(answer)
+    });
+    assert!(group(&answer, "repo-01").get("reason").is_none());
+    assert_eq!(group(&answer, "repo-00"), group(&failed, "repo-00"));
+}
