@@ -713,14 +713,28 @@ pub(super) fn resolve_file(
         .ok_or(PrepareError::Error("file_unknown"))?;
     let snapshot = listing.policy.get().ok_or(PrepareError::Pending)?;
     let policy = &snapshot.policy;
-    let link_facts = if listed.scope == super::super::FileScope::Link {
-        let judged = super::super::links::judge_file(&listed, &snapshot)
-            .map_err(|failure| PrepareError::Error(failure.code()))?;
-        Some(judged.facts)
-    } else {
-        None
-    };
     let source = listed.file;
+    if listed.scope == super::super::FileScope::Link {
+        use super::super::open::Failure;
+        let link_facts = match super::super::links::judge_file(&source, policy) {
+            Ok(judged) => Some(judged.facts),
+            Err(Failure::Gone) if named_file::is_missing_without_links(&source.canonical) => None,
+            Err(failure) => return Err(PrepareError::Error(failure.code())),
+        };
+        let (repo, cwd) = super::reached_link(table, context, &source.canonical, policy)
+            .ok_or(PrepareError::Error("file_refused"))?;
+        let path = source
+            .canonical
+            .strip_prefix(&repo.root)
+            .map(Path::to_path_buf)
+            .map_err(|_| PrepareError::Error("file_refused"))?;
+        return Ok(ResolvedFile {
+            repo,
+            cwd,
+            path,
+            link_facts,
+        });
+    }
     let changed_id = file.starts_with("g_");
     let changed_checkout = if changed_id {
         table
@@ -746,25 +760,21 @@ pub(super) fn resolve_file(
     {
         return Err(PrepareError::Error("file_refused"));
     }
-    let source = if link_facts.is_some() {
+    let spelling = if changed_id {
         source.canonical
     } else {
-        let spelling = if changed_id {
-            source.canonical
-        } else {
-            source.spelling
-        };
-        match policy.judge_open(&spelling) {
-            Ok(_) if changed_id => spelling,
-            Ok(judged) => judged.canonical,
-            Err(rejected)
-                if matches!(rejected.reason, Refusal::Gone)
-                    && named_file::is_missing_without_links(&spelling) =>
-            {
-                spelling
-            }
-            Err(_) => return Err(PrepareError::Error("file_refused")),
+        source.spelling
+    };
+    let source = match policy.judge_open(&spelling) {
+        Ok(_) if changed_id => spelling,
+        Ok(judged) => judged.canonical,
+        Err(rejected)
+            if matches!(rejected.reason, Refusal::Gone)
+                && named_file::is_missing_without_links(&spelling) =>
+        {
+            spelling
         }
+        Err(_) => return Err(PrepareError::Error("file_refused")),
     };
     let (repo, cwd) = match changed_checkout {
         Some((repo, cwd)) => {
@@ -781,7 +791,7 @@ pub(super) fn resolve_file(
         repo,
         cwd,
         path,
-        link_facts,
+        link_facts: None,
     })
 }
 

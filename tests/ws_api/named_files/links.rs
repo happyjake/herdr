@@ -70,9 +70,13 @@ impl Reader {
     fn links_for(&mut self, file_id: &str) -> Value {
         let opened = self.open(file_id);
         let params = self.links_params(file_id, &opened);
+        self.ask_links(params)
+    }
+
+    fn ask_links(&mut self, params: Value) -> Value {
         changes::until(|| {
             let reply = self.call("pane.file.links", params.clone());
-            (reply["error"]["code"] != "file_busy").then_some(reply)
+            reply["result"]["retry_ms"].is_null().then_some(reply)
         })
     }
 }
@@ -198,10 +202,7 @@ fn file_links_leave_commit_preview_destinations_inert() {
     });
     assert_eq!(opened["result"]["text"]["content"], &body[..20], "{opened}");
     let params = reader.links_params(&file, &opened);
-    let reply = changes::until(|| {
-        let reply = reader.call("pane.file.links", params.clone());
-        (reply["error"]["code"] != "file_busy").then_some(reply)
-    });
+    let reply = reader.ask_links(params.clone());
     assert_eq!(
         reply["result"],
         json!({
@@ -241,6 +242,198 @@ fn file_links_find_checkout_before_a_census() {
 }
 
 #[test]
+fn file_links_reach_a_clean_worktree_through_a_named_preview() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let main = fixture.home.join("main");
+    changes::repo(&main, "main");
+    fs::create_dir(main.join("docs")).unwrap();
+    fs::write(main.join("docs/source.md"), "[notes](note.md)\n").unwrap();
+    fs::write(main.join("docs/note.md"), "committed note").unwrap();
+    changes::commit(&main);
+    let linked = fixture.home.join("linked");
+    changes::git(
+        &main,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let mut reader = Reader::with_server(fixture);
+    let id = reader.named(&linked.join("docs/source.md"));
+    let cold = reader.links_for(&id);
+    assert_eq!(cold["result"]["links"][0]["text"], "note.md", "{cold}");
+    let checkouts = changes::until(|| {
+        let reply = reader.call("pane.checkouts", json!({"pane_id":reader.pane}));
+        (reply["result"]["partial"] == false).then_some(reply)
+    });
+    assert!(checkouts["result"]["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["name"] == "linked"));
+    let reply = reader.links_for(&id);
+    let link = reply["result"]["links"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(
+        reader.open(link)["result"]["text"]["content"],
+        "committed note"
+    );
+}
+
+#[test]
+fn file_links_rejudge_reach_after_checkout_disappears() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.md");
+    fs::write(&source, "[notes](base.txt)\n[audio](sound.ogg)\n").unwrap();
+    fs::write(
+        reader.root.join("sound.ogg"),
+        include_bytes!("fixtures/audio.ogg"),
+    )
+    .unwrap();
+    let id = reader.named(&source);
+    let reply = reader.links_for(&id);
+    let link = reply["result"]["links"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(reader.open(link)["result"]["text"]["content"], "original\n");
+    let audio = &reply["result"]["links"][1]["id"];
+    let stat = reader.call(
+        "pane.file.stat",
+        json!({"pane_id":reader.pane,"file_id":audio}),
+    );
+    let ticket = reader.call(
+        "pane.file.ticket",
+        json!({
+            "pane_id":reader.pane,"file_id":audio,"version":stat["result"]["version"],
+        }),
+    );
+    let ticket_path = ticket["result"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{ticket}"));
+    let addr = reader.fixture.server.as_ref().unwrap().ws_addr;
+    let fetch_status = || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "HEAD {ticket_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut status = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut status)
+            .unwrap();
+        status
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+    assert_eq!(fetch_status(), 200);
+    fs::rename(
+        reader.root.join(".git"),
+        reader.fixture.home.join("moved-metadata"),
+    )
+    .unwrap();
+    let refused = reader.open(link);
+    assert_eq!(refused["error"]["code"], "file_refused", "{refused}");
+    assert_eq!(fetch_status(), 404);
+    let result = reader.links_for(&id);
+    assert_eq!(result["result"]["links"], json!([]), "{result}");
+    assert_eq!(result["result"]["partial"], false, "{result}");
+}
+
+#[test]
+fn file_links_use_current_reach_after_a_policy_reload() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\n").unwrap();
+    let id = reader.named(&source);
+    let reply = reader.links_for(&id);
+    let link = reply["result"]["links"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    reader.fixture.reload("extra_secrets = ['unrelated.txt']\n");
+    let after = reader.open(link);
+    assert_eq!(after["result"]["text"]["content"], "original\n", "{after}");
+}
+
+#[test]
+fn file_links_budget_prefers_first_rows_and_markdown_destinations() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let docs = reader.root.join("docs");
+    fs::create_dir(&docs).unwrap();
+    let source = docs.join("source.md");
+    let code = docs.join("source.rs");
+    let noise = (0..1025)
+        .map(|line| format!("params.field{line}\n"))
+        .collect::<String>();
+    fs::write(
+        &source,
+        format!("[top](../base.txt)\n{noise}[bottom](../base.txt)\n"),
+    )
+    .unwrap();
+    fs::write(&code, format!("../base.txt\n{noise}")).unwrap();
+    let ids = open::listed(
+        &reader.fixture,
+        &reader.pane,
+        &[source.to_str().unwrap(), code.to_str().unwrap()],
+    );
+    let markdown = reader.links_for(&ids[source.to_str().unwrap()]);
+    assert_eq!(markdown["result"]["links"][0]["line"], 0, "{markdown}");
+    assert_eq!(markdown["result"]["links"][1]["line"], 1026, "{markdown}");
+    assert_eq!(markdown["result"]["partial"], true);
+    let plain = reader.links_for(&ids[code.to_str().unwrap()]);
+    assert_eq!(plain["result"]["links"][0]["line"], 0, "{plain}");
+    assert_eq!(plain["result"]["partial"], true);
+}
+
+#[test]
+fn file_links_of_deleted_files_keep_history_and_commit_patches() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\n").unwrap();
+    let id = reader.named(&source);
+    let reply = reader.links_for(&id);
+    let link = reply["result"]["links"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    let params = json!({"pane_id":reader.pane,"file_id":link});
+    let history = |reader: &mut Reader| {
+        changes::until(|| {
+            let reply = reader.call("pane.file.history", params.clone());
+            (reply["result"]["partial"] != true).then_some(reply)
+        })
+    };
+    let before = history(&mut reader);
+    let commit = before["result"]["commits"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{before}"));
+    fs::remove_file(reader.root.join("base.txt")).unwrap();
+    let after = history(&mut reader);
+    assert_eq!(after["result"]["commits"][0]["id"], commit, "{after}");
+    let change = changes::until(|| {
+        let reply = reader.call(
+            "pane.commit.change",
+            json!({"pane_id":reader.pane,"file_id":link,"id":commit}),
+        );
+        (reply["result"]["pending"] != true).then_some(reply)
+    });
+    assert!(
+        change["result"]["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("+original")),
+        "{change}"
+    );
+}
+
+#[test]
 fn file_links_window_stays_valid_when_checkout_header_appears() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
@@ -260,7 +453,7 @@ fn file_links_window_stays_valid_when_checkout_header_appears() {
         before["result"]["text"]["end_byte"].as_u64()
             > after["result"]["text"]["end_byte"].as_u64()
     );
-    let reply = reader.call("pane.file.links", params);
+    let reply = reader.ask_links(params);
     assert_eq!(reply["result"]["type"], "pane_file_links", "{reply}");
 }
 
@@ -309,7 +502,7 @@ fn scan_fixture() -> (Reader, PathBuf, Value) {
     );
     let mut reader = Reader::with_server(fixture);
     let source = reader.root.join("source.txt");
-    fs::write(&source, "missing.txt\nbase.txt\n").unwrap();
+    fs::write(&source, "base.txt\n").unwrap();
     let id = reader.named(&source);
     let opened = reader.open(&id);
     let params = reader.links_params(&id, &opened);
@@ -330,67 +523,49 @@ fn held_scan() -> (Reader, PathBuf, Value) {
 }
 
 #[test]
-fn file_links_release_disk_slot_while_a_prompt_waits() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn file_links_retry_keeps_the_scan_and_dispatches_requests_in_order() {
     let _lock = test_lock();
-    let (mut reader, probe, params) = scan_fixture();
-    let agent = reader.fixture.pane();
-    let script = probe.join("pi");
-    fs::write(&script, "#!/bin/sh\nprintf '%s-%s\\n' fixture ready\nwhile IFS= read -r line; do printf '%s:%s\\n' received \"$line\"; done\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let sent = reader.fixture.request(
-        "pane.send_input",
+    let (mut reader, probe, params) = held_scan();
+    reader.ws.send(&request(
+        "events.subscribe",
         json!({
-            "pane_id":agent,"keys":["Enter"],"text":script.to_str().unwrap(),
+            "subscriptions":[{"type":"workspace.created"}],"live_only":true,
         }),
+    ));
+    let pending = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(pending["id"], "scan", "{pending}");
+    assert_eq!(
+        pending["result"],
+        json!({
+            "type":"pane_file_links","version":params["version"],"links":[],"partial":true,"retry_ms":500,
+        }),
+        "{pending}"
     );
-    assert_eq!(sent["result"]["type"], "ok", "{sent}");
-    let wait_for = |reader: &Reader, text: &str| {
-        let reply = reader.fixture.request("pane.wait_for_output", json!({
-            "pane_id":agent,"source":"recent","match":{"type":"substring","value":text},"timeout_ms":4000,
-        }));
-        if reply["result"]["type"] != "output_matched" {
-            let pane = reader.fixture.request(
-                "pane.read",
-                json!({"pane_id":agent,"source":"recent","lines":12}),
-            );
-            panic!("waiting for {text}: {reply}, pane output: {pane}");
-        }
-    };
-    wait_for(&reader, "fixture-ready");
-    let report = |reader: &Reader, state, seq| {
-        reader.fixture.request(
-            "pane.report_agent",
-            json!({
-                "pane_id":agent,"source":"custom:fixture","agent":"pi","state":state,"seq":seq,
-            }),
-        )
-    };
-    assert_eq!(report(&reader, "working", 1)["result"]["type"], "ok");
-    start_held_scan(&mut reader, &probe, &params);
-    reader.ws.send(&json!({
-        "id":"prompt","method":"agent.prompt","params":{"target":agent,"text":"ping","wait":{"until":["idle"],"timeout_ms":8000}},
-    }).to_string());
-    wait_for(&reader, "received:ping");
+    let ack = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(ack["result"]["type"], "subscription_started", "{ack}");
+    assert!(probe.join("hold").exists());
+
     let addr = reader.fixture.server.as_ref().unwrap().ws_addr;
     let mut other = WsClient::connect(addr, TEST_TOKEN);
-    let message = request("pane.file.links", params);
-    assert_eq!(other.request(&message)["error"]["code"], "file_busy");
+    let opened = other.request(&request(
+        "pane.file.open",
+        json!({
+            "pane_id":reader.pane, "file_id":params["file_id"],
+        }),
+    ));
+    assert_eq!(opened["result"]["type"], "pane_file", "{opened}");
+    let retry = request("pane.file.links", params);
+    let pending = other.request(&retry);
+    assert_eq!(pending["result"]["retry_ms"], 500, "{pending}");
+    drop(reader.ws);
+    thread::sleep(Duration::from_millis(270));
     fs::remove_file(probe.join("hold")).unwrap();
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        let reply = other.request(&message);
-        if reply["result"]["links"][0]["text"] == "base.txt" {
-            break;
-        }
-        assert!(
-            Instant::now() < until,
-            "finished disk worker still owns the slot: {reply}"
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert_eq!(report(&reader, "idle", 2)["result"]["type"], "ok");
+    let ready = changes::until(|| {
+        let reply = other.request(&retry);
+        reply["result"]["retry_ms"].is_null().then_some(reply)
+    });
+    assert_eq!(ready["result"]["links"][0]["text"], "base.txt", "{ready}");
+    assert_eq!(ready["result"]["partial"], true, "{ready}");
 }
 
 #[test]
@@ -408,7 +583,7 @@ fn file_links_yield_to_subscription_events_when_disk_stalls() {
     reader.fixture.pane();
     let pending = reader.ws.read_json(Duration::from_secs(2));
     assert_eq!(pending["id"], "scan", "{pending}");
-    assert_eq!(pending["error"]["code"], "file_busy", "{pending}");
+    assert_eq!(pending["result"]["retry_ms"], 500, "{pending}");
     let event = reader.ws.read_json(Duration::from_secs(2));
     assert_eq!(event["event"], "workspace_created", "{event}");
     assert!(probe.join("hold").exists());
@@ -455,56 +630,44 @@ fn file_links_judge_each_id_once_in_its_request_resolver() {
 }
 
 #[test]
-fn file_links_keep_opens_and_pane_input_moving_during_disk_work() {
-    let _lock = test_lock();
-    let (mut reader, probe, params) = held_scan();
-    let opened = reader.open(params["file_id"].as_str().unwrap());
-    assert_eq!(opened["result"]["type"], "pane_file", "{opened}");
-    let input = reader.call(
-        "pane.send_text",
-        json!({"pane_id":reader.pane, "text":"continue"}),
-    );
-    assert_eq!(input["result"]["type"], "ok", "{input}");
-    let prompt = reader.call(
-        "agent.prompt",
-        json!({"target":"missing-agent", "text":"continue", "wait":{"until":["idle"],"timeout_ms":1000}}),
-    );
-    assert_eq!(prompt["error"]["code"], "agent_not_found", "{prompt}");
-    thread::sleep(Duration::from_millis(270));
-    fs::remove_file(probe.join("hold")).unwrap();
-    let scan = reader.ws.read_json(Duration::from_secs(5));
-    assert_eq!(scan["id"], "scan", "{scan}");
-    assert_eq!(scan["result"]["partial"], true, "{scan}");
-    assert_eq!(scan["result"]["links"][0]["text"], "base.txt", "{scan}");
-}
-
-#[test]
 fn file_links_drop_disk_work_when_pane_retires() {
     let _lock = test_lock();
-    let (mut reader, _, _) = held_scan();
+    let (mut reader, probe, params) = held_scan();
+    let scan = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(scan["id"], "scan", "{scan}");
+    assert_eq!(scan["result"]["retry_ms"], 500, "{scan}");
     let closed = reader.call("pane.close", json!({"pane_id":reader.pane}));
     assert!(closed.get("error").is_none(), "{closed}");
-    let scan = reader.ws.read_json(Duration::from_secs(5));
-    assert_eq!(scan["id"], "scan", "{scan}");
+    let scan = reader.ask_links(params);
     assert_eq!(scan["error"]["code"], "file_unknown", "{scan}");
+    assert!(probe.join("hold").exists());
 }
 
 #[test]
-fn file_links_drop_disk_work_when_socket_closes() {
+fn file_links_answer_a_unix_client_that_half_closes() {
     let _lock = test_lock();
-    let (reader, probe, params) = held_scan();
-    let addr = reader.fixture.server.as_ref().unwrap().ws_addr;
-    let mut other = WsClient::connect(addr, TEST_TOKEN);
-    let message = request("pane.file.links", params);
-    let held = other.request(&message);
-    assert_eq!(held["error"]["code"], "file_busy", "{held}");
-    drop(reader.ws);
-    let ready = changes::until(|| {
-        let reply = other.request(&message);
-        (reply["error"]["code"] != "file_busy").then_some(reply)
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\n").unwrap();
+    let id = reader.named(&source);
+    let opened = reader.open(&id);
+    let message = request("pane.file.links", reader.links_params(&id, &opened));
+    let path = &reader.fixture.server.as_ref().unwrap().socket_path;
+    let reply = changes::until(|| {
+        let mut socket = UnixStream::connect(path).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(socket, "{message}").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(socket)
+            .read_line(&mut line)
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        reply["result"]["retry_ms"].is_null().then_some(reply)
     });
-    assert!(probe.join("hold").exists());
-    assert_eq!(ready["result"]["links"][0]["text"], "base.txt", "{ready}");
+    assert_eq!(reply["result"]["links"][0]["text"], "base.txt", "{reply}");
 }
 
 #[test]
@@ -531,7 +694,7 @@ fn file_links_hide_missing_secret_and_unreached_targets() {
     let file_id = reader.named(&source);
     let opened = reader.open(&file_id);
     let params = reader.links_params(&file_id, &opened);
-    let control = reader.call("pane.file.links", params);
+    let control = reader.ask_links(params);
     assert_eq!(control["result"]["type"], "pane_file_links", "{control}");
     assert_eq!(control["result"]["partial"], false);
     let links = control["result"]["links"].as_array().unwrap();
@@ -556,7 +719,11 @@ fn file_links_hide_missing_secret_and_unreached_targets() {
             }),
         );
         let params = reader.links_params(&file_id, &page);
-        let raw = raw_reply(&mut reader.ws, "pane.file.links", params);
+        let raw = changes::until(|| {
+            let raw = raw_reply(&mut reader.ws, "pane.file.links", params.clone());
+            let decoded: Value = serde_json::from_str(&raw).unwrap();
+            decoded["result"]["retry_ms"].is_null().then_some(raw)
+        });
         assert_eq!(
             raw,
             format!(
@@ -678,12 +845,24 @@ fn file_links_ids_recheck_policy_and_targets_on_every_use() {
     });
     let ticket = reader.call("pane.file.ticket", ticket_params.clone());
     assert_eq!(ticket["result"]["type"], "pane_file_ticket", "{ticket}");
+    let trace = {
+        let server = reader.fixture.server.as_ref().unwrap();
+        server_log_path(&server.config_home).with_file_name("named-files.log")
+    };
+    let last_trace = || -> Value {
+        serde_json::from_str(fs::read_to_string(&trace).unwrap().lines().last().unwrap()).unwrap()
+    };
     fs::rename(&sound, reader.root.join("copy.ogg")).unwrap();
     std::os::unix::fs::symlink(reader.root.join("copy.ogg"), &sound).unwrap();
     let denied_ticket = reader.call("pane.file.ticket", ticket_params);
     assert_eq!(
         denied_ticket["error"]["code"], "file_refused",
         "{denied_ticket}"
+    );
+    let entry = last_trace();
+    assert_eq!(
+        (entry["event"].as_str(), entry["outcome"].as_str()),
+        (Some("ticket"), Some("file_refused"))
     );
     let opened = reader.open(id);
     assert_eq!(opened["result"]["text"]["content"], "regular contents");
@@ -713,6 +892,16 @@ fn file_links_ids_recheck_policy_and_targets_on_every_use() {
     }
     fs::remove_file(&target).unwrap();
     std::os::unix::fs::symlink(reader.root.join("base.txt"), &target).unwrap();
+    let refused = reader.call(
+        "pane.file.stat",
+        json!({"pane_id":reader.pane, "file_id":id}),
+    );
+    assert_eq!(refused["error"]["code"], "file_refused", "{refused}");
+    let entry = last_trace();
+    assert_eq!(
+        (entry["event"].as_str(), entry["outcome"].as_str()),
+        (Some("open"), Some("file_refused"))
+    );
     for (method, extra, _) in &requests {
         let mut params = extra.clone();
         params["pane_id"] = json!(reader.pane);
@@ -821,7 +1010,7 @@ fn file_links_require_current_version_and_bounded_window() {
         }),
     );
     let params = reader.links_params(&id, &opened);
-    let result = reader.call("pane.file.links", params.clone());
+    let result = reader.ask_links(params.clone());
     assert_eq!(result["result"]["links"][0]["line"], 0, "{result}");
     assert_eq!(result["result"]["links"][0]["start"], 3);
     let mut oversized = params.clone();
@@ -884,15 +1073,14 @@ fn file_links_evict_oldest_without_changing_named_files() {
         .map(|page| reader.root.join(format!("page-{page}.txt")))
         .collect();
     for (page, path) in names.iter().enumerate() {
-        let mut text = String::from("base.txt\n");
+        let mut text = String::new();
+        if page == 8 {
+            text.push_str("target-0.txt\n");
+        }
         for number in page * 512..(page + 1) * 512 {
             let name = format!("target-{number}.txt");
             fs::write(reader.root.join(&name), "target").unwrap();
             text.push_str(&format!("{name}\n"));
-        }
-        // The last page mentions the oldest id again before the table fills.
-        if page == 8 {
-            text.push_str("target-0.txt\n");
         }
         fs::write(path, text).unwrap();
     }
@@ -931,7 +1119,7 @@ fn file_links_evict_oldest_without_changing_named_files() {
         newest["result"]["links"]
             .as_array()
             .unwrap()
-            .last()
+            .first()
             .unwrap()["id"],
         oldest
     );
@@ -972,7 +1160,7 @@ fn file_links_resolve_from_preview_folder_then_checkout() {
     let file_id = reader.named(&source);
     let opened = reader.open(&file_id);
     let params = reader.links_params(&file_id, &opened);
-    let reply = reader.call("pane.file.links", params.clone());
+    let reply = reader.ask_links(params.clone());
     assert_eq!(reply["result"]["type"], "pane_file_links", "{reply}");
     assert_eq!(
         reader.fixture.request("pane.file.links", params.clone()),

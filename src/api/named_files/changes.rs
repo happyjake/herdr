@@ -53,7 +53,6 @@ pub(in crate::api) use search::work::handle_work_search;
 pub(super) use search::work::Question as SearchQuestion;
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use tree::handle_tree;
-pub(super) use tree::seed_preview_reach;
 pub(super) use tree::{flat_file_allowed, TreeState};
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
@@ -65,7 +64,7 @@ const RETRY_MS: u64 = 500;
 pub(crate) struct PaneChangesCapture(Arc<OnceLock<Context>>);
 
 #[derive(Debug, Clone)]
-struct Context {
+pub(super) struct Context {
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     table: Weak<PaneFiles>,
@@ -633,6 +632,73 @@ fn lookup_pane(
             }
         })?;
     capture.0.get().cloned().ok_or(PrepareError::Api(response))
+}
+
+pub(super) fn lookup_link_source(
+    pane_id: &str,
+    file_id: &str,
+    api_tx: &ApiRequestSender,
+) -> Result<Option<super::FileLookup>, super::open::Failure> {
+    use super::open::Failure;
+    let context = match lookup_pane(String::new(), pane_id.to_owned(), api_tx) {
+        Ok(context) => context,
+        Err(PrepareError::Api(_)) => return Ok(None),
+        Err(_) => return Err(Failure::Busy),
+    };
+    let Some(table) = context.table.upgrade().filter(|table| !table.is_retired()) else {
+        return Ok(None);
+    };
+    Ok(table.lookup_for_open(file_id).map(|mut file| {
+        file.context = Some(context);
+        file
+    }))
+}
+
+pub(super) fn reached_link(
+    table: &PaneFiles,
+    context: &Context,
+    path: &Path,
+    policy: &policy::Policy,
+) -> Option<(Repository, PathBuf)> {
+    let root = Repository::discover(path.parent()?, policy).ok()?.root;
+    let cwd = context.working_folder();
+    let repo = checkouts::reached(table, context, cwd.as_deref(), &root, policy)?;
+    let cwd = cwd.unwrap_or_else(|| repo.root.clone());
+    Some((repo, cwd))
+}
+
+pub(super) struct LinkReach<'a> {
+    reach: checkouts::Reach,
+    walk: checkouts::Walk<'a>,
+}
+
+impl<'a> LinkReach<'a> {
+    pub(super) fn new(context: &Context, table: &PaneFiles, policy: &'a policy::Policy) -> Self {
+        let cwd = context.working_folder();
+        let family = checkouts::resolve_family(context, policy);
+        let written = context.written.view_for_policy(policy);
+        let reach = checkouts::reach(cwd.as_deref(), &family, table, policy, &written);
+        Self {
+            reach,
+            walk: checkouts::Walk::new(policy),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.reach.repositories.is_empty()
+    }
+
+    pub(super) fn checkout(&mut self, file: &Path) -> Option<PathBuf> {
+        let root = self.walk.root_of(file.parent()?)?;
+        let repo = self.walk.repository(&root)?;
+        // Reach is granted by the repository's common directory, including
+        // its clean linked worktrees once their checkout is judged.
+        self.reach
+            .repositories
+            .iter()
+            .any(|held| held.common_dir == repo.common_dir)
+            .then_some(root)
+    }
 }
 
 fn prepare(

@@ -60,6 +60,7 @@ struct Binding {
     media_type: &'static str,
     kind: PaneFileKind,
     credential: CredentialContext,
+    link_api: Option<ApiRequestSender>,
 }
 
 impl Binding {
@@ -67,8 +68,15 @@ impl Binding {
         self.pane.upgrade().filter(|pane| !pane.is_retired())
     }
 
-    fn lookup(&self) -> Option<FileLookup> {
-        self.live_pane()?.lookup_for_open(&self.file_id)
+    fn lookup(&self) -> Result<Option<FileLookup>, Failure> {
+        let Some(pane) = self.live_pane() else {
+            return Ok(None);
+        };
+        if let Some(api_tx) = &self.link_api {
+            return Ok(lookup(api_tx, &self.pane_id, &self.file_id)?
+                .filter(|found| found.pane.ptr_eq(&self.pane)));
+        }
+        Ok(pane.lookup_for_open(&self.file_id))
     }
 }
 
@@ -279,6 +287,8 @@ pub(in crate::api) fn handle_ticket(
                         media_type,
                         kind,
                         credential: credential.clone(),
+                        link_api: (listed.scope == super::super::FileScope::Link)
+                            .then(|| api_tx.clone()),
                     },
                 )
             },
@@ -288,7 +298,9 @@ pub(in crate::api) fn handle_ticket(
         }
         _ => Err(Failure::BadTicketParams),
     };
-    if !matches!((&params.version, &params.ticket), (None, Some(_))) {
+    if !matches!((&params.version, &params.ticket), (None, Some(_)))
+        || result.is_err() && super::super::links::is_link(&params.file_id)
+    {
         state.trace.get_or_init(super::Trace::for_server).record(
             "ticket",
             &params.pane_id,
@@ -342,7 +354,7 @@ impl OpenState {
         trace.kind = Some(binding.kind);
         self.with_file(
             shared,
-            || Ok(binding.lookup()),
+            || binding.lookup(),
             trace,
             |_, _, opened, _, _| self.check_version(&opened, &binding.version),
         )?;
@@ -422,7 +434,7 @@ fn open_ticket_with_admission<'a>(
         state.tickets.check_live(ticket, &binding)?;
         state.with_admitted_file(
             shared,
-            || Ok(binding.lookup()),
+            || binding.lookup(),
             || Ok(slot),
             &mut trace,
             |_, _, opened, _, _| {
@@ -542,6 +554,7 @@ mod tests {
             media_type: "audio/mpeg",
             kind: PaneFileKind::Audio,
             credential: credential(&dir),
+            link_api: None,
         };
         let issued = state
             .tickets
@@ -660,6 +673,7 @@ mod tests {
             media_type: "audio/mpeg",
             kind: PaneFileKind::Audio,
             credential: credential(&dir),
+            link_api: None,
         };
         let reply = state
             .tickets
@@ -702,6 +716,7 @@ mod tests {
                     credential: CredentialContext::local_socket(
                         crate::api::SharedCredentialRegistry::open(dir.join("credentials.json")),
                     ),
+                    link_api: None,
                 },
             )
             .unwrap();

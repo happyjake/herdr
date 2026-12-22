@@ -178,6 +178,9 @@ fn lookup(
     pane_id: &str,
     file_id: &str,
 ) -> Result<Option<FileLookup>, Failure> {
+    if super::links::is_link(file_id) {
+        return super::changes::lookup_link_source(pane_id, file_id, api_tx);
+    }
     let found = Arc::new(OnceLock::new());
     let response = dispatch_to_app_with_timeout(
         Request {
@@ -243,16 +246,16 @@ impl OpenState {
     pub(super) fn read_links_window(
         &self,
         params: &crate::api::schema::PaneFileLinksParams,
-        api_tx: &ApiRequestSender,
+        source: FileLookup,
         shared: &SharedNamedFiles,
         snapshot: &super::policy_cache::PolicySnapshot,
         len: usize,
     ) -> Result<super::links::Window, Failure> {
         self.with_file(
             shared,
-            || lookup(api_tx, &params.pane_id, &params.file_id),
+            || Ok(Some(source)),
             &mut OpenFacts::default(),
-            |path, policy, mut opened, _, source| {
+            |path, policy, mut opened, _, _| {
                 if policy != &snapshot.policy {
                     return Err(Failure::Refused);
                 }
@@ -262,11 +265,6 @@ impl OpenState {
                 if params.end_byte > opened.facts.size {
                     return Err(Failure::BadLinkWindow);
                 }
-                source
-                    .pane
-                    .upgrade()
-                    .filter(|pane| !pane.is_retired())
-                    .ok_or(Failure::Unknown)?;
                 let prefix = opened.sniff_prefix()?;
                 if !matches!(sniff(&prefix, opened.facts.size), Sniffed::Text) {
                     return Err(Failure::BadLinkWindow);
@@ -283,7 +281,6 @@ impl OpenState {
                 }
                 let content = String::from_utf8(bytes).map_err(|_| Failure::BadLinkWindow)?;
                 Ok(super::links::Window {
-                    pane: source.pane,
                     path: path.to_owned(),
                     content,
                     markdown: text_media_type(path) == "text/markdown",
@@ -373,7 +370,15 @@ impl OpenState {
         let snapshot = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &snapshot.policy;
         let judged = if listed.scope == super::FileScope::Link {
-            super::links::judge_file(&listed, &snapshot)?
+            let pane = listed
+                .pane
+                .upgrade()
+                .filter(|pane| !pane.is_retired())
+                .ok_or(Failure::Unknown)?;
+            let context = listed.context.as_ref().ok_or(Failure::Unknown)?;
+            super::changes::reached_link(&pane, context, &listed.file.canonical, policy)
+                .ok_or(Failure::Refused)?;
+            super::links::judge_file(&listed.file, policy)?
         } else {
             Self::judge_file(&listed, policy, trace)?
         };
@@ -1124,6 +1129,7 @@ mod tests {
                         },
                         pane: std::sync::Weak::new(),
                         scope: super::super::FileScope::Named,
+                        context: None,
                     })),
                     &mut OpenFacts::default(),
                     |_, _, _, _, _| panic!("a fifth reader reached the file"),
@@ -1150,6 +1156,7 @@ mod tests {
                 },
                 pane: std::sync::Weak::new(),
                 scope: super::super::FileScope::Named,
+                context: None,
             }))
         };
         let mut trace = OpenFacts::default();

@@ -16900,6 +16900,15 @@
                 "partial": {
                   "type": "boolean"
                 },
+                "retry_ms": {
+                  "description": "Repeat the same request after this many milliseconds while the scan is pending.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "pane_file_links",
                   "type": "string"

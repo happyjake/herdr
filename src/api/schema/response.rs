@@ -336,6 +336,9 @@ pub enum ResponseResult {
         version: String,
         links: Vec<PaneFileLink>,
         partial: bool,
+        /// Repeat the same request after this many milliseconds while the scan is pending.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
     },
     PaneFileStat {
         version: String,

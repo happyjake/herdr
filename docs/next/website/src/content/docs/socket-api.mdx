@@ -2503,23 +2503,29 @@ When the pong advertises `capabilities.named_files.file_links: true`, call
 from one text preview. Use the version from `file` and the offsets from
 `text`. Request links after displaying the preview and while it is visible.
 The server returns `file_changed` for a stale version and `invalid_params`
-for a range longer than 1 MiB. Retry on `file_busy` while checkout reach
-or disk work is pending.
+for a range longer than 1 MiB.
 
 A `pane_file_links` result carries `version`, `links`, and `partial`.
+While checkout reach or disk work is pending, the server returns an empty
+`links` array with `partial: true` and `retry_ms`. Repeat the same request
+after that interval to retrieve the result. The scan continues in the
+background after a pending response. A settled response omits `retry_ms`.
+`partial: true` in a settled response means a scan or reply limit was reached.
+
 Each link has an opaque `id`, a zero-based `line` in the window's
 `content`, inclusive `start` and exclusive `end` UTF-16 offsets in that
 line, and the exact printed `text` at those offsets. A plain path with a
 line or column suffix also carries the usual one-based `at` location.
 Markdown marks cover the printed destination up to its fragment, with
 angle brackets excluded. Percent escapes remain in `text` and are decoded
-when resolving the path. Commit previews return an empty list.
+when resolving the path. The scan works from the top of the window and
+checks Markdown destinations before plain path candidates. Commit previews
+return an empty list.
 
 Relative paths are tried in the previewed file's directory, then at its
 checkout root. Relative, absolute and home-relative destinations all need
-to resolve to a regular file within a checkout in the pane's current
-relative-root list and pass the file policy. Missing and refused targets
-are omitted. `partial: true` means a scan or reply limit was reached.
+to resolve to a regular file in a checkout the pane currently reaches and
+pass the file policy. Missing and refused targets are omitted.
 
 Pass a link's `id` as `file_id` to the same calls that accept a Named
 file id. The server checks the target against current reach and file

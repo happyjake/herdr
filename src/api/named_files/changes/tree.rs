@@ -35,43 +35,6 @@ pub(super) struct ReachJudgment<'a> {
     pub(super) changed: Vec<PathBuf>,
 }
 
-pub(in crate::api::named_files) fn seed_preview_reach(
-    pane_id: &str,
-    table: &Arc<PaneFiles>,
-    listing: &Arc<Listing>,
-    snapshot: &PolicySnapshot,
-    api_tx: &ApiRequestSender,
-) -> Result<(), super::super::open::Failure> {
-    use super::super::open::Failure;
-    let context =
-        lookup_pane(String::new(), pane_id.to_owned(), api_tx).map_err(|_| Failure::Busy)?;
-    if table.is_retired() || !context.table.ptr_eq(&Arc::downgrade(table)) {
-        return Err(Failure::Unknown);
-    }
-    let policy = &snapshot.policy;
-    let cwd = context.working_folder();
-    let family = checkouts::resolve_family(&context, policy);
-    let written = context.written.view(listing);
-    let reach = checkouts::reach(cwd.as_deref(), &family, table, policy, &written);
-    let main = reach
-        .repositories
-        .iter()
-        .filter_map(|repo| checkouts::main_checkout(repo, policy).ok().flatten())
-        .map(|repo| repo.root)
-        .collect();
-    // A preview can learn relative roots from the usual pane witnesses.
-    // Checkout listings still own the headers and grants.
-    table.tree.seed_preview_reach(state::Memory {
-        generation: snapshot.generation,
-        own: reach.own.map(|repo| repo.root),
-        family: reach.family.into_iter().map(|repo| repo.root).collect(),
-        written: reach.written.into_iter().map(|repo| repo.root).collect(),
-        main,
-        ..state::Memory::default()
-    });
-    Ok(())
-}
-
 pub(super) fn remember_reach(
     table: &PaneFiles,
     policy: &PolicySnapshot,

@@ -876,6 +876,7 @@ pub(crate) struct FileLookup {
     file: ListedFile,
     pane: Weak<PaneFiles>,
     scope: FileScope,
+    context: Option<changes::Context>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1026,6 +1027,7 @@ impl PaneFiles {
             file,
             pane: Arc::downgrade(self),
             scope,
+            context: None,
         })
     }
 

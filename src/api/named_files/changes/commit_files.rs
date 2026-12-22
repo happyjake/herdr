@@ -439,7 +439,8 @@ impl Request {
                     },
                 }),
             ),
-            Self::Open(_) | Self::Chunk(_) | Self::Links(_) => failure(request, "file_busy"),
+            Self::Open(_) | Self::Chunk(_) => failure(request, "file_busy"),
+            Self::Links(params) => super::super::links::pending(&request, params.version),
         }
     }
 }
@@ -715,6 +716,7 @@ fn handle(
                                     version,
                                     links: Vec::new(),
                                     partial: false,
+                                    retry_ms: None,
                                 },
                             )
                         }
