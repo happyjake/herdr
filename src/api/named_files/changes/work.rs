@@ -752,11 +752,10 @@ fn order(
         .as_ref()
         .map(|ready| ready.answer.as_ref());
     let counted = matches!(answer, Some(Answer::Listed(_) | Answer::GitFailed(_)));
-    let changed = matches!(answer, Some(Answer::Listed(report)) if report.total > 0);
     (
         !entry.candidate.own,
         !counted,
-        !changed,
+        !entry.evidence.holds_work(),
         Reverse(entry.evidence.changed_ms()),
         !counted && !entry.candidate.started(),
         Reverse(if counted {

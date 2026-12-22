@@ -181,16 +181,31 @@ impl WorkEvidence {
             )
     }
 
+    /// Whether the last read found changes, withheld files or commits ahead
+    /// of the default branch. Only a work read counts commits, so its number
+    /// stands for as long as the branch is the same.
+    pub(super) fn holds_work(&self) -> bool {
+        let Some(Answer::Listed(report)) = self.latest.as_ref().map(|ready| ready.answer.as_ref())
+        else {
+            return false;
+        };
+        report.total > 0
+            || report.hidden > 0
+            || self.header.as_ref().is_some_and(|(work, ahead)| {
+                work.checkout == report.checkout && ahead.is_some_and(|count| count > 0)
+            })
+    }
+
     /// When the checkout last changed. Only a work read looks at the times,
     /// so a later list or count of its changes leaves the last one standing
-    /// for as long as it finds any.
+    /// for as long as the checkout holds any work.
     pub(super) fn changed_ms(&self) -> Option<u64> {
         let Answer::Listed(report) = self.latest.as_ref()?.answer.as_ref() else {
             return None;
         };
         report
             .changed_ms
-            .or(self.work_changed_ms.filter(|_| report.total > 0))
+            .or(self.work_changed_ms.filter(|_| self.holds_work()))
     }
 
     pub(super) fn display_header(

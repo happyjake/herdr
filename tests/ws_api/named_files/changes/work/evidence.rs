@@ -151,3 +151,55 @@ fn work_keeps_changed_times_and_order_after_other_change_reads() {
         "{clean}"
     );
 }
+
+#[test]
+fn work_keeps_the_change_time_while_commits_or_withheld_files_remain() {
+    let _lock = test_lock();
+    let fixture = &NamedFileServer::start();
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(fixture, &pane);
+    for name in ["left", "middle", "right"] {
+        let root = fixture.home.join(name);
+        repo(&root, "main");
+        started(&by, &pane, &root);
+    }
+    by.stop();
+    let catalog = checkouts(fixture, &pane);
+    let id = |name: &str| super::super::checkouts::entry(&catalog, name)["id"].clone();
+    // Without a time the smallest id would come first, so it stays clean.
+    let mut others = ["left", "middle", "right"];
+    others.sort_by_key(|name| id(name).to_string());
+    let [clean, withheld, undone] = others;
+    let topic = |name: &str, file: &str| {
+        let root = fixture.home.join(name);
+        git(&root, &["switch", "-qc", "topic"]);
+        fs::write(root.join(file), "SECRET=1\n").unwrap();
+        commit(&root);
+        root
+    };
+    topic(withheld, ".env");
+    // The time of a commit is known to the second.
+    thread::sleep(Duration::from_millis(1100));
+    let root = topic(undone, "added.txt");
+    git(&root, &["rm", "-q", "added.txt"]);
+    commit(&root);
+
+    let expected = ["own", undone, withheld, clean];
+    let first = work_until(fixture, &pane, true, |reply| {
+        reply["partial"] == false && names(reply) == expected
+    });
+    for name in [withheld, undone] {
+        assert_eq!(section(&first, name)["total"], 0, "{first}");
+        assert!(section(&first, name)["changed_ms"].is_u64(), "{first}");
+        let list = json!({"pane_id":pane,"checkout_id":id(name)});
+        complete(fixture, "pane.changes", list);
+    }
+    let after = work(fixture, &pane, true);
+    assert_eq!(names(&after), expected, "{after}");
+    for name in [withheld, undone] {
+        let times = [&first, &after].map(|reply| &section(reply, name)["changed_ms"]);
+        assert_eq!(times[0], times[1], "{after}");
+    }
+}
