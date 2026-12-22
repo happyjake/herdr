@@ -8,7 +8,7 @@ use crate::platform::named_file::{self, Facts};
 
 use super::Repository;
 
-const REF_LIMIT: usize = 512;
+const REF_LIMIT: usize = 4_096;
 const CONFIG_LIMIT: u64 = 64 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]

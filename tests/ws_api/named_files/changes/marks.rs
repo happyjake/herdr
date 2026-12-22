@@ -81,6 +81,77 @@ fn oracle(root: &Path, base: &str, paths: &[&str]) -> (Vec<Value>, usize) {
 }
 
 #[test]
+fn hunks_for_changed_links_do_not_mark_the_target_file() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("second.txt"), "second target\n").unwrap();
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink("base.txt", &link).unwrap();
+    commit(&root);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("second.txt", &link).unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let row = file(&report, "link.txt");
+    let answer = hunks(&fixture, &pane, &row["id"]);
+    assert_eq!(answer["hash"], row["hash"], "{answer}");
+    assert!(answer.get("hunks").is_none(), "{answer}");
+    assert!(answer.get("version").is_none(), "{answer}");
+    assert_eq!(answer["total"], 0, "{answer}");
+}
+
+#[test]
+fn hunks_for_an_unchanged_binary_rename_report_binary() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.bin"), b"data\0bytes").unwrap();
+    commit(&root);
+    git(&root, &["mv", "base.bin", "renamed.bin"]);
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let row = file(&report, "renamed.bin");
+    assert_eq!(row["binary"], true, "{row}");
+    let answer = hunks(&fixture, &pane, &row["id"]);
+    assert_eq!(answer["kind"], "renamed", "{answer}");
+    assert_eq!(answer["binary"], true, "{answer}");
+    assert!(answer.get("hunks").is_none(), "{answer}");
+}
+
+#[test]
+fn slow_hunks_are_delivered_for_a_checkout_with_many_loose_refs() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("many-refs");
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    for index in 0..520 {
+        fs::write(root.join(format!(".git/refs/heads/ref-{index}")), &head).unwrap();
+    }
+    let report = listed(&stand_in.fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let stall = root.join(".git/stall-hunks-retry");
+    fs::write(&stall, "").unwrap();
+    assert_eq!(
+        hunks_reply(&stand_in.fixture, &pane, id)["result"]["pending"],
+        true
+    );
+    let child = stand_in.child_matching(0, |line| line.contains(" -U0 "));
+    let before = stand_in.calls().lines().count();
+    fs::remove_file(&stall).unwrap();
+    until(|| (!alive(child)).then_some(()));
+    let answer = hunks(&stand_in.fixture, &pane, id);
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert!(!stand_in
+        .calls()
+        .lines()
+        .skip(before)
+        .any(|line| line.contains(" -U0 ")));
+}
+
+#[test]
 fn change_review_hunks_match_git_zero_context() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

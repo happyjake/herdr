@@ -1,4 +1,5 @@
 //! Read Git's zero-context output without retaining added lines.
+use std::ffi::OsStr;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
@@ -19,14 +20,16 @@ pub(super) fn tracked(
     prove: bool,
 ) -> io::Result<Option<ChangeHunks>> {
     let whole = matches!(target.kind, ChangeKind::New | ChangeKind::Deleted);
+    let symbolic_link = delta.symbolic_link();
+    let mut args = target.diff_args(base);
+    if target.kind == ChangeKind::Renamed && delta.old_id == delta.new_id {
+        // A rename with identical bytes has no binary marker in its patch.
+        args.insert(0, OsStr::new("--numstat"));
+    }
     let output = git
-        .run(
-            root,
-            Command::Hunks,
-            &target.diff_args(base),
-            None,
-            |stdout| parse(stdout, whole),
-        )?
+        .run(root, Command::Hunks, &args, None, |stdout| {
+            parse(stdout, whole || symbolic_link)
+        })?
         .ok_or_else(invalid)?;
     if !output.changed {
         return Ok(None);
@@ -45,6 +48,10 @@ pub(super) fn tracked(
         )
     };
     let mut result = empty(target, hash, output.binary);
+    if symbolic_link {
+        result.hunks = None;
+        result.whole = false;
+    }
     if let Some(hunks) = result.hunks.as_mut() {
         *hunks = output.hunks;
         result.total = output.total;
@@ -247,7 +254,9 @@ fn parse(reader: impl Read, whole: bool) -> io::Result<Output> {
             hunk.line(&line, len, if retain { budget } else { 0 });
         } else if index_fields(&line).is_some() {
             output.index = Some(line.clone());
-        } else if line.starts_with(b"Binary files ") {
+        } else if line.starts_with(b"Binary files ")
+            || (!output.changed && line.starts_with(b"-\t-\t"))
+        {
             output.binary = true;
         }
     }

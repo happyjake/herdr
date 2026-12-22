@@ -46,6 +46,129 @@ fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
 }
 
 #[test]
+fn opening_a_rename_after_it_was_undone_reports_it_gone() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    let text = "first\n".to_owned() + &"unchanged line\n".repeat(20);
+    fs::write(root.join("base.txt"), &text).unwrap();
+    commit(&root);
+    git(&root, &["mv", "base.txt", "renamed.txt"]);
+    fs::write(root.join("renamed.txt"), text.replacen("first", "edit", 1)).unwrap();
+    git(&root, &["add", "--", "renamed.txt"]);
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let row = file(&report, "renamed.txt");
+    assert_eq!(row["kind"], "renamed");
+    git(&root, &["mv", "renamed.txt", "base.txt"]);
+    let reply = open(&fixture, &pane, &row["id"]);
+    assert_eq!(reply["error"]["code"], "change_gone", "{reply}");
+}
+
+#[test]
+fn a_kept_patch_checks_index_only_changes() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("patch-index");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    assert_eq!(open(fixture, &pane, id)["result"]["kind"], "edited");
+    git(&root, &["rm", "--cached", "-f", "base.txt"]);
+    let answer = open(fixture, &pane, id);
+    assert_eq!(answer["result"]["kind"], "deleted", "{answer}");
+}
+
+#[test]
+fn a_kept_missing_patch_checks_for_new_edits() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("patch-gone");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    git(&root, &["checkout", "--", "base.txt"]);
+    assert_eq!(open(fixture, &pane, id)["error"]["code"], "change_gone");
+    fs::write(root.join("base.txt"), "new edit\n").unwrap();
+    let answer = open(fixture, &pane, id);
+    assert_eq!(answer["result"]["kind"], "edited", "{answer}");
+}
+
+#[test]
+fn an_expired_patch_reports_busy_when_no_checkout_slot_is_available() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("patch");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    assert_eq!(open(fixture, &pane, id)["result"]["kind"], "edited");
+    let checkouts: Vec<_> = (0..4).map(|n| stand_in.checkout(&n.to_string())).collect();
+    for (root, pane) in &checkouts {
+        fs::write(root.join(".git/stall"), "").unwrap();
+        assert_eq!(count_once(fixture, pane)["partial"], true);
+    }
+    fs::write(root.join("base.txt"), "a different edit\n").unwrap();
+    let reply = fixture.request("pane.change.open", json!({"pane_id":pane,"id":id}));
+    assert_eq!(reply["error"]["code"], "changes_busy", "{reply}");
+}
+
+#[test]
+fn file_taps_queue_behind_their_own_checkout_at_capacity() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let fixture = &stand_in.fixture;
+    let checkouts: Vec<_> = (0..4).map(|n| stand_in.checkout(&n.to_string())).collect();
+    let (root, pane) = &checkouts[0];
+    let report = listed(fixture, pane);
+    let id = &file(&report, "base.txt")["id"];
+    for (root, pane) in &checkouts[1..] {
+        fs::write(root.join(".git/stall"), "").unwrap();
+        assert_eq!(count_once(fixture, pane)["partial"], true);
+    }
+    thread::sleep(Duration::from_secs(2));
+    let stall = root.join(".git/stall");
+    fs::write(&stall, "").unwrap();
+    assert_eq!(changes(fixture, pane)["retry_ms"], 500);
+    let before = stand_in.calls().lines().count();
+    for method in ["pane.change.open", "pane.change.hunks"] {
+        let reply = fixture.request(method, json!({"pane_id":pane,"id":id}));
+        assert_eq!(reply["result"]["pending"], true, "{reply}");
+    }
+    fs::remove_file(stall).unwrap();
+    // Both operations must run without another tap.
+    stand_in.child_matching(before, |line| line.contains(" -U3 "));
+    stand_in.child_matching(before, |line| line.contains(" -U0 "));
+}
+
+#[test]
+fn unmerged_content_equal_to_the_base_is_not_listed() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    git(&root, &["checkout", "-qb", "other"]);
+    fs::write(root.join("base.txt"), "their version\n").unwrap();
+    commit(&root);
+    git(&root, &["checkout", "main"]);
+    fs::write(root.join("base.txt"), "our version\n").unwrap();
+    commit(&root);
+    assert!(!git_command(&root)
+        .args(["merge", "other"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    git(&root, &["checkout", "--ours", "--", "base.txt"]);
+    assert_eq!(git(&root, &["diff", "HEAD", "--", "base.txt"]), "");
+    assert!(git(&root, &["status", "--porcelain"]).starts_with("UU "));
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    assert_eq!(report["total"], 0, "{report}");
+}
+
+#[test]
 fn change_diffs_pin_prefixes_with_noprefix_configured() {
     let _lock = test_lock();
     let stand_in = StandIn::start();
@@ -98,6 +221,41 @@ fn issue_links_use_the_first_origin_url() {
             .map(str::to_owned)
     });
     assert_eq!(base, "https://github.com/example/first/issues/");
+}
+
+#[test]
+fn a_kept_line_answer_withdraws_a_different_blame() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("line");
+    fs::write(root.join("base.txt"), "committed line\nother line\n").unwrap();
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let version = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))["result"]
+        ["version"]
+        .clone();
+    let ask = |line| {
+        fixture.request(
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":line,"version":version}),
+        )
+    };
+    until(|| (ask(1)["result"]["uncommitted"] == true).then_some(()));
+    fs::write(root.join(".git/stall-blame"), "").unwrap();
+    let before = stand_in.calls().lines().count();
+    assert_eq!(ask(2)["result"]["pending"], true);
+    let child = stand_in.child_matching(before, |line| line.contains(" blame "));
+    assert!(alive(child));
+    assert_eq!(ask(1)["result"]["uncommitted"], true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(child) {
+        assert!(
+            Instant::now() < deadline,
+            "the superseded blame is still running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -381,10 +539,6 @@ fn change_review_kept_list_limits_taps_and_reuses_working_ids() {
     let report = listed(fixture, &pane);
     assert_eq!(report["total"], 2);
     assert!(file(&report, "base.txt")["hash"].is_string());
-    // A retry that read a kept list may have queued a refresh behind it.
-    // Give that refresh a chance to finish before recording the calls.
-    thread::sleep(Duration::from_millis(350));
-
     for (method, path, flag) in [
         ("pane.change.hunks", "base.txt", "-U0"),
         ("pane.change.open", "second.txt", "-U3"),
@@ -408,6 +562,7 @@ fn change_review_kept_list_limits_taps_and_reuses_working_ids() {
         thread::sleep(Duration::from_millis(350));
     }
 
+    thread::sleep(Duration::from_secs(2));
     let before = commands(&stand_in).len();
     let ordinal = stand_in.calls().lines().count();
     assert_eq!(changes(fixture, &pane)["total"], 2);
@@ -550,7 +705,6 @@ fn change_review_one_count_finishes_when_git_takes_seven_seconds() {
     assert_eq!(next["partial"], false, "{next}");
     assert_eq!(next["total"], 1, "{next}");
     assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
-    assert_eq!(next["retry_ms"], 500, "{next}");
 }
 
 #[test]
@@ -571,7 +725,6 @@ fn change_review_slow_count_finishes_when_another_requesting_pane_stays_open() {
     assert_eq!(next["partial"], false, "{next}");
     assert_eq!(next["total"], 1, "{next}");
     assert!(next["took_ms"].as_u64().unwrap() >= 7_000, "{next}");
-    assert_eq!(next["retry_ms"], 500, "{next}");
 }
 
 #[test]
@@ -581,9 +734,8 @@ fn change_review_slow_count_refresh_is_kept_between_fifteen_second_polls() {
     let (root, pane) = stand_in.checkout("slow-refresh");
     let original = count(&stand_in.fixture, &pane);
     assert_eq!(original["total"], 1);
-    // On a slow host the initial answer may have been read on a retry
-    // that started a second scan. Settle fixture setup before measuring.
-    thread::sleep(Duration::from_millis(500));
+    // Let the kept count age enough to start a refresh.
+    thread::sleep(Duration::from_secs(2));
     fs::write(root.join("added.txt"), "second change\n").unwrap();
     fs::write(root.join(".git/delay"), "7").unwrap();
     let old = count_once(&stand_in.fixture, &pane);

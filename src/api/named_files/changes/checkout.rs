@@ -244,10 +244,12 @@ pub(super) enum Answer {
         target: Target,
         observed_version: Option<String>,
         comparison: Option<ComparisonStamp>,
+        inputs: Option<HunkInputs>,
     },
     Marked {
         result: Box<ChangeHunks>,
         target: Target,
+        symbolic_link: bool,
         observed_version: Option<String>,
         comparison: Option<ComparisonStamp>,
         inputs: Option<HunkInputs>,
@@ -272,7 +274,7 @@ pub(super) enum Answer {
     Refused,
     RepositoryRefused,
     Gone,
-    HunksGone {
+    ChangeGone {
         observed_version: Option<String>,
         comparison: Option<ComparisonStamp>,
         inputs: Option<HunkInputs>,
@@ -415,11 +417,7 @@ impl Work {
             }
             let before = version();
             let comparison = ComparisonStamp::read(&self.repo);
-            let inputs = if marks {
-                HunkInputs::read(&self.repo, path)
-            } else {
-                None
-            };
+            let inputs = HunkInputs::read(&self.repo, path);
             let result = self.open(git, root, policy, path, marks, comparison.as_ref());
             let answer = self.checked_answer(result, policy, start);
             if matches!(answer, Answer::Refused | Answer::RepositoryRefused) {
@@ -434,14 +432,18 @@ impl Work {
             }
             return match answer {
                 Answer::Marked {
-                    mut result, target, ..
+                    mut result,
+                    target,
+                    symbolic_link,
+                    ..
                 } => {
-                    if target.kind != ChangeKind::Deleted {
+                    if !symbolic_link && target.kind != ChangeKind::Deleted {
                         result.version = after.clone();
                     }
                     Answer::Marked {
                         result,
                         target,
+                        symbolic_link,
                         observed_version: after,
                         comparison,
                         inputs,
@@ -452,8 +454,9 @@ impl Work {
                     target,
                     observed_version: after,
                     comparison,
+                    inputs,
                 },
-                Answer::Gone if marks => Answer::HunksGone {
+                Answer::Gone => Answer::ChangeGone {
                     observed_version: after,
                     comparison,
                     inputs,
@@ -736,7 +739,9 @@ impl Work {
             let delta = row.delta.as_ref().ok_or_else(invalid)?;
             let answer = if marks && target.kind != ChangeKind::Submodule {
                 hunks::tracked(git, root, &target, &comparison.base, delta, false)?
-                    .map_or(Answer::Gone, |result| marked(target.clone(), result))
+                    .map_or(Answer::Gone, |result| {
+                        marked(target.clone(), result, delta.symbolic_link())
+                    })
             } else {
                 patch::tracked(git, root, &target, &comparison.base, delta, false)?
                     .map_or(Answer::Gone, |result| {
@@ -794,9 +799,16 @@ impl Work {
         if !target.allowed(root, policy) {
             return Ok(Some(Answer::Refused));
         }
+        if let Some(from) = &target.from {
+            if !matches!(root.join(from).symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                || root.join(&target.path).symlink_metadata().is_err()
+            {
+                return Ok(None);
+            }
+        }
         let result = if marks {
             hunks::tracked(git, root, target, &list.base, delta, true)?
-                .map(|result| marked(target.clone(), result))
+                .map(|result| marked(target.clone(), result, delta.symbolic_link()))
         } else {
             patch::tracked(git, root, target, &list.base, delta, true)?
                 .map(|result| rendered(target.clone(), result, false))
@@ -826,10 +838,11 @@ pub(super) fn index_branch(repo: &Repository) -> io::Result<Option<String>> {
         .map(|branch| String::from_utf8_lossy(branch).into_owned()))
 }
 
-fn marked(target: Target, result: ChangeHunks) -> Answer {
+fn marked(target: Target, result: ChangeHunks, symbolic_link: bool) -> Answer {
     Answer::Marked {
         result: Box::new(result),
         target,
+        symbolic_link,
         observed_version: None,
         comparison: None,
         inputs: None,
@@ -838,13 +851,15 @@ fn marked(target: Target, result: ChangeHunks) -> Answer {
 
 fn rendered(target: Target, result: ChangeOpenResult, marks: bool) -> Answer {
     if marks {
-        hunks::from_patch(&target, result).map_or(Answer::Gone, |result| marked(target, result))
+        hunks::from_patch(&target, result)
+            .map_or(Answer::Gone, |result| marked(target, result, false))
     } else {
         Answer::Opened {
             result: Box::new(result),
             target,
             observed_version: None,
             comparison: None,
+            inputs: None,
         }
     }
 }
@@ -1214,6 +1229,9 @@ fn resolve_stat_mismatches(
                 // agrees with the comparison base at this path.
                 delta.new_id.clone_from(&delta.old_id);
             }
+        } else if could_be_unchanged && row.target.allowed(root, policy) {
+            // Unmerged entries have no single indexed object to compare.
+            uncertain.push(path.clone());
         }
     }
     if !uncertain.is_empty() {

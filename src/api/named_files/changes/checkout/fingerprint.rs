@@ -20,6 +20,10 @@ pub(super) struct Delta {
 }
 
 impl Delta {
+    pub(super) fn symbolic_link(&self) -> bool {
+        self.old_mode == "120000" || self.new_mode == "120000"
+    }
+
     pub(super) fn needs_content_id(&self) -> bool {
         self.new_mode != "000000" && zero(self.new_id.as_bytes())
     }

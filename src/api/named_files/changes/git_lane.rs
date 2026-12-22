@@ -36,6 +36,7 @@ const FAILED_HISTORY_KEPT: Duration = Duration::from_secs(30);
 const FIND_KEPT: Duration = Duration::from_secs(10);
 // The count polls every 15 seconds. Allow three seconds for scheduling.
 const COUNT_LEASE: Duration = Duration::from_secs(18);
+const LIST_FRESH_FOR: Duration = Duration::from_secs(2);
 const WAITER_LEASE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(2);
 const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
@@ -195,10 +196,12 @@ pub(super) struct Ready {
 pub(super) struct Submission {
     pub(super) kept: Option<Ready>,
     pub(super) flight: Option<Arc<Flight>>,
+    pub(super) joined: bool,
 }
 
 pub(super) struct Flight {
     work: Work,
+    pub(super) started: Instant,
     pub(super) reclaimed_confirmation: bool,
     cancelled: AtomicBool,
     result: Mutex<Option<Ready>>,
@@ -214,6 +217,7 @@ impl Flight {
         let waiters = Mutex::new(vec![(work.owner.clone(), Self::lease_end(&work.query))]);
         Self {
             work,
+            started: Instant::now(),
             reclaimed_confirmation: false,
             cancelled: AtomicBool::new(false),
             result: Mutex::default(),
@@ -735,13 +739,44 @@ impl Lane {
                 entry
                     .kept
                     .retain(|item| !Arc::ptr_eq(&item.ready.answer, &ready.answer));
-                return Some(Submission { kept, flight: None });
+                return Some(Submission {
+                    kept,
+                    flight: None,
+                    joined: false,
+                });
             }
-            if work.query.is_catalog() && kept.is_some() {
+            let per_pane = work.query.newest_of_pane_wins();
+            if per_pane {
+                // Withdraw other questions of this kind even when the newest
+                // one already has an answer or can join an existing job.
+                let obsolete =
+                    |job: &Flight| job.work.query.same_kind(&work.query) && !job.work.covers(&work);
+                for job in entry.running.iter().chain(&entry.waiting) {
+                    if obsolete(job) {
+                        job.withdraw(&work.owner);
+                    }
+                }
+                entry.waiting.retain(|waiting| {
+                    if obsolete(waiting) && !waiting.wanted() {
+                        waiting.abandon();
+                        return false;
+                    }
+                    true
+                });
+            }
+            if kept.as_ref().is_some_and(|ready| {
+                work.query.is_catalog()
+                    || (matches!(work.query, Query::List { .. })
+                        && ready.finished.elapsed() < LIST_FRESH_FOR)
+            }) {
                 if matches!(work.query, Query::Index(_)) {
                     entry.index_used = Some(Instant::now());
                 }
-                return Some(Submission { kept, flight: None });
+                return Some(Submission {
+                    kept,
+                    flight: None,
+                    joined: false,
+                });
             }
             if let Some(existing) = entry
                 .running
@@ -753,23 +788,7 @@ impl Lane {
                 return Some(Submission {
                     kept,
                     flight: Some(existing.clone()),
-                });
-            }
-            let per_pane = work.query.newest_of_pane_wins();
-            if per_pane {
-                // The pane's newest question of this kind wins: its older
-                // ones lose this pane's lease, and other panes keep theirs.
-                for job in entry.running.iter().chain(&entry.waiting) {
-                    if job.work.query.same_kind(&work.query) {
-                        job.withdraw(&work.owner);
-                    }
-                }
-                entry.waiting.retain(|waiting| {
-                    if waiting.work.query.same_kind(&work.query) && !waiting.wanted() {
-                        waiting.abandon();
-                        return false;
-                    }
-                    true
+                    joined: true,
                 });
             }
             if let Some(running) = &entry.running {
@@ -795,6 +814,7 @@ impl Lane {
                     return Some(Submission {
                         kept,
                         flight: Some(flight),
+                        joined: false,
                     });
                 }
                 if work.query.immutable_file() && entry.waiting.len() >= 256 {
@@ -807,10 +827,12 @@ impl Lane {
                     && !replace
                     && spare_job.is_none()
                     && !running.work.query.same_kind(&work.query)
+                    && work.query.path().is_none()
                 {
                     return kept.map(|ready| Submission {
                         kept: Some(ready),
                         flight: None,
+                        joined: false,
                     });
                 }
                 if replace {
@@ -833,6 +855,7 @@ impl Lane {
                 return Some(Submission {
                     kept,
                     flight: Some(flight),
+                    joined: false,
                 });
             }
         }
@@ -845,6 +868,7 @@ impl Lane {
             return Some(Submission {
                 kept,
                 flight: Some(existing.clone()),
+                joined: true,
             });
         }
         if full {
@@ -857,11 +881,13 @@ impl Lane {
                 return Some(Submission {
                     kept,
                     flight: Some(flight),
+                    joined: false,
                 });
             }
             return kept.map(|ready| Submission {
                 kept: Some(ready),
                 flight: None,
+                joined: false,
             });
         }
         state.make_room(&root);
@@ -879,11 +905,13 @@ impl Lane {
             return kept.map(|ready| Submission {
                 kept: Some(ready),
                 flight: None,
+                joined: false,
             });
         }
         Some(Submission {
             kept,
             flight: Some(flight),
+            joined: false,
         })
     }
 }

@@ -199,6 +199,8 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             while [ -e "$cwd/.git/stall-origin" ]; do sleep .04; done;;
     esac
     case " $* " in
+        *' diff '*' --numstat '*)
+            while [ -e "$cwd/.git/stall-list" ]; do sleep .04; done;;
         *' --untracked-files=all '*|*' --others '*)
             if [ -e "$cwd/.git/delay" ]; then sleep "$(cat "$cwd/.git/delay")"; fi;;
     esac
@@ -396,6 +398,72 @@ fn change_review_saturated_lane_answers_busy_without_queueing() {
     assert!(!stand_in
         .calls()
         .contains(root.canonicalize().unwrap().to_str().unwrap()));
+}
+
+#[test]
+fn fresh_change_lists_and_counts_do_not_start_another_scan() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    for count_only in [false, true] {
+        let (root, pane) = stand_in.checkout(if count_only { "count" } else { "list" });
+        let ask = || {
+            stand_in.fixture.request(
+                "pane.changes",
+                json!({"pane_id":pane,"count_only":count_only}),
+            )["result"]
+                .clone()
+        };
+        let first = until(|| {
+            let answer = ask();
+            (answer["partial"] == false).then_some(answer)
+        });
+        assert_eq!(first["total"], 1);
+        let root = root.canonicalize().unwrap();
+        let scans = || {
+            stand_in
+                .calls()
+                .lines()
+                .filter(|line| {
+                    line.contains(root.to_str().unwrap())
+                        && line.contains(" --git-common-dir --git-path objects")
+                })
+                .count()
+        };
+        assert_eq!(scans(), 1);
+        let fresh = ask();
+        assert_eq!(fresh["total"], 1, "{fresh}");
+        assert!(fresh.get("retry_ms").is_none(), "{fresh}");
+        assert_eq!(scans(), 1);
+        thread::sleep(Duration::from_secs(2));
+        let older = ask();
+        assert_eq!(older["retry_ms"], 500, "{older}");
+        until(|| (scans() == 2).then_some(()));
+    }
+}
+
+#[test]
+fn a_joined_change_list_reports_its_scan_age() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("joined");
+    git(&root, &["add", "--", "base.txt"]);
+    let stall = root.join(".git/stall-list");
+    fs::write(&stall, "").unwrap();
+    assert_eq!(changes(&stand_in.fixture, &pane)["partial"], true);
+    stand_in.child_matching(0, |line| line.contains(" --numstat "));
+    let server = stand_in.fixture.server.as_ref().unwrap();
+    let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+    thread::scope(|scope| {
+        let joined = scope.spawn(|| ws.request(&request("pane.changes", json!({"pane_id":pane}))));
+        thread::sleep(Duration::from_millis(40));
+        fs::remove_file(stall).unwrap();
+        let reply = joined.join().unwrap();
+        assert_eq!(reply["result"]["partial"], false, "{reply}");
+        assert!(
+            reply["result"]["age_ms"].as_u64().unwrap() >= 200,
+            "{reply}"
+        );
+    });
 }
 
 #[test]
@@ -1461,9 +1529,6 @@ fn change_review_large_untracked_text_leaves_a_complete_list_without_line_counts
         (report["total"] == 2).then_some(report)
     });
     assert_eq!(report["partial"], false, "{report}");
-    if report["age_ms"] == 0 {
-        assert!(report.get("retry_ms").is_none(), "{report}");
-    }
     assert_eq!(file(&report, "base.txt")["added"], 1);
     let build = file(&report, "build-output.txt");
     assert_eq!(build["untracked"], true);

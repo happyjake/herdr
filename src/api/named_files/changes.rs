@@ -479,6 +479,11 @@ fn handle(
     };
     let cached = submission.kept.is_some();
     let refreshing = cached && submission.flight.is_some();
+    let joined_at = submission
+        .flight
+        .as_ref()
+        .filter(|_| submission.joined && matches!(params, QueryParams::List { .. }))
+        .map(|flight| flight.started);
     let answer = submission
         .kept
         .or_else(|| submission.flight?.wait(remaining(deadline)));
@@ -496,10 +501,13 @@ fn handle(
     if let (QueryParams::Hunks(_), Some(ready)) = (&params, &answer) {
         shared.changes.discard_hunks_answer(&root, ready);
     }
-    let age = answer
-        .as_ref()
-        .filter(|_| cached)
-        .map(|ready| ms(ready.finished.elapsed()));
+    let age = answer.as_ref().and_then(|ready| {
+        if cached {
+            Some(ms(ready.finished.elapsed()))
+        } else {
+            joined_at.map(|started| ms(started.elapsed()))
+        }
+    });
     if let (Some(Answer::Listed(report)), Some(policy), Some(grant)) = (
         answer.as_ref().map(|ready| ready.answer.as_ref()),
         listing.policy.get(),
@@ -584,7 +592,7 @@ fn handle(
             repository_refused(id, &params, written.as_ref())
         }
         (
-            Some(Answer::Gone | Answer::HunksGone { .. }),
+            Some(Answer::Gone | Answer::ChangeGone { .. }),
             QueryParams::Open(_) | QueryParams::Hunks(_),
         ) => failure(id, "change_gone"),
         (Some(Answer::GitFailed(_)), QueryParams::Open(_) | QueryParams::Hunks(_)) => {
@@ -648,10 +656,7 @@ fn prepare(
                 .ok_or(PrepareError::Error("change_unknown"))?,
         ),
     };
-    let policy = listing.policy.get().ok_or(match params {
-        QueryParams::List { .. } => PrepareError::Pending,
-        QueryParams::Open(_) | QueryParams::Hunks(_) => PrepareError::Error("change_refused"),
-    })?;
+    let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     // A changed file's id names its own checkout.
     let (repo, cwd) = match (&listed, &params) {
         (Some(listed), _) => {
@@ -716,46 +721,44 @@ fn prepare(
             return Err(PrepareError::Error("change_refused"));
         }
     }
-    if let Some(Answer::Opened {
-        target,
-        observed_version,
-        comparison,
-        ..
-    }) = submission.kept.as_ref().map(|ready| &*ready.answer)
-    {
-        if access.working_version(&policy.policy, &root.join(&target.path)) != *observed_version
-            || (comparison.is_some()
-                && checkout::snapshot::ComparisonStamp::read(&repo) != *comparison)
-        {
-            submission.kept = None;
-        }
-    }
-    if let (Query::Hunks(path), Some(ready)) = (&work.query, &submission.kept) {
+    if let (Some(path), Some(ready)) = (work.query.path(), &submission.kept) {
         let stamps = match ready.answer.as_ref() {
-            Answer::Marked {
+            Answer::Opened {
                 observed_version,
                 comparison,
                 inputs,
                 ..
             }
-            | Answer::HunksGone {
+            | Answer::Marked {
+                observed_version,
+                comparison,
+                inputs,
+                ..
+            }
+            | Answer::ChangeGone {
                 observed_version,
                 comparison,
                 inputs,
             } => Some((observed_version, comparison, inputs)),
             _ => None,
         };
-        let valid = stamps.is_some_and(|(version, comparison, inputs)| {
-            comparison.is_some()
+        let marks = matches!(work.query, Query::Hunks(_));
+        let valid = stamps.map_or(!marks, |(version, comparison, inputs)| {
+            (!marks || comparison.is_some())
                 && inputs.is_some()
                 && checkout::snapshot::HunkInputs::read(&repo, path) == *inputs
-                && checkout::snapshot::ComparisonStamp::read(&repo) == *comparison
+                && (comparison.is_none()
+                    || checkout::snapshot::ComparisonStamp::read(&repo) == *comparison)
                 && access.working_version(&policy.policy, &root.join(path)) == *version
         });
         if !valid {
-            submission = lane
-                .submit_uncached(work)
-                .ok_or(PrepareError::Error("changes_busy"))?;
+            if submission.flight.is_some() {
+                submission.kept = None;
+            } else {
+                submission = lane
+                    .submit_uncached(work)
+                    .ok_or(PrepareError::Error("changes_busy"))?;
+            }
         }
     }
     Ok(Prepared {
@@ -945,6 +948,39 @@ fn failure(id: String, code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_change_is_pending_until_the_reloaded_policy_is_published() {
+        let table = Arc::new(PaneFiles::default());
+        let id = table
+            .changed_ids
+            .lock()
+            .unwrap()
+            .remember(ChangedPath {
+                checkout: PathBuf::new(),
+                path: PathBuf::from("file.txt"),
+                spelling: None,
+            })
+            .unwrap();
+        let context = Context {
+            probe: None,
+            cwd: None,
+            table: Arc::downgrade(&table),
+            family: Vec::new(),
+            written: super::super::WrittenFamily::default(),
+        };
+        let listing = Arc::new(Listing::default());
+        for params in [QueryParams::Open(id.clone()), QueryParams::Hunks(id)] {
+            let result = prepare(
+                Lane::default(),
+                context.clone(),
+                params,
+                listing.clone(),
+                Arc::default(),
+            );
+            assert!(matches!(result, Err(PrepareError::Pending)));
+        }
+    }
 
     #[test]
     fn pane_changes_can_answer_pending_while_the_app_is_still_looking_up_the_pane() {

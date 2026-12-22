@@ -1750,9 +1750,11 @@ data is ready, `agent` counts written files across the held listing.
 `total` counts allowed changes before the 500-entry limit. `hidden` counts
 changes refused by the file policy. For renames, the policy checks both
 names. Hidden changes have no entry or id. Pass `count_only: true` to omit
-`files`. `age_ms` reports how long the server has held the answer and
-`took_ms` reports the time spent computing it. The server can send a held
-answer while refreshing it and includes `retry_ms: 500` in that reply.
+`files`. `age_ms` reports how long the server has held the answer. A request
+that joins an active scan gets the age of that scan when it completes.
+`took_ms` reports the time spent computing the answer. The server reuses an
+answer younger than two seconds without starting another scan. It can send
+an older held answer while refreshing it, with `retry_ms: 500` in that reply.
 An incomplete list has `partial: true` and `retry_ms: 500`. Repeat the
 request after that delay. If the checkout is still unknown when the hold
 expires, this reply has `checkout: null`, zero counts, empty `files` when
@@ -1819,7 +1821,8 @@ its ranges and sends `removed_cut: true` in place of `removed`.
 
 New and deleted text files send `whole: true`, an empty `hunks` array,
 and zero counts. Binary files and submodules omit `hunks` and carry the
-same binary or submodule metadata as a patch open. `version` matches
+same binary or submodule metadata as a patch open. Changes to symbolic links
+omit `hunks` and `version`. Otherwise, `version` matches
 `pane.file.open` and `pane.file.stat` for the working file when present.
 If that version changes during Git work or the hold expires, the reply
 contains only `type`, `id`, `pending: true`, and `retry_ms: 500`. The
