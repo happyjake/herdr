@@ -2529,6 +2529,15 @@ fn wait_for_pane_status(socket_path: &Path, pane_id: &str, status: &str) -> u64 
 
 #[test]
 fn live_handoff_preserves_osc_detection_evidence() {
+    live_handoff_with_title_only_working("working", Duration::from_secs(22));
+}
+
+#[test]
+fn live_handoff_keeps_the_title_only_grace_for_an_idle_agent() {
+    live_handoff_with_title_only_working("idle", Duration::from_secs(8));
+}
+
+fn live_handoff_with_title_only_working(captured_status: &str, observation: Duration) {
     use std::os::unix::fs::PermissionsExt;
 
     let _lock = test_lock();
@@ -2539,12 +2548,13 @@ fn live_handoff_preserves_osc_detection_evidence() {
     let bin = base.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let agent = bin.join("pi");
-    // Wait for the pane to be detected before emitting the signals. The
-    // neutral screen update ends the title-only startup grace period.
+    // An established turn gets a neutral screen update. For the idle claim,
+    // the title changes over an identical screen, including no echoed input.
     fs::write(
         &agent,
-        "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\nIFS= read -r line\n\
-         printf '\\033]2;busy-marker\\007\\033]9;4;3;\\007turn started\\n'\n\
+        "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 0\nstty -echo\nIFS= read -r line\n\
+         printf '\\033]2;busy-marker\\007\\033]9;4;3;\\007'\n\
+         if [ \"$line\" = working ]; then printf 'turn started\\n'; fi\n\
          IFS= read -r line\n",
     )
     .unwrap();
@@ -2571,12 +2581,12 @@ contains = ["4;3;"]
         fs::create_dir_all(&overrides).unwrap();
         fs::write(overrides.join("pi.toml"), manifest).unwrap();
     }
-    let path = format!("{}:/bin:/usr/bin", bin.display());
+    let path = format!("{}:/usr/bin:/bin", bin.display());
     let spawned = spawn_server_with_config_and_env(
         &config_home,
         &runtime_dir,
         &api_socket,
-        "onboarding = false\n",
+        "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n",
         &[("PATH", &path), ("HOME", base.to_str().unwrap())],
     );
     let _stop_import_on_failure = StopTestServerOnDrop(api_socket.clone());
@@ -2611,7 +2621,9 @@ contains = ["4;3;"]
         let deadline = Instant::now() + Duration::from_secs(10);
         let response = loop {
             let response = explain();
-            if response["result"]["explain"]["agent"] == "pi" {
+            if response["result"]["explain"]["matched_rule"]["id"] == "test_title_busy"
+                || (response["result"]["explain"]["agent"] == "pi" && captured_status == "working")
+            {
                 break response;
             }
             assert!(
@@ -2637,10 +2649,10 @@ contains = ["4;3;"]
         serde_json::json!({
             "id": "turn",
             "method": "pane.send_input",
-            "params": {"pane_id": pane_id, "text": "start", "keys": ["Enter"]}
+            "params": {"pane_id": pane_id, "text": captured_status, "keys": ["Enter"]}
         }),
     ));
-    wait_for_pane_status(&api_socket, pane_id, "working");
+    let changed_at = wait_for_pane_status(&api_socket, pane_id, captured_status);
     assert_evidence();
 
     assert_ok(request(
@@ -2650,7 +2662,17 @@ contains = ["4;3;"]
     drop(spawned);
     wait_for_api(&api_socket, Duration::from_secs(10));
     assert_evidence();
-    assert_eq!(pane_status_and_date(&api_socket, pane_id).0, "working");
+    let deadline = Instant::now() + observation;
+    loop {
+        assert_eq!(
+            pane_status_and_date(&api_socket, pane_id),
+            (captured_status.to_owned(), changed_at),
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     assert_ok(request(
         &api_socket,
         serde_json::json!({"id":"stop","method":"server.stop","params":{}}),

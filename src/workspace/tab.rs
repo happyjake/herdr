@@ -338,6 +338,7 @@ impl Tab {
         };
         let actual_cwd =
             cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
+        let is_shell_command = matches!(&command, Some(SplitCommand::Shell { .. }));
         let launch_argv = if let Some(SplitCommand::Argv { argv, .. }) = &command {
             Some((*argv).to_vec())
         } else {
@@ -401,12 +402,15 @@ impl Tab {
         };
         let actual_cwd = runtime.cwd().unwrap_or(actual_cwd);
         let terminal_id = TerminalId::alloc();
-        let terminal = match launch_argv {
+        let mut terminal = match launch_argv {
             Some(argv) => {
                 TerminalState::new(terminal_id.clone(), actual_cwd).with_launch_argv(argv)
             }
             None => TerminalState::new(terminal_id.clone(), actual_cwd),
         };
+        if is_shell_command {
+            terminal.launched_as_command = true;
+        }
         if focus_new_pane {
             self.layout.focus_pane(new_id);
         }

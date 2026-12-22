@@ -115,6 +115,9 @@ pub struct PaneSnapshot {
     pub agent_resume: Option<PaneAgentResumeSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
+    /// How the captured terminal was launched. Older snapshots infer this from argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_as_command: Option<bool>,
     /// Effective agent status the pane was reporting when this was captured,
     /// under the same name the socket API uses.
     ///
@@ -523,6 +526,7 @@ fn capture_tab(
                 agent_session,
                 agent_resume,
                 launch_argv,
+                launched_as_command: terminal.map(|terminal| terminal.launched_as_command),
                 agent_status,
                 agent_status_changed_at,
                 agent_status_resolve_by,
@@ -1325,6 +1329,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                launched_as_command: None,
                 agent_status: None,
                 agent_status_changed_at: None,
                 agent_status_resolve_by: None,
@@ -1355,6 +1360,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                launched_as_command: None,
                 agent_status: None,
                 agent_status_changed_at: None,
                 agent_status_resolve_by: None,
@@ -2125,6 +2131,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                launched_as_command: None,
                 agent_status: None,
                 agent_status_changed_at: None,
                 agent_status_resolve_by: None,
@@ -2157,6 +2164,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                launched_as_command: None,
                 agent_status: None,
                 agent_status_changed_at: None,
                 agent_status_resolve_by: None,

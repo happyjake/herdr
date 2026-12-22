@@ -1340,6 +1340,7 @@ mod tests {
                             record_path: None,
                         }),
                         launch_argv: None,
+                        launched_as_command: None,
                         agent_status: None,
                         agent_status_changed_at: None,
                         agent_status_resolve_by: None,

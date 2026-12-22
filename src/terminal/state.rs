@@ -43,6 +43,19 @@ pub(crate) struct HandoffSequenceBaseline {
     completion_eligible: Option<bool>,
 }
 
+#[cfg(unix)]
+impl HandoffSequenceBaseline {
+    /// Identifies work that was established before the detector restarted.
+    pub(crate) fn working_agent(&self) -> Option<Agent> {
+        if self.state != AgentState::Working {
+            return None;
+        }
+        self.agent_label
+            .as_deref()
+            .and_then(crate::detect::parse_agent_label)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandoffSequenceReading {
     NotRestoring,
@@ -221,6 +234,7 @@ pub struct TerminalState {
     pending_handoff_sequence_baseline: Option<HandoffSequenceBaseline>,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
+    pub(crate) launched_as_command: bool,
     pub respawn_shell_on_exit: bool,
     /// Actual process evidence, unlike identity and launch state seeded by restore.
     observed_agent_process: Option<(Agent, Instant)>,
@@ -289,6 +303,7 @@ impl TerminalState {
             pending_handoff_sequence_baseline: None,
             revision: 0,
             launch_argv: None,
+            launched_as_command: false,
             respawn_shell_on_exit: false,
             observed_agent_process: None,
             recent_agent_process_exit: None,
@@ -538,13 +553,21 @@ impl TerminalState {
     }
 
     pub fn with_launch_argv(mut self, argv: Vec<String>) -> Self {
+        self.launched_as_command = !matches!(
+            argv.as_slice(),
+            [program] if crate::platform::is_pane_shell_process_name(program)
+        );
         self.launch_argv = Some(argv);
         self
     }
 
-    pub fn with_respawn_shell_on_exit(mut self) -> Self {
-        self.respawn_shell_on_exit = true;
-        self
+    pub(crate) fn restore_launch(
+        &mut self,
+        argv: Option<Vec<String>>,
+        launched_as_command: Option<bool>,
+    ) {
+        self.launched_as_command = launched_as_command.unwrap_or(argv.is_some());
+        self.launch_argv = argv;
     }
 
     #[cfg(any(windows, test))]
@@ -2164,7 +2187,7 @@ impl TerminalState {
     /// A pane command can be a shell script with no child processes. Its
     /// runtime reports exit directly, so only watch panes launched as shells.
     pub(crate) fn watch_self_reported_agent_shell_return(&self) -> bool {
-        self.launch_argv.is_none() && self.self_reported_agent_active()
+        !self.launched_as_command && self.self_reported_agent_active()
     }
 
     /// `observed_at` is when the idle shell was seen; a claim made after that
@@ -2805,6 +2828,7 @@ impl TerminalState {
         self.last_agent_completion_seq = None;
         self.pending_handoff_sequence_baseline = None;
         self.launch_argv = None;
+        self.launched_as_command = false;
         self.respawn_shell_on_exit = false;
         self.observed_agent_process = None;
         self.recent_agent_process_exit = None;

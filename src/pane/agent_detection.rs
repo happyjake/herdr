@@ -325,6 +325,7 @@ pub(super) enum DetectionTransitionDecision {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DetectionTransitionInput {
+    pub(super) continuing_handoff_work: bool,
     pub(super) previous_publish: DetectionPublishState,
     pub(super) next_publish: DetectionPublishState,
     /// The screen text differs from an earlier read's. A first read has
@@ -342,14 +343,16 @@ pub(super) fn decide_detection_transition(
 ) -> DetectionTransitionDecision {
     // Ahead of the idle hold: a held title restarts any idle confirmation
     // itself, and its reads must not count toward one.
-    if pending_idle.should_hold_title_only_working(
-        input.previous_publish,
-        input.next_publish,
-        input.screen_changed,
-        input.agent_changed,
-        input.process_exited,
-        input.now,
-    ) {
+    if !input.continuing_handoff_work
+        && pending_idle.should_hold_title_only_working(
+            input.previous_publish,
+            input.next_publish,
+            input.screen_changed,
+            input.agent_changed,
+            input.process_exited,
+            input.now,
+        )
+    {
         return DetectionTransitionDecision::NoPublish;
     }
 
@@ -390,6 +393,7 @@ pub(super) enum DetectionPublishDecision {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ScreenDetectionPublishInput {
+    pub(super) continuing_handoff_work: bool,
     pub(super) current_state: AgentState,
     pub(super) last_visible_idle: bool,
     pub(super) last_visible_blocker: bool,
@@ -439,6 +443,7 @@ pub(super) fn decide_screen_detection_publish(
 
     match decide_detection_transition(
         DetectionTransitionInput {
+            continuing_handoff_work: input.continuing_handoff_work,
             previous_publish,
             next_publish,
             screen_changed: input.screen_changed,
@@ -693,6 +698,7 @@ mod tests {
         now: std::time::Instant,
     ) -> ScreenDetectionPublishInput {
         ScreenDetectionPublishInput {
+            continuing_handoff_work: false,
             current_state,
             last_visible_idle: false,
             last_visible_blocker: false,
@@ -850,6 +856,7 @@ mod tests {
         assert_eq!(
             decide_detection_transition(
                 DetectionTransitionInput {
+                    continuing_handoff_work: false,
                     previous_publish: publish_state(AgentState::Idle),
                     next_publish: blocked,
                     screen_changed: false,

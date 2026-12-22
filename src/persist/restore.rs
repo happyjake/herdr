@@ -469,7 +469,7 @@ fn unavailable_restored_terminal(
         terminal.started_by = pane.started_by.clone();
         terminal.session_reported = pane.session_reported;
         terminal.starter_label = pane.starter_label.clone();
-        terminal.launch_argv = pane.launch_argv.clone();
+        terminal.restore_launch(pane.launch_argv.clone(), pane.launched_as_command);
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
         }
@@ -566,7 +566,6 @@ fn restore_tab(
         let saved_managed_agent = saved_pane
             .and_then(|pane| pane.managed_agent_kind.as_deref())
             .and_then(crate::detect::parse_canonical_agent_label);
-        let saved_launch_argv = saved_pane.and_then(|p| p.launch_argv.clone());
         // Restores the pane's age along with the pane. A snapshot written
         // before this field existed leaves it absent, and the pane falls back
         // to dating itself to the restore, as it always did.
@@ -805,10 +804,9 @@ fn restore_tab(
                 }
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
-                if was_imported {
-                    if let Some(argv) = saved_launch_argv {
-                        terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
-                    }
+                if let Some(saved) = saved_pane.filter(|_| was_imported) {
+                    terminal.restore_launch(saved.launch_argv.clone(), saved.launched_as_command);
+                    terminal.respawn_shell_on_exit = saved.launch_argv.is_some();
                 }
                 terminal.restore_manual_label(saved_label, saved_label_source, saved_label_at);
                 terminal.name_kept_through = saved_pane
@@ -1777,6 +1775,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: None,
                             agent_status_changed_at: None,
                             agent_status_resolve_by: None,
@@ -1942,6 +1941,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: None,
                             agent_status_changed_at: None,
                             agent_status_resolve_by: None,
@@ -2161,6 +2161,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: None,
                             agent_status_changed_at: None,
                             agent_status_resolve_by: None,
@@ -2291,6 +2292,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -2397,6 +2399,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some(saved.into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -2642,6 +2645,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -2778,6 +2782,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             // Captured while alive, serialized slowly enough
@@ -2883,6 +2888,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: Some(crate::pane::unix_now_secs() + 60),
@@ -2982,6 +2988,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("idle".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: Some(crate::pane::unix_now_secs() - 5),
@@ -3074,6 +3081,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("unknown".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -3166,6 +3174,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -3260,6 +3269,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: Some("working".into()),
                             agent_status_changed_at: Some(1_000),
                             agent_status_resolve_by: None,
@@ -3357,6 +3367,7 @@ mod tests {
                             agent_session: None,
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: None,
                             agent_status_changed_at: None,
                             agent_status_resolve_by: None,
@@ -3454,6 +3465,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                launched_as_command: None,
                                 agent_status: None,
                                 agent_status_changed_at: None,
                                 agent_status_resolve_by: None,
@@ -3484,6 +3496,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                launched_as_command: None,
                                 agent_status: None,
                                 agent_status_changed_at: None,
                                 agent_status_resolve_by: None,
@@ -3556,6 +3569,7 @@ mod tests {
                     agent_session: None,
                     agent_resume: None,
                     launch_argv: None,
+                    launched_as_command: None,
                     agent_status: None,
                     agent_status_changed_at: None,
                     agent_status_resolve_by: None,
@@ -3591,6 +3605,7 @@ mod tests {
             }),
             agent_resume: None,
             launch_argv: None,
+            launched_as_command: None,
             agent_status: None,
             agent_status_changed_at: None,
             agent_status_resolve_by: None,
@@ -3762,6 +3777,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            launched_as_command: None,
                             agent_status: None,
                             agent_status_changed_at: None,
                             agent_status_resolve_by: None,
@@ -4524,6 +4540,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                launched_as_command: None,
                 agent_status: None,
                 agent_status_changed_at: None,
                 agent_status_resolve_by: None,

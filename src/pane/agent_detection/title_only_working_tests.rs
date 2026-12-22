@@ -175,6 +175,7 @@ fn run_with(
                 match detect(&frame.0, &frame.1) {
                     Some(detection) => {
                         let input = ScreenDetectionPublishInput {
+                            continuing_handoff_work: false,
                             current_state: state,
                             last_visible_idle: last_visible.0,
                             last_visible_blocker: last_visible.1,
@@ -450,6 +451,7 @@ fn a_working_verdict_the_screen_supports_never_waits() {
     let decide = |working_from_title_only| {
         decide_detection_transition(
             DetectionTransitionInput {
+                continuing_handoff_work: false,
                 previous_publish: state(AgentState::Idle, true, false, false),
                 next_publish: state(AgentState::Working, false, true, working_from_title_only),
                 screen_changed: false,

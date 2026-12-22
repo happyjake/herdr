@@ -155,7 +155,11 @@ impl App {
         let (runtime, launch_argv) = spawn(pane_id, rows, cols, cwd.clone(), &launch_env, self)?;
         let terminal = match launch_argv {
             Some(argv) => TerminalState::new(terminal_id.clone(), cwd).with_launch_argv(argv),
-            None => TerminalState::new(terminal_id.clone(), cwd),
+            None => {
+                let mut terminal = TerminalState::new(terminal_id.clone(), cwd);
+                terminal.launched_as_command = true;
+                terminal
+            }
         };
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         self.state.terminals.insert(terminal_id.clone(), terminal);

@@ -951,6 +951,7 @@ fn spawn_basic_detection_task(
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
+    mut handoff_working_agent: Option<Agent>,
     state_events: mpsc::Sender<AppEvent>,
 ) -> (
     tokio::task::AbortHandle,
@@ -1000,6 +1001,7 @@ fn spawn_basic_detection_task(
                     ).await;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
+                    handoff_working_agent = None;
                     last_visible_idle = false;
                     last_visible_blocker = false;
                     last_visible_working = false;
@@ -1127,6 +1129,9 @@ fn spawn_basic_detection_task(
                             == ForegroundShellAgentAction::ReportReplacementProcess;
                     if agent_changed {
                         pending_idle.clear();
+                        if previous_agent.is_some() || agent != handoff_working_agent {
+                            handoff_working_agent = None;
+                        }
                         last_codex_prompt_ready = false;
                         last_screen_scan_detection_content_seq = None;
                         // A replacement agent must not inherit OSC evidence
@@ -1241,6 +1246,8 @@ fn spawn_basic_detection_task(
             );
             match decide_screen_detection_publish(
                 ScreenDetectionPublishInput {
+                    continuing_handoff_work: agent.is_some()
+                        && handoff_working_agent.take() == agent,
                     screen_detection,
                     screen_changed,
                     current_state: state,
@@ -2896,7 +2903,7 @@ impl PaneRuntime {
             agent_state: _,
             last_agent_state_change_seq: _,
             last_agent_completion_seq: _,
-            sequence_baseline: _,
+            sequence_baseline,
             output_capture,
         } = state;
         let (cell_width_px, cell_height_px) =
@@ -3046,6 +3053,9 @@ impl PaneRuntime {
             detection_content_seq.clone(),
             full_lifecycle_authority_active.clone(),
             self_reported_agent_active.clone(),
+            sequence_baseline
+                .as_ref()
+                .and_then(crate::terminal::state::HandoffSequenceBaseline::working_agent),
             events,
         );
 
@@ -3650,6 +3660,7 @@ impl PaneRuntime {
                     );
                     match decide_screen_detection_publish(
                         ScreenDetectionPublishInput {
+                            continuing_handoff_work: false,
                             screen_detection,
                             screen_changed,
                             current_state: state,
@@ -4626,6 +4637,7 @@ impl PaneRuntime {
             self.detection_content_seq.clone(),
             self.full_lifecycle_authority_active.clone(),
             self.self_reported_agent_active.clone(),
+            None,
             events,
         );
         self.detect_handle = Some(handle);
