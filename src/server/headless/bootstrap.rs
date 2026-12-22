@@ -1,10 +1,9 @@
 use super::*;
 
 /// Run the headless server. This is the entry point called from main.rs.
-pub fn run_server() -> io::Result<()> {
+pub fn run_server(args: &[String]) -> io::Result<()> {
     let launcher_warning = crate::platform::leave_launcher_job();
     crate::platform::ignore_server_hangup();
-    let args: Vec<String> = std::env::args().collect();
     let handoff_import = args.get(2).map(String::as_str) == Some("--handoff-import");
     // A handoff importer defers stop signals only once the handoff commits:
     // until then a stop ends it at once and the old server rolls back.

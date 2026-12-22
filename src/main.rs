@@ -551,6 +551,9 @@ where
     args.into_iter()
         .enumerate()
         .map(|(index, arg)| {
+            if index == 0 {
+                return Ok(arg.to_string_lossy().into_owned());
+            }
             arg.into_string()
                 .map_err(|_| format!("argument {index} is not valid UTF-8"))
         })
@@ -635,7 +638,7 @@ fn main() -> io::Result<()> {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("server") {
-        return server::headless::run_server();
+        return server::headless::run_server(&raw_args);
     }
 
     // Hidden client mode: connect to an existing server's client socket.
@@ -860,7 +863,8 @@ fn main() -> io::Result<()> {
 
     if let Some(remote_launch) = remote_launch {
         let remote_target = remote_launch.target.clone();
-        if let Err(err) = remote::run_remote(remote_launch) {
+        let program = raw_args.first().map_or("herdr", String::as_str);
+        if let Err(err) = remote::run_remote(remote_launch, program) {
             eprintln!("error: {err}");
             remote::print_remote_error_hint(&err, &remote_target);
             std::process::exit(1);
@@ -974,9 +978,15 @@ mod tests {
     }
 
     #[test]
+    fn args_as_utf8_accepts_a_non_utf8_program_name() {
+        let args = [invalid_utf8_arg(), std::ffi::OsString::from("--help")];
+        assert_eq!(args_as_utf8(args).unwrap(), ["\u{fffd}", "--help"]);
+    }
+
+    #[test]
     fn args_as_utf8_reports_the_offending_argument_instead_of_panicking() {
         let args = vec![
-            std::ffi::OsString::from("herdr"),
+            invalid_utf8_arg(),
             std::ffi::OsString::from("pane"),
             invalid_utf8_arg(),
         ];
