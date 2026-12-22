@@ -187,7 +187,7 @@ impl Query {
                 (
                     Self::List { count_only: false },
                     Self::List { count_only: true }
-                ) | (Self::List { .. }, Self::Identify)
+                ) | (Self::List { .. } | Self::WorkList { .. }, Self::Identify)
                     | (
                         Self::WorkList { count_only: false },
                         Self::WorkList { count_only: true }

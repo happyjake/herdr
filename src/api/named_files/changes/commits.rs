@@ -599,6 +599,9 @@ pub(super) fn facts_of(submission: &Submission, hold: Hold<'_>) -> Result<Change
         ) {
             // Facts read before git failed still hold. A refusal ends them.
             (None | Some(Err(NoFacts::GitFailed(_))), Some(checkout)) => Some(Ok(checkout.clone())),
+            // A work list reads more than this checkout, so its failure is
+            // not this one's. The next request asks for the facts alone.
+            (Some(Err(_)), _) if flight.is_work_list() => Some(Err(NoFacts::Pending)),
             (told, _) => told,
         }
     })

@@ -190,7 +190,8 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             fi;;
         *' worktree list '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-worktrees-${cwd##*/}" ]; do sleep .04; done
-            while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done;;
+            while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done
+            if [ -e "$CHANGE_TEST_ROOT/fail-worktrees" ]; then exit 75; fi;;
         *' status '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-status" ]; do sleep .04; done
             while [ -e "$CHANGE_TEST_ROOT/stall-status-${cwd##*/}" ]; do sleep .04; done

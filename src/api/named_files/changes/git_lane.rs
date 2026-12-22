@@ -364,6 +364,10 @@ impl Flight {
         self.checkout.get()
     }
 
+    pub(super) fn is_work_list(&self) -> bool {
+        matches!(self.work.query, Query::WorkList { .. })
+    }
+
     pub(super) fn work_header(&self) -> Option<&(WorkCheckout, Option<u64>)> {
         self.work_header.get()
     }

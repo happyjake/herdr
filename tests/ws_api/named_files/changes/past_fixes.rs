@@ -311,16 +311,16 @@ fn a_branch_file_only_git_can_read_is_a_git_failure_and_not_waited_out() {
     assert_eq!(code(&reply), "git_failed", "{reply}");
 }
 
-#[test]
-fn waiting_commits_name_the_checkout_a_running_list_already_read() {
-    let _lock = test_lock();
+/// Asks for commits while a request of `method` holds its line counts back.
+fn commits_during_a_list(method: &str) {
     let stand_in = stand_in(&[]);
     let fixture = &stand_in.fixture;
     let (root, pane) = story(fixture);
     fs::write(root.join("story.txt"), "edited\n").unwrap();
     let stall = root.join(".git/stall-list");
     fs::write(&stall, "").unwrap();
-    assert_eq!(changes(fixture, &pane)["partial"], true);
+    let reply = fixture.request(method, json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
     // The list reads the checkout first, and its counts after that.
     stand_in.child_matching(0, |line| line.contains(" --numstat "));
     let reply = fixture.request("pane.commits", json!({"pane_id":pane}));
@@ -334,6 +334,47 @@ fn waiting_commits_name_the_checkout_a_running_list_already_read() {
     assert_eq!(
         commits(fixture, &pane)["landed"].as_array().unwrap().len(),
         2
+    );
+}
+
+#[test]
+fn waiting_commits_name_the_checkout_a_running_list_already_read() {
+    let _lock = test_lock();
+    commits_during_a_list("pane.changes");
+}
+
+#[test]
+fn waiting_commits_name_the_checkout_a_running_work_list_already_read() {
+    let _lock = test_lock();
+    commits_during_a_list("pane.work");
+}
+
+#[test]
+fn a_work_list_git_fails_to_read_does_not_answer_for_the_commits() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    // Only the work list asks git for the repository's worktrees.
+    let stall = base(&stand_in).join("stall-worktrees");
+    fs::write(&stall, "").unwrap();
+    fs::write(base(&stand_in).join("fail-worktrees"), "").unwrap();
+    fixture.request("pane.work", json!({"pane_id":pane}));
+    stand_in.child_matching(0, |line| line.contains(" worktree list "));
+    let server = fixture.server.as_ref().unwrap();
+    let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+    let ask = json!({"pane_id":pane});
+    let joined = thread::scope(|scope| {
+        let joined = scope.spawn(|| ws.request(&request("pane.commits", ask.clone())));
+        thread::sleep(Duration::from_millis(60));
+        fs::remove_file(&stall).unwrap();
+        joined.join().unwrap()
+    });
+    assert!(joined["result"]["reason"].is_null(), "{joined}");
+    let reply = answered(fixture, "pane.commits", ask);
+    assert_eq!(
+        reply["result"]["landed"][0]["subject"], "create story",
+        "{reply}"
     );
 }
 
