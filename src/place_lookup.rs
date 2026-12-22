@@ -1177,6 +1177,7 @@ mod tests {
         // only reading modification times can put the lone newer
         // transcript ahead of it.
         let stamp = std::time::SystemTime::now();
+        let old_stamp = stamp - std::time::Duration::from_secs(3600);
         for index in 0..SESSION_FILES_SCANNED {
             home.write(
                 &format!(".pi/agent/sessions/zzz-crowd/{index}.jsonl"),
@@ -1189,7 +1190,7 @@ mod tests {
                 &home
                     .root
                     .join(format!(".pi/agent/sessions/zzz-crowd/{index}.jsonl")),
-                stamp - std::time::Duration::from_secs(3600),
+                old_stamp,
             );
         }
         home.write(
@@ -1200,6 +1201,8 @@ mod tests {
             &home.root.join(".pi/agent/sessions/aaa-fresh/one.jsonl"),
             stamp,
         );
+        set_bucket_modified(&home.root.join(".pi/agent/sessions/zzz-crowd"), old_stamp);
+        set_bucket_modified(&home.root.join(".pi/agent/sessions/aaa-fresh"), stamp);
 
         let places = lookup(&home.desk(), "tau", MAX_PLACES);
         assert_eq!(
@@ -1264,5 +1267,25 @@ mod tests {
             .open(path)
             .expect("open transcript");
         file.set_modified(when).expect("set transcript mtime");
+    }
+
+    fn set_bucket_modified(path: &Path, when: std::time::SystemTime) {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            options
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(unix)]
+        options.read(true);
+        let bucket = options.open(path).expect("open transcript bucket");
+        bucket
+            .set_modified(when)
+            .expect("set transcript bucket mtime");
     }
 }
