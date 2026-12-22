@@ -1068,3 +1068,87 @@ fn work_search_finds_files_in_a_moved_linked_worktree_before_work_is_read() {
     let known = counted(&fixture, &pane, 1);
     assert_eq!(&section(&known, "moved")["checkout"], header);
 }
+
+#[test]
+fn work_search_stops_a_commit_confirmation_that_holds_its_checkout() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, roots) = family(fixture, &[1]);
+    counted(fixture, &pane, 1);
+    let stall = base(&stand_in).join("stall-message");
+    fs::write(&stall, "").unwrap();
+    let hash = git(&roots[0], &["rev-parse", "HEAD"]).trim().to_owned();
+    crate::named_files::changes::named_commits::print(fixture, &pane, &hash);
+    fixture.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":20,"named_files":true,"named_commits":true}),
+    );
+    let confirmation =
+        stand_in.child_matching(0, |line| line.contains(" cat-file --batch-command"));
+    assert!(alive(confirmation));
+
+    let start = Instant::now();
+    let answer = whole(fixture, &pane, "needle");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "the search waited for the confirmation to give up"
+    );
+    assert_eq!(group(&answer, "repo-00")["total"], 1, "{answer}");
+    fs::remove_file(stall).unwrap();
+}
+
+#[test]
+fn work_search_stops_one_work_read_however_often_it_asks() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let worker = eight(fixture);
+    let foreground: Vec<_> = (0..2)
+        .map(|n| fixture.pane_at(&checkout(fixture, &format!("foreground-{n}"))))
+        .collect();
+    let (searcher, _, roots) = family(fixture, &[1, 1]);
+    for root in &roots {
+        fs::write(root.join(".git/stall-index"), "").unwrap();
+    }
+    let stall = base(&stand_in).join("stall-status");
+    fs::write(&stall, "").unwrap();
+    work(fixture, &worker, true);
+    until(|| (most_at_once(&stand_in, "status") == 2).then_some(()));
+    let work_reads: Vec<i32> = stand_in
+        .calls()
+        .lines()
+        .filter(|line| line.contains(" status "))
+        .map(|line| line.split('\t').next().unwrap().parse().unwrap())
+        .collect();
+    let left = || work_reads.iter().filter(|read| alive(**read)).count();
+    assert_eq!((work_reads.len(), left()), (2, 2));
+    for pane in &foreground {
+        fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    }
+    until(|| (most_at_once(&stand_in, "status") == 4).then_some(()));
+
+    until(|| {
+        search(fixture, &searcher, "needle");
+        (!index_starts(&stand_in).is_empty()).then_some(())
+    });
+    assert_eq!(left(), 1);
+    // The checkout that waits for the other gets a new index, so a retry
+    // has to ask for its paths anew.
+    let started = index_starts(&stand_in);
+    let waiting = usize::from(started[0].contains("/repo-00 "));
+    fs::write(roots[waiting].join("needle-new.txt"), "tracked\n").unwrap();
+    commit(&roots[waiting]);
+    for _ in 0..4 {
+        search(fixture, &searcher, "needle");
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(left(), 1, "a retry stopped another work read");
+    }
+    for root in &roots {
+        fs::remove_file(root.join(".git/stall-index")).unwrap();
+    }
+    let answer = whole(fixture, &searcher, "needle");
+    let name = format!("repo-0{waiting}");
+    assert_eq!(group(&answer, &name)["total"], 2, "{answer}");
+    fs::remove_file(stall).unwrap();
+}

@@ -1,6 +1,6 @@
 //! Checkout admission, Git invocation and child lifetime.
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -572,19 +572,30 @@ impl Lane {
             })
     }
 
+    /// Makes room for one question over the checkouts `asked`, before its
+    /// jobs are queued. Each commit confirmation that holds one of them ends,
+    /// and when every place is still taken, one spare job does. The jobs of
+    /// the question share the queue and need no further place.
+    pub(super) fn make_way(&self, asked: &HashSet<&Path>) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = |root: &Path| asked.contains(root);
+        for job in state.running_jobs() {
+            if job.confirms_names() && asked(&job.work.repo.root) {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
+        if state.running_jobs().filter(|job| job.wanted()).count() >= JOBS {
+            if let Some(job) = state.spare_job(asked) {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
+    }
+
     pub(super) fn queue_foreground(&self, work: Work) -> Option<Arc<Flight>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.foreground_queue.retain(|flight| flight.keep_queued());
         if state.foreground_queue.len() >= 256 {
             return None;
-        }
-        // One question queues a job for each of its checkouts, and they share
-        // the queue. A place whose job is already ending serves them all.
-        let held = state.running_jobs().filter(|job| job.wanted()).count();
-        if held >= JOBS {
-            if let Some(job) = state.spare_job(&work.repo.root) {
-                job.cancelled.store(true, Ordering::Release);
-            }
         }
         let flight = Arc::new(Flight::new(work));
         state.foreground_queue.push_back(flight.clone());
@@ -785,7 +796,7 @@ impl Lane {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running + reserve >= JOBS;
         let spare_job = (full && reserve == 0)
-            .then(|| state.spare_job(&root))
+            .then(|| state.spare_job(|other| other == root))
             .flatten();
         let read_again_soon = matches!(
             work.query,
@@ -1044,13 +1055,13 @@ impl State {
     }
 
     /// The job to stop when a request someone waits for finds every place
-    /// taken: one that holds the checkout `root` itself, or else a commit
+    /// taken: one that holds a checkout it has `asked` for, or else a commit
     /// confirmation before a work read.
-    fn spare_job(&self, root: &Path) -> Option<Arc<Flight>> {
+    fn spare_job(&self, asked: impl Fn(&Path) -> bool) -> Option<Arc<Flight>> {
         self.running_jobs()
             .filter(|job| job.wanted())
             .filter(|job| job.confirms_names() || matches!(job.work.query, Query::WorkList { .. }))
-            .min_by_key(|job| (job.work.repo.root != root, !job.confirms_names()))
+            .min_by_key(|job| (!asked(&job.work.repo.root), !job.confirms_names()))
             .cloned()
     }
 
@@ -2653,12 +2664,12 @@ mod tests {
     }
 
     /// A lane whose places are all taken, so nothing it queues starts.
-    fn full_lane(running: [(&str, Query); JOBS], owner: &Arc<PaneFiles>) -> Lane {
+    fn lane_with(running: &[(&str, Query)], owner: &Arc<PaneFiles>) -> Lane {
         let lane = Lane::default();
         let mut state = lane.state.lock().unwrap();
         state.running = JOBS;
         for (folder, query) in running {
-            let flight = Arc::new(Flight::new(listed_work(folder, query, owner)));
+            let flight = Arc::new(Flight::new(listed_work(folder, query.clone(), owner)));
             let slot = state.checkouts.entry(PathBuf::from(folder)).or_default();
             slot.running = Some(flight);
         }
@@ -2681,8 +2692,17 @@ mod tests {
         stopped
     }
 
+    /// Asks one question over several checkouts.
+    fn ask(lane: &Lane, folders: &[&str], pane: &Arc<PaneFiles>) {
+        lane.make_way(&folders.iter().map(Path::new).collect());
+        for folder in folders {
+            let work = listed_work(folder, Query::Identify, pane);
+            assert!(lane.queue_foreground(work).is_some());
+        }
+    }
+
     #[test]
-    fn foreground_reads_stop_one_spare_job_of_a_full_lane() {
+    fn a_question_over_several_checkouts_stops_one_spare_job_of_a_full_lane() {
         let pane = Arc::new(PaneFiles::default());
         let list = || Query::List { count_only: false };
         let count = || Query::WorkList { count_only: true };
@@ -2697,14 +2717,26 @@ mod tests {
         ] {
             let mut folders = ["/0", "/1", "/2", "/3"].into_iter();
             let running = jobs.map(|query| (folders.next().unwrap(), query));
-            let lane = full_lane(running, &pane);
-            for folder in ["/3", "/asked", "/another"] {
-                let work = listed_work(folder, Query::Identify, &pane);
-                assert!(lane.queue_foreground(work).is_some());
+            for asked in [["/3", "/asked", "/another"], ["/asked", "/another", "/3"]] {
+                let lane = lane_with(&running, &pane);
+                ask(&lane, &asked, &pane);
+                let wanted: Vec<_> = wanted.into_iter().map(PathBuf::from).collect();
+                assert_eq!(stopped(&lane), wanted, "{asked:?}");
             }
-            let wanted: Vec<_> = wanted.into_iter().map(PathBuf::from).collect();
-            assert_eq!(stopped(&lane), wanted);
         }
+    }
+
+    #[test]
+    fn a_question_stops_the_confirmations_on_its_checkouts_in_a_lane_with_room() {
+        let pane = Arc::new(PaneFiles::default());
+        let running = [
+            ("/0", confirmation()),
+            ("/1", confirmation()),
+            ("/2", Query::WorkList { count_only: true }),
+        ];
+        let lane = lane_with(&running, &pane);
+        ask(&lane, &["/asked", "/1", "/2"], &pane);
+        assert_eq!(stopped(&lane), [PathBuf::from("/1")]);
     }
 
     #[test]
@@ -2715,15 +2747,8 @@ mod tests {
         let list = || Query::WorkList { count_only: false };
         let count = || Query::WorkList { count_only: true };
         let held = || Query::List { count_only: false };
-        let lane = full_lane(
-            [
-                ("/0", held()),
-                ("/1", held()),
-                ("/2", held()),
-                ("/3", held()),
-            ],
-            &pane,
-        );
+        let running = ["/0", "/1", "/2", "/3"].map(|folder| (folder, held()));
+        let lane = lane_with(&running, &pane);
         let queue = |folder, query, owner| lane.queue_work(listed_work(folder, query, owner));
         let asked = queue("/asked", count(), &pane).unwrap();
         let shared = queue("/shared", count(), &pane).unwrap();

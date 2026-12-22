@@ -13,6 +13,9 @@ const WRITE_MARGIN: Duration = Duration::from_millis(25);
 pub(in crate::api::named_files) struct Question {
     pub(super) terms: Vec<String>,
     cancelled: AtomicBool,
+    /// Whether background work has made room for this question's jobs. It
+    /// does so once, however often the question is asked again.
+    made_way: AtomicBool,
     jobs: Mutex<HashMap<PathBuf, Job>>,
 }
 
@@ -27,6 +30,7 @@ impl Question {
         Self {
             terms,
             cancelled: AtomicBool::new(false),
+            made_way: AtomicBool::new(false),
             jobs: Mutex::default(),
         }
     }
@@ -287,6 +291,14 @@ fn queue(
             &mut cold
         };
         scheduled.push((group, work, query, listing_ref));
+    }
+    let asked: HashSet<_> = warm
+        .iter()
+        .chain(&cold)
+        .map(|(_, work, ..)| work.repo.root.as_path())
+        .collect();
+    if !asked.is_empty() && !question.made_way.swap(true, Ordering::AcqRel) {
+        shared.changes.make_way(&asked);
     }
     // Let jobs with a held index use it before the cold reads can evict it.
     // Scheduling order has no effect on the order of groups in the reply.
