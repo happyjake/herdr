@@ -555,7 +555,7 @@ fn a_commit_card_reads_only_its_own_issue_tracker() {
     let origin_calls = || {
         lane_calls(&stand_in)
             .into_iter()
-            .filter(|call| call.contains(" --get remote.origin.url"))
+            .filter(|call| call.contains(" --get-all remote.origin.url"))
             .collect::<Vec<_>>()
     };
     let answer = card(fixture, &pane, &id);
@@ -712,7 +712,7 @@ fn checkouts_walks_named_reach_once_when_marking_work() {
 fn origin_reads(stand_in: &StandIn) -> usize {
     lane_calls(stand_in)
         .iter()
-        .filter(|line| line.contains(" --get remote.origin.url"))
+        .filter(|line| line.contains(" --get-all remote.origin.url"))
         .count()
 }
 

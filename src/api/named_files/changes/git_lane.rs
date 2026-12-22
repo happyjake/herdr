@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{
@@ -1256,6 +1256,7 @@ pub(super) enum Command {
     OriginUrl,
     IssueTracker,
     Blame,
+    BlamePath,
     FileLog,
     Unlanded,
     CommitPatch,
@@ -1412,6 +1413,8 @@ impl Command {
             Self::Patch | Self::CheckedPatch => &[
                 "diff",
                 "--patch",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -1423,6 +1426,8 @@ impl Command {
             Self::Hunks => &[
                 "diff",
                 "--patch",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--full-index",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -1480,7 +1485,8 @@ impl Command {
                 "config",
                 "--local",
                 "--no-includes",
-                "--get",
+                "--null",
+                "--get-all",
                 "remote.origin.url",
             ],
             Self::IssueTracker => &[
@@ -1500,6 +1506,7 @@ impl Command {
                 "--no-textconv",
                 "--encoding=none",
             ],
+            Self::BlamePath => &["cat-file", "-e"],
             // `-n`, the start, `--` and the path follow.
             // The root commit shows its files created whatever
             // `log.showRoot` says.
@@ -1591,6 +1598,7 @@ impl Command {
             ],
             Self::History => &[
                 "log",
+                "--no-merges",
                 "--full-history",
                 "--full-diff",
                 "--no-renames",
@@ -1742,6 +1750,21 @@ impl Git<'_> {
         }
         self.ensure_layout()?;
         self.run_pinned(operation, args, excludes, |_, stdout| read(stdout))
+            .map_err(|error| {
+                let failure = error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<GitFailure>());
+                match (operation, failure) {
+                    // Existing callers still read the legacy outer kind.
+                    (Command::Blame, Some(failure)) => {
+                        io::Error::new(io::ErrorKind::NotFound, *failure)
+                    }
+                    (Command::CommitPatch | Command::CommitPatchAlone, Some(failure)) => {
+                        io::Error::new(io::ErrorKind::InvalidData, *failure)
+                    }
+                    _ => error,
+                }
+            })
     }
 
     fn ensure_layout(&self) -> io::Result<()> {
@@ -1803,11 +1826,10 @@ pub(super) fn issue_tracker(repo: &Repository, policy: &Policy) -> io::Result<Op
             }
         },
     };
-    let tracker =
-        match git.issue_config(Command::IssueTracker, b'\0', configured_issue_repository)? {
-            Some(tracker) => Some(tracker),
-            None => git.issue_config(Command::OriginUrl, b'\n', issue_repository)?,
-        };
+    let tracker = match git.issue_config(Command::IssueTracker, configured_issue_repository)? {
+        Some(tracker) => Some(tracker),
+        None => git.issue_config(Command::OriginUrl, issue_repository)?,
+    };
     Ok(tracker.map(|repo| repo.base()))
 }
 
@@ -1817,11 +1839,33 @@ struct PinnedGit<'a> {
     check: &'a dyn Fn() -> io::Result<()>,
 }
 
+/// The Git error kind carried inside the legacy I/O error for history callers.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GitFailure {
+    kind: io::ErrorKind,
+}
+
+impl GitFailure {
+    pub(super) fn is_missing(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Self>())
+            .is_some_and(|failure| failure.kind == io::ErrorKind::NotFound)
+    }
+}
+
+impl std::fmt::Display for GitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git command failed: {}", self.kind)
+    }
+}
+
+impl std::error::Error for GitFailure {}
+
 impl PinnedGit<'_> {
     fn issue_config(
         &self,
         operation: Command,
-        delimiter: u8,
         parse: fn(&str) -> Option<super::commits::IssueRepository>,
     ) -> io::Result<Option<super::commits::IssueRepository>> {
         use super::commits::ORIGIN_URL_BYTES;
@@ -1829,25 +1873,55 @@ impl PinnedGit<'_> {
         self.run(operation, &[], None, |_, stdout| {
             // Read one extra byte to distinguish a complete value from a prefix.
             let mut output = Vec::new();
-            stdout
-                .take((ORIGIN_URL_BYTES + 2) as u64)
-                .read_to_end(&mut output)?;
+            let mut stdout = stdout.take((ORIGIN_URL_BYTES + 2) as u64);
+            let first_only = matches!(operation, Command::OriginUrl);
+            if first_only {
+                BufReader::new(stdout).read_until(0, &mut output)?;
+            } else {
+                stdout.read_to_end(&mut output)?;
+            }
             if output.len() > ORIGIN_URL_BYTES + 1 {
                 return Ok((None, true));
             }
-            let repository = output.strip_suffix(&[delimiter]).and_then(|value| {
+            let value = output.strip_suffix(b"\0");
+            let repository = value.and_then(|value| {
                 // NUL framing distinguishes duplicate values from whitespace in one value.
-                if delimiter == 0 && value.contains(&0) {
+                if value.contains(&0) {
                     return None;
                 }
                 parse(std::str::from_utf8(value).ok()?)
             });
-            Ok((repository, false))
+            Ok((repository, first_only && value.is_some()))
         })
         .map(Option::flatten)
     }
 
     fn run<T: Send>(
+        &self,
+        operation: Command,
+        args: &[&OsStr],
+        excludes: Option<&OsStr>,
+        read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
+    ) -> io::Result<Option<T>> {
+        let result = self.run_command(operation, args, excludes, read);
+        if !matches!(operation, Command::Blame)
+            || !result.as_ref().is_err_and(GitFailure::is_missing)
+        {
+            return result;
+        }
+        let mut head_path = OsString::from("HEAD:");
+        head_path.push(args.last().ok_or(io::ErrorKind::InvalidInput)?);
+        let exists = self.run_command(Command::BlamePath, &[&head_path], None, |_, stdout| {
+            read_metadata(stdout).map(|output| (output, false))
+        });
+        let kind = match exists {
+            Ok(None) => io::ErrorKind::NotFound,
+            Ok(Some(_)) | Err(_) => io::ErrorKind::InvalidData,
+        };
+        Err(io::Error::new(kind, GitFailure { kind }))
+    }
+
+    fn run_command<T: Send>(
         &self,
         operation: Command,
         args: &[&OsStr],
@@ -1998,14 +2072,19 @@ impl PinnedGit<'_> {
             if status.success() {
                 return Ok(Some(output));
             }
-            if status.code() == Some(128)
-                && matches!(
-                    operation,
-                    Command::Blame | Command::CommitFiles | Command::CommitFilePatch { .. }
-                )
-            {
-                // Git knows no such tracked path or commit.
-                return Err(io::ErrorKind::NotFound.into());
+            if status.code() == Some(128) {
+                match operation {
+                    Command::BlamePath => return Ok(None),
+                    Command::Blame | Command::CommitPatch | Command::CommitPatchAlone => {
+                        let kind = io::ErrorKind::NotFound;
+                        return Err(io::Error::new(kind, GitFailure { kind }));
+                    }
+                    // Git knows no such commit.
+                    Command::CommitFiles | Command::CommitFilePatch { .. } => {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    _ => {}
+                }
             }
             if status.code() == Some(1)
                 && matches!(
@@ -2066,4 +2145,143 @@ pub(super) fn path_from_git(bytes: &[u8]) -> Option<PathBuf> {
         return None;
     }
     Some(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestRepository(PathBuf);
+
+    impl TestRepository {
+        fn new() -> Self {
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("git-lane-{:016x}", u64::from_ne_bytes(nonce)));
+            std::fs::create_dir(&path).unwrap();
+            let repo = Self(path);
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "--local", "user.name", "Test"]);
+            repo.git(&["config", "--local", "user.email", "test@example.invalid"]);
+            std::fs::write(repo.0.join("first.txt"), "first\n").unwrap();
+            repo.git(&["add", "first.txt"]);
+            repo.git(&["commit", "-qm", "first"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let mut git = std::process::Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key.as_encoded_bytes().starts_with(b"GIT_") {
+                    git.env_remove(key);
+                }
+            }
+            let output = git
+                .args(["-c", "core.editor=true", "-C"])
+                .arg(&self.0)
+                .args(args)
+                .env("GIT_EDITOR", "true")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        fn run(&self, command: Command, args: &[&OsStr]) -> io::Result<Option<Vec<u8>>> {
+            let config = crate::config::NamedFilesConfig {
+                extra_roots: vec![self.0.to_str().unwrap().to_owned()],
+                ..Default::default()
+            };
+            let policy = Policy::for_server(&config);
+            let repo = Repository::at(&self.0.canonicalize().unwrap(), &policy).unwrap();
+            PinnedGit {
+                repo: &repo,
+                policy: &policy,
+                check: &|| Ok(()),
+            }
+            .run(command, args, None, |_, stdout| {
+                read_metadata(stdout).map(|out| (out, false))
+            })
+        }
+    }
+
+    impl Drop for TestRepository {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn history_spends_its_commit_limit_only_on_non_merges() {
+        let repo = TestRepository::new();
+        repo.git(&["switch", "-qc", "side"]);
+        std::fs::write(repo.0.join("second.txt"), "second\n").unwrap();
+        repo.git(&["add", "second.txt"]);
+        repo.git(&["commit", "-qm", "second"]);
+        repo.git(&["switch", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let output = repo
+            .run(Command::History, &[OsStr::new("HEAD"), OsStr::new("--")])
+            .unwrap()
+            .unwrap();
+        let parents = repo.git(&["show", "-s", "--format=%P", "HEAD"]);
+        assert!(
+            !output
+                .windows(parents.trim().len())
+                .any(|window| window == parents.trim().as_bytes()),
+            "merge was included"
+        );
+        assert!(output
+            .windows(b"second.txt".len())
+            .any(|window| window == b"second.txt"));
+    }
+
+    #[test]
+    fn blame_distinguishes_missing_paths_from_git_failures() {
+        let repo = TestRepository::new();
+        std::fs::write(repo.0.join("new.txt"), "new\n").unwrap();
+        let blame = |path: &str| {
+            repo.run(
+                Command::Blame,
+                &[
+                    OsStr::new("-L"),
+                    OsStr::new("1,1"),
+                    OsStr::new("--"),
+                    OsStr::new(path),
+                ],
+            )
+        };
+        assert!(GitFailure::is_missing(&blame("new.txt").unwrap_err()));
+        assert!(blame("first.txt").unwrap().is_some());
+        repo.git(&[
+            "config",
+            "--local",
+            "blame.ignoreRevsFile",
+            "missing-ignore-file",
+        ]);
+        let error = blame("first.txt").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!GitFailure::is_missing(&error));
+    }
+
+    #[test]
+    fn both_commit_patch_commands_classify_an_unknown_revision_as_missing() {
+        let repo = TestRepository::new();
+        let args = [
+            OsStr::new("0000000000000000000000000000000000000001"),
+            OsStr::new("--"),
+            OsStr::new("first.txt"),
+        ];
+        for operation in [Command::CommitPatch, Command::CommitPatchAlone] {
+            let error = repo.run(operation, &args).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(GitFailure::is_missing(&error));
+        }
+    }
 }

@@ -220,7 +220,7 @@ fn polling_reads_share_a_stalled_issue_tracker_lookup() {
     let origin_reads = || {
         lane_calls(&probe)
             .iter()
-            .filter(|call| call.ends_with(" --get remote.origin.url"))
+            .filter(|call| call.ends_with(" --get-all remote.origin.url"))
             .count()
     };
 
@@ -357,7 +357,7 @@ fn commit_file_open_rejects_a_pane_closed_during_tracker_lookup() {
     until(|| {
         lane_calls(&probe)[offset..]
             .iter()
-            .any(|call| call.ends_with(" --get remote.origin.url"))
+            .any(|call| call.ends_with(" --get-all remote.origin.url"))
             .then_some(())
     });
     socket.set_nonblocking(true).unwrap();
@@ -403,7 +403,7 @@ fn a_delayed_tracker_keeps_a_cached_commit_file_preview_available() {
     until(|| {
         lane_calls(&probe)
             .iter()
-            .any(|call| call.ends_with(" --get remote.origin.url"))
+            .any(|call| call.ends_with(" --get-all remote.origin.url"))
             .then_some(())
     });
     let cold = open();

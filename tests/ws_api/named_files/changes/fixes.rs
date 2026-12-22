@@ -46,6 +46,98 @@ fn hunks(fixture: &NamedFileServer, pane: &str, id: &Value) -> Value {
 }
 
 #[test]
+fn change_diffs_pin_prefixes_with_noprefix_configured() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("prefixes");
+    git(&root, &["config", "--local", "diff.noprefix", "true"]);
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let patch = open(fixture, &pane, id);
+    assert!(
+        patch["result"]["patch"]
+            .as_str()
+            .unwrap()
+            .starts_with("diff --git a/base.txt b/base.txt\n"),
+        "{patch}"
+    );
+    let result = hunks(fixture, &pane, id);
+    assert_eq!(result["total"], 1, "{result}");
+    let calls = stand_in.calls();
+    let command = calls.lines().find(|line| line.contains(" -U0 ")).unwrap();
+    assert!(
+        command.contains(" --src-prefix=a/ ") && command.contains(" --dst-prefix=b/ "),
+        "{command}"
+    );
+}
+
+#[test]
+fn issue_links_use_the_first_origin_url() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for url in [
+        "https://github.com/example/first",
+        "https://github.com/example/second",
+    ] {
+        git(
+            &root,
+            &["config", "--local", "--add", "remote.origin.url", url],
+        );
+    }
+    let pane = fixture.pane_at(&root);
+    let base = until(|| {
+        let reply = fixture.request(
+            "pane.read",
+            json!({"pane_id":pane,"source":"recent","lines":24}),
+        );
+        reply["result"]["read"]["issue_base"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    assert_eq!(base, "https://github.com/example/first/issues/");
+}
+
+#[test]
+fn a_failed_blame_checks_whether_head_contains_the_path() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("blame-ignore");
+    git(
+        &root,
+        &[
+            "config",
+            "--local",
+            "blame.ignoreRevsFile",
+            "missing-ignore-file",
+        ],
+    );
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let version = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))["result"]
+        ["version"]
+        .clone();
+    // The current handler still reads the legacy error kind.
+    until(|| {
+        let reply = fixture.request(
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":1,"version":version}),
+        );
+        (reply["result"]["uncommitted"] == true).then_some(())
+    });
+    assert!(
+        stand_in
+            .calls()
+            .lines()
+            .any(|line| line.contains(" cat-file -e HEAD:base.txt")),
+        "no HEAD probe after the failed blame"
+    );
+}
+
+#[test]
 fn change_review_touched_entries_never_write_the_index_or_change_the_list() {
     let _lock = test_lock();
     let stand_in = StandIn::start();

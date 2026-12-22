@@ -593,7 +593,7 @@ fn tree_slice_read_counts_disk_probes_without_git_for_file_marks() {
 fn assert_tracker_config_calls(calls: &[String]) {
     assert_eq!(calls.len(), 2, "{calls:#?}");
     assert!(calls[0].ends_with(" config --local --no-includes --null --get-all herdr.issueTracker"));
-    assert!(calls[1].ends_with(" config --local --no-includes --get remote.origin.url"));
+    assert!(calls[1].ends_with(" config --local --no-includes --null --get-all remote.origin.url"));
 }
 
 #[test]
