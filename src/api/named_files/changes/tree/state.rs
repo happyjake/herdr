@@ -153,27 +153,42 @@ impl TreeState {
     }
 
     pub(in crate::api::named_files) fn relative_roots(&self, generation: u64) -> Arc<[PathBuf]> {
+        self.known_relative_roots(generation).unwrap_or_default()
+    }
+
+    pub(in crate::api::named_files) fn known_relative_roots(
+        &self,
+        generation: u64,
+    ) -> Option<Arc<[PathBuf]>> {
         let state = self.lock();
         let reach = &state.reach;
+        if reach.generation != generation {
+            return None;
+        }
         let mut roots = Vec::new();
-        if reach.generation == generation {
-            for root in reach
-                .own
-                .iter()
-                .chain(&reach.family)
-                .chain(&reach.written)
-                .chain(&reach.changed)
-                .chain(&reach.main)
-            {
-                if !roots.contains(root) {
-                    roots.push(root.clone());
-                    if roots.len() == 8 {
-                        break;
-                    }
+        for root in reach
+            .own
+            .iter()
+            .chain(&reach.family)
+            .chain(&reach.written)
+            .chain(&reach.changed)
+            .chain(&reach.main)
+        {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+                if roots.len() == 8 {
+                    break;
                 }
             }
         }
-        roots.into()
+        Some(roots.into())
+    }
+
+    pub(super) fn seed_preview_reach(&self, reach: Memory) {
+        let mut state = self.lock();
+        if state.reach.generation < reach.generation {
+            state.reach = reach;
+        }
     }
 
     pub(in crate::api::named_files) fn file_checkout(

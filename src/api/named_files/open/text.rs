@@ -330,7 +330,7 @@ fn scan<T>(
 }
 
 // serde_json writes strings as UTF-8, escaping these ASCII bytes.
-pub(super) fn escape_cost(byte: u8) -> usize {
+fn escape_cost(byte: u8) -> usize {
     match byte {
         b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 0x08 | 0x0c => 2,
         0x00..=0x1f => 6,

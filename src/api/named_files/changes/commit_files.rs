@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::api::schema::{
     ChangeHunksResult, ChangeOpenResult, CommitFile, PaneChange, PaneChangeHunks,
-    PaneCommitCardParams, PaneCommitFiles, PaneFileChunkParams, PaneFileOpenParams, ResponseResult,
+    PaneCommitCardParams, PaneCommitFiles, PaneFileChunkParams, PaneFileLinksParams,
+    PaneFileOpenParams, ResponseResult,
 };
 use crate::api::ApiRequestSender;
 
@@ -403,6 +404,7 @@ enum Request {
     Diff { id: String, hunks: bool },
     Open(PaneFileOpenParams),
     Chunk(PaneFileChunkParams),
+    Links(PaneFileLinksParams),
 }
 
 impl Request {
@@ -411,6 +413,7 @@ impl Request {
             Self::Diff { id, .. } => id,
             Self::Open(params) => &params.file_id,
             Self::Chunk(params) => &params.file_id,
+            Self::Links(params) => &params.file_id,
         }
     }
 
@@ -436,7 +439,7 @@ impl Request {
                     },
                 }),
             ),
-            Self::Open(_) | Self::Chunk(_) => failure(request, "file_busy"),
+            Self::Open(_) | Self::Chunk(_) | Self::Links(_) => failure(request, "file_busy"),
         }
     }
 }
@@ -477,6 +480,21 @@ pub(in crate::api) fn handle_chunk(
         id,
         params.pane_id.clone(),
         Request::Chunk(params),
+        api_tx,
+        shared,
+    )
+}
+
+pub(in crate::api::named_files) fn handle_links(
+    id: String,
+    params: PaneFileLinksParams,
+    api_tx: &ApiRequestSender,
+    shared: &SharedNamedFiles,
+) -> String {
+    handle(
+        id,
+        params.pane_id.clone(),
+        Request::Links(params),
         api_tx,
         shared,
     )
@@ -610,6 +628,12 @@ fn handle(
                             blob::Slice::Chunk(params.offset)
                         }
                         Request::Open(params) => blob::Slice::Preview(params.place),
+                        Request::Links(params) => {
+                            if params.version != version {
+                                return Err(PrepareError::Error("file_changed"));
+                            }
+                            blob::Slice::Metadata
+                        }
                         Request::Diff { .. } => unreachable!(),
                     };
                     let query = BlobQuery {
@@ -679,6 +703,19 @@ fn handle(
                             reply(
                                 response_id,
                                 blob::chunk(&params, &bytes, shared.access.max_bytes)?,
+                            )
+                        }
+                        Request::Links(params) => {
+                            if params.end_byte > read_bytes()?.size() {
+                                return Err(PrepareError::Error("invalid_params"));
+                            }
+                            reply(
+                                response_id,
+                                ResponseResult::PaneFileLinks {
+                                    version,
+                                    links: Vec::new(),
+                                    partial: false,
+                                },
                             )
                         }
                         Request::Diff { .. } => unreachable!(),

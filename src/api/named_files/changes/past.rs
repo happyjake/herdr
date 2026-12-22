@@ -776,9 +776,11 @@ pub(in crate::api) fn handle_line_change(
             let file = resolve_file(&context, &table, &params.file_id, &listing)?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let working = file.repo.root.join(&file.path);
-            let version = access
-                .working_version(&policy.policy, &working)
-                .ok_or(PrepareError::Error("file_gone"))?;
+            let version = match file.link_facts {
+                Some(facts) => access.version(facts).ok(),
+                None => access.working_version(&policy.policy, &working),
+            }
+            .ok_or(PrepareError::Error("file_gone"))?;
             if version != params.version {
                 return Err(PrepareError::Error("file_changed"));
             }

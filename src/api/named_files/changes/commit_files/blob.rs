@@ -30,6 +30,7 @@ const PREFIX: usize = 8192;
 pub(super) enum Slice {
     Preview(Option<PaneFilePlace>),
     Chunk(u64),
+    Metadata,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +60,10 @@ impl AsRef<[u8]> for BlobData {
 }
 
 impl Bytes {
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
     fn whole(&self) -> bool {
         self.data.len() as u64 == self.size
     }
@@ -137,7 +142,7 @@ impl BytesCache {
                 && held.commit == query.commit
                 && held.root == query.root
                 && held.stamp == query.stamp
-                && (held.slice == query.slice || bytes.whole()))
+                && (query.slice == Slice::Metadata || held.slice == query.slice || bytes.whole()))
         })?;
         let entry = cache.files.remove(index)?;
         let Held::Blob(_, bytes) = &entry else {
@@ -182,12 +187,26 @@ pub(in crate::api::named_files::changes) fn read_blob(
             return Err(io::ErrorKind::InvalidData.into());
         }
         let size = size as u64;
+        if query.slice == Slice::Metadata {
+            return Ok((
+                Arc::new(Bytes {
+                    size,
+                    start: 0,
+                    before_lines: 0,
+                    data: Vec::new(),
+                    prefix: Vec::new(),
+                    reservation: None,
+                }),
+                false,
+            ));
+        }
         let requested = if size <= CACHE as u64 {
             size as usize
         } else {
             match query.slice {
                 Slice::Chunk(_) => open::CHUNK_BYTES,
                 Slice::Preview(_) => PREVIEW_SIDE * 6 + PREFIX * 2,
+                Slice::Metadata => unreachable!(),
             }
         };
         let mut reservation = cache.reserve(requested).ok_or(io::ErrorKind::WouldBlock)?;
@@ -244,6 +263,7 @@ fn region(mut read: impl Read, size: u64, slice: Slice) -> io::Result<Bytes> {
             before_byte.min(size).saturating_sub(PREVIEW_SIDE as u64)
         }
         Slice::Preview(_) => 0,
+        Slice::Metadata => unreachable!(),
     };
     if let Slice::Preview(Some(PaneFilePlace::Line { line })) = slice {
         return around_line(read, size, line.get());
@@ -251,6 +271,7 @@ fn region(mut read: impl Read, size: u64, slice: Slice) -> io::Result<Bytes> {
     let want = match slice {
         Slice::Chunk(_) => open::CHUNK_BYTES,
         Slice::Preview(_) => PREVIEW_SIDE * 2,
+        Slice::Metadata => unreachable!(),
     };
     if !matches!(slice, Slice::Chunk(_)) && start < PREFIX as u64 {
         start = 0;

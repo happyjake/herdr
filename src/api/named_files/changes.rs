@@ -36,6 +36,7 @@ use checkout::{ms, Answer, Query, Work};
 pub(in crate::api) use checkouts::handle_checkouts;
 pub(in crate::api::named_files) use checkouts::{CountFill, Grants};
 pub(in crate::api) use commit_files::handle_commit_files;
+pub(super) use commit_files::handle_links as handle_commit_links;
 pub(super) use commit_files::CommitFileTable;
 pub(in crate::api) use commit_files::{
     handle_chunk as handle_commit_chunk, handle_open as handle_commit_open, is_commit_file,
@@ -52,6 +53,7 @@ pub(in crate::api) use search::work::handle_work_search;
 pub(super) use search::work::Question as SearchQuestion;
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use tree::handle_tree;
+pub(super) use tree::seed_preview_reach;
 pub(super) use tree::{flat_file_allowed, TreeState};
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
@@ -645,8 +647,13 @@ fn prepare(
         .upgrade()
         .filter(|table| !table.is_retired())
         .ok_or(PrepareError::Error("pane_not_found"))?;
+    let link_id = match &params {
+        QueryParams::Hunks(id) if super::links::is_link(id) => Some(id),
+        _ => None,
+    };
     let listed = match &params {
         QueryParams::List { .. } => None,
+        QueryParams::Hunks(_) if link_id.is_some() => None,
         QueryParams::Open(id) | QueryParams::Hunks(id) => Some(
             table
                 .changed_ids
@@ -658,8 +665,8 @@ fn prepare(
     };
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     // A changed file's id names its own checkout.
-    let (repo, cwd) = match (&listed, &params) {
-        (Some(listed), _) => {
+    let (repo, cwd, linked_path) = match (&listed, &params, link_id) {
+        (Some(listed), _, _) => {
             let cwd = context.working_folder();
             let repo = checkouts::reached(
                 &table,
@@ -670,12 +677,30 @@ fn prepare(
             )
             .ok_or(PrepareError::Error("change_unknown"))?;
             let cwd = cwd.unwrap_or_else(|| repo.root.clone());
-            (repo, cwd)
+            (repo, cwd, None)
         }
-        (None, QueryParams::List { checkout, .. }) => {
-            chosen_checkout(&context, &table, checkout.as_deref(), &policy.policy)?
+        (_, _, Some(link_id)) => {
+            let linked =
+                search::resolve_file(&context, &table, link_id, &listing).map_err(|error| {
+                    match error {
+                        PrepareError::Error("file_gone") => PrepareError::Error("change_gone"),
+                        PrepareError::Error("file_refused") => {
+                            PrepareError::Error("change_refused")
+                        }
+                        PrepareError::Error("file_unknown") | PrepareError::NoCheckout(_) => {
+                            PrepareError::Error("change_unknown")
+                        }
+                        other => other,
+                    }
+                })?;
+            (linked.repo, linked.cwd, Some(linked.path))
         }
-        (None, _) => return Err(PrepareError::Error("change_unknown")),
+        (None, QueryParams::List { checkout, .. }, _) => {
+            let (repo, cwd) =
+                chosen_checkout(&context, &table, checkout.as_deref(), &policy.policy)?;
+            (repo, cwd, None)
+        }
+        (None, _, _) => return Err(PrepareError::Error("change_unknown")),
     };
     let root = repo.root.clone();
     let grant = match &params {
@@ -692,11 +717,12 @@ fn prepare(
     {
         return Err(PrepareError::Error("change_refused"));
     }
-    let query = match (params, listed) {
-        (QueryParams::List { count_only, .. }, _) => Query::List { count_only },
-        (QueryParams::Open(_), Some(listed)) => Query::Open(listed.path),
-        (QueryParams::Hunks(_), Some(listed)) => Query::Hunks(listed.path),
-        (_, None) => return Err(PrepareError::Error("change_unknown")),
+    let query = match (params, listed, linked_path) {
+        (QueryParams::List { count_only, .. }, _, _) => Query::List { count_only },
+        (QueryParams::Open(_), Some(listed), _) => Query::Open(listed.path),
+        (QueryParams::Hunks(_), Some(listed), _) => Query::Hunks(listed.path),
+        (QueryParams::Hunks(_), _, Some(path)) => Query::Hunks(path),
+        _ => return Err(PrepareError::Error("change_unknown")),
     };
     if let Some(path) = query.path() {
         if !checkout::allowed(&policy.policy, &root.join(path), true) {

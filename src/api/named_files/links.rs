@@ -13,16 +13,17 @@ use regex::Regex;
 use tokio::sync::Semaphore;
 
 use crate::api::schema::{
-    NamedFileLocation, NamedFilePart, PaneFileLink, PaneFileLinksParams, PaneFileOpenParams,
-    PaneFilePlace, ResponseResult, SuccessResponse,
+    NamedFileLocation, NamedFilePart, PaneFileLink, PaneFileLinksParams, ResponseResult,
+    SuccessResponse,
 };
 use crate::api::server::{PeerState, MAX_INITIAL_REQUEST_BYTES};
 use crate::api::ApiRequestSender;
 
 use super::open::Failure;
-use super::policy::Policy;
+use super::policy::{JudgedFile, Policy, Refusal};
+use super::policy_cache::PolicySnapshot;
 use super::{
-    finder, handle_commit_open, is_commit_file, BudgetExhausted, FileLookup, ListedFile, PaneFiles,
+    changes, finder, is_commit_file, BudgetExhausted, FileLookup, ListedFile, PaneFiles,
     ReadBudget, SharedNamedFiles, DISK_WORK_BUDGET, MAX_CANDIDATES, MAX_MARKS, MAX_PANE_FILES,
     URL_SAFE_NO_PAD,
 };
@@ -31,6 +32,7 @@ use base64::Engine as _;
 const ID_PREFIX: &str = "fl_";
 const MAX_ID_BYTES: usize = ID_PREFIX.len() + 22;
 const POLL: Duration = Duration::from_millis(10);
+const REPLY_HOLD: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(super) struct Reads(Arc<Semaphore>);
@@ -44,7 +46,7 @@ impl Default for Reads {
 #[derive(Debug, Default)]
 pub(super) struct Ids {
     by_id: HashMap<String, (ListedFile, u64)>,
-    by_path: HashMap<PathBuf, String>,
+    by_path: HashMap<(PathBuf, PathBuf), String>,
     oldest: BTreeMap<u64, String>,
     sequence: u64,
 }
@@ -55,7 +57,8 @@ impl Ids {
     }
 
     fn remember(&mut self, file: ListedFile) -> Option<String> {
-        let id = if let Some(id) = self.by_path.get(&file.canonical) {
+        let key = (file.canonical.clone(), file.spelling.clone());
+        let id = if let Some(id) = self.by_path.get(&key) {
             id.clone()
         } else {
             let id = loop {
@@ -66,7 +69,7 @@ impl Ids {
                     break id;
                 }
             };
-            self.by_path.insert(file.canonical.clone(), id.clone());
+            self.by_path.insert(key, id.clone());
             id
         };
         self.sequence += 1;
@@ -83,7 +86,7 @@ impl Ids {
                 break;
             };
             if let Some((file, _)) = self.by_id.remove(&id) {
-                self.by_path.remove(&file.canonical);
+                self.by_path.remove(&(file.canonical, file.spelling));
             }
         }
     }
@@ -93,28 +96,27 @@ pub(in crate::api) fn is_link(id: &str) -> bool {
     id.starts_with(ID_PREFIX)
 }
 
-pub(super) fn check_reach(listed: &FileLookup, generation: u64) -> Result<(), Failure> {
+pub(super) fn judge_file(
+    listed: &FileLookup,
+    snapshot: &PolicySnapshot,
+) -> Result<JudgedFile, Failure> {
+    #[cfg(debug_assertions)]
+    hold_judgment();
     let pane = live_pane(&listed.pane)?;
-    reachable(
-        &pane.tree.relative_roots(generation),
+    if !reachable(
+        &pane.tree.relative_roots(snapshot.generation),
         &listed.file.canonical,
-    )
-    .then_some(())
-    .ok_or(Failure::Refused)
-}
-
-pub(in crate::api) fn refusal(
-    id: &str,
-    pane: &str,
-    file: &str,
-    api_tx: &ApiRequestSender,
-    shared: &SharedNamedFiles,
-) -> Option<String> {
-    shared
-        .access
-        .validate_link(pane, file, api_tx, shared)
-        .err()
-        .map(|failure| failure.response(id.to_owned()))
+    ) || !snapshot.policy.allows_file_alias(&listed.file)
+    {
+        return Err(Failure::Refused);
+    }
+    snapshot
+        .policy
+        .judge_open_exact(&listed.file.canonical)
+        .map_err(|rejected| match rejected.reason {
+            Refusal::Gone => Failure::Gone,
+            Refusal::Refused => Failure::Refused,
+        })
 }
 
 pub(super) struct Window {
@@ -127,14 +129,13 @@ pub(super) struct Window {
 struct Scan {
     pane: Weak<PaneFiles>,
     generation: u64,
-    found: Vec<(Target, PaneFileLink)>,
+    found: Vec<(ListedFile, PaneFileLink)>,
     partial: bool,
 }
 
 enum Answer {
     Scan(Scan),
-    Commit,
-    Error(String),
+    Reply(String),
 }
 
 struct Cancel(Arc<AtomicBool>);
@@ -150,8 +151,9 @@ pub(in crate::api) fn serve(
     params: PaneFileLinksParams,
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
-    mut pump: impl FnMut() -> io::Result<PeerState>,
+    mut pump: impl FnMut(Instant) -> io::Result<PeerState>,
 ) -> io::Result<Option<String>> {
+    let deadline = Instant::now() + REPLY_HOLD;
     if !shared.enabled() {
         return Ok(Some(Failure::Off.response(id.to_owned())));
     }
@@ -168,30 +170,35 @@ pub(in crate::api) fn serve(
     let Ok(permit) = shared.link_reads.0.clone().try_acquire_owned() else {
         return Ok(Some(Failure::Busy.response(id.to_owned())));
     };
-    let permit = Arc::new(permit);
     let cancel = Cancel(Arc::new(AtomicBool::new(false)));
     let version = params.version.clone();
     let (send, receive) = mpsc::sync_channel(1);
     let worker = {
-        let permit = permit.clone();
         let cancelled = cancel.0.clone();
         let shared = shared.clone();
         let api_tx = api_tx.clone();
         let id = id.to_owned();
         move || {
             let answer = prepare(&id, &params, len, &api_tx, &shared, &cancelled)
-                .unwrap_or_else(|failure| Answer::Error(failure.response(id)));
-            let _ = send.send(answer);
+                .unwrap_or_else(|failure| Answer::Reply(failure.response(id)));
             drop(permit);
+            let _ = send.send(answer);
         }
     };
     if crate::thread_spawn::spawn_named("herdr-file-links", worker).is_err() {
         return Ok(Some(Failure::Busy.response(id.to_owned())));
     }
     let answer = loop {
-        let result = receive.recv_timeout(POLL);
-        if pump()? == PeerState::Gone {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Some(Failure::Busy.response(id.to_owned())));
+        }
+        let result = receive.recv_timeout(POLL.min(remaining));
+        if pump(deadline)? == PeerState::Gone {
             return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Some(Failure::Busy.response(id.to_owned())));
         }
         match result {
             Ok(answer) => break answer,
@@ -203,8 +210,7 @@ pub(in crate::api) fn serve(
     };
     let reply = match answer {
         Answer::Scan(scan) => scan.publish(id, version, shared),
-        Answer::Commit => encode(id, version, Vec::new(), false),
-        Answer::Error(response) => Ok(response),
+        Answer::Reply(response) => Ok(response),
     };
     Ok(Some(
         reply.unwrap_or_else(|failure| failure.response(id.to_owned())),
@@ -220,15 +226,31 @@ fn prepare(
     cancelled: &AtomicBool,
 ) -> Result<Answer, Failure> {
     if is_commit_file(&params.file_id) {
-        return commit_answer(id, params, api_tx, shared);
+        return Ok(Answer::Reply(changes::handle_commit_links(
+            id.to_owned(),
+            params.clone(),
+            api_tx,
+            shared,
+        )));
     }
-    let snapshot = shared.current().policy.get().ok_or(Failure::Refused)?;
+    let listing = shared.current();
+    let snapshot = listing.policy.get().ok_or(Failure::Busy)?;
     let window = shared
         .access
         .read_links_window(params, api_tx, shared, &snapshot, len)?;
     let pane = live_pane(&window.pane)?;
-    let roots = pane.tree.relative_roots(snapshot.generation);
-    let (found, partial) = scan(&window, &snapshot.policy, &roots, &pane, || {
+    if pane
+        .tree
+        .known_relative_roots(snapshot.generation)
+        .is_none()
+    {
+        changes::seed_preview_reach(&params.pane_id, &pane, &listing, &snapshot, api_tx)?;
+    }
+    let roots = pane
+        .tree
+        .known_relative_roots(snapshot.generation)
+        .ok_or(Failure::Busy)?;
+    let (found, partial) = scan(&window, &snapshot.policy, &roots, || {
         cancelled.load(Ordering::Relaxed) || pane.is_retired()
     });
     Ok(Answer::Scan(Scan {
@@ -237,42 +259,6 @@ fn prepare(
         found,
         partial,
     }))
-}
-
-fn commit_answer(
-    id: &str,
-    params: &PaneFileLinksParams,
-    api_tx: &ApiRequestSender,
-    shared: &SharedNamedFiles,
-) -> Result<Answer, Failure> {
-    let opened = handle_commit_open(
-        id.to_owned(),
-        PaneFileOpenParams {
-            pane_id: params.pane_id.clone(),
-            file_id: params.file_id.clone(),
-            place: Some(PaneFilePlace::FromByte {
-                from_byte: params.start_byte,
-            }),
-            width_px: None,
-            preview: None,
-        },
-        api_tx,
-        shared,
-    );
-    let Ok(reply) = serde_json::from_str::<SuccessResponse>(&opened) else {
-        return Ok(Answer::Error(opened));
-    };
-    match reply.result {
-        ResponseResult::PaneFile { file, .. } if file.version != params.version => {
-            Err(Failure::Changed)
-        }
-        ResponseResult::PaneFile {
-            text: Some(text), ..
-        } if params.start_byte == text.start_byte && params.end_byte <= text.end_byte => {
-            Ok(Answer::Commit)
-        }
-        _ => Err(Failure::BadLinkWindow),
-    }
 }
 
 fn live_pane(pane: &Weak<PaneFiles>) -> Result<Arc<PaneFiles>, Failure> {
@@ -302,15 +288,18 @@ impl Scan {
             .get()
             .is_none_or(|rules| rules.generation != self.generation)
         {
-            return Err(Failure::Refused);
+            return Err(Failure::Busy);
         }
-        let roots = pane.tree.relative_roots(self.generation);
+        let roots = pane
+            .tree
+            .known_relative_roots(self.generation)
+            .ok_or(Failure::Busy)?;
         let overhead = encode(id, version.clone(), Vec::new(), false)?.len();
         let mut remaining = MAX_INITIAL_REQUEST_BYTES.saturating_sub(overhead + 2);
         let mut partial = self.partial;
         let mut fitted = Vec::new();
-        for (target, link) in self.found {
-            if !reachable(&roots, &target.file.canonical) {
+        for (file, link) in self.found {
+            if !reachable(&roots, &file.canonical) {
                 continue;
             }
             let cost = serde_json::to_vec(&link)
@@ -323,23 +312,23 @@ impl Scan {
                 break;
             };
             remaining = left;
-            fitted.push((target, link));
+            fitted.push((file, link));
         }
         let mut links = Vec::with_capacity(fitted.len());
         let mut ids = pane.link_ids.lock().unwrap_or_else(PoisonError::into_inner);
         let named = pane.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        for (target, mut link) in fitted {
+        for (file, mut link) in fitted {
             let id = named
                 .by_path
-                .get(&target.file.canonical)
+                .get(&file.canonical)
                 .filter(|&id| {
                     named
                         .by_id
                         .get(id)
-                        .is_some_and(|entry| target.matches_named(&entry.file))
+                        .is_some_and(|entry| entry.file.spelling == file.canonical)
                 })
                 .cloned()
-                .or_else(|| ids.remember(target.file));
+                .or_else(|| ids.remember(file));
             if let Some(id) = id {
                 link.id = id;
                 links.push(link);
@@ -381,56 +370,17 @@ impl ScanBudget {
 }
 
 struct RowMark {
-    target: Target,
+    file: ListedFile,
     bytes: Range<usize>,
     at: Option<NamedFileLocation>,
-}
-
-#[derive(Clone)]
-struct Target {
-    file: ListedFile,
-    checked_alias: Option<Arc<ListedFile>>,
-}
-
-impl Target {
-    fn matches_named(&self, named: &ListedFile) -> bool {
-        named.spelling == self.file.spelling
-            || named.spelling == self.file.canonical
-            || self.checked_alias.as_deref() == Some(named)
-    }
-
-    fn new(file: ListedFile, pane: &PaneFiles, policy: &Policy, budget: &mut ReadBudget) -> Self {
-        let mut target = Self {
-            file,
-            checked_alias: None,
-        };
-        let named = {
-            let named = pane.ids.lock().unwrap_or_else(PoisonError::into_inner);
-            named
-                .by_path
-                .get(&target.file.canonical)
-                .and_then(|id| named.by_id.get(id))
-                .filter(|entry| !target.matches_named(&entry.file))
-                .map(|entry| entry.file.clone())
-        };
-        // A Named spelling can have been redirected since the pane printed it.
-        // Reuse its id only while that spelling still resolves to this target.
-        target.checked_alias = named.filter(|alias| {
-            budget
-                .probe(Instant::now, || policy.allows_file_alias(alias))
-                .unwrap_or(false)
-        });
-        target
-    }
 }
 
 fn scan(
     window: &Window,
     policy: &Policy,
     roots: &[PathBuf],
-    pane: &PaneFiles,
     cancelled: impl Fn() -> bool,
-) -> (Vec<(Target, PaneFileLink)>, bool) {
+) -> (Vec<(ListedFile, PaneFileLink)>, bool) {
     if roots.is_empty() {
         return (Vec::new(), false);
     }
@@ -446,7 +396,7 @@ fn scan(
             spent: Duration::ZERO,
         },
     };
-    let mut seen = HashMap::<String, Option<Target>>::new();
+    let mut seen = HashMap::<String, Option<ListedFile>>::new();
     let mut confirm = |path: &str, budget: &mut ScanBudget| {
         if cancelled() || budget.exhausted() {
             return Err(BudgetExhausted);
@@ -459,17 +409,16 @@ fn scan(
         if cancelled() {
             return Err(BudgetExhausted);
         }
-        let target = resolve(
+        let file = resolve(
             path,
             policy,
             roots,
             folder,
             checkout.map(PathBuf::as_path),
             &mut budget.disk,
-        )?
-        .map(|file| Target::new(file, pane, policy, &mut budget.disk));
-        seen.insert(path.to_owned(), target.clone());
-        Ok(target)
+        )?;
+        seen.insert(path.to_owned(), file.clone());
+        Ok(file)
     };
     let mut found = Vec::new();
     let mut partial = false;
@@ -493,8 +442,8 @@ fn scan(
             {
                 return Ok(());
             }
-            if let Some(target) = confirm(path, &mut budget)? {
-                marked.insert(bytes.start, RowMark { target, bytes, at });
+            if let Some(file) = confirm(path, &mut budget)? {
+                marked.insert(bytes.start, RowMark { file, bytes, at });
             }
             Ok(())
         };
@@ -521,7 +470,7 @@ fn scan(
             }
             Ok::<_, BudgetExhausted>(())
         })();
-        for RowMark { target, bytes, at } in marked.into_values().rev() {
+        for RowMark { file, bytes, at } in marked.into_values().rev() {
             let text = &row[bytes.clone()];
             let start = row[..bytes.start].encode_utf16().count();
             let end = start + text.encode_utf16().count();
@@ -532,7 +481,7 @@ fn scan(
                 text: text.to_owned(),
             };
             found.push((
-                target,
+                file,
                 PaneFileLink {
                     id: String::new(),
                     part,
@@ -555,6 +504,27 @@ fn hold_first_probe(cancelled: &impl Fn() -> bool) {
     let Some(dir) = std::env::var_os("HERDR_TEST_FILE_LINKS_PROBE").map(PathBuf::from) else {
         return;
     };
+    hold_probe(&dir, cancelled);
+}
+
+#[cfg(debug_assertions)]
+fn hold_judgment() {
+    use std::io::Write as _;
+    let Some(dir) = std::env::var_os("HERDR_TEST_FILE_LINK_JUDGMENT").map(PathBuf::from) else {
+        return;
+    };
+    if let Ok(mut count) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("count"))
+    {
+        let _ = writeln!(count, "judged");
+    }
+    hold_probe(&dir, &|| false);
+}
+
+#[cfg(debug_assertions)]
+fn hold_probe(dir: &Path, cancelled: &impl Fn() -> bool) {
     if std::fs::File::create_new(dir.join("started")).is_err() {
         return;
     }

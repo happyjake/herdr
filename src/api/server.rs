@@ -61,6 +61,7 @@ pub(super) trait ApiTransport {
     fn pump_during_file_links(
         &mut self,
         _prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
+        _deadline: Option<Instant>,
     ) -> io::Result<PeerState> {
         self.pump_inbound()
     }
@@ -793,7 +794,7 @@ fn serve_simple_request<T: ApiTransport>(
                 params,
                 api_tx,
                 &live.named_files,
-                || transport.pump_during_file_links(prompt),
+                |deadline| transport.pump_during_file_links(prompt, Some(deadline)),
             )?
         };
         return match response {
@@ -1056,17 +1057,6 @@ fn handle_request(
             api_tx,
             &live.named_files,
         );
-    }
-    let link = match &request.method {
-        Method::PaneCommitChange(params) => Some((&params.pane_id, &params.file_id)),
-        _ => unsupported,
-    };
-    if let Some((pane, file)) = link.filter(|(_, file)| super::named_files::links::is_link(file)) {
-        if let Some(response) =
-            super::named_files::links::refusal(&request.id, pane, file, api_tx, &live.named_files)
-        {
-            return response;
-        }
     }
     match request.method {
         Method::PaneRead(params)

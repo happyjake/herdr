@@ -1431,12 +1431,13 @@ impl ApiTransport for WsTransport {
     }
 
     fn pump_inbound(&mut self) -> io::Result<PeerState> {
-        self.pump_during_file_links(None)
+        self.pump_during_file_links(None, None)
     }
 
     fn pump_during_file_links(
         &mut self,
         prompt: Option<(&EventHub, &Arc<AtomicBool>)>,
+        deadline: Option<Instant>,
     ) -> io::Result<PeerState> {
         // Revoking a credential must end the streams it already holds, not
         // only refuse its next request: a subscribed browser that kept its
@@ -1450,6 +1451,9 @@ impl ApiTransport for WsTransport {
             return Ok(PeerState::Gone);
         }
         loop {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(PeerState::Alive);
+            }
             // Read without blocking, but answer whatever arrived with the
             // established blocking-with-timeout config, so a response written
             // mid-stream behaves exactly like one written between requests.

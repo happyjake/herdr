@@ -2503,8 +2503,8 @@ When the pong advertises `capabilities.named_files.file_links: true`, call
 from one text preview. Use the version from `file` and the offsets from
 `text`. Request links after displaying the preview and while it is visible.
 The server returns `file_changed` for a stale version and `invalid_params`
-for a range larger than a single window. If a link scan is already running,
-the server can return `file_busy`.
+for a range longer than 1 MiB. Retry on `file_busy` while checkout reach
+or disk work is pending.
 
 A `pane_file_links` result carries `version`, `links`, and `partial`.
 Each link has an opaque `id`, a zero-based `line` in the window's
@@ -2523,8 +2523,9 @@ are omitted. `partial: true` means a scan or reply limit was reached.
 
 Pass a link's `id` as `file_id` to the same calls that accept a Named
 file id. The server checks the target against current reach and file
-policy on reuse. If a Named id still resolves to the target, the server
-returns that id.
+policy on reuse. If the pane named the target directly, the server can
+return its Named id. Pass a preview link id as `id` to
+`pane.change.hunks` to inspect changes to the linked working file.
 The server remembers up to 4,096 other link ids separately per pane,
 discarding the least recently returned ids when the table fills.
 These ids do not appear in `pane.files` or grant access to new checkouts.

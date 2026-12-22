@@ -23,14 +23,12 @@ impl Reader {
         fs::create_dir(&cwd).unwrap();
         let pane = fixture.pane_at(&cwd);
         let ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
-        let mut reader = Self {
+        Self {
             fixture,
             root,
             pane,
             ws,
-        };
-        reader.judge_reach();
-        reader
+        }
     }
 
     fn judge_reach(&mut self) {
@@ -72,7 +70,10 @@ impl Reader {
     fn links_for(&mut self, file_id: &str) -> Value {
         let opened = self.open(file_id);
         let params = self.links_params(file_id, &opened);
-        self.call("pane.file.links", params)
+        changes::until(|| {
+            let reply = self.call("pane.file.links", params.clone());
+            (reply["error"]["code"] != "file_busy").then_some(reply)
+        })
     }
 }
 
@@ -80,7 +81,7 @@ impl Reader {
 fn file_links_reuse_a_named_id_without_reordering_files() {
     let _lock = test_lock();
     let mut reader = Reader::new();
-    let base = reader.root.join("base.txt");
+    let base = reader.root.join("base.txt").canonicalize().unwrap();
     let source = reader.root.join("source.txt");
     fs::write(&source, "base.txt\n").unwrap();
     let ids = open::listed(
@@ -100,7 +101,7 @@ fn file_links_reuse_a_named_id_without_reordering_files() {
 }
 
 #[test]
-fn file_links_reuse_named_aliases_while_they_still_name_the_target() {
+fn file_links_keep_a_destination_bound_when_a_named_alias_changes() {
     let _lock = test_lock();
     let mut reader = Reader::new();
     let base = reader.root.join("base.txt");
@@ -118,10 +119,15 @@ fn file_links_reuse_named_aliases_while_they_still_name_the_target() {
     let source_id = &ids[source.to_str().unwrap()];
     let named_id = &ids[alias.to_str().unwrap()];
     let before = reader.links_for(source_id);
-    assert_eq!(before["result"]["links"][0]["id"], *named_id, "{before}");
+    let first = before["result"]["links"][0]["id"].as_str().unwrap();
+    assert_ne!(first, named_id, "{before}");
 
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(unreached, alias).unwrap();
+    assert_eq!(
+        reader.open(first)["result"]["text"]["content"],
+        "original\n"
+    );
     let after = reader.links_for(source_id);
     let link_id = after["result"]["links"][0]["id"]
         .as_str()
@@ -134,10 +140,31 @@ fn file_links_reuse_named_aliases_while_they_still_name_the_target() {
 }
 
 #[test]
+fn file_links_keep_independent_spellings_bound() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let alias = reader.root.join("alias.txt");
+    std::os::unix::fs::symlink(reader.root.join("base.txt"), &alias).unwrap();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\nalias.txt\n").unwrap();
+    let source_id = reader.named(&source);
+    let reply = reader.links_for(&source_id);
+    let direct = reply["result"]["links"][0]["id"].as_str().unwrap();
+    let alternate = reply["result"]["links"][1]["id"].as_str().unwrap();
+    fs::remove_file(alias).unwrap();
+    assert_eq!(
+        reader.open(direct)["result"]["text"]["content"],
+        "original\n"
+    );
+    assert_eq!(reader.open(alternate)["error"]["code"], "file_refused");
+}
+
+#[test]
 fn file_links_leave_commit_preview_destinations_inert() {
     let _lock = test_lock();
     let mut reader = Reader::new();
-    fs::write(reader.root.join("source.md"), "[working](base.txt)\n").unwrap();
+    let body = format!("a\n{}", "x".repeat(2 * 1024 * 1024));
+    fs::write(reader.root.join("source.md"), &body).unwrap();
     changes::commit(&reader.root);
     let hash = changes::git(&reader.root, &["rev-parse", "HEAD"]);
     reader
@@ -161,13 +188,15 @@ fn file_links_leave_commit_preview_destinations_inert() {
             .map(str::to_owned)
     });
     let opened = changes::until(|| {
-        let reply = reader.open(&file);
+        let reply = reader.call(
+            "pane.file.open",
+            json!({
+                "pane_id":reader.pane,"file_id":file,"place":{"before_byte":20}
+            }),
+        );
         (reply["error"]["code"] != "file_busy").then_some(reply)
     });
-    assert_eq!(
-        opened["result"]["text"]["content"], "[working](base.txt)\n",
-        "{opened}"
-    );
+    assert_eq!(opened["result"]["text"]["content"], &body[..20], "{opened}");
     let params = reader.links_params(&file, &opened);
     let reply = changes::until(|| {
         let reply = reader.call("pane.file.links", params.clone());
@@ -180,9 +209,95 @@ fn file_links_leave_commit_preview_destinations_inert() {
         }),
         "{reply}"
     );
+    let mut stale = params.clone();
+    stale["version"] = json!("stale");
+    let reply = reader.call("pane.file.links", stale);
+    assert_eq!(reply["error"]["code"], "file_changed", "{reply}");
+    let mut beyond_end = params;
+    beyond_end["start_byte"] = json!(body.len());
+    beyond_end["end_byte"] = json!(body.len() + 1);
+    let reply = reader.call("pane.file.links", beyond_end);
+    assert_eq!(reply["error"]["code"], "invalid_params", "{reply}");
 }
 
-fn held_scan() -> (Reader, PathBuf, Value) {
+#[test]
+fn file_links_find_checkout_before_a_census() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    changes::repo(&root, "main");
+    let mut reader = Reader::at(fixture, root);
+    let source = reader.root.join("source.md");
+    fs::write(&source, "[notes](base.txt)\n").unwrap();
+    let id = reader.named(&source);
+    let reply = reader.links_for(&id);
+    let target = reply["result"]["links"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(
+        reader.open(target)["result"]["text"]["content"],
+        "original\n"
+    );
+}
+
+#[test]
+fn file_links_window_stays_valid_when_checkout_header_appears() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    changes::repo(&root, "main");
+    let mut reader = Reader::at(fixture, root);
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "x".repeat(2 * 1024 * 1024)).unwrap();
+    let id = reader.named(&source);
+    let before = reader.open(&id);
+    assert!(before["result"].get("checkout").is_none());
+    let params = reader.links_params(&id, &before);
+    reader.judge_reach();
+    let after = reader.open(&id);
+    assert!(after["result"]["checkout"].is_object());
+    assert!(
+        before["result"]["text"]["end_byte"].as_u64()
+            > after["result"]["text"]["end_byte"].as_u64()
+    );
+    let reply = reader.call("pane.file.links", params);
+    assert_eq!(reply["result"]["type"], "pane_file_links", "{reply}");
+}
+
+#[test]
+fn file_links_open_hunks_for_an_edited_target() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\n").unwrap();
+    fs::write(reader.root.join("base.txt"), "edited\n").unwrap();
+    let id = reader.named(&source);
+    let reply = reader.links_for(&id);
+    let target = &reply["result"]["links"][0]["id"];
+    assert!(target.as_str().unwrap().starts_with("fl_"));
+    let hunks = changes::until(|| {
+        let reply = reader.call(
+            "pane.change.hunks",
+            json!({"pane_id":reader.pane,"id":target}),
+        );
+        (reply["result"]["pending"] != true).then_some(reply)
+    });
+    assert_eq!(hunks["result"]["type"], "pane_change_hunks", "{hunks}");
+    assert_eq!(hunks["result"]["id"], *target);
+    assert_eq!(hunks["result"]["hunks"][0]["removed"], "original\n");
+    let base = reader.root.join("base.txt");
+    let replacement = reader.root.join("replacement.txt");
+    fs::write(&replacement, "other file\n").unwrap();
+    fs::remove_file(&base).unwrap();
+    std::os::unix::fs::symlink(replacement, base).unwrap();
+    let reply = reader.call(
+        "pane.change.hunks",
+        json!({"pane_id":reader.pane,"id":target}),
+    );
+    assert_eq!(reply["error"]["code"], "change_refused", "{reply}");
+}
+
+fn scan_fixture() -> (Reader, PathBuf, Value) {
     let base = unique_test_dir();
     let probe = base.join("link-probe");
     fs::create_dir_all(&probe).unwrap();
@@ -198,11 +313,145 @@ fn held_scan() -> (Reader, PathBuf, Value) {
     let id = reader.named(&source);
     let opened = reader.open(&id);
     let params = reader.links_params(&id, &opened);
+    (reader, probe, params)
+}
+
+fn start_held_scan(reader: &mut Reader, probe: &Path, params: &Value) {
     reader
         .ws
         .send(&json!({"id":"scan","method":"pane.file.links","params":params}).to_string());
     changes::until(|| probe.join("started").exists().then_some(()));
+}
+
+fn held_scan() -> (Reader, PathBuf, Value) {
+    let (mut reader, probe, params) = scan_fixture();
+    start_held_scan(&mut reader, &probe, &params);
     (reader, probe, params)
+}
+
+#[test]
+fn file_links_release_disk_slot_while_a_prompt_waits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = test_lock();
+    let (mut reader, probe, params) = scan_fixture();
+    let agent = reader.fixture.pane();
+    let script = probe.join("pi");
+    fs::write(&script, "#!/bin/sh\nprintf '%s-%s\\n' fixture ready\nwhile IFS= read -r line; do printf '%s:%s\\n' received \"$line\"; done\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let sent = reader.fixture.request(
+        "pane.send_input",
+        json!({
+            "pane_id":agent,"keys":["Enter"],"text":script.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(sent["result"]["type"], "ok", "{sent}");
+    let wait_for = |reader: &Reader, text: &str| {
+        let reply = reader.fixture.request("pane.wait_for_output", json!({
+            "pane_id":agent,"source":"recent","match":{"type":"substring","value":text},"timeout_ms":4000,
+        }));
+        if reply["result"]["type"] != "output_matched" {
+            let pane = reader.fixture.request(
+                "pane.read",
+                json!({"pane_id":agent,"source":"recent","lines":12}),
+            );
+            panic!("waiting for {text}: {reply}, pane output: {pane}");
+        }
+    };
+    wait_for(&reader, "fixture-ready");
+    let report = |reader: &Reader, state, seq| {
+        reader.fixture.request(
+            "pane.report_agent",
+            json!({
+                "pane_id":agent,"source":"custom:fixture","agent":"pi","state":state,"seq":seq,
+            }),
+        )
+    };
+    assert_eq!(report(&reader, "working", 1)["result"]["type"], "ok");
+    start_held_scan(&mut reader, &probe, &params);
+    reader.ws.send(&json!({
+        "id":"prompt","method":"agent.prompt","params":{"target":agent,"text":"ping","wait":{"until":["idle"],"timeout_ms":8000}},
+    }).to_string());
+    wait_for(&reader, "received:ping");
+    let addr = reader.fixture.server.as_ref().unwrap().ws_addr;
+    let mut other = WsClient::connect(addr, TEST_TOKEN);
+    let message = request("pane.file.links", params);
+    assert_eq!(other.request(&message)["error"]["code"], "file_busy");
+    fs::remove_file(probe.join("hold")).unwrap();
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let reply = other.request(&message);
+        if reply["result"]["links"][0]["text"] == "base.txt" {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "finished disk worker still owns the slot: {reply}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(report(&reader, "idle", 2)["result"]["type"], "ok");
+}
+
+#[test]
+fn file_links_yield_to_subscription_events_when_disk_stalls() {
+    let _lock = test_lock();
+    let (mut reader, probe, params) = scan_fixture();
+    let subscribed = reader.call(
+        "events.subscribe",
+        json!({
+            "subscriptions":[{"type":"workspace.created"}],"live_only":true,
+        }),
+    );
+    assert_eq!(subscribed["result"]["type"], "subscription_started");
+    start_held_scan(&mut reader, &probe, &params);
+    reader.fixture.pane();
+    let pending = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(pending["id"], "scan", "{pending}");
+    assert_eq!(pending["error"]["code"], "file_busy", "{pending}");
+    let event = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(event["event"], "workspace_created", "{event}");
+    assert!(probe.join("hold").exists());
+}
+
+#[test]
+fn file_links_judge_each_id_once_in_its_request_resolver() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let probe = base.join("judgment-probe");
+    fs::create_dir_all(&probe).unwrap();
+    let fixture = NamedFileServer::start_with(
+        base,
+        "",
+        &[("HERDR_TEST_FILE_LINK_JUDGMENT", probe.to_str().unwrap())],
+    );
+    let mut reader = Reader::with_server(fixture);
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "base.txt\n").unwrap();
+    let source_id = reader.named(&source);
+    let reply = reader.links_for(&source_id);
+    let params = json!({"pane_id":reader.pane,"file_id":reply["result"]["links"][0]["id"]});
+    let stat = reader.call("pane.file.stat", params.clone());
+    assert_eq!(stat["result"]["type"], "pane_file_stat", "{stat}");
+    assert_eq!(
+        fs::read_to_string(probe.join("count"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    fs::remove_file(probe.join("started")).unwrap();
+    fs::write(probe.join("hold"), "").unwrap();
+    reader.ws.send(&request("pane.file.history", params));
+    changes::until(|| probe.join("started").exists().then_some(()));
+    let pending = reader.ws.read_json(Duration::from_secs(2));
+    assert_eq!(pending["result"]["type"], "pane_file_history", "{pending}");
+    assert_eq!(pending["result"]["partial"], true, "{pending}");
+    assert!(probe.join("hold").exists());
+    fs::remove_file(probe.join("hold")).unwrap();
+    let count = fs::read_to_string(probe.join("count")).unwrap();
+    assert_eq!(count.lines().count(), 2);
 }
 
 #[test]
@@ -474,7 +723,15 @@ fn file_links_ids_recheck_policy_and_targets_on_every_use() {
     fs::remove_file(&target).unwrap();
     fs::write(&target, "regular contents").unwrap();
     reader.fixture.reload("extra_secrets = ['target.txt']\n");
-    reader.judge_reach();
+    let refreshed = reader.links_for(&source_id);
+    assert!(
+        refreshed["result"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|link| link["id"] == unchanged_id),
+        "{refreshed}"
+    );
     assert_eq!(reader.open(unchanged_id)["result"]["type"], "pane_file");
     let denied = reader.open(id);
     assert_eq!(denied["error"]["code"], "file_refused", "{denied}");

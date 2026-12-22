@@ -694,6 +694,7 @@ pub(super) struct ResolvedFile {
     pub(super) repo: Repository,
     pub(super) cwd: PathBuf,
     pub(super) path: PathBuf,
+    pub(super) link_facts: Option<crate::platform::named_file::Facts>,
 }
 
 /// Resolves a file id of the pane's table. A changed file's id names its
@@ -706,13 +707,20 @@ pub(super) fn resolve_file(
     file: &str,
     listing: &Listing,
 ) -> Result<ResolvedFile, PrepareError> {
-    let source = table
+    let listed = table
         .lookup_for_open(file)
         .filter(|lookup| !matches!(lookup.scope, super::super::FileScope::Flat(_)))
-        .map(|lookup| lookup.file)
         .ok_or(PrepareError::Error("file_unknown"))?;
-    let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
-    let policy = &policy.policy;
+    let snapshot = listing.policy.get().ok_or(PrepareError::Pending)?;
+    let policy = &snapshot.policy;
+    let link_facts = if listed.scope == super::super::FileScope::Link {
+        let judged = super::super::links::judge_file(&listed, &snapshot)
+            .map_err(|failure| PrepareError::Error(failure.code()))?;
+        Some(judged.facts)
+    } else {
+        None
+    };
+    let source = listed.file;
     let changed_id = file.starts_with("g_");
     let changed_checkout = if changed_id {
         table
@@ -738,21 +746,25 @@ pub(super) fn resolve_file(
     {
         return Err(PrepareError::Error("file_refused"));
     }
-    let spelling = if changed_id {
+    let source = if link_facts.is_some() {
         source.canonical
     } else {
-        source.spelling
-    };
-    let source = match policy.judge_open(&spelling) {
-        Ok(_) if changed_id => spelling,
-        Ok(judged) => judged.canonical,
-        Err(rejected)
-            if matches!(rejected.reason, Refusal::Gone)
-                && named_file::is_missing_without_links(&spelling) =>
-        {
-            spelling
+        let spelling = if changed_id {
+            source.canonical
+        } else {
+            source.spelling
+        };
+        match policy.judge_open(&spelling) {
+            Ok(_) if changed_id => spelling,
+            Ok(judged) => judged.canonical,
+            Err(rejected)
+                if matches!(rejected.reason, Refusal::Gone)
+                    && named_file::is_missing_without_links(&spelling) =>
+            {
+                spelling
+            }
+            Err(_) => return Err(PrepareError::Error("file_refused")),
         }
-        Err(_) => return Err(PrepareError::Error("file_refused")),
     };
     let (repo, cwd) = match changed_checkout {
         Some((repo, cwd)) => {
@@ -765,7 +777,12 @@ pub(super) fn resolve_file(
         .strip_prefix(&repo.root)
         .map(Path::to_path_buf)
         .map_err(|_| PrepareError::NoCheckout(ChangeListReason::NoCheckout))?;
-    Ok(ResolvedFile { repo, cwd, path })
+    Ok(ResolvedFile {
+        repo,
+        cwd,
+        path,
+        link_facts,
+    })
 }
 
 /// The checkout a named file lies in: the nearest repository at or above

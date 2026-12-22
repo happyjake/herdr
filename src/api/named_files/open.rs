@@ -94,7 +94,7 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    fn code(self) -> &'static str {
+    pub(super) fn code(self) -> &'static str {
         match self {
             Self::Off => "named_files_off",
             Self::Unknown => "file_unknown",
@@ -240,21 +240,6 @@ pub(in crate::api) fn handle_stat(
 }
 
 impl OpenState {
-    pub(super) fn validate_link(
-        &self,
-        pane: &str,
-        file: &str,
-        api_tx: &ApiRequestSender,
-        shared: &SharedNamedFiles,
-    ) -> Result<(), Failure> {
-        self.with_file(
-            shared,
-            || lookup(api_tx, pane, file),
-            &mut OpenFacts::default(),
-            |_, _, _, _, _| Ok(()),
-        )
-    }
-
     pub(super) fn read_links_window(
         &self,
         params: &crate::api::schema::PaneFileLinksParams,
@@ -277,7 +262,7 @@ impl OpenState {
                 if params.end_byte > opened.facts.size {
                     return Err(Failure::BadLinkWindow);
                 }
-                let pane = source
+                source
                     .pane
                     .upgrade()
                     .filter(|pane| !pane.is_retired())
@@ -286,13 +271,6 @@ impl OpenState {
                 if !matches!(sniff(&prefix, opened.facts.size), Sniffed::Text) {
                     return Err(Failure::BadLinkWindow);
                 }
-                let mut file = self.file_info(path, policy, opened.facts)?;
-                file.kind = PaneFileKind::Text;
-                file.media_type = text_media_type(path).into();
-                file.checkout = pane
-                    .tree
-                    .file_checkout(snapshot.generation, path)
-                    .map(Box::new);
                 let bytes = text::read_at(&mut opened.file, params.start_byte, len);
                 let after =
                     named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
@@ -300,13 +278,7 @@ impl OpenState {
                     return Err(Failure::Changed);
                 }
                 let bytes = bytes.map_err(|_| Failure::Refused)?;
-                if bytes.contains(&0)
-                    || bytes
-                        .iter()
-                        .map(|&byte| text::escape_cost(byte))
-                        .sum::<usize>()
-                        > content_budget("", &file)?
-                {
+                if bytes.contains(&0) {
                     return Err(Failure::BadLinkWindow);
                 }
                 let content = String::from_utf8(bytes).map_err(|_| Failure::BadLinkWindow)?;
@@ -314,7 +286,7 @@ impl OpenState {
                     pane: source.pane,
                     path: path.to_owned(),
                     content,
-                    markdown: file.media_type == "text/markdown",
+                    markdown: text_media_type(path) == "text/markdown",
                 })
             },
         )
@@ -399,10 +371,24 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let snapshot = current.policy.get().ok_or(Failure::Refused)?;
-        if listed.scope == super::FileScope::Link {
-            super::links::check_reach(&listed, snapshot.generation)?;
-        }
         let policy = &snapshot.policy;
+        let judged = if listed.scope == super::FileScope::Link {
+            super::links::judge_file(&listed, &snapshot)?
+        } else {
+            Self::judge_file(&listed, policy, trace)?
+        };
+        trace.path = Some(judged.canonical.clone());
+        trace.size = Some(judged.facts.size);
+        let opened = open_judged(&judged)?;
+        trace.size = Some(opened.facts.size);
+        read(&judged.canonical, policy, opened, trace, listed)
+    }
+
+    fn judge_file(
+        listed: &FileLookup,
+        policy: &Policy,
+        trace: &mut OpenFacts,
+    ) -> Result<JudgedFile, Failure> {
         if let super::FileScope::Flat(folder) = &listed.scope {
             if !super::changes::flat_file_allowed(policy, folder, &listed.file) {
                 return Err(Failure::Refused);
@@ -422,25 +408,20 @@ impl OpenState {
             }
             policy.judge_open_exact(&listed.file.canonical)
         };
-        let judged = match judgment {
-            Ok(judged) if wrong_place(&judged.canonical) => return Err(Failure::Unknown),
-            Ok(judged) => judged,
+        match judgment {
+            Ok(judged) if wrong_place(&judged.canonical) => Err(Failure::Unknown),
+            Ok(judged) => Ok(judged),
             Err(rejected) => {
                 if rejected.canonical.as_deref().is_some_and(wrong_place) {
                     return Err(Failure::Unknown);
                 }
                 trace.path = rejected.canonical;
-                return Err(match rejected.reason {
+                Err(match rejected.reason {
                     Refusal::Gone => Failure::Gone,
                     Refusal::Refused => Failure::Refused,
-                });
+                })
             }
-        };
-        trace.path = Some(judged.canonical.clone());
-        trace.size = Some(judged.facts.size);
-        let opened = open_judged(&judged)?;
-        trace.size = Some(opened.facts.size);
-        read(&judged.canonical, policy, opened, trace, listed)
+        }
     }
 
     fn preview(
@@ -553,7 +534,7 @@ impl OpenState {
         })
     }
 
-    fn version(&self, facts: Facts) -> Result<String, Failure> {
+    pub(super) fn version(&self, facts: Facts) -> Result<String, Failure> {
         let key = self
             .version_key
             .get_or_init(|| {
