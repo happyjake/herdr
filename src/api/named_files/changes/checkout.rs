@@ -1402,11 +1402,10 @@ pub(super) fn ms(duration: std::time::Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_folder_at_a_commits_path_relaxes_only_the_regular_file_test() {
         let mut nonce = [0; 8];
@@ -1433,22 +1432,19 @@ mod tests {
         ]
         .map(judged);
         let today = allowed(&policy, &root.join("tool"), false);
-        // A link, and a name under what is a file today, are judged as ever.
         std::os::unix::fs::symlink("open/tool", root.join("link")).unwrap();
         std::fs::write(root.join("file"), "").unwrap();
-        let unchanged = ["link", "file/main.txt"].map(|path| {
-            let path = root.join(path);
-            (
-                allowed(&policy, &path, false),
-                allowed_in_commit(&policy, &path),
-            )
-        });
+        let link = allowed_in_commit(&policy, &root.join("link"));
+        let under_a_file = allowed_in_commit(&policy, &root.join("file/main.txt"));
         // A folder outside every allowed root.
         let outside = allowed_in_commit(&policy, Path::new("/usr/bin"));
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(verdicts, [true, false, false, false]);
         assert!(!today);
         assert!(!outside);
-        assert!(unchanged.iter().all(|(today, then)| today == then));
+        // The bytes come from Git and today's link is never followed, so it
+        // does not matter where it leads.
+        assert!(link);
+        assert!(!under_a_file);
     }
 }
