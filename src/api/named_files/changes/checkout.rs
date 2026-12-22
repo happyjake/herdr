@@ -1318,6 +1318,12 @@ pub(super) fn allowed(policy: &Policy, path: &Path, submodule: bool) -> bool {
     allowed_path(policy, path, submodule, false)
 }
 
+/// Judges a path a file had in a commit, as [`allowed`] judges one of the
+/// working tree: a folder standing there today does not refuse it.
+pub(super) fn allowed_in_commit(policy: &Policy, path: &Path) -> bool {
+    allowed_path(policy, path, false, true)
+}
+
 fn allowed_path(policy: &Policy, path: &Path, submodule: bool, commit: bool) -> bool {
     if !policy.allows_spelling(path) || !policy.allows_canonical(path) {
         return false;
@@ -1392,4 +1398,55 @@ pub(super) fn invalid() -> io::Error {
 
 pub(super) fn ms(duration: std::time::Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_at_a_commits_path_relaxes_only_the_regular_file_test() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("commit-path-{:016x}", u64::from_ne_bytes(nonce)));
+        for folder in ["tool", ".env", "private/tool", "open/tool"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink("open", root.join("alias")).unwrap();
+        let policy = Policy::for_server(&crate::config::NamedFilesConfig {
+            extra_secrets: vec![format!("{}/private/**", root.display())],
+            ..Default::default()
+        });
+        let judged = |path: &str| allowed_in_commit(&policy, &root.join(path));
+        let verdicts = [
+            "tool",
+            ".env",
+            "private/tool",
+            // Its folder is a link.
+            "alias/tool",
+        ]
+        .map(judged);
+        let today = allowed(&policy, &root.join("tool"), false);
+        // A link, and a name under what is a file today, are judged as ever.
+        std::os::unix::fs::symlink("open/tool", root.join("link")).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let unchanged = ["link", "file/main.txt"].map(|path| {
+            let path = root.join(path);
+            (
+                allowed(&policy, &path, false),
+                allowed_in_commit(&policy, &path),
+            )
+        });
+        // A folder outside every allowed root.
+        let outside = allowed_in_commit(&policy, Path::new("/usr/bin"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(verdicts, [true, false, false, false]);
+        assert!(!today);
+        assert!(!outside);
+        assert!(unchanged.iter().all(|(today, then)| today == then));
+    }
 }

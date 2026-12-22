@@ -259,3 +259,79 @@ fn waiting_commits_name_the_checkout_a_running_list_already_read() {
         2
     );
 }
+
+/// A file named `then` that a commit moved into a folder of the same name,
+/// after an edit under its first name.
+fn moved_into_its_name(root: &Path, then: &str) {
+    repo(root, "main");
+    fs::create_dir_all(root.join(then).parent().unwrap()).unwrap();
+    fs::write(root.join(then), "alpha\nbeta\ngamma\n").unwrap();
+    commit_all(root, "create");
+    fs::write(root.join(then), "alpha\nBETA\ngamma\n").unwrap();
+    commit_all(root, "edit");
+    let held = root.join("held.txt");
+    fs::rename(root.join(then), &held).unwrap();
+    fs::create_dir_all(root.join(then)).unwrap();
+    fs::rename(&held, root.join(then).join("main.txt")).unwrap();
+    commit_all(root, "move");
+}
+
+#[test]
+fn history_goes_on_under_a_name_that_is_a_folder_today() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/moved");
+    moved_into_its_name(&root, "tool");
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "tool/main.txt");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(whole_history(&reply), ["move", "edit", "create"], "{reply}");
+    let ids = history_ids(&reply);
+    let reply = commit_change(fixture, &pane, &ids[0], &id);
+    assert_eq!(reply["result"]["kind"], "renamed", "{reply}");
+    assert_eq!(reply["result"]["from"], "tool", "{reply}");
+    let reply = commit_change(fixture, &pane, &ids[1], &id);
+    assert_eq!(reply["result"]["path"], "tool", "{reply}");
+    assert!(
+        reply["result"]["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("\n-beta\n+BETA\n")),
+        "{reply}"
+    );
+    // A rule that refuses the name then, and not today's, still refuses it.
+    fixture.reload("extra_secrets = ['**/moved/tool']");
+    let reply = answered(
+        fixture,
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":ids[1],"file_id":id}),
+    );
+    assert_eq!(code(&reply), "file_refused", "{reply}");
+    let reply = answered(
+        fixture,
+        "pane.file.history",
+        json!({"pane_id":pane,"file_id":id}),
+    );
+    assert_eq!(whole_history(&reply), ["move"], "{reply}");
+}
+
+#[test]
+fn history_still_ends_at_a_refused_name_that_is_a_folder_today() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("proj/refused");
+    repo(&root, "main");
+    fs::write(root.join(".env"), settings("hunter2-real")).unwrap();
+    commit_all(&root, "create");
+    git(&root, &["mv", ".env", "sample.conf"]);
+    commit_all(&root, "move");
+    fs::create_dir(root.join(".env")).unwrap();
+    let pane = fixture.pane_at(&root);
+    let id = found(fixture, &pane, "sample.conf");
+    let reply = history(fixture, &pane, &id);
+    assert_eq!(whole_history(&reply), ["move"], "{reply}");
+    let reply = commit_change(fixture, &pane, &history_ids(&reply)[0], &id);
+    assert_eq!(reply["result"]["kind"], "new", "{reply}");
+    assert!(reply["result"].get("from").is_none(), "{reply}");
+}

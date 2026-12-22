@@ -1003,7 +1003,9 @@ pub(in crate::api) fn handle_file_history(
     let allowed = log
         .commits
         .iter()
-        .take_while(|(_, then, _)| checkout::allowed(&policy.policy, &repo.root.join(then), false))
+        .take_while(|(_, then, _)| {
+            checkout::allowed_in_commit(&policy.policy, &repo.root.join(then))
+        })
         .count();
     let rows = &log.commits[..allowed];
     let more = log.more && allowed == log.commits.len();
@@ -1140,10 +1142,11 @@ pub(in crate::api) fn handle_commit_change(
                 .path_then(&params.id, &file.repo.root, &file.path)
                 .unwrap_or_else(|| file.path.clone());
             // The path then and today's path are judged at this request.
-            for path in [&path_then, &file.path] {
-                if !checkout::allowed(&policy.policy, &file.repo.root.join(path), false) {
-                    return Err(PrepareError::Error("file_refused"));
-                }
+            let root = &file.repo.root;
+            if !checkout::allowed_in_commit(&policy.policy, &root.join(&path_then))
+                || !checkout::allowed(&policy.policy, &root.join(&file.path), false)
+            {
+                return Err(PrepareError::Error("file_refused"));
             }
             Ok((context, table, entry, commit_repo, file, path_then))
         }
@@ -1215,7 +1218,7 @@ pub(in crate::api) fn handle_commit_change(
             let Some(policy) = current.policy.get() else {
                 return pending_commit(id, commit);
             };
-            if !checkout::allowed(&policy.policy, &file.repo.root.join(from), false) {
+            if !checkout::allowed_in_commit(&policy.policy, &file.repo.root.join(from)) {
                 if alone {
                     return failure(id, "file_refused");
                 }
