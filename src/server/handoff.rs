@@ -1090,19 +1090,49 @@ pub(crate) fn log_import_result(panes: usize) {
 mod tests {
     use super::*;
 
+    /// Each line a server waits for, read by the function that waits for it,
+    /// while signals interrupt the read until the line comes.
     #[test]
-    fn handoff_wait_for_restored_survives_interrupted_reads() {
-        let (mut stream, peer) = UnixStream::pair().unwrap();
-        let result = crate::ipc::tests::with_read_interrupts(
-            peer,
-            Duration::from_millis(150),
-            Some(b"restored\n"),
-            || wait_restored(&mut stream, Duration::from_secs(2)),
-        );
-        assert!(
-            result.is_ok(),
-            "handoff read did not survive EINTR: {result:?}"
-        );
+    fn every_awaited_handoff_line_survives_interrupted_reads() {
+        type Awaited = (UnixStream, Box<dyn FnOnce() -> io::Result<()>>);
+        fn on_a_pair(wait: fn(&mut UnixStream) -> io::Result<()>) -> Awaited {
+            let (mut stream, peer) = UnixStream::pair().unwrap();
+            (peer, Box::new(move || wait(&mut stream)))
+        }
+        // `sent` is what the replacement wrote before the awaited line.
+        fn on_accept(sent: &[u8]) -> Awaited {
+            let path = test_socket_path("interrupted");
+            let listener = bind_listener(&path).unwrap();
+            let mut peer = UnixStream::connect(&path).unwrap();
+            peer.write_all(sent).unwrap();
+            let accept = move || {
+                accept_and_validate_on(listener, &path, "test-token", &advertise_manifest())
+                    .map(|_| ())
+            };
+            (peer, Box::new(accept))
+        }
+
+        let lines: [(&str, Awaited, &[u8]); 5] = [
+            ("token", on_accept(b""), b"test-token\nvalidated\n"),
+            ("validated", on_accept(b"test-token\n"), b"validated\n"),
+            (
+                "restored",
+                on_a_pair(|stream| wait_restored(stream, READY_TIMEOUT)),
+                b"restored\n",
+            ),
+            ("ready", on_a_pair(wait_ready), b"ready\n"),
+            ("committed", on_a_pair(wait_committed), b"committed\n"),
+        ];
+        let mut failed = Vec::new();
+        for (name, (peer, read), line) in lines {
+            let signal_for = Duration::from_millis(150);
+            let result =
+                crate::ipc::tests::with_read_interrupts(peer, signal_for, Some(line), read);
+            if let Err(error) = result {
+                failed.push((name, error));
+            }
+        }
+        assert!(failed.is_empty(), "reads ended by a signal: {failed:?}");
     }
 
     #[test]
