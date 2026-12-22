@@ -12,6 +12,98 @@ fn answered(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
 }
 
 #[test]
+fn a_blame_git_cannot_run_is_a_git_failure_and_not_an_uncommitted_line() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(root.join("new.txt"), "new\n").unwrap();
+    git(
+        &root,
+        &["config", "--local", "blame.ignoreRevsFile", "absent-list"],
+    );
+    let list = listed(fixture, &pane);
+    let id = found(fixture, &pane, "story.txt");
+    let reply = line_change(fixture, &pane, &id, 3);
+    assert_eq!(code(&reply), "git_failed", "{reply}");
+    // Git holds no commit for a file it does not track, whatever else fails.
+    let reply = line_change(fixture, &pane, &file(&list, "new.txt")["id"], 1);
+    assert_eq!(reply["result"]["uncommitted"], true, "{reply}");
+}
+
+#[test]
+fn a_line_answer_read_while_head_was_amended_is_not_kept_for_the_old_head() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    // Learn the checkout's facts before git is stalled.
+    commits(fixture, &pane);
+    let old = rev(&root, "HEAD", "%H");
+    let current = version(fixture, &pane, &id);
+    let stall = root.join(".git/stall-blame");
+    fs::write(&stall, "").unwrap();
+    let after = stand_in.calls().lines().count();
+    let reply = fixture.request(
+        "pane.line.change",
+        json!({"pane_id":pane,"file_id":id,"line":1,"version":current}),
+    );
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    stand_in.child_matching(after, |line| line.contains(" blame "));
+    git(&root, &["commit", "-q", "--amend", "-m", "amended top"]);
+    fs::remove_file(&stall).unwrap();
+    lane_quiet(&stand_in);
+    git(&root, &["reset", "-q", "--soft", &old]);
+    let reply = line_change(fixture, &pane, &id, 1);
+    assert_eq!(reply["result"]["commit"]["subject"], "add a top", "{reply}");
+}
+
+#[test]
+fn a_failed_read_of_a_commits_change_is_a_git_failure_and_is_read_again() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let ids = history_ids(&history(fixture, &pane, &id));
+    let params = json!({"pane_id":pane,"id":ids[1],"file_id":id});
+    let fail = root.join(".git/fail");
+    fs::write(&fail, "").unwrap();
+    let reply = answered(fixture, "pane.commit.change", params.clone());
+    assert_eq!(code(&reply), "git_failed", "{reply}");
+    fs::remove_file(&fail).unwrap();
+    let reply = until(|| {
+        let reply = fixture.request("pane.commit.change", params.clone());
+        reply["result"]["patch"].is_string().then_some(reply)
+    });
+    assert_eq!(reply["result"]["kind"], "edited", "{reply}");
+}
+
+#[test]
+fn a_commit_git_holds_again_is_read_again() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let ids = history_ids(&history(fixture, &pane, &id));
+    let params = json!({"pane_id":pane,"id":ids[1],"file_id":id});
+    let oid = rev(&root, "HEAD~1", "%H");
+    let object = root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    let away = root.join(".git/object-away");
+    fs::rename(&object, &away).unwrap();
+    let reply = answered(fixture, "pane.commit.change", params.clone());
+    assert_eq!(code(&reply), "commit_gone", "{reply}");
+    fs::rename(&away, &object).unwrap();
+    let reply = until(|| {
+        let reply = fixture.request("pane.commit.change", params.clone());
+        reply["result"]["patch"].is_string().then_some(reply)
+    });
+    assert_eq!(reply["result"]["kind"], "edited", "{reply}");
+}
+
+#[test]
 fn landed_commits_are_those_of_the_tip_they_are_kept_for() {
     let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);

@@ -278,13 +278,14 @@ fn a_failed_blame_checks_whether_head_contains_the_path() {
     let version = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))["result"]
         ["version"]
         .clone();
-    // The current handler still reads the legacy error kind.
+    // HEAD holds the file, so the failure is Git's.
     until(|| {
         let reply = fixture.request(
             "pane.line.change",
             json!({"pane_id":pane,"file_id":id,"line":1,"version":version}),
         );
-        (reply["result"]["uncommitted"] == true).then_some(())
+        assert!(reply["result"]["uncommitted"].is_null(), "{reply}");
+        (reply["error"]["code"] == "git_failed").then_some(())
     });
     assert!(
         stand_in

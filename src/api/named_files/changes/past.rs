@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::api::schema::{
     ChangeListReason, CommitChange, CommitChangeKind, CommitChangeResult, HistoryCommit,
@@ -19,7 +19,7 @@ use super::super::policy::Policy;
 use super::super::{PaneFiles, SharedNamedFiles};
 use super::checkout::{self, invalid, ms, required, Answer, Query, Work};
 use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Given, NoFacts};
-use super::git_lane::{path_from_git, Command, Git};
+use super::git_lane::{path_from_git, Command, Git, GitFailure};
 use super::repository::Repository;
 use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
 use super::{
@@ -30,6 +30,9 @@ const HISTORY: usize = 50;
 const UNLANDED_READ: &str = "1000";
 const PATCH_LIMIT: usize = 1_048_576;
 const CHUNK: usize = 32 * 1024;
+// A commit's change that git could not read answers the requests that waited
+// for it. One made later than this reads it again.
+const FAILED_CHANGE_KEPT: Duration = Duration::from_secs(2);
 
 // A line's last change.
 
@@ -81,15 +84,21 @@ pub(super) fn line(
         query.path.as_os_str(),
     ];
     let output = match git.output(root, Command::Blame, &args, None) {
-        Ok(output) => output.ok_or_else(invalid)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Answer::Blamed(Box::new(Blamed::Uncommitted)))
-        }
+        Ok(output) => Some(output.ok_or_else(invalid)?),
+        // HEAD does not hold the file. Any other failure says nothing of it.
+        Err(error) if GitFailure::is_missing(&error) => None,
         Err(error) => return Err(error),
     };
     if !unchanged() {
         return changed();
     }
+    // Git read the HEAD of the moment, and the answer is kept for this one.
+    if Head::read(&work.repo)? != query.head {
+        return Ok(Answer::Superseded);
+    }
+    let Some(output) = output else {
+        return Ok(Answer::Blamed(Box::new(Blamed::Uncommitted)));
+    };
     let blame = parse_blame(&output)?;
     if blame.oid.bytes().all(|byte| byte == b'0') {
         return Ok(Answer::Blamed(Box::new(Blamed::Uncommitted)));
@@ -451,8 +460,7 @@ pub(super) fn commit_patch(
             binary: false,
         }))),
         Ok(None) => Err(invalid()),
-        // Git cannot read the commit: it is gone.
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Answer::CommitGone),
+        Err(error) if GitFailure::is_missing(&error) => Ok(Answer::CommitGone),
         Err(error) => Err(error),
     }
 }
@@ -1158,7 +1166,7 @@ pub(in crate::api) fn handle_commit_change(
     // commit made it: without following, new, with its own lines.
     let mut alone = false;
     let ready = loop {
-        let submission = shared.changes.submit(Work {
+        let work = Work {
             checkout_id: checkout_id(&repo.root),
             repo: repo.clone(),
             query: Query::CommitPatch(Box::new(CommitPatchQuery {
@@ -1169,6 +1177,19 @@ pub(in crate::api) fn handle_commit_change(
             listing: listing.clone(),
             owner: context.table.clone(),
             access: shared.access.clone(),
+        };
+        let submission = shared.changes.submit(work.clone()).and_then(|submission| {
+            let old_failure = submission.kept.as_ref().is_some_and(|ready| {
+                matches!(
+                    ready.answer.as_ref(),
+                    Answer::CommitGone | Answer::GitFailed(_)
+                ) && ready.finished.elapsed() >= FAILED_CHANGE_KEPT
+            });
+            if old_failure {
+                shared.changes.submit_uncached(work)
+            } else {
+                Some(submission)
+            }
         });
         let Some((ready, _)) = wait(submission, deadline) else {
             return pending_commit(id, commit);
