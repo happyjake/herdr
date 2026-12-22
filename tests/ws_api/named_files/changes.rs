@@ -505,6 +505,48 @@ fn a_worktree_inside_its_bare_repository_has_a_checkout() {
 }
 
 #[test]
+fn a_checkout_can_live_inside_its_separate_git_directory() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let git_dir = fixture.home.join("storage");
+    let root = git_dir.join("checkout");
+    fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    git(&root, &["config", "--local", "user.name", "Test"]);
+    git(
+        &root,
+        &["config", "--local", "user.email", "test@example.invalid"],
+    );
+    fs::write(root.join("base.txt"), "original\n").unwrap();
+    commit(&root);
+    assert_eq!(
+        git(&root, &["rev-parse", "--is-inside-work-tree"]).trim(),
+        "true"
+    );
+    fs::write(root.join("base.txt"), "separate worktree edit\n").unwrap();
+
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let reply = open(&fixture, &pane, &file(&report, "base.txt")["id"]);
+    assert!(reply["result"]["patch"]
+        .as_str()
+        .unwrap()
+        .contains("+separate worktree edit\n"));
+    let admin = fixture.pane_at(&git_dir.join("objects"));
+    assert_eq!(listed(&fixture, &admin)["reason"], "no_checkout");
+}
+
+#[test]
 fn a_missing_git_alternate_does_not_hide_checkout_changes() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

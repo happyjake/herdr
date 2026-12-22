@@ -74,12 +74,18 @@ impl Repository {
                 Ok(_) => {
                     let repo = Self::resolve(root, policy)?;
                     let inside_metadata = |path: &Path| {
-                        path.starts_with(&repo.git_dir)
-                            || (path.starts_with(&repo.common_dir)
-                                && !root.starts_with(&repo.common_dir)
+                        [&repo.git_dir, &repo.common_dir].into_iter().any(|dir| {
+                            let inside_nested_checkout = |checkout: &Path| {
+                                checkout != dir
+                                    && checkout.starts_with(dir)
+                                    && path.starts_with(checkout)
+                            };
+                            path.starts_with(dir)
+                                && !inside_nested_checkout(root)
                                 && !root
                                     .canonicalize()
-                                    .is_ok_and(|root| root.starts_with(&repo.common_dir)))
+                                    .is_ok_and(|root| inside_nested_checkout(&root))
+                        })
                     };
                     return if inside_metadata(cwd)
                         || cwd.canonicalize().is_ok_and(|path| inside_metadata(&path))
