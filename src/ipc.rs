@@ -267,7 +267,12 @@ pub(crate) fn poll_local_stream_read_count(
         match stream.read(buf) {
             Ok(0) => Ok(LocalStreamReadCount::Closed),
             Ok(read) => Ok(LocalStreamReadCount::Data(read)),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
                 Ok(LocalStreamReadCount::Pending)
             }
             Err(err) => Err(err),
@@ -421,12 +426,95 @@ pub(crate) fn restrict_socket_permissions(_path: &Path, _mode: u32) -> io::Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(windows)]
     use interprocess::local_socket::traits::Listener as _;
     #[cfg(windows)]
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    pub(crate) fn with_read_interrupts<T>(
+        mut peer: std::os::unix::net::UnixStream,
+        signal_for: std::time::Duration,
+        reply: Option<&[u8]>,
+        read: impl FnOnce() -> T,
+    ) -> T {
+        use std::io::Write as _;
+        use std::sync::{mpsc, Mutex};
+        use std::time::{Duration, Instant};
+
+        static SIGNAL_TEST: Mutex<()> = Mutex::new(());
+        const SIGNAL: libc::c_int = libc::SIGURG;
+        extern "C" fn interrupt_read(_: libc::c_int) {}
+
+        struct RestoreSignal(libc::sigaction);
+        impl Drop for RestoreSignal {
+            fn drop(&mut self) {
+                // SAFETY: The saved action came from sigaction for this signal.
+                unsafe { libc::sigaction(SIGNAL, &self.0, std::ptr::null_mut()) };
+            }
+        }
+
+        let _serial = SIGNAL_TEST.lock().unwrap();
+        // SAFETY: A zeroed action is filled before being passed to sigaction.
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = interrupt_read as *const () as usize;
+        let mut previous = std::mem::MaybeUninit::uninit();
+        // SAFETY: Both pointers refer to signal actions, and pthread_self takes no arguments.
+        let (previous, reader) = unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(SIGNAL, &action, previous.as_mut_ptr()), 0);
+            (previous.assume_init(), libc::pthread_self() as usize)
+        };
+        let _restore = RestoreSignal(previous);
+        let (finished, done) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + signal_for;
+                while Instant::now() < deadline {
+                    if done.recv_timeout(Duration::from_millis(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                    // SAFETY: The target thread outlives this scoped thread.
+                    assert_eq!(
+                        unsafe { libc::pthread_kill(reader as libc::pthread_t, SIGNAL) },
+                        0
+                    );
+                }
+                if let Some(reply) = reply {
+                    peer.write_all(reply).unwrap();
+                }
+                // Keep the socket open long enough to distinguish a timeout from EOF.
+                let _ = done.recv_timeout(Duration::from_secs(1));
+            });
+            let result = read();
+            let _ = finished.send(());
+            result
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_read_poll_treats_an_interrupt_as_pending() {
+        use interprocess::local_socket::traits::Listener as _;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        // The API normally polls nonblocking. A blocking socket exposes the
+        // same read error path while a signal interrupts the syscall.
+        let path = std::env::temp_dir().join(format!("herdr-eintr-{}.sock", std::process::id()));
+        let listener = bind_local_listener(&path).unwrap();
+        let peer = UnixStream::connect(&path).unwrap();
+        let mut stream = listener.accept().unwrap();
+        fs::remove_file(path).unwrap();
+        let result = with_read_interrupts(peer, Duration::from_millis(150), None, || {
+            poll_local_stream_read_count(&mut stream, &mut [0])
+        });
+        assert!(matches!(result.unwrap(), LocalStreamReadCount::Pending));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

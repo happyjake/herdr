@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Child, Command};
 #[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
@@ -295,9 +295,8 @@ pub(crate) fn accept_and_validate_on(
 ) -> io::Result<(UnixStream, ReplayTransport)> {
     let (mut stream, _) = accept_with_timeout(&listener, READY_TIMEOUT)?;
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
     stream.set_write_timeout(Some(READY_TIMEOUT))?;
-    let token_line = read_line_unbuffered(&mut stream)?;
+    let token_line = read_line_unbuffered(&mut stream, READY_TIMEOUT)?;
     if token_line.trim_end() != token {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -309,8 +308,7 @@ pub(crate) fn accept_and_validate_on(
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let validated = read_line_unbuffered(&mut stream)?;
+    let validated = read_line_unbuffered(&mut stream, READY_TIMEOUT)?;
     // Replay frames require the importer's explicit acknowledgment. Every legacy
     // importer replies with plain validated and therefore keeps the legacy
     // replay limits, preserving rollback safety. Version fields validate the
@@ -365,8 +363,7 @@ pub(crate) fn send_fds_and_wait_restored(
 
 #[cfg(unix)]
 pub(crate) fn wait_restored(stream: &mut UnixStream, timeout: Duration) -> io::Result<()> {
-    stream.set_read_timeout(Some(timeout.max(FD_SEND_MIN_WRITE_TIMEOUT)))?;
-    let restored = read_line_unbuffered(&mut *stream)?;
+    let restored = read_line_unbuffered(stream, timeout)?;
     if restored.trim_end() != "restored" {
         return Err(io::Error::other(
             "handoff import did not report restored runtimes",
@@ -477,8 +474,7 @@ fn recv_replay_frames(
 
 #[cfg(unix)]
 pub(crate) fn wait_ready(stream: &mut UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let ready = read_line_unbuffered(&mut *stream)?;
+    let ready = read_line_unbuffered(stream, READY_TIMEOUT)?;
     if ready.trim_end() != "ready" {
         return Err(io::Error::other("handoff import did not report ready"));
     }
@@ -493,11 +489,7 @@ pub(crate) fn report_committed(stream: &mut UnixStream) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
-    if let Err(err) = stream.set_read_timeout(Some(OWNED_ACK_TIMEOUT)) {
-        warn!(err = %err, "failed to set handoff ownership ack timeout");
-        return;
-    }
-    match read_line_unbuffered(&mut *stream) {
+    match read_line_unbuffered(stream, OWNED_ACK_TIMEOUT) {
         Ok(owned) if owned.trim_end() == "owned" => {}
         Ok(other) => {
             warn!(
@@ -518,7 +510,8 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    let manifest_line = read_line_unbuffered(&mut stream)?;
+    let manifest_line = read_line_unbuffered(&mut stream, READY_TIMEOUT)?;
+    stream.set_read_timeout(None)?;
     let mut manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
     drop(manifest_line);
@@ -593,8 +586,7 @@ pub(crate) fn report_ready(stream: &mut UnixStream) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn wait_committed(stream: &mut UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(READY_TIMEOUT))?;
-    let committed = read_line_unbuffered(&mut *stream)?;
+    let committed = read_line_unbuffered(stream, READY_TIMEOUT)?;
     if committed.trim_end() != "committed" {
         return Err(io::Error::other("handoff source did not commit"));
     }
@@ -702,11 +694,39 @@ fn accept_with_timeout(
 }
 
 #[cfg(unix)]
-fn read_line_unbuffered(stream: &mut UnixStream) -> io::Result<String> {
+fn read_line_unbuffered(stream: &mut UnixStream, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut applied_timeout_ms = 0;
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let read = stream.read(&mut byte)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out reading handoff line",
+            ));
+        }
+        // The manifest can contain megabytes of inline history. Update the
+        // socket timeout at millisecond resolution, avoiding a syscall per byte.
+        let timeout_ms = remaining.as_millis().max(1) as u64;
+        if timeout_ms != applied_timeout_ms {
+            stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)))?;
+            applied_timeout_ms = timeout_ms;
+        }
+        let read = match stream.read(&mut byte) {
+            Ok(read) => read,
+            // Socket timeouts can round down and expire before the deadline.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1069,6 +1089,43 @@ pub(crate) fn log_import_result(panes: usize) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_wait_for_restored_survives_interrupted_reads() {
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        let result = crate::ipc::tests::with_read_interrupts(
+            peer,
+            Duration::from_millis(150),
+            Some(b"restored\n"),
+            || wait_restored(&mut stream, Duration::from_secs(2)),
+        );
+        assert!(
+            result.is_ok(),
+            "handoff read did not survive EINTR: {result:?}"
+        );
+    }
+
+    #[test]
+    fn handoff_interrupts_do_not_extend_the_line_deadline() {
+        use std::time::Instant;
+
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        let budget = Duration::from_millis(250);
+        let (result, elapsed) =
+            crate::ipc::tests::with_read_interrupts(peer, Duration::from_secs(2), None, || {
+                let started = Instant::now();
+                let result = wait_restored(&mut stream, budget);
+                (result, started.elapsed())
+            });
+        assert!(
+            matches!(&result, Err(err) if err.kind() == io::ErrorKind::TimedOut),
+            "expected handoff timeout, got {result:?}"
+        );
+        assert!(
+            elapsed >= budget && elapsed < budget + Duration::from_millis(500),
+            "read spent {elapsed:?} with a {budget:?} deadline"
+        );
+    }
 
     fn empty_snapshot() -> crate::persist::SessionSnapshot {
         crate::persist::SessionSnapshot {
@@ -1483,7 +1540,8 @@ mod tests {
         let mut stream = UnixStream::connect(socket_path).expect("importer should connect");
         stream.write_all(token.as_bytes()).unwrap();
         stream.write_all(b"\n").unwrap();
-        let _manifest_line = read_line_unbuffered(&mut stream).expect("manifest line");
+        let _manifest_line =
+            read_line_unbuffered(&mut stream, READY_TIMEOUT).expect("manifest line");
         stream.write_all(reply.as_bytes()).unwrap();
         stream.write_all(b"\n").unwrap();
         stream.flush().unwrap();
@@ -1794,12 +1852,13 @@ mod tests {
         let exporter = {
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("exporter should accept");
-                let token_line = read_line_unbuffered(&mut stream).expect("token line");
+                let token_line =
+                    read_line_unbuffered(&mut stream, READY_TIMEOUT).expect("token line");
                 assert_eq!(token_line.trim_end(), "test-token");
                 stream.write_all(manifest.as_bytes()).unwrap();
                 stream.write_all(b"\n").unwrap();
                 stream.flush().unwrap();
-                let ack = read_line_unbuffered(&mut stream).expect("ack line");
+                let ack = read_line_unbuffered(&mut stream, READY_TIMEOUT).expect("ack line");
                 ack.trim_end().to_string()
             })
         };
