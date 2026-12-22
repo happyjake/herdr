@@ -25,6 +25,9 @@ mod evidence;
 mod names;
 #[path = "work/submodules.rs"]
 mod submodules;
+#[cfg(debug_assertions)]
+#[path = "work/turns.rs"]
+mod turns;
 #[path = "work/work_search.rs"]
 mod work_search;
 

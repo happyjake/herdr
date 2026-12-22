@@ -428,7 +428,7 @@ fn marked_roots(
     listing: &Arc<Listing>,
     lane: &Lane,
 ) -> (HashSet<PathBuf>, Vec<PathBuf>) {
-    let mut entries: Vec<_> = candidates
+    let entries: Vec<_> = candidates
         .into_values()
         .filter(|candidate| candidate.in_reach)
         .filter_map(|candidate| {
@@ -445,11 +445,9 @@ fn marked_roots(
             })
         })
         .collect();
-    entries.sort_unstable_by_key(order);
     let changed = changed_roots(&entries, table, policy);
     let work = entries
         .into_iter()
-        .take(section_limit())
         .map(|entry| entry.candidate.repo.root)
         .collect();
     (work, changed)
