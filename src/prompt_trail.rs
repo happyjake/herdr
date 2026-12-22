@@ -238,7 +238,7 @@ fn read_record(
         std::io::BufReader::new(file),
         agent,
         Bounds::DEFAULT,
-        sources,
+        sources.map(|sources| (sources, path)),
     )
 }
 
@@ -255,7 +255,7 @@ fn read_lines_with_sources(
     mut reader: impl BufRead,
     agent: PromptTrailAgent,
     bounds: Bounds,
-    mut sources: Option<&mut OpeningPictures>,
+    mut sources: Option<(&mut OpeningPictures, &Path)>,
 ) -> Result<PromptTrail, PromptTrailReason> {
     let mut first: Option<TrailPrompt> = None;
     // Keep the whole first prompt for title comparison and the opening excerpt.
@@ -327,8 +327,8 @@ fn read_lines_with_sources(
         count = count.saturating_add(1);
         newest_at = at;
         if first.is_none() {
-            if let Some(sources) = sources.as_deref_mut() {
-                sources.start(agent, &mut parsed);
+            if let Some((sources, path)) = sources.as_mut() {
+                sources.start(agent, path, &mut parsed);
             }
             first = Some(TrailPrompt {
                 text: cut(&text, FIRST_PROMPT_CHARS),
@@ -1207,8 +1207,7 @@ fn agy_record(home: &Path, id: &str) -> Option<PathBuf> {
         .join("antigravity-cli")
         .join("brain")
         .join(id)
-        .join(".system_generated")
-        .join("logs")
+        .join(AGY_TRANSCRIPT_DIR)
         .join(AGY_FULL_TRANSCRIPT);
     // A link anywhere along the derived path is held to the same home
     // boundary as a reported path, and must still lead to a whole
@@ -1242,6 +1241,16 @@ fn agy_full_name(path: &Path) -> bool {
 }
 
 const AGY_FULL_TRANSCRIPT: &str = "transcript_full.jsonl";
+const AGY_TRANSCRIPT_DIR: &str = ".system_generated/logs";
+
+/// The upload directory of a conversation whose whole transcript was resolved.
+fn agy_upload_dir(record: &Path) -> Option<PathBuf> {
+    let logs = record.parent()?;
+    if !logs.ends_with(AGY_TRANSCRIPT_DIR) {
+        return None;
+    }
+    Some(logs.parent()?.parent()?.join(".user_uploaded"))
+}
 
 /// The codex record for one thread id: a rollout filed under the date it
 /// was started, its name carrying the id.

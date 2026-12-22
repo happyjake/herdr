@@ -3817,7 +3817,7 @@
               "type": "string"
             },
             "pictures": {
-              "description": "Include copies of the opening prompt's inline pictures.",
+              "description": "Include copies of the opening prompt's pictures.",
               "type": "boolean"
             }
           },
@@ -15339,7 +15339,7 @@
             },
             "pictures": {
               "default": null,
-              "description": "Up to the first two inline pictures in the opening prompt, in record order.\nNull when not requested and empty when no pictures could be served.",
+              "description": "Copies of up to the first two pictures in the opening prompt, in record order.\nAgy copies can come from the validated conversation's upload directory.\nNull when not requested and empty when no pictures could be served.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/TrailPicture"
               },

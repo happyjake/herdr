@@ -1,4 +1,7 @@
-//! Picture copies from inline image blocks in the opening prompt.
+//! Picture copies from the opening prompt.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
@@ -6,6 +9,7 @@ use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 
 use crate::api::schema::{PromptTrailAgent, TrailPicture, TrailPictureMediaType};
 use crate::picture_resize::{area_average, ExifOrientation};
+use crate::platform::named_file;
 
 const MAX_PICTURES: usize = 2;
 const MAX_SOURCE_BYTES: usize = 20_000_000;
@@ -16,11 +20,16 @@ const JPEG_QUALITIES: [u8; 6] = [85, 75, 65, 55, 45, 35];
 
 #[derive(Default)]
 pub(crate) struct OpeningPictures {
-    entries: Vec<String>,
+    entries: Vec<PictureSource>,
+}
+
+enum PictureSource {
+    Inline(String),
+    Upload(PathBuf),
 }
 
 impl OpeningPictures {
-    pub(super) fn start(&mut self, agent: PromptTrailAgent, line: &mut Value) {
+    pub(super) fn start(&mut self, agent: PromptTrailAgent, path: &Path, line: &mut Value) {
         match agent {
             PromptTrailAgent::Claude => self.start_claude(line),
             PromptTrailAgent::Codex => self.start_inline(
@@ -31,10 +40,31 @@ impl OpeningPictures {
             PromptTrailAgent::Pi => {
                 self.start_inline(line.pointer_mut("/message/content"), "image", pi_inline)
             }
-            PromptTrailAgent::Agy => {
-                // The transcript's media entries hold paths instead of inline picture data.
-            }
+            PromptTrailAgent::Agy => self.start_agy(path, line),
         }
+    }
+
+    fn start_agy(&mut self, record: &Path, line: &Value) {
+        let Some(media) = line.get("media").and_then(Value::as_array) else {
+            return;
+        };
+        let Some(directory) = super::agy_upload_dir(record) else {
+            return;
+        };
+        let prefix = directory.to_str();
+        self.entries
+            .extend(media.iter().take(MAX_PICTURES).filter_map(|entry| {
+                let uri = entry.get("uri")?.as_str()?;
+                // An absolute reference must start in this conversation's upload directory.
+                let name = prefix
+                    .and_then(|prefix| uri.strip_prefix(prefix))
+                    .and_then(|suffix| suffix.strip_prefix(std::path::MAIN_SEPARATOR))
+                    .unwrap_or(uri);
+                if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':', '\0']) {
+                    return None;
+                }
+                Some(PictureSource::Upload(directory.join(name)))
+            }));
     }
 
     fn start_inline(
@@ -50,7 +80,8 @@ impl OpeningPictures {
                     .filter(|block| super::block_kind(block) == Some(kind))
                     .take(MAX_PICTURES)
                     .filter_map(extract)
-                    .filter(|data| data.len() <= MAX_SOURCE_BYTES.div_ceil(3) * 4),
+                    .filter(|data| data.len() <= MAX_SOURCE_BYTES.div_ceil(3) * 4)
+                    .map(PictureSource::Inline),
             );
         }
     }
@@ -67,7 +98,8 @@ impl OpeningPictures {
                     .iter_mut()
                     .filter(|block| super::block_kind(block) == Some("image"))
                     .take(MAX_PICTURES)
-                    .filter_map(claude_inline),
+                    .filter_map(claude_inline)
+                    .map(PictureSource::Inline),
             );
         }
     }
@@ -77,13 +109,33 @@ impl OpeningPictures {
     }
 
     pub(crate) fn copies(self) -> impl Iterator<Item = TrailPicture> {
-        self.entries.into_iter().filter_map(|data| {
+        self.entries.into_iter().filter_map(|source| {
             // Keep a decoder panic confined to the picture it was copying.
-            std::panic::catch_unwind(move || make_copy(&STANDARD.decode(data).ok()?))
-                .ok()
-                .flatten()
+            std::panic::catch_unwind(move || {
+                let bytes = match source {
+                    PictureSource::Inline(data) => STANDARD.decode(data).ok()?,
+                    PictureSource::Upload(path) => read_upload(&path)?,
+                };
+                make_copy(&bytes)
+            })
+            .ok()
+            .flatten()
         })
     }
+}
+
+fn read_upload(path: &Path) -> Option<Vec<u8>> {
+    let max_bytes = MAX_SOURCE_BYTES as u64;
+    if named_file::inspect(path).ok()?.size > max_bytes {
+        return None;
+    }
+    let file = named_file::open_read(path).ok()?;
+    if named_file::descriptor_facts(&file).ok()?.size > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn claude_inline(block: &mut Value) -> Option<String> {

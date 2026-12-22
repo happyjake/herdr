@@ -1180,3 +1180,76 @@ fn websocket_picture_fetch_survives_an_identical_unplaced_retransmission() {
     assert_eq!(after["result"]["fingerprint"], fingerprint, "{after}");
     assert_eq!(jpeg_dimensions(&image_bytes(&after)), [100, 50]);
 }
+
+#[test]
+fn websocket_prompt_trail_serves_the_first_two_agy_opening_pictures() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let home = base.join("home");
+    let conversation = home.join(".gemini/antigravity-cli/brain/picture-session");
+    let uploads = conversation.join(".user_uploaded");
+    let logs = conversation.join(".system_generated/logs");
+    fs::create_dir_all(&uploads).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    let media: Vec<_> = [10, 6, 15]
+        .into_iter()
+        .map(|width| {
+            let uri = uploads.canonicalize().unwrap().join(format!("{width}.jpg"));
+            jpeg_encoder::Encoder::new(fs::File::create(&uri).unwrap(), 85)
+                .encode(
+                    &vec![127; width as usize * 3],
+                    width,
+                    1,
+                    jpeg_encoder::ColorType::Rgb,
+                )
+                .unwrap();
+            json!({"mime_type":"image/jpeg","uri":uri})
+        })
+        .collect();
+    fs::write(
+        logs.join("transcript_full.jsonl"),
+        json!({
+            "type":"USER_INPUT", "source":"USER_EXPLICIT", "step_index":0, "status":"DONE",
+            "content":"<USER_REQUEST>\nCompare the samples.\n</USER_REQUEST>", "media":media
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = PictureServer::start_at(base, &[("HOME", home.to_str().unwrap())]);
+    let mut ws = WsClient::connect(server.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let reported = ws.request(&wire_request(
+        "pane.report_agent_session",
+        json!({
+            "pane_id":server.pane, "source":"herdr:antigravity_cli", "agent":"agy", "seq":1,
+            "agent_session_id":"picture-session", "session_start_source":"startup"
+        }),
+    ));
+    assert_eq!(reported["result"]["type"], "ok", "{reported}");
+    let text = ws.request(&wire_request(
+        "pane.prompt_trail",
+        json!({"pane_id":server.pane}),
+    ));
+    assert_eq!(
+        text["result"]["trail"]["opening"]["head"],
+        "Compare the samples."
+    );
+    assert_eq!(
+        text["result"]["trail"].get("pictures"),
+        Some(&Value::Null),
+        "{text}"
+    );
+
+    let pictured = ws.request(&wire_request(
+        "pane.prompt_trail",
+        json!({"pane_id":server.pane, "pictures":true}),
+    ));
+    assert!(pictured["result"]["reason"].is_null(), "{pictured}");
+    let pictures = pictured["result"]["trail"]["pictures"].as_array().unwrap();
+    assert_eq!(pictures.len(), 2, "{pictured}");
+    for (picture, width) in pictures.iter().zip([10, 6]) {
+        assert_eq!(picture["media_type"], "image/jpeg");
+        let jpeg = STANDARD.decode(picture["data"].as_str().unwrap()).unwrap();
+        assert_eq!(jpeg_dimensions(&jpeg), [width, 1]);
+    }
+}

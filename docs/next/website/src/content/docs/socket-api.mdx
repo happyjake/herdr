@@ -229,6 +229,19 @@ exactly the last three, or all prompts when there are fewer. Both new fields
 are always serialized, as `earlier: []` and `summary: null` when absent.
 Older captures that omit them still deserialize.
 
+Set `pictures: true` to request JPEG copies of the first two pictures in the
+opening prompt, in record order. `pictures` is null when omitted from the
+request and an empty list when no copy can be served. Claude, Codex, and pi
+copies use inline image data. The only files named by a record that Herdr
+reads for pictures are agy opening attachments directly inside the
+conversation's `.user_uploaded` directory. Herdr derives that directory from
+the validated transcript path and accepts a bare filename or an absolute
+path with that directory prefix and a single filename. It opens regular
+files without following symbolic links. The picture worker reads them under
+the request deadline and applies the same 20,000,000-byte and
+64,000,000-pixel source limits as for inline pictures. Missing or refused
+files are omitted from the picture list.
+
 `summary` is `{ text, at, kind }` from the newest Claude, pi, or agy compaction
 (checkpoint), with its timestamp in Unix seconds or null. Only a nonempty recognized work
 (`kind: "current"`) or request (`kind: "request"`) section is served, with

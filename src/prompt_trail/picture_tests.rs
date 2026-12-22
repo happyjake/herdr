@@ -956,21 +956,173 @@ fn pi_text_only_trails_decode_no_pictures() {
     assert_inline_pictures_are_not_decoded_by_text_only_read(PromptTrailAgent::Pi);
 }
 
+struct AgyPictureRecord {
+    home: FixtureHome,
+    uploads: PathBuf,
+}
+
+impl AgyPictureRecord {
+    const CONVERSATION: &str = ".gemini/antigravity-cli/brain/picture-session";
+
+    fn new() -> Self {
+        let home = FixtureHome::new();
+        let uploads = home
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(Self::CONVERSATION)
+            .join(".user_uploaded");
+        std::fs::create_dir_all(&uploads).unwrap();
+        Self { home, uploads }
+    }
+
+    fn write(&self, rows: &[Value]) -> PathBuf {
+        let jsonl = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.home.write(
+            &format!(
+                "{}/.system_generated/logs/transcript_full.jsonl",
+                Self::CONVERSATION
+            ),
+            &jsonl,
+        );
+        agy_record(self.home.path(), "picture-session").unwrap()
+    }
+
+    fn image(&self, name: &str, width: u32) -> PathBuf {
+        let path = self.uploads.join(name);
+        std::fs::write(&path, solid(width, 3)).unwrap();
+        path
+    }
+}
+
+fn agy_picture_row(text: &str, uris: &[&Path]) -> Value {
+    let media: Vec<_> = uris
+        .iter()
+        .map(|uri| json!({"mime_type":"image/png","uri":uri}))
+        .collect();
+    json!({
+        "type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "status": "DONE",
+        "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"),
+        "media": media
+    })
+}
+
+fn agy_picture_widths(trail: PromptTrail) -> Vec<u32> {
+    trail
+        .pictures
+        .unwrap()
+        .iter()
+        .map(|picture| picture.width)
+        .collect()
+}
+
 #[test]
 fn agy_opening_pictures_ignore_media_paths() {
-    let fixture = FixtureHome::new();
-    let image = fixture.path().join("named-picture.png");
+    let fixture = AgyPictureRecord::new();
+    let image = fixture
+        .home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("named-picture.png");
     std::fs::write(&image, solid(5, 3)).unwrap();
-    let path = record(
-        &fixture,
-        &[json!({
-            "type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "status": "DONE",
-            "content": format!("<USER_REQUEST>\nCompare the sample.\n</USER_REQUEST>\n\
-                <ADDITIONAL_METADATA>\nAttached image:\n- {}\n</ADDITIONAL_METADATA>", image.display()),
-            "media": [{"mime_type": "image/png", "uri": image}]
-        })],
-    );
+    // A picture with the same name inside this conversation must not stand in
+    // for the outside attachment.
+    fixture.image("named-picture.png", 9);
+    let control = fixture.image("control.png", 7);
+    let mut row = agy_picture_row("Compare the sample.", &[&image, &control]);
+    row["content"] = json!(format!(
+        "<USER_REQUEST>\nCompare the sample.\n</USER_REQUEST>\n\
+        <ADDITIONAL_METADATA>\nAttached image:\n- {}\n</ADDITIONAL_METADATA>",
+        image.display()
+    ));
+    let path = fixture.write(&[row]);
     let trail = pictured_without_opening_path(&path, PromptTrailAgent::Agy, &image);
-    assert_eq!(trail.opening.unwrap().head, "Compare the sample.");
-    assert_eq!(trail.pictures, Some(vec![]));
+    assert_eq!(trail.opening.as_ref().unwrap().head, "Compare the sample.");
+    assert_eq!(agy_picture_widths(trail), [7]);
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_opening_pictures_refuse_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = AgyPictureRecord::new();
+    let control = fixture.image("control.png", 7);
+    let link = fixture.uploads.join("alias.png");
+    symlink(&control, &link).unwrap();
+    let path = fixture.write(&[agy_picture_row("Compare the sample.", &[&link, &control])]);
+    assert_eq!(
+        agy_picture_widths(pictured(&path, PromptTrailAgent::Agy)),
+        [7]
+    );
+
+    let moved = fixture.uploads.with_file_name("moved-uploads");
+    std::fs::rename(&fixture.uploads, &moved).unwrap();
+    symlink(&moved, &fixture.uploads).unwrap();
+    assert_eq!(
+        pictured(&path, PromptTrailAgent::Agy).pictures,
+        Some(vec![])
+    );
+}
+
+#[test]
+fn agy_opening_pictures_omit_files_that_vanish_before_copying() {
+    let fixture = AgyPictureRecord::new();
+    let missing = fixture.image("vanishing.png", 5);
+    let control = fixture.image("control.png", 7);
+    let path = fixture.write(&[agy_picture_row(
+        "Compare the sample.",
+        &[&missing, &control],
+    )]);
+    let pending = read_for_pictures(&path, PromptTrailAgent::Agy).unwrap();
+    std::fs::remove_file(missing).unwrap();
+    assert_eq!(pending.trail.opening.unwrap().head, "Compare the sample.");
+    let widths: Vec<_> = pending
+        .sources
+        .copies()
+        .map(|picture| picture.width)
+        .collect();
+    assert_eq!(widths, [7]);
+}
+
+#[test]
+fn agy_opening_pictures_refuse_oversized_files() {
+    let fixture = AgyPictureRecord::new();
+    let oversized = fixture.image("oversized.png", 5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized)
+        .unwrap()
+        .set_len(20_000_001)
+        .unwrap();
+    let control = fixture.image("control.png", 7);
+    let path = fixture.write(&[agy_picture_row(
+        "Compare the sample.",
+        &[&oversized, &control],
+    )]);
+    assert_eq!(
+        agy_picture_widths(pictured(&path, PromptTrailAgent::Agy)),
+        [7]
+    );
+}
+
+#[test]
+fn agy_opening_pictures_ignore_attachments_on_later_prompts() {
+    let fixture = AgyPictureRecord::new();
+    fixture.image("opening.png", 7);
+    let later = fixture.image("later.png", 5);
+    let mut later = agy_picture_row("Compare this one too.", &[&later]);
+    later["step_index"] = json!(1);
+    let path = fixture.write(&[
+        agy_picture_row("Compare the sample.", &[Path::new("opening.png")]),
+        later,
+    ]);
+    let trail = pictured(&path, PromptTrailAgent::Agy);
+    assert_eq!(trail.count, 2);
+    assert_eq!(agy_picture_widths(trail), [7]);
 }
