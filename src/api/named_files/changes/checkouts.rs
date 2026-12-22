@@ -28,7 +28,7 @@ use super::{
     PrepareError, HOLD, RETRY_MS,
 };
 
-const CHECKOUT_LIMIT: usize = 40;
+pub(super) const CHECKOUT_LIMIT: usize = 40;
 pub(super) const REPOSITORY_LIMIT: usize = 16;
 const CUT_FILES: usize = 256;
 const GRANTS_PER_PANE: usize = 256;
@@ -172,14 +172,15 @@ pub(super) fn family_reach(
     let mut family_roots: HashSet<_> = own.iter().map(|repo| &repo.root).collect();
     let mut started = Vec::new();
     for (repo, _) in family {
-        if family_roots.len() == super::work::SECTION_LIMIT && !family_roots.contains(&repo.root) {
-            continue;
+        if !commons.contains(&repo.common_dir) {
+            if repositories.len() >= REPOSITORY_LIMIT {
+                continue;
+            }
+            commons.insert(repo.common_dir.clone());
+            repositories.push(repo.clone());
         }
         if family_roots.insert(&repo.root) {
             started.push(repo.clone());
-        }
-        if commons.insert(repo.common_dir.clone()) {
-            repositories.push(repo.clone());
         }
     }
     Reach {

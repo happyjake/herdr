@@ -146,6 +146,14 @@ pub(super) struct WorkEvidence {
 }
 
 impl WorkEvidence {
+    /// Whether the last read refused the checkout. A refused checkout is
+    /// not shown and takes no section's place.
+    pub(super) fn refused(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::RepositoryRefused))
+    }
+
     /// When the checkout last changed. Only a work read looks at the times,
     /// so a later list or count of its changes leaves the last one standing
     /// for as long as it finds any.

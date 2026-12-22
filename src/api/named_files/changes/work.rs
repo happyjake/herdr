@@ -24,7 +24,7 @@ use super::{
 mod named;
 pub(in crate::api::named_files) use named::NamedDiscovery;
 
-pub(super) const SECTION_LIMIT: usize = 12;
+const SECTION_LIMIT: usize = 12;
 const FILE_LIMIT: usize = 500;
 const SECTION_FILE_LIMIT: usize = 100;
 // Matches the age at which the pane.changes client needs a newer answer.
@@ -514,10 +514,7 @@ pub(super) fn search_checkouts(
                 return None;
             }
             let evidence = lane.work_evidence(&candidate.repo, listing);
-            if matches!(
-                evidence.latest.as_ref().map(|ready| ready.answer.as_ref()),
-                Some(Answer::RepositoryRefused)
-            ) {
+            if evidence.refused() {
                 return None;
             }
             if !candidate.definite()
@@ -615,6 +612,7 @@ fn refresh_needed(
     entry: &Entry,
     count_only: bool,
     section: bool,
+    beyond: bool,
     named_at: Option<Instant>,
 ) -> bool {
     let Some(kept) = &entry.evidence.latest else {
@@ -627,7 +625,7 @@ fn refresh_needed(
     {
         return true;
     }
-    if section {
+    if section && !beyond {
         (candidate.own && matches!(kept.answer.as_ref(), Answer::RepositoryRefused))
             || kept.finished.elapsed() >= section_fresh_for(candidate.own)
     } else {
@@ -667,21 +665,24 @@ fn queue(
         let section = candidate.definite()
             || candidate.named_in(entry.evidence.listed.as_ref())
             || candidate.written_in(entry.evidence.listed.as_ref(), &prepared.written);
-        if section {
-            work += 1;
-            if work > section_limit() {
-                continue;
-            }
+        work += usize::from(section && !entry.evidence.refused());
+        // A section beyond the limit is only counted, and less often. The
+        // time of its last change decides whether it takes another's place.
+        let beyond = section && work > section_limit();
+        if beyond && work > checkouts::CHECKOUT_LIMIT {
+            continue;
         }
         let named_at = candidate
             .named
             .as_ref()
             .and_then(|named| named.newest_at(&prepared.table))
             .map(|at| at.time);
+        let count_only = count_only || beyond;
         if refresh_needed(
             entry,
             count_only,
             section,
+            beyond,
             named_at.max(candidate.written_at),
         ) {
             entry.wants = true;
@@ -967,6 +968,11 @@ fn render(
         work += 1;
         if work > section_limit() {
             more += 1;
+            // Its first count can still give it a place.
+            if held.is_none() {
+                pending += usize::from(running);
+                partial |= entry.wants;
+            }
             continue;
         }
         let header = entry.evidence.display_header(

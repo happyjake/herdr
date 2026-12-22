@@ -890,6 +890,117 @@ fn work_caps_sections_and_sums_only_the_sections_in_the_reply() {
 }
 
 #[test]
+fn work_gives_the_oldest_started_checkout_a_section_when_only_it_has_changes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(&fixture, &pane);
+    started(&by, &pane, &checkout(&fixture, "early"));
+    for index in 0..12 {
+        started(&by, &pane, &linked(&own, &format!("clean-{index:02}")));
+    }
+    by.stop();
+    let result = work_until(&fixture, &pane, true, |reply| {
+        reply["pending"] == 0 && names(reply).contains(&"early")
+    });
+    assert_eq!(names(&result)[..2], ["own", "early"], "{result}");
+    assert_eq!(sections(&result).len(), 12, "{result}");
+    assert_eq!(result["more"], 2, "{result}");
+    assert_eq!(result["total"], 1, "{result}");
+    let list = listed_work(&fixture, &pane, 12);
+    let early = section(&list, "early");
+    changed_ids(
+        &fixture,
+        &pane,
+        &early["checkout"]["id"],
+        &early["files"][0]["id"],
+    );
+}
+
+#[test]
+fn work_counts_a_checkout_beyond_the_section_limit_at_the_slower_period() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+        ("HERDR_TEST_WORK_SECTION_LIMIT", "2"),
+        ("HERDR_TEST_WORK_SECTION_REFRESH_MS", "250"),
+        ("HERDR_TEST_WORK_NAMED_REFRESH_MS", "6000"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(fixture, &pane);
+    let spare = fixture.home.join("spare");
+    repo(&spare, "main");
+    started(&by, &pane, &spare);
+    started(&by, &pane, &checkout(fixture, "shown"));
+    by.stop();
+    let first = listed_work(fixture, &pane, 2);
+    assert_eq!(names(&first), ["own", "shown"], "{first}");
+    assert_eq!(first["more"], 1, "{first}");
+    lane_quiet(&stand_in);
+    let before = lane_calls(&stand_in).len();
+    assert!(!calls_to(&stand_in, 0, "spare").is_empty());
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(300));
+        work(fixture, &pane, false);
+    }
+    assert!(!calls_to(&stand_in, before, "shown").is_empty());
+    let extra = calls_to(&stand_in, before, "spare");
+    assert!(extra.is_empty(), "{extra:#?}");
+
+    fs::write(spare.join("base.txt"), "changed last\n").unwrap();
+    let moved = work_until(fixture, &pane, true, |reply| {
+        names(reply) == ["own", "spare"]
+    });
+    assert_eq!(moved["total"], 1, "{moved}");
+    let counts = calls_to(&stand_in, 0, "spare");
+    assert!(
+        !counts.iter().any(|call| call.contains(" --numstat ")),
+        "{counts:#?}"
+    );
+    let list = listed_work(fixture, &pane, 2);
+    assert_eq!(section(&list, "spare")["files"][0]["path"], "base.txt");
+}
+
+#[test]
+fn work_dates_a_checkout_beyond_the_limit_that_only_the_checkout_list_counted() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_WORK_SECTION_LIMIT", "2")],
+    );
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(&fixture, &pane);
+    for name in ["left", "right"] {
+        started(&by, &pane, &checkout(&fixture, name));
+    }
+    by.stop();
+    let catalog = checkouts(&fixture, &pane);
+    let id = |name: &str| super::checkouts::entry(&catalog, name)["id"].to_string();
+    // Without change times the smaller id would keep the only free place.
+    let mut others = ["left", "right"];
+    others.sort_by_key(|name| id(name));
+    let [first, last] = others;
+    fs::File::open(fixture.home.join(first).join("base.txt"))
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        )
+        .unwrap();
+    let result = work_until(&fixture, &pane, true, |reply| {
+        names(reply) == ["own", last] && reply["pending"] == 0
+    });
+    assert_eq!(result["more"], 1, "{result}");
+}
+
+#[test]
 fn work_own_can_take_the_whole_file_budget_and_earlier_sections_cut_later_ones() {
     let _lock = test_lock();
     let stand_in = stand_in(&[
