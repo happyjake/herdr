@@ -315,7 +315,11 @@ pub(super) fn neighbours<'a>(
             keep_best(
                 &mut pairs,
                 PAIR_LIMIT + SURPLUS,
-                (test == source_test, std::cmp::Reverse(shared), path),
+                (
+                    test == source_test,
+                    std::cmp::Reverse(shared),
+                    path.as_os_str(),
+                ),
             );
         }
     }
@@ -323,7 +327,7 @@ pub(super) fn neighbours<'a>(
         pair: pairs
             .into_sorted_vec()
             .into_iter()
-            .map(|(_, _, path)| path)
+            .map(|(_, _, path)| Path::new(path))
             .collect(),
         folder,
         folder_total,
@@ -344,4 +348,27 @@ fn pair_word(name: &str) -> (&str, bool) {
         }
     }
     (stem, marked_extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equally_near_pairs_follow_their_path_bytes() {
+        let index = Index::for_test(
+            &[
+                "lib/widget.rs",
+                "src-test/widget_test.rs",
+                "src/widget_test.rs",
+            ]
+            .map(Path::new),
+            false,
+        );
+        let near = neighbours(&index, &[true; 3], Path::new("lib/widget.rs"), || Ok(())).unwrap();
+        assert_eq!(
+            near.pair,
+            ["src-test/widget_test.rs", "src/widget_test.rs"].map(Path::new)
+        );
+    }
 }

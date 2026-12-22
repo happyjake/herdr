@@ -72,6 +72,23 @@ struct VerdictState {
 }
 
 impl Index {
+    #[cfg(test)]
+    pub(super) fn for_test(paths: &[&Path], truncated: bool) -> Self {
+        Self {
+            entries: paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).into(),
+                    folded: "".into(),
+                })
+                .collect(),
+            truncated,
+            took_ms: 0,
+            checkout: None,
+            verdicts: Verdicts::default(),
+        }
+    }
+
     pub(in crate::api::named_files::changes) fn path_count(&self) -> usize {
         self.entries.len()
     }
@@ -196,6 +213,10 @@ pub(in crate::api::named_files::changes) fn verdicts(
         .state
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    if state.generation > Some(generation) {
+        // The caller's policy was replaced: the newer one's pass goes on.
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if state.generation != Some(generation) || (state.entries.is_none() && !state.running) {
         *state = VerdictState {
             generation: Some(generation),
@@ -445,22 +466,6 @@ mod level_tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn index(paths: &[&Path], truncated: bool) -> Index {
-        Index {
-            entries: paths
-                .iter()
-                .map(|path| Entry {
-                    path: (*path).into(),
-                    folded: "".into(),
-                })
-                .collect(),
-            truncated,
-            took_ms: 0,
-            checkout: None,
-            verdicts: Verdicts::default(),
-        }
-    }
-
     fn cut(
         index: &Index,
         folder: &Path,
@@ -472,7 +477,7 @@ mod level_tests {
 
     #[test]
     fn tree_slice_range_distinguishes_slash_from_adjacent_bytes_and_shared_prefixes() {
-        let list = index(
+        let list = Index::for_test(
             &[
                 "a",
                 "a-",
@@ -502,7 +507,7 @@ mod level_tests {
 
     #[test]
     fn tree_slice_range_keeps_a_cut_bound_and_counts_a_hidden_folder_once() {
-        let list = index(
+        let list = Index::for_test(
             &["a/first", "a/second", "b/first", "b/second", "c"].map(Path::new),
             true,
         );
@@ -522,7 +527,7 @@ mod level_tests {
         use std::os::unix::ffi::OsStrExt;
         let paths = [b"a/\x80.txt".as_slice(), b"a/\xff.txt", b"ab/file"];
         let paths = paths.map(|path| Path::new(OsStr::from_bytes(path)));
-        let list = index(&paths, false);
+        let list = Index::for_test(&paths, false);
         assert_eq!(
             cut(&list, Path::new("a"), &[true; 3]),
             (
@@ -535,5 +540,38 @@ mod level_tests {
                 false
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_request_with_an_older_policy_leaves_the_pass_of_the_newer_one_running() {
+        let index = Index::for_test(&[], false);
+        *index.verdicts.state.lock().unwrap() = VerdictState {
+            generation: Some(2),
+            entries: None,
+            running: true,
+        };
+        let answer = Arc::new(Answer::Indexed(Box::new(index)));
+        let older = Arc::new(PolicySnapshot {
+            policy: Policy::for_server(&crate::config::NamedFilesConfig::default()),
+            answers: Mutex::default(),
+            generation: 1,
+        });
+        let hold = Hold {
+            deadline: Instant::now() + Duration::from_millis(20),
+            cancelled: &|| false,
+        };
+        assert!(verdicts(&answer, Path::new("/"), &older, || true, hold).is_err());
+        let Answer::Indexed(index) = answer.as_ref() else {
+            unreachable!()
+        };
+        let state = index.verdicts.state.lock().unwrap();
+        assert_eq!(state.generation, Some(2));
+        assert!(state.running);
     }
 }

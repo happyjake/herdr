@@ -197,6 +197,28 @@ fn parse(mut input: impl BufRead, source: &Path) -> io::Result<Vec<(PathBuf, u16
         }
     }
     let mut paths: Vec<_> = counts.into_iter().collect();
-    paths.sort_unstable_by(|(left, lc), (right, rc)| rc.cmp(lc).then_with(|| left.cmp(right)));
+    paths.sort_unstable_by(|(left, lc), (right, rc)| {
+        rc.cmp(lc)
+            .then_with(|| left.as_os_str().cmp(right.as_os_str()))
+    });
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_changed_together_equally_often_follow_their_bytes() {
+        let output = b"\0one\0\nsource.rs\0src/peer.rs\0src-test/peer.rs\0";
+        let paths: Vec<_> = parse(&output[..], Path::new("source.rs"))
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            ["src-test/peer.rs", "src/peer.rs"].map(PathBuf::from)
+        );
+    }
 }
