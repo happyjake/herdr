@@ -63,7 +63,7 @@ fn run_shell_hook_with_env(
 
     let server = thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_millis(700);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -90,6 +90,7 @@ fn run_shell_hook_with_env(
         .arg(hook_path)
         .args(args)
         .env("HERDR_ENV", "1")
+        .env("HERDR_BIN_PATH", env!("CARGO_BIN_EXE_herdr"))
         .env("HERDR_SOCKET_PATH", &socket_path)
         .env("HERDR_PANE_ID", "p_test")
         .env_remove("CODEX_THREAD_ID")

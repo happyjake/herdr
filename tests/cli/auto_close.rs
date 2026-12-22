@@ -317,7 +317,7 @@ fn auto_close_background_process_spares_a_plain_shell() {
     assert_eq!(session.plan()["spared"][0]["exemption"], "not-bare-prompt");
     thread::sleep(Duration::from_secs(2));
     assert!(session.reports().is_empty());
-    session.request("pane.send_input", json!({"pane_id":session.pane,"text":"kill $(jobs -p); wait; printf 'CHILD%s\\n' _STOPPED","keys":["Enter"]}));
+    session.request("pane.send_input", json!({"pane_id":session.pane,"text":"kill $!; wait; printf 'CHILD%s\\n' _STOPPED","keys":["Enter"]}));
     assert!(wait_until(
         Duration::from_secs(5),
         Duration::from_millis(50),
