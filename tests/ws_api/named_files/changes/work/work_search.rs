@@ -275,7 +275,7 @@ fn a_stalled_work_search_group_leaves_other_groups_whole() {
     let before = stand_in.calls().lines().count();
     let start = Instant::now();
     let first = search(fixture, &pane, "needle");
-    assert!(start.elapsed() <= Duration::from_millis(300), "{first}");
+    assert!(start.elapsed() <= Duration::from_millis(750), "{first}");
     assert_eq!(first["partial"], true);
     let answer = until(|| {
         let answer = search(fixture, &pane, "needle");

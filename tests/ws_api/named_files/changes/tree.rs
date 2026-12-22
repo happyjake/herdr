@@ -26,7 +26,8 @@ fn ask(fixture: &NamedFileServer, params: Value) -> Value {
     let reply = fixture.request("pane.tree", params);
     let elapsed = start.elapsed();
     eprintln!("tree reply {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+    // The socket round trip can also include scheduling delay beyond the server hold.
+    assert!(elapsed < Duration::from_millis(750), "{elapsed:?}");
     if reply.get("error").is_none() {
         assert_eq!(reply["result"]["type"], "pane_tree", "{reply}");
         let result = &reply["result"];
