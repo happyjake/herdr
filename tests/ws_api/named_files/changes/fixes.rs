@@ -96,6 +96,45 @@ fn a_kept_missing_patch_checks_for_new_edits() {
 }
 
 #[test]
+fn the_next_patch_tap_retries_a_git_failure() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("patch-failure");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let fault = root.join(".git/fail");
+    fs::write(&fault, "").unwrap();
+    let failed = open(fixture, &pane, id);
+    assert_eq!(failed["error"]["code"], "git_failed", "{failed}");
+    fs::remove_file(fault).unwrap();
+    let recovered = open(fixture, &pane, id);
+    assert_eq!(recovered["result"]["kind"], "edited", "{recovered}");
+}
+
+#[test]
+fn a_failed_patch_reports_busy_when_no_checkout_slot_is_available() {
+    let _lock = test_lock();
+    let stand_in = StandIn::start();
+    let (root, pane) = stand_in.checkout("patch-failure");
+    let fixture = &stand_in.fixture;
+    let report = listed(fixture, &pane);
+    let id = &file(&report, "base.txt")["id"];
+    let fault = root.join(".git/fail");
+    fs::write(&fault, "").unwrap();
+    let failed = open(fixture, &pane, id);
+    assert_eq!(failed["error"]["code"], "git_failed", "{failed}");
+    let checkouts: Vec<_> = (0..4).map(|n| stand_in.checkout(&n.to_string())).collect();
+    for (root, pane) in &checkouts {
+        fs::write(root.join(".git/stall"), "").unwrap();
+        assert_eq!(count_once(fixture, pane)["partial"], true);
+    }
+    fs::remove_file(fault).unwrap();
+    let reply = fixture.request("pane.change.open", json!({"pane_id":pane,"id":id}));
+    assert_eq!(reply["error"]["code"], "changes_busy", "{reply}");
+}
+
+#[test]
 fn a_kept_missing_link_patch_does_not_hide_a_new_link_spelling() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
@@ -119,6 +158,50 @@ fn a_kept_missing_link_patch_does_not_hide_a_new_link_spelling() {
     set_target("./base.txt");
     let answer = open(&fixture, &pane, id);
     assert_eq!(answer["result"]["kind"], "edited", "{answer}");
+}
+
+#[test]
+fn a_retargeted_link_patch_is_fresh_for_directories_and_missing_paths() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    for folder in ["first-dir", "second-dir"] {
+        fs::create_dir(root.join(folder)).unwrap();
+    }
+    let links = [
+        ("folder-link.txt", "first-dir", "second-dir"),
+        ("dangling-link.txt", "missing-first", "missing-second"),
+    ];
+    for (name, _, _) in links {
+        std::os::unix::fs::symlink("base.txt", root.join(name)).unwrap();
+    }
+    commit(&root);
+    let retarget = |name, target| {
+        let link = root.join(name);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    };
+    for (name, first, _) in links {
+        retarget(name, first);
+    }
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    for (name, first, second) in links {
+        let id = &file(&report, name)["id"];
+        let before = open(&fixture, &pane, id);
+        assert!(before["result"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("+{first}\n")));
+        retarget(name, second);
+        let after = open(&fixture, &pane, id);
+        assert!(after["result"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("+{second}\n")));
+        assert_ne!(before["result"]["hash"], after["result"]["hash"]);
+    }
 }
 
 #[test]

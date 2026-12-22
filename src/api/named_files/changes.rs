@@ -742,12 +742,11 @@ fn prepare(
             } => Some((observed_version, comparison, inputs)),
             _ => None,
         };
-        let marks = matches!(work.query, Query::Hunks(_));
         let working = root.join(path);
         let valid = !working
             .symlink_metadata()
             .is_ok_and(|stat| stat.is_symlink())
-            && stamps.map_or(!marks, |(version, comparison, inputs)| {
+            && stamps.is_some_and(|(version, comparison, inputs)| {
                 comparison.is_some()
                     && inputs.is_some()
                     && checkout::snapshot::HunkInputs::read(&repo, path) == *inputs
