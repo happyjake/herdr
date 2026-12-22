@@ -399,6 +399,31 @@ fn change_review_saturated_lane_answers_busy_without_queueing() {
 }
 
 #[test]
+fn a_pane_inside_git_metadata_has_no_checkout() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root.join(".git/objects"));
+    let answer = listed(&fixture, &pane);
+    assert_eq!(answer["reason"], "no_checkout", "{answer}");
+}
+
+#[test]
+fn a_missing_git_alternate_does_not_hide_checkout_changes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    fs::write(root.join(".git/objects/info/alternates"), "absent-store\n").unwrap();
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let answer = listed(&fixture, &pane);
+    assert_eq!(answer["total"], 1, "{answer}");
+}
+
+#[test]
 fn change_review_caps_keep_true_totals_and_end_the_patch_on_a_line() {
     const PATCH_LIMIT: usize = 1_048_576;
     let _lock = test_lock();

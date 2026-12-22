@@ -71,7 +71,19 @@ impl Repository {
         for root in cwd.ancestors() {
             let marker = root.join(".git");
             match marker.symlink_metadata() {
-                Ok(_) => return Self::resolve(root, policy),
+                Ok(_) => {
+                    let repo = Self::resolve(root, policy)?;
+                    let inside_metadata = |path: &Path| {
+                        path.starts_with(&repo.git_dir) || path.starts_with(&repo.common_dir)
+                    };
+                    return if inside_metadata(cwd)
+                        || cwd.canonicalize().is_ok_and(|path| inside_metadata(&path))
+                    {
+                        Err(DiscoveryError::Missing)
+                    } else {
+                        Ok(repo)
+                    };
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(DiscoveryError::Invalid),
             }
@@ -161,7 +173,14 @@ impl Repository {
                     continue;
                 }
                 let path = alternate_path(line)?;
-                remaining.push(directory(policy, &store.join(path))?);
+                match policy.judge_place(&store.join(path)) {
+                    Ok(path) if path.symlink_metadata().is_ok_and(|stat| stat.is_dir()) => {
+                        remaining.push(path);
+                    }
+                    Err(Refusal::Gone) => {}
+                    Err(Refusal::Refused) => return Err(DiscoveryError::Refused),
+                    Ok(_) => return Err(DiscoveryError::Invalid),
+                }
             }
         }
         Ok(Self {
