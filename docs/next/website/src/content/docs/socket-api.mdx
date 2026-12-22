@@ -1916,7 +1916,9 @@ answer time, as a change list row is judged, skipping a path reached
 through a link that leads elsewhere so the next match takes its place;
 the counts can therefore include paths that cannot be listed. The server searches up to 200,000 paths in index order and
 sends `truncated: true` if the index contains more. Held tracked paths
-are searched in memory while the index stays current. The least recently
+are searched in memory while the index stays current. A failed read of
+the index answers `reason: "git_failed"` for two seconds, and a later
+request reads it again. The least recently
 used path lists are evicted to keep up to 16 lists and 1,600,000 paths.
 
 `checkout`, `partial`, `age_ms`, `took_ms`, and `retry_ms` follow the
@@ -1969,13 +1971,19 @@ The own section comes first, followed by counted sections ordered by
 sections ordered by their newest pane. Ties use the checkout id.
 `changed_ms` comes from uncommitted file modification times among the
 first 200 rows and the last recorded HEAD movement when the checkout is
-ahead. It is absent when neither time is known. The reply sums `total`
-and `hidden` over the counted sections. `more` counts work checkouts
-beyond the twelve-section limit.
+ahead. It is absent when neither time is known. When `pane.changes` or
+`pane.checkouts` read the checkout last, the section keeps the last known
+time while `total` is above zero. The reply sums `total` and `hidden`
+over the counted sections. `more` counts work checkouts beyond the
+twelve-section limit. The server also counts those when they are first
+seen, after a new name or write in them, and about once a minute, up to
+40 work checkouts in all. A checkout with newer changes then takes a
+section from one with older changes.
 
 The 250 ms hold applies regardless of the time any checkout takes.
 `pending` counts checkouts with work running or waiting for facts or
-counts, including checkouts still being checked for named changes. A checkout awaiting
+counts, including checkouts still being checked for named changes and
+those beyond the section limit until their first count. A checkout awaiting
 facts has no section. A section awaiting counts has its header and
 reasons. A counted section includes `total`, `hidden`, `age_ms`, and
 `ahead` when known. A failed count with known checkout facts carries
@@ -2058,7 +2066,8 @@ hold up to five rows each, or 50 for a single group. Read more rows with
 `pane.file.search` using the same query and the group's checkout id.
 
 A group that is still being read carries only its checkout. A group whose
-read fails carries `reason: "git_failed"`. The reply's `pending` counts
+read fails carries `reason: "git_failed"`. A request more than two seconds
+after the failure reads it again. The reply's `pending` counts
 work checkouts whose facts are still being read. When anything is pending
 the reply includes `partial: true` and `retry_ms: 500`. Ready groups can
 be served again without ranking while the query and index stamp hold and
@@ -2075,7 +2084,7 @@ worktrees. The server finds a named path's checkout on the file system
 from the first folder above it holding `.git`. A file in a
 linked worktree brings in its repository, a file in a submodule brings in
 the submodule's own repository, and a file outside any checkout brings in
-nothing. The pane's own repository and repositories of started sections
+nothing. The pane's own repository and repositories of started checkouts
 come first, followed by Written files' repositories. Named files and
 opened Named folders fill the remaining places under sixteen repositories,
 most recently printed or opened first. When further repositories with
