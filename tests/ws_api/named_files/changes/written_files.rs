@@ -572,13 +572,13 @@ fn written_files_a_second_repository_is_work_until_the_write_lands() {
         json!({"pane_id":pane,"checkout_id":checkout}),
     );
     assert_eq!(answer["result"]["type"], "pane_changes");
-    let listed = reply(&fixture, "pane.checkouts", json!({"pane_id":pane}));
-    assert!(listed["result"]["checkouts"]
-        .as_array()
-        .is_some_and(|rows| {
-            rows.iter()
-                .any(|entry| &entry["id"] == checkout && entry["work"] == true)
-        }));
+    // A reply without the checkout's row only says that git still runs.
+    let row = eventually(|| {
+        let listed = reply(&fixture, "pane.checkouts", json!({"pane_id":pane}));
+        let rows = listed["result"]["checkouts"].as_array()?;
+        rows.iter().find(|entry| &entry["id"] == checkout).cloned()
+    });
+    assert_eq!(row["work"], true, "{row}");
     commit(&other);
     eventually(|| {
         let work = ask(&fixture, &pane, WORK);

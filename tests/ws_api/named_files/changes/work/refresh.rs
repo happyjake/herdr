@@ -50,8 +50,17 @@ fn refreshes_after_edit(count_only: bool, own: bool, poll: Duration) {
     assert_eq!(first["retry_ms"], ordinary["retry_ms"], "{first}");
     fs::remove_file(stall).unwrap();
 
-    thread::sleep(Duration::from_millis(500));
-    let refreshed = work(fixture, &pane, count_only);
+    // The read that the poll started brings the edit. Until it ends, each
+    // reply asks for another retry.
+    let refreshed = until(|| {
+        thread::sleep(Duration::from_millis(500));
+        let reply = work(fixture, &pane, count_only);
+        if section(&reply, name)["total"] == 0 {
+            assert_eq!(reply["partial"], true, "{reply}");
+            return None;
+        }
+        Some(reply)
+    });
     let mut ordinary = changes();
     assert_eq!(section(&refreshed, name)["total"], 1, "{refreshed}");
     assert_eq!(refreshed["partial"], false, "{refreshed}");
