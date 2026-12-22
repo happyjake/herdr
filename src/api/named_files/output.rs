@@ -50,48 +50,101 @@ impl Seen {
             }
             return Vec::new();
         }
-        let offset = previous_offset(&previous.rows, &next.rows);
-        let new = next
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(line, row)| previous.rows.get(offset + line) != Some(row))
-            .collect();
+        let (mut old_start, forward_match) = prefix_in(&previous.rows, &next.rows);
+        let mut new_start = 0;
+        let extra_rows = next.rows.len().saturating_sub(previous.rows.len());
+        if extra_rows > 0 {
+            let (start, reverse_match) = prefix_in(&next.rows, &previous.rows);
+            if start <= extra_rows && reverse_match > forward_match {
+                old_start = 0;
+                new_start = start;
+            }
+        }
+        // Rows exposed above the old window were already printed.
+        let mut new = Vec::with_capacity(next.rows.len());
+        new.resize(new_start, false);
+        new.extend(
+            next.rows[new_start..]
+                .iter()
+                .enumerate()
+                .map(|(line, row)| previous.rows.get(old_start + line) != Some(row)),
+        );
         *previous = next;
         new
     }
 }
 
-/// Find where the longest prefix of the new read begins in the old read.
+/// Find the offset and length of the longest prefix of `pattern` in `rows`.
 /// The prefix table handles repeated terminal rows in linear time.
-fn previous_offset(previous: &[u64], next: &[u64]) -> usize {
-    if next.is_empty() {
-        return 0;
+fn prefix_in(rows: &[u64], pattern: &[u64]) -> (usize, usize) {
+    if pattern.is_empty() {
+        return (0, 0);
     }
-    let mut prefix = vec![0; next.len()];
-    for line in 1..next.len() {
+    let mut prefix = vec![0; pattern.len()];
+    for line in 1..pattern.len() {
         let mut matched = prefix[line - 1];
-        while matched != 0 && next[matched] != next[line] {
+        while matched != 0 && pattern[matched] != pattern[line] {
             matched = prefix[matched - 1];
         }
-        prefix[line] = matched + usize::from(next[matched] == next[line]);
+        prefix[line] = matched + usize::from(pattern[matched] == pattern[line]);
     }
 
     let (mut matched, mut best, mut offset) = (0, 0, 0);
-    for (line, row) in previous.iter().enumerate() {
-        while matched != 0 && next[matched] != *row {
+    for (line, row) in rows.iter().enumerate() {
+        while matched != 0 && pattern[matched] != *row {
             matched = prefix[matched - 1];
         }
-        if next[matched] == *row {
+        if pattern[matched] == *row {
             matched += 1;
             if matched > best {
                 best = matched;
                 offset = line + 1 - matched;
             }
-            if matched == next.len() {
+            if matched == pattern.len() {
                 break;
             }
         }
     }
-    offset
+    (offset, best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wider_output_window_does_not_count_exposed_history_as_new() {
+        for (previous, next, expected) in [
+            (
+                "old tail\nold bottom",
+                "older row\nold tail\nold bottom\nnew row",
+                &[false, false, false, true][..],
+            ),
+            (
+                "old tail\nold bottom\nediting",
+                "old tail\nearlier edit\nold tail\nold bottom\nedited\nnew row",
+                &[false, false, false, false, true, true],
+            ),
+            (
+                "first\nsecond\nthird",
+                "second\nthird\nfourth\nfifth",
+                &[false, false, true, true],
+            ),
+            (
+                "first\nsecond\nthird",
+                "new output\nmore output\nfirst\nsecond",
+                &[true, true, true, true],
+            ),
+        ] {
+            let mut seen = Seen::default();
+            let window =
+                |revision, text| Window::new(ReadSource::Recent, ReadFormat::Text, revision, text);
+            assert!(seen.observe(window(1, previous)).is_empty());
+            assert_eq!(
+                seen.observe(window(2, next)),
+                expected,
+                "{previous:?} -> {next:?}"
+            );
+        }
+    }
 }
