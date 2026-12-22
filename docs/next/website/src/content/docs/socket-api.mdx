@@ -1778,7 +1778,8 @@ rule as the list. For untracked files
 the server builds an addition without following links. `bytes` is the full
 patch size before replacing invalid UTF-8. The returned patch stops at a line
 end within 1,048,576 bytes, measured before that replacement. Binary changes
-have `binary: true` and omit `patch`. Submodule
+have `binary: true` and omit `patch`. A binary file whose mode or name alone
+changed returns Git's header lines as its `patch` instead. Submodule
 changes also omit `patch` and report the available sides as `from_commit`
 and `to_commit`. An open that takes longer than 250 ms returns `pending: true`
 and `retry_ms: 500`. Repeat the same request to retrieve the patch. A held
