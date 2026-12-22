@@ -238,6 +238,11 @@ pub(super) struct Flight {
     work_header: OnceLock<(WorkCheckout, Option<u64>)>,
 }
 
+/// Whether a lease still runs and its pane is still open.
+fn still_waits((pane, until): &(Weak<PaneFiles>, Instant)) -> bool {
+    *until > Instant::now() && pane.upgrade().is_some_and(|pane| !pane.is_retired())
+}
+
 impl Flight {
     fn new(work: Work) -> Self {
         let waiters = Mutex::new(vec![(work.owner.clone(), Self::lease_end(&work.query))]);
@@ -306,12 +311,11 @@ impl Flight {
 
     /// Whether no other pane's request still waits for this flight.
     fn waits_only_for(&self, owner: &Weak<PaneFiles>) -> bool {
-        let now = Instant::now();
         self.waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .all(|(waiter, until)| waiter.ptr_eq(owner) || *until <= now)
+            .all(|waiter| waiter.0.ptr_eq(owner) || !still_waits(waiter))
     }
 
     fn wanted(&self) -> bool {
@@ -320,15 +324,12 @@ impl Flight {
         {
             return false;
         }
-        let now = Instant::now();
         let live = |waiters: &Mutex<Vec<(Weak<PaneFiles>, Instant)>>| {
             waiters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
-                .any(|(owner, until)| {
-                    *until > now && owner.upgrade().is_some_and(|pane| !pane.is_retired())
-                })
+                .any(still_waits)
         };
         match &self.work.query {
             Query::WorkSearch(job) => {
@@ -2616,9 +2617,10 @@ mod tests {
     }
 
     #[test]
-    fn a_work_list_replaces_only_a_waiting_count_of_its_own_pane() {
+    fn a_work_list_replaces_a_waiting_count_no_other_open_pane_waits_for() {
         let pane = Arc::new(PaneFiles::default());
         let other = Arc::new(PaneFiles::default());
+        let closed = Arc::new(PaneFiles::default());
         let list = || Query::WorkList { count_only: false };
         let count = || Query::WorkList { count_only: true };
         let held = || Query::List { count_only: false };
@@ -2636,18 +2638,23 @@ mod tests {
         let shared = queue("/shared", count(), &pane).unwrap();
         queue("/shared", count(), &other);
         let next = queue("/next", count(), &pane).unwrap();
+        let left = queue("/left", count(), &pane).unwrap();
+        queue("/left", count(), &closed);
+        closed.retire();
 
         let first = queue("/asked", list(), &pane).unwrap();
         let second = queue("/shared", list(), &pane).unwrap();
+        let third = queue("/left", list(), &pane).unwrap();
         let superseded = |flight: &Flight| {
             flight
                 .wait(Duration::ZERO)
                 .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::Superseded))
         };
         assert!(superseded(&asked));
+        assert!(superseded(&left));
         assert!(!superseded(&shared));
         let state = lane.state.lock().unwrap();
-        let expected = [&first, &shared, &next, &second];
+        let expected = [&first, &shared, &next, &third, &second];
         assert_eq!(state.work_queue.len(), expected.len());
         for (queued, expected) in state.work_queue.iter().zip(expected) {
             assert!(Arc::ptr_eq(queued, expected));
