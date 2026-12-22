@@ -1,3 +1,4 @@
+use super::super::checkouts::move_pane;
 use super::*;
 
 fn landed_id(fixture: &NamedFileServer, pane: &str, hash: &str) -> Value {
@@ -15,7 +16,7 @@ fn landed_id(fixture: &NamedFileServer, pane: &str, hash: &str) -> Value {
         .clone()
 }
 
-/// `listed`: whether `pane.checkouts` gives the pane's own checkout.
+/// `listed`: whether the pane's own checkout is given in lists.
 fn own_door(fixture: &NamedFileServer, root: &Path, listed: bool) {
     let pane = fixture.pane_at(root);
     let list = super::super::checkouts::checkouts(fixture, &pane);
@@ -39,7 +40,15 @@ fn own_door(fixture: &NamedFileServer, root: &Path, listed: bool) {
         assert_eq!(&reply["result"]["id"], file_id, "{method}: {reply}");
     }
     assert_eq!(show(fixture, &pane, &hash), id);
-    assert_eq!(named(fixture, &pane)["groups"], json!([]));
+    let list = named(fixture, &pane);
+    let groups: Vec<_> = list["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| (&group["checkout"]["name"], &group["commits"][0]["id"]))
+        .collect();
+    let expected = if listed { vec![(&name, &id)] } else { vec![] };
+    assert_eq!(groups, expected, "{list}");
 }
 
 #[test]
@@ -63,6 +72,75 @@ fn named_commits_own_submodule_confirms_and_opens_commit_files() {
     );
     commit(&parent);
     own_door(fixture, &parent.join("module"), true);
+}
+
+/// The commits of a submodule the pane left and still names a file of: they
+/// open when the pane may be given it, and only then.
+fn left_submodule(name: &str, given: bool) {
+    let stand = stand_in(&[]);
+    let fixture = &stand.fixture;
+    let source = checkout(fixture, "source");
+    let parent = checkout(fixture, "parent");
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            // The rule can refuse the folder without refusing this name.
+            "--name",
+            "stored",
+            source.to_str().unwrap(),
+            name,
+        ],
+    );
+    commit(&parent);
+    let root = parent.join(name);
+    let pane = fixture.pane_at(&root);
+    let id = landed_id(fixture, &pane, &tip(&root));
+    assert_eq!(card(fixture, &pane, &id)["result"]["id"], id);
+
+    move_pane(fixture, &pane, &parent);
+    print(fixture, &pane, &root.join("base.txt").display().to_string());
+    read(fixture, &pane, true, 24);
+    let list = super::super::checkouts::checkouts(fixture, &pane);
+    let module = list["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name);
+    assert_eq!(module.is_some(), given, "{list}");
+    let shown = card(fixture, &pane, &id);
+    if let Some(module) = module {
+        assert_ne!(module["own"], true, "{list}");
+        assert_eq!(shown["result"]["id"], id, "{shown}");
+        let landed = complete(
+            fixture,
+            "pane.commits",
+            json!({"pane_id":pane,"checkout_id":module["id"]}),
+        );
+        assert_eq!(landed["result"]["landed"][0]["id"], id, "{landed}");
+        let list = files(fixture, &pane, &id);
+        warm_commit_file(fixture, &pane, &file(&list, "base.txt")["id"]);
+    } else {
+        assert_eq!(code(&shown), "commit_unknown", "{shown}");
+        let reply = fixture.request("pane.commit.files", json!({"pane_id":pane,"id":id}));
+        assert_eq!(code(&reply), "commit_unknown", "{reply}");
+    }
+}
+
+#[test]
+fn named_commits_of_a_listed_submodule_open_from_another_checkout() {
+    let _lock = test_lock();
+    left_submodule("module", true);
+}
+
+#[test]
+fn named_commits_of_a_submodule_at_a_refused_root_stay_closed() {
+    let _lock = test_lock();
+    left_submodule("token", false);
 }
 
 #[test]

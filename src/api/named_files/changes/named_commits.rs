@@ -667,15 +667,22 @@ impl Job {
     }
 }
 
+/// The judged place of the main checkout of `repo`'s repository: its root,
+/// or a bare repository's administrative directory.
 pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBuf> {
     if bare(repo).ok()? {
         return policy.judge_place(&repo.common_dir).ok();
     }
-    let root = repo
-        .common_dir
-        .ends_with(".git")
-        .then(|| repo.common_dir.parent())
-        .flatten()?;
+    let root = if repo.git_dir == repo.common_dir {
+        // The Git directory of a main checkout can lie apart from it, as a
+        // submodule's does.
+        repo.root.as_path()
+    } else {
+        repo.common_dir
+            .ends_with(".git")
+            .then(|| repo.common_dir.parent())
+            .flatten()?
+    };
     let main = checkouts::may_give(root, policy).ok()?;
     (main.common_dir == repo.common_dir).then_some(main.root)
 }
