@@ -587,13 +587,23 @@ fn written_files_a_second_repository_is_work_until_the_write_lands() {
 
 #[test]
 fn written_files_a_deleted_file_brings_its_linked_checkout_into_work() {
+    deleted_file_brings_its_linked_checkout_into_work("linked/base.txt");
+}
+
+#[test]
+fn written_files_a_parent_relative_deletion_brings_its_checkout_into_work() {
+    deleted_file_brings_its_linked_checkout_into_work("checkout/../linked/base.txt");
+}
+
+fn deleted_file_brings_its_linked_checkout_into_work(spelling: &str) {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let root = fixture.home.join("checkout");
     repo(&root, "main");
     git(&root, &["worktree", "add", "-qb", "linked", "../linked"]);
-    let deleted = fixture.home.canonicalize().unwrap().join("linked/base.txt");
-    fs::remove_file(&deleted).unwrap();
+    let home = fixture.home.canonicalize().unwrap();
+    fs::remove_file(home.join("linked/base.txt")).unwrap();
+    let deleted = home.join(spelling);
     let pane = fixture.pane_at(&root);
     let transcript = rollout(&fixture, "session");
     let deletion = json!({"type":"event_msg","timestamp":"1970-01-01T00:00:01Z",

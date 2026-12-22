@@ -395,6 +395,14 @@ impl Policy {
         }
     }
 
+    /// Resolve a missing spelling already checked by `judge_listing`.
+    pub(super) fn canonical_missing_file(&self, spelling: &Path) -> Option<PathBuf> {
+        let canonical = canonical_missing_path(spelling)?;
+        (self.allows_canonical(&canonical)
+            && crate::platform::named_file::is_missing_without_links(&canonical))
+        .then_some(canonical)
+    }
+
     pub(super) fn display_path(&self, canonical: &Path) -> String {
         let home = self
             .home
@@ -593,14 +601,14 @@ fn path_forms(path: PathBuf) -> impl Iterator<Item = PathBuf> {
     let canonical = PathSpelling::new(&path)
         .canonical()
         .ok()
-        .or_else(|| canonical_missing_protected_path(&path));
+        .or_else(|| canonical_missing_path(&path));
     std::iter::once(path).chain(canonical)
 }
 
 // A protected directory can be absent at startup. Protect its spelling
 // under a resolvable parent too, for example when the home has an OS alias.
 // Only plain missing components can be appended to that parent's real path.
-fn canonical_missing_protected_path(path: &Path) -> Option<PathBuf> {
+fn canonical_missing_path(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut parent = path;
     loop {

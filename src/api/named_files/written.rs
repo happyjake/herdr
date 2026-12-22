@@ -8,7 +8,7 @@ mod records;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -386,13 +386,22 @@ impl Snapshot {
             let Ok(judged) = policy.judge_listing(&path) else {
                 continue;
             };
-            if let Some(file) = &judged {
-                paths.insert(file.canonical.clone());
-            }
             // A missing written path can still name a change in its checkout.
-            let place = judged
-                .as_ref()
-                .map_or(path.as_path(), |file| file.canonical.as_path());
+            let missing;
+            let place = if let Some(file) = &judged {
+                file.canonical.as_path()
+            } else if path.components().any(|part| part == Component::ParentDir) {
+                let Some(canonical) = policy.canonical_missing_file(&path) else {
+                    continue;
+                };
+                missing = canonical;
+                missing.as_path()
+            } else {
+                path.as_path()
+            };
+            if place != path.as_path() {
+                paths.insert(place.to_owned());
+            }
             let Some(folder) = place.parent() else {
                 continue;
             };
