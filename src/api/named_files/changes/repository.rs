@@ -74,7 +74,12 @@ impl Repository {
                 Ok(_) => {
                     let repo = Self::resolve(root, policy)?;
                     let inside_metadata = |path: &Path| {
-                        path.starts_with(&repo.git_dir) || path.starts_with(&repo.common_dir)
+                        path.starts_with(&repo.git_dir)
+                            || (path.starts_with(&repo.common_dir)
+                                && !root.starts_with(&repo.common_dir)
+                                && !root
+                                    .canonicalize()
+                                    .is_ok_and(|root| root.starts_with(&repo.common_dir)))
                     };
                     return if inside_metadata(cwd)
                         || cwd.canonicalize().is_ok_and(|path| inside_metadata(&path))

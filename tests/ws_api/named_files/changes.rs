@@ -482,6 +482,29 @@ fn a_pane_inside_git_metadata_has_no_checkout() {
 }
 
 #[test]
+fn a_worktree_inside_its_bare_repository_has_a_checkout() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let source = fixture.home.join("source");
+    repo(&source, "main");
+    let bare = fixture.home.join("project.git");
+    git(&source, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let worktree = bare.join("linked");
+    git(
+        &bare,
+        &["worktree", "add", worktree.to_str().unwrap(), "main"],
+    );
+    fs::write(worktree.join("base.txt"), "working edit\n").unwrap();
+    let folder = worktree.join("nested");
+    fs::create_dir(&folder).unwrap();
+    let pane = fixture.pane_at(&folder);
+    let answer = listed(&fixture, &pane);
+    assert_eq!(file(&answer, "base.txt")["kind"], "edited", "{answer}");
+    let admin = fixture.pane_at(&bare.join("worktrees/linked"));
+    assert_eq!(listed(&fixture, &admin)["reason"], "no_checkout");
+}
+
+#[test]
 fn a_missing_git_alternate_does_not_hide_checkout_changes() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
