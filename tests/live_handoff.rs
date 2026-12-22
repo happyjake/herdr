@@ -1570,6 +1570,93 @@ fn live_handoff_preserves_pane_process_io() {
 }
 
 #[test]
+fn live_handoff_ten_times_in_a_row_keeps_the_pane() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let (ready, hup, received) = (base.join("ready"), base.join("hup"), base.join("received"));
+
+    let spawned = spawn_server(&base.join("config"), &runtime_dir, &api_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    register_runtime_dir(&runtime_dir);
+    let _stop = StopTestServerOnDrop(api_socket.clone());
+    let ask = |method: &str, params: serde_json::Value| {
+        let reply = request(
+            &api_socket,
+            serde_json::json!({"id":"test:ten","method":method,"params":params}),
+        );
+        assert!(reply["result"].is_object(), "{method}: {reply}");
+        reply["result"].clone()
+    };
+    let created = ask(
+        "workspace.create",
+        serde_json::json!({"cwd":"/tmp","focus":true}),
+    );
+    let pane = created["root_pane"]["pane_id"].as_str().unwrap().to_owned();
+    let enter = |text: &str| {
+        ask(
+            "pane.send_input",
+            serde_json::json!({"pane_id":pane,"text":text,"keys":["Enter"]}),
+        );
+    };
+    enter(&format!(
+        "sh -c 'echo READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do echo got:$line; echo got:$line >> {}; done'",
+        ready.display(),
+        hup.display(),
+        received.display()
+    ));
+    let child = wait_for_pid_marker(&ready, Duration::from_secs(5));
+    let shown = || {
+        let text = ask(
+            "pane.read",
+            serde_json::json!({
+                "pane_id":pane,"source":"recent","lines":200,"format":"text","strip_ansi":true
+            }),
+        )["read"]["text"]
+            .clone();
+        let process = ask("pane.process_info", serde_json::json!({"pane_id":pane}));
+        (text, process["process_info"]["shell_pid"].clone())
+    };
+
+    let mut server = spawned.child.process_id().unwrap();
+    let mut spawned = Some(spawned);
+    let mut expected = String::new();
+    for round in 1..=10 {
+        enter(&format!("round-{round}"));
+        wait_for_output(&api_socket, &pane, &format!("got:round-{round}"));
+        expected.push_str(&format!("got:round-{round}\n"));
+        let before = shown();
+        assert!(before.1.is_u64(), "no process of the pane: {before:?}");
+
+        ask("server.live_handoff", serde_json::json!({}));
+        let replacement =
+            wait_for_replacement_server_pid(&runtime_dir, server, Duration::from_secs(10));
+        // The first server is this test's child and is reaped here.
+        drop(spawned.take());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while process_running(server as libc::pid_t) {
+            assert!(Instant::now() < deadline, "server {round} did not exit");
+            thread::sleep(Duration::from_millis(25));
+        }
+        wait_for_api(&api_socket, Duration::from_secs(10));
+        server = replacement;
+
+        assert_eq!(shown(), before, "after handoff {round}");
+        assert_eq!(unsafe { libc::kill(child as libc::pid_t, 0) }, 0);
+    }
+    // One process read every line, and no handoff hung up on it.
+    enter("last");
+    wait_for_output(&api_socket, &pane, "got:last");
+    expected.push_str("got:last\n");
+    assert_eq!(fs::read_to_string(&received).unwrap(), expected);
+    assert!(!hup.exists(), "the pane's process received HUP");
+
+    drop(_stop);
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_repaints_realistic_alt_screen_tui() {
     let _lock = test_lock();
     let base = unique_test_dir();
