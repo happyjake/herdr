@@ -71,3 +71,55 @@ fn work_started_submodule_matches_the_pane_changes_count() {
     assert_eq!(facts["checkout"]["id"], changes["result"]["checkout"]["id"]);
     assert_eq!(facts["why"], json!(["started"]));
 }
+
+#[test]
+fn checkouts_of_a_pane_in_a_submodule_list_the_submodule() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let source = fixture.home.join("module-source");
+    repo(&source, "main");
+    let superproject = fixture.home.join("superproject");
+    repo(&superproject, "main");
+    // The name of its Git directory is not the name of its folder.
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            "--name",
+            "stored",
+            source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    commit(&superproject);
+    let root = superproject.join("module");
+    fs::write(root.join("base.txt"), "submodule edit\n").unwrap();
+    let pane = fixture.pane_at(&root);
+    let reply = complete(fixture, "pane.checkouts", json!({"pane_id":pane}));
+    let list = reply["result"]["checkouts"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{reply}");
+    let entry = &list[0];
+    for (field, value) in [
+        ("repo", json!("module")),
+        ("name", json!("module")),
+        ("branch", json!("main")),
+        ("own", json!(true)),
+        ("main", json!(true)),
+        ("ahead", json!(0)),
+        ("total", json!(1)),
+    ] {
+        assert_eq!(entry[field], value, "{field}: {reply}");
+    }
+    let changes = complete(
+        fixture,
+        "pane.changes",
+        json!({"pane_id":pane,"checkout_id":entry["id"]}),
+    );
+    assert_eq!(changes["result"]["checkout"]["id"], entry["id"]);
+    assert_eq!(changes["result"]["total"], 1, "{changes}");
+}

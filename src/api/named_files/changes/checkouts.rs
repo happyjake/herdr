@@ -751,7 +751,7 @@ impl Worktrees {
     fn entry(&self, worktree: &Worktree, repo: &Repository, own: bool) -> CheckoutEntry {
         CheckoutEntry {
             id: checkout_id(&repo.root),
-            repo: self.repo.clone(),
+            repo: folder_name(self.main_root(repo)),
             name: folder_name(&repo.root),
             branch: worktree.branch.clone(),
             default_branch: self.default_branch().map(str::to_owned),
@@ -765,11 +765,29 @@ impl Worktrees {
             hidden: None,
         }
     }
-    fn main_allowed(&self, policy: &Policy) -> bool {
-        if self.main_bare {
-            policy.judge_place(&self.main_root).is_ok()
+
+    /// Git lists the administrative directory of a checkout with a separate
+    /// Git directory, as a submodule has, in place of the checkout itself.
+    fn lists_git_dir_of(&self, repo: &Repository) -> bool {
+        self.main_root == repo.git_dir && repo.git_dir == repo.common_dir
+    }
+
+    /// The place of the main checkout, `repo` being a checkout of the
+    /// repository.
+    fn main_root<'a>(&'a self, repo: &'a Repository) -> &'a Path {
+        if self.lists_git_dir_of(repo) {
+            &repo.root
         } else {
-            may_give(&self.main_root, policy).is_ok()
+            &self.main_root
+        }
+    }
+
+    fn main_allowed(&self, repo: &Repository, policy: &Policy) -> bool {
+        let main = self.main_root(repo);
+        if self.main_bare {
+            policy.judge_place(main).is_ok()
+        } else {
+            may_give(main, policy).is_ok()
         }
     }
 
@@ -778,9 +796,8 @@ impl Worktrees {
         // Git can list the administrative directory for a checkout with a
         // separate git directory, as it does for a submodule. The lane has
         // already checked that directory and the pinned checkout.
-        let administrative_root =
-            row.is_none() && self.main_root == repo.git_dir && repo.git_dir == repo.common_dir;
-        if !administrative_root && !self.main_allowed(policy) {
+        let administrative_root = row.is_none() && self.lists_git_dir_of(repo);
+        if !administrative_root && !self.main_allowed(repo, policy) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let checkout = row.map(|row| crate::api::schema::ChangeCheckout {
@@ -1253,16 +1270,22 @@ pub(in crate::api) fn handle_checkouts(
         }
         // A repository whose main checkout the rule refuses is left out
         // whole: its name and place are that checkout's.
-        if !worktrees.main_allowed(&policy.policy) {
+        if !worktrees.main_allowed(&job.repo, &policy.policy) {
             continue;
         }
+        let main_root = worktrees.main_root(&job.repo);
         let own_repo = prepared
             .reach
             .own
             .as_ref()
             .is_some_and(|own| own.common_dir == job.repo.common_dir);
         for worktree in &worktrees.checkouts {
-            let Ok(repo) = may_give(&worktree.root, &policy.policy) else {
+            let listed = if worktree.main {
+                main_root
+            } else {
+                &worktree.root
+            };
+            let Ok(repo) = may_give(listed, &policy.policy) else {
                 continue;
             };
             let root = repo.root.clone();
@@ -1275,17 +1298,18 @@ pub(in crate::api) fn handle_checkouts(
                 .as_ref()
                 .is_some_and(|own| own.root == root);
             let name = folder_name(&root);
+            let entry = worktrees.entry(worktree, &repo, own);
             rows.push(Row {
                 order: (
                     !own_repo,
-                    worktrees.repo.clone(),
-                    worktrees.main_root.clone(),
+                    entry.repo.clone(),
+                    main_root.to_path_buf(),
                     !own,
                     !worktree.main,
                     name.clone(),
                     root.clone(),
                 ),
-                entry: worktrees.entry(worktree, &repo, own),
+                entry,
                 repo,
             });
         }

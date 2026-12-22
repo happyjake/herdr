@@ -15,12 +15,19 @@ fn landed_id(fixture: &NamedFileServer, pane: &str, hash: &str) -> Value {
         .clone()
 }
 
-fn own_door(fixture: &NamedFileServer, root: &Path) {
+/// `listed`: whether `pane.checkouts` gives the pane's own checkout.
+fn own_door(fixture: &NamedFileServer, root: &Path, listed: bool) {
     let pane = fixture.pane_at(root);
-    assert_eq!(
-        super::super::checkouts::checkouts(fixture, &pane)["checkouts"],
-        json!([])
-    );
+    let list = super::super::checkouts::checkouts(fixture, &pane);
+    let own: Vec<_> = list["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (&entry["name"], &entry["own"]))
+        .collect();
+    let (name, yes) = (json!(root.file_name().unwrap().to_str()), json!(true));
+    let expected = if listed { vec![(&name, &yes)] } else { vec![] };
+    assert_eq!(own, expected, "{list}");
     let hash = tip(root);
     let id = landed_id(fixture, &pane, &hash);
     assert_eq!(card(fixture, &pane, &id)["result"]["id"], id);
@@ -55,7 +62,7 @@ fn named_commits_own_submodule_confirms_and_opens_commit_files() {
         ],
     );
     commit(&parent);
-    own_door(fixture, &parent.join("module"));
+    own_door(fixture, &parent.join("module"), true);
 }
 
 #[test]
@@ -63,7 +70,7 @@ fn named_commits_own_checkout_at_a_refused_root_confirms_and_opens() {
     let _lock = test_lock();
     let stand = stand_in(&[]);
     let fixture = &stand.fixture;
-    own_door(fixture, &checkout(fixture, "proj/token"));
+    own_door(fixture, &checkout(fixture, "proj/token"), false);
 }
 
 #[test]
