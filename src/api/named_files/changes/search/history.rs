@@ -36,6 +36,15 @@ impl Head {
         Self::follow(repo, format!("ref: refs/heads/{branch}"))
     }
 
+    /// What names this tip of `branch` to git: the object id it was read
+    /// as, or the branch itself when the ref store on disk gives no id.
+    pub(in crate::api::named_files::changes) fn revision(&self, branch: &str) -> String {
+        match self {
+            Self::Object(id) => id.clone(),
+            Self::Reftable { .. } | Self::Unborn => format!("refs/heads/{branch}"),
+        }
+    }
+
     fn follow(repo: &Repository, mut value: String) -> io::Result<Self> {
         for _ in 0..5 {
             if let Some(id) = object_id(&value) {

@@ -1,0 +1,169 @@
+//! A file's past while Git fails, refs move, or the disk holds something else.
+use super::super::checkouts::base;
+use super::*;
+
+/// Asks until the reply is not pending or partial, for at most 8 s.
+fn answered(fixture: &NamedFileServer, method: &str, params: Value) -> Value {
+    until(|| {
+        let reply = fixture.request(method, params.clone());
+        let result = &reply["result"];
+        (result["pending"] != true && result["partial"] != true).then_some(reply)
+    })
+}
+
+#[test]
+fn landed_commits_are_those_of_the_tip_they_are_kept_for() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    listed(fixture, &pane);
+    lane_quiet(&stand_in);
+    let old = rev(&root, "main", "%H");
+    let stall = root.join(".git/stall-history");
+    fs::write(&stall, "").unwrap();
+    let after = stand_in.calls().lines().count();
+    let reply = fixture.request("pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
+    stand_in.child_matching(after, |line| line.contains(" log "));
+    // The branch moves while the read runs, and moves back.
+    git(&root, &["branch", "-f", "main", "HEAD"]);
+    fs::remove_file(&stall).unwrap();
+    lane_quiet(&stand_in);
+    git(&root, &["branch", "-f", "main", &old]);
+    let subjects: Vec<_> = commits(fixture, &pane)["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|commit| commit["subject"].clone())
+        .collect();
+    assert_eq!(subjects, ["create story", "snapshot"]);
+}
+
+#[test]
+fn a_card_says_whether_the_tip_it_is_kept_for_holds_the_commit() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let ids = history_ids(&history(fixture, &pane, &id));
+    lane_quiet(&stand_in);
+    let old = rev(&root, "main", "%H");
+    let stall = base(&stand_in).join("stall-message");
+    fs::write(&stall, "").unwrap();
+    let after = stand_in.calls().lines().count();
+    let reply = fixture.request("pane.commit.card", json!({"pane_id":pane,"id":ids[0]}));
+    assert_eq!(reply["result"]["pending"], true, "{reply}");
+    stand_in.child_matching(after, |line| line.contains(" cat-file "));
+    git(&root, &["branch", "-f", "main", "HEAD"]);
+    fs::remove_file(&stall).unwrap();
+    lane_quiet(&stand_in);
+    git(&root, &["branch", "-f", "main", &old]);
+    let reply = card(fixture, &pane, &ids[0]);
+    assert_eq!(reply["result"]["landed"], false, "{reply}");
+}
+
+fn git_failed_commits() -> Value {
+    json!({
+        "type":"pane_commits","checkout":null,"landed":[],"more":false,
+        "partial":false,"age_ms":0,"took_ms":0,"reason":"git_failed"
+    })
+}
+
+#[test]
+fn a_git_failure_while_the_checkout_is_read_is_answered_and_not_waited_out() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let current = version(fixture, &pane, &id);
+    let ids = history_ids(&history(fixture, &pane, &id));
+    // A ref that moved makes the checkout's facts read again.
+    git(&root, &["branch", "another"]);
+    let fail = base(&stand_in).join("fail-status-story");
+    fs::write(&fail, "").unwrap();
+    let reply = answered(fixture, "pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"], git_failed_commits(), "{reply}");
+    for (method, params) in [
+        ("pane.commit.card", json!({"pane_id":pane,"id":ids[0]})),
+        (
+            "pane.line.change",
+            json!({"pane_id":pane,"file_id":id,"line":3,"version":current}),
+        ),
+        ("pane.file.history", json!({"pane_id":pane,"file_id":id})),
+    ] {
+        let reply = answered(fixture, method, params);
+        assert_eq!(code(&reply), "git_failed", "{method}: {reply}");
+    }
+    // The failure is not kept.
+    fs::remove_file(&fail).unwrap();
+    assert_eq!(
+        commits(fixture, &pane)["landed"][0]["subject"],
+        "create story"
+    );
+}
+
+#[test]
+fn a_failed_read_of_the_landed_commits_answers_with_its_reason() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(root.join(".git/fail-history"), "").unwrap();
+    let reply = answered(fixture, "pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"], git_failed_commits(), "{reply}");
+}
+
+#[test]
+fn a_branch_file_only_git_can_read_is_a_git_failure_and_not_waited_out() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let id = found(fixture, &pane, "story.txt");
+    let ids = history_ids(&history(fixture, &pane, &id));
+    // Git reads past text after the object id.
+    let tip = rev(&root, "main", "%H");
+    fs::write(
+        root.join(".git/refs/heads/main"),
+        format!("{tip} trailing\n"),
+    )
+    .unwrap();
+    assert_eq!(rev(&root, "main", "%H"), tip);
+    let reply = answered(fixture, "pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"], git_failed_commits(), "{reply}");
+    let reply = answered(
+        fixture,
+        "pane.commit.card",
+        json!({"pane_id":pane,"id":ids[0]}),
+    );
+    assert_eq!(code(&reply), "git_failed", "{reply}");
+}
+
+#[test]
+fn waiting_commits_name_the_checkout_a_running_list_already_read() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::write(root.join("story.txt"), "edited\n").unwrap();
+    let stall = root.join(".git/stall-list");
+    fs::write(&stall, "").unwrap();
+    assert_eq!(changes(fixture, &pane)["partial"], true);
+    // The list reads the checkout first, and its counts after that.
+    stand_in.child_matching(0, |line| line.contains(" --numstat "));
+    let reply = fixture.request("pane.commits", json!({"pane_id":pane}));
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
+    assert_eq!(reply["result"]["checkout"]["branch"], "feature", "{reply}");
+    assert_eq!(
+        reply["result"]["checkout"]["default_branch"], "main",
+        "{reply}"
+    );
+    fs::remove_file(&stall).unwrap();
+    assert_eq!(
+        commits(fixture, &pane)["landed"].as_array().unwrap().len(),
+        2
+    );
+}

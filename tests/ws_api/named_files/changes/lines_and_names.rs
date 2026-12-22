@@ -2484,3 +2484,6 @@ fn measure_lines_history_and_find_name_on_a_big_repository() {
         );
     }
 }
+
+#[path = "past_fixes.rs"]
+mod past_fixes;

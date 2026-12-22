@@ -384,7 +384,7 @@ impl Work {
             Query::Together { path, head } => history::read(git, &self.repo, path, head),
             Query::Worktrees(_) => checkouts::read(git, &self.repo)
                 .map(|worktrees| Answer::Worktrees(Box::new(worktrees))),
-            Query::Landed { branch, .. } => commits::landed(git, &self.repo, branch),
+            Query::Landed { branch, tip } => commits::landed(git, &self.repo, branch, tip),
             Query::Card(card) => commits::card(git, &self.repo, card),
             Query::NamedBatch { words, .. } => named_commits::read_batch(git, words)
                 .map(|batch| Answer::NamedBatch(Box::new(batch))),

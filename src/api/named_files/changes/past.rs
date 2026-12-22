@@ -18,7 +18,7 @@ use crate::platform::named_file;
 use super::super::policy::Policy;
 use super::super::{PaneFiles, SharedNamedFiles};
 use super::checkout::{self, invalid, ms, required, Answer, Query, Work};
-use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Given};
+use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Given, NoFacts};
 use super::git_lane::{path_from_git, Command, Git};
 use super::repository::Repository;
 use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
@@ -98,11 +98,8 @@ pub(super) fn line(
         (None, _) | (_, Head::Unborn) => false,
         (Some(_), Head::Object(tip)) if *tip == blame.oid => true,
         (Some(branch), tip) => {
-            let target = match tip {
-                Head::Object(tip) => tip.clone(),
-                _ => format!("refs/heads/{branch}"),
-            };
-            let args = [OsStr::new(&blame.oid), OsStr::new(&target)];
+            let revision = tip.revision(branch);
+            let args = [OsStr::new(&blame.oid), OsStr::new(&revision)];
             git.output(root, Command::IsAncestor, &args, None)?
                 .is_some()
         }
@@ -268,11 +265,7 @@ pub(super) fn file_log(
         (None, ..) | (_, Head::Unborn, _) => None,
         (Some(_), Head::Object(tip), Some(head)) if tip == head => Some(HashSet::new()),
         (Some(branch), tip, Some(head)) => {
-            let tip = match tip {
-                Head::Object(tip) => tip.clone(),
-                _ => format!("refs/heads/{branch}"),
-            };
-            let range = format!("{tip}..{head}");
+            let range = format!("{}..{head}", tip.revision(branch));
             let mut paths: Vec<&Path> = commits.iter().map(|(_, path)| path.as_path()).collect();
             paths.sort_unstable();
             paths.dedup();
@@ -801,8 +794,13 @@ pub(in crate::api) fn handle_line_change(
         Ok(Err(PrepareError::Pending)) | Err(_) => return pending_line(id, line),
     };
     let ResolvedFile { repo, path, .. } = file;
-    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
-        return pending_line(id, line);
+    let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
+        Ok(checkout) => checkout,
+        Err(NoFacts::Pending) => return pending_line(id, line),
+        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::RepositoryRefused) => {
+            return no_line_checkout(id, ChangeListReason::NoCheckout)
+        }
     };
     let Ok((head, tip)) = tips(&repo, checkout.default_branch.as_deref()) else {
         return failure(id, "git_failed");
@@ -948,8 +946,11 @@ pub(in crate::api) fn handle_file_history(
         Ok(Err(PrepareError::Pending)) | Err(_) => return pending_history(id),
     };
     let ResolvedFile { repo, path, .. } = file;
-    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
-        return pending_history(id);
+    let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
+        Ok(checkout) => checkout,
+        Err(NoFacts::Pending) => return pending_history(id),
+        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::RepositoryRefused) => return no_history(id, ChangeListReason::NoCheckout),
     };
     let Ok((head, tip)) = tips(&repo, checkout.default_branch.as_deref()) else {
         return failure(id, "git_failed");

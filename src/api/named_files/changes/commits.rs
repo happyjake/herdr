@@ -18,7 +18,7 @@ use super::super::{Listing, SharedNamedFiles};
 use super::checkout::{ms, required, Answer, Query, Work};
 use super::git_lane::{Command, Git, Ready, Submission};
 use super::repository::Repository;
-use super::search::{history::Head, index};
+use super::search::{history::Head, index, Hold};
 use super::{
     checkout_id, chosen_checkout, failure, lookup_pane, remaining, reply, Context, PrepareError,
     HOLD, RETRY_MS,
@@ -88,6 +88,11 @@ impl CommitTable {
         display: bool,
     ) -> Vec<String> {
         let root = &repo.root;
+        // The table is emptied before an answer's paths, never among them.
+        let paths = commits.iter().filter(|given| given.path_then.is_some());
+        if self.paths_then.len() + paths.count() > PATHS_THEN {
+            self.paths_then.clear();
+        }
         let mut given = Vec::with_capacity(commits.len());
         for Given { commit, path_then } in commits {
             self.sequence += 1;
@@ -125,9 +130,6 @@ impl CommitTable {
                     used,
                 });
             if let Some((today, then)) = path_then {
-                if self.paths_then.len() >= PATHS_THEN {
-                    self.paths_then.clear();
-                }
                 self.paths_then.insert(
                     (id.clone(), root.to_path_buf(), today.to_path_buf()),
                     then.to_path_buf(),
@@ -236,11 +238,16 @@ pub(super) struct Landed {
     took_ms: u64,
 }
 
-/// Reads the newest commits of `branch`, first parents only.
-pub(super) fn landed(git: &Git<'_>, repo: &Repository, branch: &str) -> io::Result<Answer> {
+/// Reads the newest commits of `branch` at `tip`, first parents only.
+pub(super) fn landed(
+    git: &Git<'_>,
+    repo: &Repository,
+    branch: &str,
+    tip: &Head,
+) -> io::Result<Answer> {
     let start = Instant::now();
-    let reference = format!("refs/heads/{branch}");
-    let args = [OsStr::new(&reference), OsStr::new("--")];
+    let revision = tip.revision(branch);
+    let args = [OsStr::new(&revision), OsStr::new("--")];
     let output = required(git, &repo.root, Command::Landed, &args, None)?;
     let mut commits = parse_log(&output)?;
     let more = commits.len() > LANDED;
@@ -327,8 +334,8 @@ pub(super) fn card(git: &Git<'_>, repo: &Repository, query: &CardQuery) -> io::R
     };
     let landed = match &query.landed {
         Some(branch) => {
-            let reference = format!("refs/heads/{branch}");
-            let args = [OsStr::new(&query.oid), OsStr::new(&reference)];
+            let revision = query.tip.revision(branch);
+            let args = [OsStr::new(&query.oid), OsStr::new(&revision)];
             match git.output(root, Command::IsAncestor, &args, None) {
                 Ok(answer) => Some(answer.is_some()),
                 // The commit is gone, or the branch moved on mid-read.
@@ -559,16 +566,26 @@ impl Cards {
     }
 }
 
+/// Why a checkout's facts were not learned.
+pub(super) enum NoFacts {
+    /// Not within the hold: asked again, they can be.
+    Pending,
+    GitFailed,
+    RepositoryRefused,
+}
+
 /// Learns the checkout's facts, kept or by a job waited for within the hold.
+/// A job that already read them is not waited for to its end. The lane never
+/// gives a kept answer to this question.
 pub(super) fn checkout_facts(
     shared: &SharedNamedFiles,
     listing: &Arc<Listing>,
     context: &Context,
     repo: &Repository,
     deadline: Instant,
-) -> Option<ChangeCheckout> {
+) -> Result<ChangeCheckout, NoFacts> {
     if let Some(checkout) = shared.changes.known_checkout(repo) {
-        return Some(checkout);
+        return Ok(checkout);
     }
     let submission = shared.changes.submit(Work {
         checkout_id: checkout_id(&repo.root),
@@ -577,15 +594,27 @@ pub(super) fn checkout_facts(
         listing: listing.clone(),
         owner: context.table.clone(),
         access: shared.access.clone(),
-    })?;
-    let ready = submission
-        .kept
-        .or_else(|| submission.flight?.wait(remaining(deadline)))?;
-    match ready.answer.as_ref() {
-        Answer::Identified(checkout) => Some((**checkout).clone()),
-        Answer::Listed(report) => Some(report.checkout.clone()),
-        _ => None,
-    }
+    });
+    let Some(flight) = submission.and_then(|submission| submission.flight) else {
+        return Err(NoFacts::Pending);
+    };
+    let hold = Hold {
+        deadline,
+        cancelled: &|| false,
+    };
+    hold.wait(|step| {
+        let Some(ready) = flight.wait(step) else {
+            return flight.checkout().cloned().map(Ok);
+        };
+        Some(match ready.answer.as_ref() {
+            Answer::Identified(checkout) => Ok((**checkout).clone()),
+            Answer::Listed(report) => Ok(report.checkout.clone()),
+            Answer::GitFailed(_) => Err(NoFacts::GitFailed),
+            Answer::RepositoryRefused => Err(NoFacts::RepositoryRefused),
+            _ => Err(NoFacts::Pending),
+        })
+    })
+    .unwrap_or(Err(NoFacts::Pending))
 }
 
 pub(super) fn wait(submission: Option<Submission>, deadline: Instant) -> Option<(Ready, bool)> {
@@ -676,8 +705,11 @@ pub(in crate::api) fn handle_commits(
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
         Ok(Err(PrepareError::Pending)) | Err(_) => return pending_commits(id, None),
     };
-    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
-        return pending_commits(id, None);
+    let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
+        Ok(checkout) => checkout,
+        Err(NoFacts::Pending) => return pending_commits(id, None),
+        Err(NoFacts::GitFailed) => return no_commits(id, ChangeListReason::GitFailed),
+        Err(NoFacts::RepositoryRefused) => return no_commits(id, ChangeListReason::NoCheckout),
     };
     let Some(branch) = checkout.default_branch.clone() else {
         return reply(
@@ -695,7 +727,7 @@ pub(in crate::api) fn handle_commits(
         );
     };
     let Ok(tip) = Head::branch(&repo, &branch) else {
-        return pending_commits(id, Some(checkout));
+        return no_commits(id, ChangeListReason::GitFailed);
     };
     let submission = shared.changes.submit(Work {
         checkout_id: checkout_id(&repo.root),
@@ -750,7 +782,7 @@ pub(in crate::api) fn handle_commits(
                 }),
             )
         }
-        Answer::GitFailed(_) => failure(id, "git_failed"),
+        Answer::GitFailed(_) => no_commits(id, ChangeListReason::GitFailed),
         Answer::RepositoryRefused => no_commits(id, ChangeListReason::NoCheckout),
         _ => pending_commits(id, Some(checkout)),
     }
@@ -814,13 +846,16 @@ pub(in crate::api) fn handle_commit_card(
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
         Ok(Err(_)) | Err(_) => return pending_card(id, commit),
     };
-    let Some(checkout) = checkout_facts(shared, &listing, &context, &repo, deadline) else {
-        return pending_card(id, commit);
+    let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
+        Ok(checkout) => checkout,
+        Err(NoFacts::Pending) => return pending_card(id, commit),
+        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::RepositoryRefused) => return failure(id, "commit_gone"),
     };
     let branch = checkout.default_branch.as_deref();
     let tip = match branch.map(|branch| Head::branch(&repo, branch)) {
         Some(Ok(tip)) => tip,
-        Some(Err(_)) => return pending_card(id, commit),
+        Some(Err(_)) => return failure(id, "git_failed"),
         None => Head::Unborn,
     };
     let needed = shared.changes.cards.needed(&repo, &entry.oid, branch, &tip);
@@ -1058,6 +1093,40 @@ mod tests {
         // The same commit keeps its id.
         let same = table.publish(&repo, &commits(COMMITS_PER_PANE..COMMITS_PER_PANE + 1));
         assert_eq!(same[0], again[0]);
+    }
+
+    #[test]
+    fn the_paths_of_one_answer_are_kept_together_when_the_table_is_full() {
+        let mut table = CommitTable::default();
+        let repo = Repository::for_test(Path::new("checkout"));
+        let commits: Vec<_> = (0..COMMITS_PER_PANE)
+            .map(|n| Commit {
+                oid: format!("{n:040x}"),
+                short: String::new(),
+                subject: String::new(),
+                at: 0,
+            })
+            .collect();
+        let mut give = |today: &str, count: usize| {
+            let given: Vec<_> = commits[..count]
+                .iter()
+                .map(|commit| Given {
+                    commit,
+                    path_then: Some((Path::new(today), Path::new("then"))),
+                })
+                .collect();
+            table.give(&repo, &given, true)
+        };
+        give("first", COMMITS_PER_PANE);
+        give("second", COMMITS_PER_PANE - 5);
+        let ids = give("third", 50);
+        assert!(table.paths_then.len() <= PATHS_THEN);
+        for id in &ids {
+            assert_eq!(
+                table.path_then(id, &repo.root, Path::new("third")),
+                Some(PathBuf::from("then"))
+            );
+        }
     }
 
     #[test]
