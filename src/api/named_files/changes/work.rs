@@ -607,12 +607,16 @@ fn section_fresh_for(own: bool) -> Duration {
 }
 
 /// Whether a checkout is due for a read: one in a `place` of the list after a
-/// short while, any other after a minute or a new name or write in it.
+/// short while, any other after a minute or a new name or write in it, and
+/// either as soon as another request finds changes in a clean one.
 fn refresh_needed(entry: &Entry, count_only: bool, place: bool, named_at: Option<Instant>) -> bool {
     let candidate = &entry.candidate;
     let Some(read) = entry.evidence.work_read else {
         return true;
     };
+    if entry.evidence.newly_changed() {
+        return true;
+    }
     if place {
         let Some(kept) = &entry.evidence.latest else {
             return true;

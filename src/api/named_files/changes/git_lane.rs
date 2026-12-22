@@ -74,6 +74,7 @@ struct WorkRead {
     repo: Repository,
     listing: Arc<Listing>,
     finished: Instant,
+    clean: bool,
 }
 
 #[derive(Default)]
@@ -158,6 +159,7 @@ pub(super) struct WorkEvidence {
     /// When the last work read ended. A list or count for another request
     /// does not look at the change times, so it does not count as one.
     pub(super) work_read: Option<Instant>,
+    work_clean: bool,
     work_changed_ms: Option<u64>,
 }
 
@@ -168,6 +170,15 @@ impl WorkEvidence {
         self.latest
             .as_ref()
             .is_some_and(|ready| matches!(ready.answer.as_ref(), Answer::RepositoryRefused))
+    }
+
+    /// Whether another request has found changes since a work read found
+    /// none. They have no change time until the next work read.
+    pub(super) fn newly_changed(&self) -> bool {
+        self.work_clean
+            && self.latest.as_ref().is_some_and(
+                |ready| matches!(ready.answer.as_ref(), Answer::Listed(report) if report.total > 0),
+            )
     }
 
     /// When the checkout last changed. Only a work read looks at the times,
@@ -476,17 +487,20 @@ impl Lane {
         let work_read = state
             .work_reads
             .get(&repo.root)
-            .filter(|read| read.repo == *repo && Arc::ptr_eq(listing, &read.listing))
-            .map(|read| read.finished);
+            .filter(|read| read.repo == *repo && Arc::ptr_eq(listing, &read.listing));
+        let work_clean = work_read.is_some_and(|read| read.clean);
+        let work_read = work_read.map(|read| read.finished);
         let Some(slot) = state.checkouts.get(&repo.root) else {
             return WorkEvidence {
                 work_read,
+                work_clean,
                 ..WorkEvidence::default()
             };
         };
         let matches = |item: &Kept| item.repo == *repo && Arc::ptr_eq(listing, &item.listing);
         WorkEvidence {
             work_read,
+            work_clean,
             latest: slot
                 .kept
                 .iter()
@@ -1285,10 +1299,12 @@ impl CheckoutSlot {
                         ready: ready.clone(),
                     };
                     if matches!(kept.query, Query::WorkList { .. }) {
+                        let answer = kept.ready.answer.as_ref();
                         work_read = Some(WorkRead {
                             repo: kept.repo.clone(),
                             listing: kept.listing.clone(),
                             finished,
+                            clean: matches!(answer, Answer::Listed(report) if report.total == 0),
                         });
                     }
                     if matches!(ready.answer.as_ref(), Answer::Listed(_)) {

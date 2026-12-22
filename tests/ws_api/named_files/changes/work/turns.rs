@@ -212,3 +212,46 @@ fn checkouts_mark_work_beyond_the_section_limit() {
         assert_eq!(entry["work"], true, "{entry}");
     }
 }
+
+#[test]
+fn work_reads_a_checkout_at_once_when_another_request_finds_it_changed() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+        ("HERDR_TEST_WORK_SECTION_LIMIT", "2"),
+        ("HERDR_TEST_COUNT_REFRESH_MS", "1200"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(fixture, &pane);
+    let spare = fixture.home.join("spare");
+    repo(&spare, "main");
+    started(&by, &pane, &spare);
+    started(&by, &pane, &checkout(fixture, "older"));
+    by.stop();
+    let first = work_until(fixture, &pane, true, |reply| {
+        reply["partial"] == false && names(reply) == ["own", "older"]
+    });
+    assert_eq!(first["more"], 1, "{first}");
+
+    thread::sleep(Duration::from_millis(1300));
+    fs::write(spare.join("base.txt"), "changed last\n").unwrap();
+    until(|| {
+        let catalog = checkouts(fixture, &pane);
+        (super::super::checkouts::entry(&catalog, "spare")["total"] == 1).then_some(())
+    });
+    let before = status_reads(&stand_in, "spare");
+    let reply = work_until(fixture, &pane, true, |reply| {
+        names(reply) == ["own", "spare"]
+    });
+    assert!(section(&reply, "spare")["changed_ms"].is_u64(), "{reply}");
+    lane_quiet(&stand_in);
+    for _ in 0..3 {
+        work(fixture, &pane, true);
+        thread::sleep(Duration::from_millis(100));
+    }
+    lane_quiet(&stand_in);
+    assert_eq!(status_reads(&stand_in, "spare"), before + 1);
+}
