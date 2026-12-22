@@ -2550,7 +2550,9 @@ pass the file policy. Missing and refused targets are omitted.
 Pass a link's `id` as `file_id` to the same calls that accept a Named
 file id. The server checks the target against current reach and file
 policy on reuse. If the pane named the target directly, the server can
-return its Named id. Pass a preview link id as `id` to
+return its Named id. That id opens what it opens from `pane.files`: the
+file policy applies on every use, and checkout reach does not. Pass a
+preview link id as `id` to
 `pane.change.hunks` to inspect changes to the linked working file.
 The server remembers up to 4,096 other link ids separately per pane,
 discarding the least recently returned ids when the table fills.
