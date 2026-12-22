@@ -711,10 +711,7 @@ pub(super) fn resolve_file(
         .filter(|lookup| !matches!(lookup.scope, super::super::FileScope::Flat(_)))
         .map(|lookup| lookup.file)
         .ok_or(PrepareError::Error("file_unknown"))?;
-    let policy = listing
-        .policy
-        .get()
-        .ok_or(PrepareError::Error("file_refused"))?;
+    let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     let policy = &policy.policy;
     let changed_id = file.starts_with("g_");
     let changed_checkout = if changed_id {
@@ -1210,6 +1207,30 @@ pub(super) fn read_record(input: &mut impl BufRead, record: &mut Vec<u8>) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_file_is_pending_until_the_reloaded_policy_is_published() {
+        let table = Arc::new(PaneFiles::default());
+        let id = table
+            .changed_ids
+            .lock()
+            .unwrap()
+            .remember(ChangedPath {
+                checkout: PathBuf::new(),
+                path: PathBuf::from("file.txt"),
+                spelling: None,
+            })
+            .unwrap();
+        let context = Context {
+            probe: None,
+            cwd: None,
+            table: Arc::downgrade(&table),
+            family: Vec::new(),
+            written: super::super::super::WrittenFamily::default(),
+        };
+        let resolved = resolve_file(&context, &table, &id, &Listing::default());
+        assert!(matches!(resolved, Err(PrepareError::Pending)));
+    }
 
     #[test]
     fn hold_wait_is_never_asked_to_outlast_the_hold() {
