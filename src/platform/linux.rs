@@ -903,7 +903,7 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
+    let Some((session_id, _)) = process_session_and_state(child_pid) else {
         return Vec::new();
     };
 
@@ -920,7 +920,9 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if process_session_id(pid) == Some(session_id) {
+        if process_session_and_state(pid)
+            .is_some_and(|(session, state)| session == session_id && !matches!(state, 'Z' | 'X'))
+        {
             pids.push(pid);
         }
     }
@@ -1334,11 +1336,13 @@ fn detach_clipboard_owner(child: std::process::Child) -> bool {
     true
 }
 
-fn process_session_id(pid: u32) -> Option<i32> {
+fn process_session_and_state(pid: u32) -> Option<(i32, char)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    fields.get(3)?.parse().ok()
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let session = fields.nth(2)?.parse().ok()?;
+    Some((session, state))
 }
 
 #[cfg(test)]
@@ -1361,6 +1365,35 @@ mod tests {
         assert_eq!(socket_peer_pid(local.as_raw_fd()), Some(pid));
         let (_, parent) = process_name_and_parent(pid).unwrap();
         assert_eq!(parent, std::os::unix::process::parent_id());
+    }
+
+    #[test]
+    fn session_processes_omits_unreaped_children() {
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let is_zombie = loop {
+            if process_job_stat(pid).is_some_and(|stat| stat.state == 'Z') {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let own_pid = std::process::id();
+        let pids = session_processes(own_pid);
+        child.wait().unwrap();
+
+        assert!(is_zombie, "fixture child did not reach zombie state");
+        assert!(pids.contains(&own_pid), "the live process must be listed");
+        assert!(!pids.contains(&pid), "an unreaped child must be omitted");
     }
 
     #[test]
