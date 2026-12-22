@@ -88,11 +88,7 @@ impl CommitTable {
         display: bool,
     ) -> Vec<String> {
         let root = &repo.root;
-        // The table is emptied before an answer's paths, never among them.
-        let paths = commits.iter().filter(|given| given.path_then.is_some());
-        if self.paths_then.len() + paths.count() > PATHS_THEN {
-            self.paths_then.clear();
-        }
+        let mut paths = Vec::new();
         let mut given = Vec::with_capacity(commits.len());
         for Given { commit, path_then } in commits {
             self.sequence += 1;
@@ -130,13 +126,19 @@ impl CommitTable {
                     used,
                 });
             if let Some((today, then)) = path_then {
-                self.paths_then.insert(
-                    (id.clone(), root.to_path_buf(), today.to_path_buf()),
-                    then.to_path_buf(),
-                );
+                let key = (id.clone(), root.to_path_buf(), today.to_path_buf());
+                paths.push((key, then.to_path_buf()));
             }
             given.push(id);
         }
+        // The table is emptied before an answer's paths, never among them,
+        // and only for paths it does not hold yet.
+        let held = |key| self.paths_then.contains_key(key);
+        let new = paths.iter().filter(|(key, _)| !held(key)).count();
+        if self.paths_then.len() + new > PATHS_THEN {
+            self.paths_then.clear();
+        }
+        self.paths_then.extend(paths);
         self.evict(&given.iter().map(String::as_str).collect());
         given
     }
@@ -1107,7 +1109,7 @@ mod tests {
                 at: 0,
             })
             .collect();
-        let mut give = |today: &str, count: usize| {
+        let give = |table: &mut CommitTable, today: &str, count: usize| {
             let given: Vec<_> = commits[..count]
                 .iter()
                 .map(|commit| Given {
@@ -1117,9 +1119,14 @@ mod tests {
                 .collect();
             table.give(&repo, &given, true)
         };
-        give("first", COMMITS_PER_PANE);
-        give("second", COMMITS_PER_PANE - 5);
-        let ids = give("third", 50);
+        give(&mut table, "first", COMMITS_PER_PANE);
+        give(&mut table, "second", COMMITS_PER_PANE - 5);
+        // The same answer again needs no room.
+        let kept = give(&mut table, "second", 50);
+        let first = table.path_then(&kept[0], &repo.root, Path::new("first"));
+        assert_eq!(first, Some(PathBuf::from("then")));
+        assert_eq!(table.paths_then.len(), PATHS_THEN - 5);
+        let ids = give(&mut table, "third", 50);
         assert!(table.paths_then.len() <= PATHS_THEN);
         for id in &ids {
             assert_eq!(
