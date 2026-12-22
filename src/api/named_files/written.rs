@@ -386,9 +386,14 @@ impl Snapshot {
             let Ok(judged) = policy.judge_listing(&path) else {
                 continue;
             };
-            let Some(file) = judged else { continue };
-            paths.insert(file.canonical.clone());
-            let Some(folder) = file.canonical.parent() else {
+            if let Some(file) = &judged {
+                paths.insert(file.canonical.clone());
+            }
+            // A missing written path can still name a change in its checkout.
+            let place = judged
+                .as_ref()
+                .map_or(path.as_path(), |file| file.canonical.as_path());
+            let Some(folder) = place.parent() else {
                 continue;
             };
             if let Some(root) = walk.root_of(folder) {
@@ -406,11 +411,11 @@ impl Snapshot {
                             });
                     }
                 }
-            } else if let Some(name) = file
-                .canonical
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-            {
+            } else if let Some(file) = judged {
+                let Some(name) = file.canonical.file_name() else {
+                    continue;
+                };
+                let name = name.to_string_lossy().into_owned();
                 outside
                     .entry(file.canonical.clone())
                     .or_insert_with(|| Outside {
