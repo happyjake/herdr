@@ -75,7 +75,6 @@ struct State {
     judging: bool,
     confirming: bool,
     started: Option<Instant>,
-    retry_after: Option<Instant>,
     confirmed: Option<Instant>,
     asked: Option<Instant>,
 }
@@ -465,10 +464,7 @@ impl Job {
                 return;
             }
             let now = Instant::now();
-            let due = state
-                .started
-                .map(|at| at + CONFIRM_INTERVAL)
-                .max(state.retry_after);
+            let due = state.started.map(|at| at + CONFIRM_INTERVAL);
             // The pane's timer takes a slot only when its job can run.
             if due.is_none_or(|due| now >= due) {
                 if let Some(slot) = self.lane.confirmation_slot() {
@@ -623,7 +619,6 @@ impl Job {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let after = started + interval(NEGATIVE_AGE, "HERDR_TEST_COMMIT_RETRY_MS");
-        state.retry_after = (!all_answered).then_some(after);
         // Reach can expand while Git is answering an earlier judgment.
         let gained = state
             .reach

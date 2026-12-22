@@ -182,6 +182,46 @@ fn named_commits_interrupted_word_retries_on_the_same_text() {
 }
 
 #[test]
+fn named_commits_confirm_a_new_hash_after_a_displaced_batch() {
+    let _lock = test_lock();
+    let stand = stand_in(&[("CHANGE_TEST_SKIP_NICE_LOG", "1")]);
+    let f = &stand.fixture;
+    let root = checkout(f, "own");
+    let fresh = tip(&root);
+    let interrupted = next_commit(&root, "interrupted.txt");
+    let pane = f.pane_at(&root);
+    let stall = stand.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    let pid = stalled_confirmation(&stand, &root, &pane);
+    assert!(alive(pid));
+
+    let reply = f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    assert_eq!(reply["result"]["type"], "pane_work", "{reply}");
+    assert!(
+        until_time(Duration::from_secs(4), || {
+            (!alive(pid) && named(f, &pane)["pending"] == 0).then_some(())
+        })
+        .is_some(),
+        "foreground work did not displace the confirmation"
+    );
+    fs::remove_file(stall).unwrap();
+    print(f, &pane, &fresh);
+    assert!(
+        until_time(Duration::from_secs(6), || seen(f, &pane, &fresh)).is_some(),
+        "the new hash waited for the interrupted hash's retry interval"
+    );
+    let old_prefix = format!("--disambiguate={}", &interrupted[..7]);
+    assert_eq!(
+        lane_calls(&stand)
+            .iter()
+            .filter(|call| call.contains(&old_prefix))
+            .count(),
+        1,
+        "the interrupted hash was retried early"
+    );
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn named_commits_broken_repository_has_a_retry_interval() {
     let _lock = test_lock();
