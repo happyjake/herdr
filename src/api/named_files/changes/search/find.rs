@@ -537,7 +537,11 @@ impl Found {
     fn line(text: &str, name: &str, cut_start: bool) -> Option<LineFound> {
         let mut first = None;
         let mut definition = !cut_start && starts_with_name(text, name);
-        for (at, _) in text.match_indices(name) {
+        let mut from = 0;
+        while let Some(place) = text[from..].find(name) {
+            let at = from + place;
+            // The next place can overlap this one.
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
             let before = text[..at].chars().next_back();
             let after = text[at + name.len()..].chars().next();
             if before.is_some_and(word_char) || after.is_some_and(word_char) {
@@ -582,8 +586,11 @@ fn follows_keyword(before: &str) -> bool {
 fn starts_with_name(text: &str, name: &str) -> bool {
     let mut rest = text.trim_start_matches(blank);
     loop {
-        if let Some(after) = rest.strip_prefix(name) {
-            return after.starts_with('(') || after.starts_with(':') || after.starts_with(" =");
+        // A name can also be the start of a modifier.
+        if rest.strip_prefix(name).is_some_and(|after| {
+            after.starts_with('(') || after.starts_with(':') || after.starts_with(" =")
+        }) {
+            return true;
         }
         let Some(after) = MODIFIERS.iter().find_map(|modifier| {
             let after = rest.strip_prefix(modifier)?;
@@ -691,6 +698,26 @@ mod tests {
         assert_eq!(defines("fnwidget"), None);
         assert_eq!(defines("my_widget"), None);
         assert_eq!(defines("é widgetá"), None);
+    }
+
+    #[test]
+    fn a_name_that_starts_a_modifier_is_still_looked_for_after_it() {
+        let defines = |line: &str, name| Found::line(line, name, false).unwrap().definition;
+        assert!(defines("public pub: boolean", "pub"));
+        assert!(defines("  private priv(n)", "priv"));
+        assert!(defines("export async async(run)", "async"));
+        assert!(defines("export: 1", "export"));
+        assert!(!defines("public call pub(", "pub"));
+    }
+
+    #[test]
+    fn a_whole_word_place_that_overlaps_another_place_is_found() {
+        let at = |line: &str, name| Found::line(line, name, false).map(|found| found.at);
+        assert_eq!(at("a$$$", "$$"), Some(2));
+        assert_eq!(at("myitem-item-item", "item-item"), Some(7));
+        assert_eq!(at("éa-éa-éa", "éa-éa"), Some(0));
+        assert_eq!(at("xéa-éa-éa", "éa-éa"), Some(5));
+        assert_eq!(at("a$$b", "$$"), None);
     }
 
     #[test]
