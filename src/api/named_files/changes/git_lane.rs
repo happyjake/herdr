@@ -1932,6 +1932,13 @@ impl PinnedGit<'_> {
         read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
         let result = self.run_command(operation, args, excludes, read);
+        if matches!(operation, Command::CommitPatch | Command::CommitPatchAlone)
+            && result.as_ref().is_err_and(GitFailure::is_missing)
+            && !self.commit_missing(args)
+        {
+            let kind = io::ErrorKind::InvalidData;
+            return Err(io::Error::new(kind, GitFailure { kind }));
+        }
         if !matches!(operation, Command::Blame)
             || !result.as_ref().is_err_and(GitFailure::is_missing)
         {
@@ -1947,6 +1954,25 @@ impl PinnedGit<'_> {
             Ok(Some(_)) | Err(_) => io::ErrorKind::InvalidData,
         };
         Err(io::Error::new(kind, GitFailure { kind }))
+    }
+
+    fn commit_missing(&self, args: &[&OsStr]) -> bool {
+        use std::io::Write as _;
+
+        let Some(oid) = args
+            .first()
+            .and_then(|arg| super::checkout::oid(arg.as_encoded_bytes()).ok())
+        else {
+            return false;
+        };
+        self.run_command(Command::NamedObjects, &[], None, |input, output| {
+            let mut input = input.ok_or(io::ErrorKind::BrokenPipe)?;
+            writeln!(input, "info {oid}")?;
+            drop(input);
+            let missing = read_metadata(output)? == format!("{oid} missing\n").as_bytes();
+            Ok((missing, false))
+        })
+        .is_ok_and(|missing| missing == Some(true))
     }
 
     fn run_command<T: Send>(
@@ -2297,6 +2323,26 @@ mod tests {
         let error = blame("first.txt").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!GitFailure::is_missing(&error));
+    }
+
+    #[test]
+    fn commit_patch_failure_does_not_hide_an_existing_commit() {
+        let repo = TestRepository::new();
+        let oid = repo.git(&["rev-parse", "HEAD"]);
+        let args = [
+            OsStr::new(oid.trim()),
+            OsStr::new("--"),
+            OsStr::new("first.txt"),
+        ];
+        for operation in [Command::CommitPatch, Command::CommitPatchAlone] {
+            assert!(repo.run(operation, &args).unwrap().is_some());
+        }
+        repo.git(&["config", "--local", "diff.orderFile", "absent-order-file"]);
+        for operation in [Command::CommitPatch, Command::CommitPatchAlone] {
+            let error = repo.run(operation, &args).unwrap_err();
+            assert!(!GitFailure::is_missing(&error), "{error}");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
