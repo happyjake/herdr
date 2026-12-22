@@ -85,8 +85,9 @@ pub(super) fn line(
     ];
     let output = match git.output(root, Command::Blame, &args, None) {
         Ok(output) => Some(output.ok_or_else(invalid)?),
-        // HEAD does not hold the file. Any other failure says nothing of it.
-        Err(error) if GitFailure::is_missing(&error) => None,
+        // HEAD does not hold the file, or no commit at all. Any other failure
+        // says nothing of it.
+        Err(error) if GitFailure::is_missing(&error) || query.head == Head::Unborn => None,
         Err(error) => return Err(error),
     };
     if !unchanged() {

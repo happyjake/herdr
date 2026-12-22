@@ -32,6 +32,22 @@ fn a_blame_git_cannot_run_is_a_git_failure_and_not_an_uncommitted_line() {
 }
 
 #[test]
+fn a_line_of_a_file_where_head_holds_a_folder_is_not_committed_yet() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    fs::create_dir(root.join("tool")).unwrap();
+    fs::write(root.join("tool/part.txt"), "part\n").unwrap();
+    commit_all(&root, "add a folder");
+    fs::remove_dir_all(root.join("tool")).unwrap();
+    fs::write(root.join("tool"), "a file now\n").unwrap();
+    let id = file(&listed(fixture, &pane), "tool")["id"].clone();
+    let reply = line_change(fixture, &pane, &id, 1);
+    assert_eq!(reply["result"]["uncommitted"], true, "{reply}");
+}
+
+#[test]
 fn a_line_answer_read_while_head_was_amended_is_not_kept_for_the_old_head() {
     let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);

@@ -1608,7 +1608,8 @@ impl Command {
                 "--no-textconv",
                 "--encoding=none",
             ],
-            Self::BlamePath => &["cat-file", "-e"],
+            // The path follows: git prints what HEAD holds there, if anything.
+            Self::BlamePath => &["ls-tree", "-z", "--full-tree", "HEAD", "--"],
             // `-n`, the start, `--` and the path follow.
             // The root commit shows its files created whatever
             // `log.showRoot` says.
@@ -2018,14 +2019,13 @@ impl PinnedGit<'_> {
         {
             return result;
         }
-        let mut head_path = OsString::from("HEAD:");
-        head_path.push(args.last().ok_or(io::ErrorKind::InvalidInput)?);
-        let exists = self.run_command(Command::BlamePath, &[&head_path], None, |_, stdout| {
+        let path = args.last().ok_or(io::ErrorKind::InvalidInput)?;
+        let held = self.run_command(Command::BlamePath, &[path], None, |_, stdout| {
             read_metadata(stdout).map(|output| (output, false))
         });
-        let kind = match exists {
-            Ok(None) => io::ErrorKind::NotFound,
-            Ok(Some(_)) | Err(_) => io::ErrorKind::InvalidData,
+        let kind = match held {
+            Ok(Some(entry)) if !is_file_entry(&entry) => io::ErrorKind::NotFound,
+            Ok(_) | Err(_) => io::ErrorKind::InvalidData,
         };
         Err(io::Error::new(kind, GitFailure { kind }))
     }
@@ -2203,7 +2203,6 @@ impl PinnedGit<'_> {
             }
             if status.code() == Some(128) {
                 match operation {
-                    Command::BlamePath => return Ok(None),
                     Command::Blame | Command::CommitPatch | Command::CommitPatchAlone => {
                         let kind = io::ErrorKind::NotFound;
                         return Err(io::Error::new(kind, GitFailure { kind }));
@@ -2233,6 +2232,11 @@ impl PinnedGit<'_> {
             Err(io::ErrorKind::InvalidData.into())
         })
     }
+}
+
+/// Whether a tree entry, `<mode> <type> <id>\t<path>`, is a file's.
+fn is_file_entry(entry: &[u8]) -> bool {
+    entry.split(|&byte| byte == b' ').nth(1) == Some(b"blob")
 }
 
 fn read_metadata(stdout: ChildStdout) -> io::Result<Vec<u8>> {
@@ -2397,6 +2401,39 @@ mod tests {
         let error = blame("first.txt").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!GitFailure::is_missing(&error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_blame_asks_head_for_a_file_of_exactly_that_name() {
+        let repo = TestRepository::new();
+        let held = ["tool/part.txt", "[ab].txt", ":(glob)held", "-dash"];
+        std::fs::create_dir(repo.0.join("tool")).unwrap();
+        for name in held {
+            std::fs::write(repo.0.join(name), "held\n").unwrap();
+        }
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "names"]);
+        repo.git(&[
+            "config",
+            "--local",
+            "blame.ignoreRevsFile",
+            "missing-ignore-file",
+        ]);
+        let missing = |path: &str| {
+            let args = ["-L", "1,1", "--", path].map(OsStr::new);
+            GitFailure::is_missing(&repo.run(Command::Blame, &args).unwrap_err())
+        };
+        for name in held {
+            assert!(!missing(name), "{name}");
+        }
+        // A folder is no file, and a pattern matches nothing but its name.
+        for name in ["tool", "*.txt", ":(glob)*", "a.txt", "first.txt/part"] {
+            assert!(missing(name), "{name}");
+        }
+        // Git that cannot answer does not say the file is missing.
+        repo.git(&["config", "--local", "core.warnAmbiguousRefs", "unusable"]);
+        assert!(!missing("[ab].txt"));
     }
 
     #[test]

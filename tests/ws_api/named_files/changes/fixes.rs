@@ -400,7 +400,7 @@ fn a_failed_blame_checks_whether_head_contains_the_path() {
         stand_in
             .calls()
             .lines()
-            .any(|line| line.contains(" cat-file -e HEAD:base.txt")),
+            .any(|line| line.contains(" ls-tree ") && line.contains(" HEAD -- base.txt")),
         "no HEAD probe after the failed blame"
     );
 }
