@@ -19,10 +19,7 @@ fn tip(root: &Path) -> String {
 
 pub(super) fn print(fixture: &NamedFileServer, pane: &str, text: &str) {
     static NEXT_PRINT: AtomicUsize = AtomicUsize::new(0);
-    let marker = format!(
-        "printed {} ready",
-        NEXT_PRINT.fetch_add(1, Ordering::Relaxed)
-    );
+    let marker = format!("shown {} ready", NEXT_PRINT.fetch_add(1, Ordering::Relaxed));
     fs::write(fixture.home.join("rows.pty"), format!("{text}\n{marker}\n")).unwrap();
     let reply = fixture.request(
         "pane.send_text",

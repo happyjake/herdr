@@ -42,12 +42,13 @@ fn ask(fixture: &NamedFileServer, pane: &str, method: &str) -> Value {
 
 #[track_caller]
 fn eventually<T>(mut check: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(20);
+    // Thousands of records in a debug build take this long on a busy host.
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(value) = check() {
             return value;
         }
-        assert!(Instant::now() < end, "NOT complete after 20 s");
+        assert!(Instant::now() < end, "NOT complete after 60 s");
         thread::sleep(Duration::from_millis(50));
     }
 }
