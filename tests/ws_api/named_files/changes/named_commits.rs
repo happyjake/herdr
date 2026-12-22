@@ -608,6 +608,49 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
 }
 
 #[test]
+fn commit_files_remain_readable_when_a_directory_replaces_the_file() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "own");
+    let path = root.join("base.txt");
+    fs::write(&path, "committed\n").unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let commit_id = show(&fixture, &pane, &tip(&root));
+    let before = files(&fixture, &pane, &commit_id);
+    let id = &file(&before, "base.txt")["id"];
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let listed = files(&fixture, &pane, &commit_id);
+    assert_eq!(listed["hidden"], 0, "{listed}");
+    assert_eq!(&file(&listed, "base.txt")["id"], id);
+
+    let opened = file_read(
+        &fixture,
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":id}),
+    );
+    assert_eq!(
+        opened["result"]["text"]["content"], "committed\n",
+        "{opened}"
+    );
+    let args = json!({"pane_id":pane,"id":id});
+    let hunks = complete(&fixture, "pane.change.hunks", args.clone());
+    assert_eq!(
+        hunks["result"]["hunks"][0]["removed"], "original\n",
+        "{hunks}"
+    );
+    let patch = complete(&fixture, "pane.change.open", args);
+    assert!(
+        patch["result"]["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("-original\n+committed\n")),
+        "{patch}"
+    );
+}
+
+#[test]
 fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);

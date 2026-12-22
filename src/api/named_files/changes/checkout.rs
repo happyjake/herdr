@@ -206,12 +206,17 @@ pub(super) struct Target {
 
 impl Target {
     pub(super) fn allowed(&self, root: &Path, policy: &Policy) -> bool {
+        self.allowed_at(root, policy, false)
+    }
+
+    pub(super) fn allowed_in_commit(&self, root: &Path, policy: &Policy) -> bool {
+        self.allowed_at(root, policy, true)
+    }
+
+    fn allowed_at(&self, root: &Path, policy: &Policy, commit: bool) -> bool {
         let submodule = self.kind == ChangeKind::Submodule;
-        allowed(policy, &root.join(&self.path), submodule)
-            && self
-                .from
-                .as_ref()
-                .is_none_or(|from| allowed(policy, &root.join(from), submodule))
+        let allows = |path: &Path| allowed_path(policy, &root.join(path), submodule, commit);
+        allows(&self.path) && self.from.as_deref().is_none_or(allows)
     }
 
     fn diff_args<'a>(&'a self, base: &'a str) -> Vec<&'a OsStr> {
@@ -1292,10 +1297,19 @@ fn excludes(git: &Git<'_>, root: &Path) -> io::Result<Option<OsString>> {
 }
 
 pub(super) fn allowed(policy: &Policy, path: &Path, submodule: bool) -> bool {
+    allowed_path(policy, path, submodule, false)
+}
+
+fn allowed_path(policy: &Policy, path: &Path, submodule: bool, commit: bool) -> bool {
     if !policy.allows_spelling(path) || !policy.allows_canonical(path) {
         return false;
     }
     match path.symlink_metadata() {
+        // The bytes for a commit file come from Git. A real directory
+        // at the checked path is as safe to treat as absent as a missing file.
+        Ok(metadata) if commit && metadata.is_dir() => {
+            path.canonicalize().is_ok_and(|canonical| canonical == path)
+        }
         Ok(metadata) if metadata.is_symlink() || (submodule && metadata.is_dir()) => {
             path.parent().is_some_and(|parent| {
                 parent

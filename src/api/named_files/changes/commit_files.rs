@@ -81,7 +81,7 @@ fn visible_rows(
         listing
             .policy
             .get()
-            .is_some_and(|policy| row.target.allowed(root, &policy.policy))
+            .is_some_and(|policy| row.target.allowed_in_commit(root, &policy.policy))
     };
     if files.rows.len() <= FILES_LIMIT {
         let rows: Vec<_> = files
@@ -159,7 +159,7 @@ fn judge_visibility(listing: &Arc<Listing>, files: &Files, root: &Path) -> View 
         .enumerate()
         .filter_map(|(index, row)| {
             row.target
-                .allowed(root, &policy.as_ref()?.policy)
+                .allowed_in_commit(root, &policy.as_ref()?.policy)
                 .then_some(index)
         })
         .collect();
@@ -553,7 +553,7 @@ fn handle(
             let repo = named_commits::reached(&table, &context, &entry.root, policy)
                 .filter(|repo| repo == &entry.checked_repo)
                 .ok_or(PrepareError::Error("commit_unknown"))?;
-            if !entry.row.target.allowed(&entry.root, policy) {
+            if !entry.row.target.allowed_in_commit(&entry.root, policy) {
                 return Err(PrepareError::Error("change_refused"));
             }
             let stamp = ObjectStamp::read(&repo, &entry.commit);
