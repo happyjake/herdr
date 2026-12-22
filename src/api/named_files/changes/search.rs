@@ -32,6 +32,7 @@ use super::super::{
     written, Listing, PaneFiles, SharedNamedFiles,
 };
 use super::checkout::{self, ms, Answer, Query, Work};
+use super::commits::{facts_of, NoFacts};
 use super::git_lane::{Lane, Ready, Submission};
 use super::repository::DiscoveryError;
 use super::{
@@ -449,33 +450,20 @@ fn handle(
         0
     };
     let start = Instant::now();
-    let checkout = match known() {
-        Some(checkout) => checkout,
-        None => {
-            // The path list is held but the checkout's facts are not: wait
-            // for the job that learns them, within the hold.
-            let Some(flight) = identify else {
-                return pending(id, &request, None);
-            };
-            let learned = flight.checkout().cloned().map(Ok).or_else(|| {
-                hold.wait(|step| {
-                    if let Some(checkout) = flight.checkout() {
-                        return Some(Ok(checkout.clone()));
-                    }
-                    Some(match flight.wait(step)?.answer.as_ref() {
-                        Answer::Identified(checkout) => Ok((**checkout).clone()),
-                        Answer::GitFailed(took) => Err(Some((ChangeListReason::GitFailed, *took))),
-                        Answer::RepositoryRefused => Err(Some((ChangeListReason::NoCheckout, 0))),
-                        _ => Err(None),
-                    })
-                })
-            });
-            let learned = learned.unwrap_or(Err(None));
-            match learned {
-                Ok(checkout) => checkout,
-                Err(Some((reason, took))) => return unavailable(id, &request, reason, took),
-                Err(None) => return pending(id, &request, None),
-            }
+    // The path list can be held while the checkout's facts are not: wait for
+    // the job that learns them, within the hold.
+    let learned = known().map(Ok).unwrap_or_else(|| {
+        let identify = prepared.identify.as_ref();
+        identify.map_or(Err(NoFacts::Pending), |identify| facts_of(identify, hold))
+    });
+    let checkout = match learned {
+        Ok(checkout) => checkout,
+        Err(NoFacts::Pending) => return pending(id, &request, None),
+        Err(NoFacts::GitFailed(took)) => {
+            return unavailable(id, &request, ChangeListReason::GitFailed, took)
+        }
+        Err(NoFacts::RepositoryRefused) => {
+            return unavailable(id, &request, ChangeListReason::NoCheckout, 0)
         }
     };
     let Some(policy) = listing.policy.get() else {

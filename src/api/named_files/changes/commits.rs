@@ -572,13 +572,40 @@ impl Cards {
 pub(super) enum NoFacts {
     /// Not within the hold: asked again, they can be.
     Pending,
-    GitFailed,
+    GitFailed(u64),
     RepositoryRefused,
 }
 
+/// The checkout's facts from a request for them, waited for within the hold.
+/// A job that already read them is not waited for to its end.
+pub(super) fn facts_of(submission: &Submission, hold: Hold<'_>) -> Result<ChangeCheckout, NoFacts> {
+    let told = |ready: &Ready| match ready.answer.as_ref() {
+        Answer::Identified(checkout) => Ok((**checkout).clone()),
+        Answer::Listed(report) => Ok(report.checkout.clone()),
+        Answer::GitFailed(took) => Err(NoFacts::GitFailed(*took)),
+        Answer::RepositoryRefused => Err(NoFacts::RepositoryRefused),
+        _ => Err(NoFacts::Pending),
+    };
+    if let Some(kept) = &submission.kept {
+        return told(kept);
+    }
+    let Some(flight) = &submission.flight else {
+        return Err(NoFacts::Pending);
+    };
+    hold.wait(|step| {
+        match (
+            flight.wait(step).map(|ready| told(&ready)),
+            flight.checkout(),
+        ) {
+            // Facts read before git failed still hold. A refusal ends them.
+            (None | Some(Err(NoFacts::GitFailed(_))), Some(checkout)) => Some(Ok(checkout.clone())),
+            (told, _) => told,
+        }
+    })
+    .unwrap_or(Err(NoFacts::Pending))
+}
+
 /// Learns the checkout's facts, kept or by a job waited for within the hold.
-/// A job that already read them is not waited for to its end. The lane never
-/// gives a kept answer to this question.
 pub(super) fn checkout_facts(
     shared: &SharedNamedFiles,
     listing: &Arc<Listing>,
@@ -597,26 +624,13 @@ pub(super) fn checkout_facts(
         owner: context.table.clone(),
         access: shared.access.clone(),
     });
-    let Some(flight) = submission.and_then(|submission| submission.flight) else {
-        return Err(NoFacts::Pending);
-    };
     let hold = Hold {
         deadline,
         cancelled: &|| false,
     };
-    hold.wait(|step| {
-        let Some(ready) = flight.wait(step) else {
-            return flight.checkout().cloned().map(Ok);
-        };
-        Some(match ready.answer.as_ref() {
-            Answer::Identified(checkout) => Ok((**checkout).clone()),
-            Answer::Listed(report) => Ok(report.checkout.clone()),
-            Answer::GitFailed(_) => Err(NoFacts::GitFailed),
-            Answer::RepositoryRefused => Err(NoFacts::RepositoryRefused),
-            _ => Err(NoFacts::Pending),
-        })
+    submission.map_or(Err(NoFacts::Pending), |submission| {
+        facts_of(&submission, hold)
     })
-    .unwrap_or(Err(NoFacts::Pending))
 }
 
 pub(super) fn wait(submission: Option<Submission>, deadline: Instant) -> Option<(Ready, bool)> {
@@ -710,7 +724,7 @@ pub(in crate::api) fn handle_commits(
     let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
         Ok(checkout) => checkout,
         Err(NoFacts::Pending) => return pending_commits(id, None),
-        Err(NoFacts::GitFailed) => return no_commits(id, ChangeListReason::GitFailed),
+        Err(NoFacts::GitFailed(_)) => return no_commits(id, ChangeListReason::GitFailed),
         Err(NoFacts::RepositoryRefused) => return no_commits(id, ChangeListReason::NoCheckout),
     };
     let Some(branch) = checkout.default_branch.clone() else {
@@ -851,7 +865,7 @@ pub(in crate::api) fn handle_commit_card(
     let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
         Ok(checkout) => checkout,
         Err(NoFacts::Pending) => return pending_card(id, commit),
-        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::GitFailed(_)) => return failure(id, "git_failed"),
         Err(NoFacts::RepositoryRefused) => return failure(id, "commit_gone"),
     };
     let branch = checkout.default_branch.as_deref();

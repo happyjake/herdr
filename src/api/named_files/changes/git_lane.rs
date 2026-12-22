@@ -32,8 +32,10 @@ const JOB_LIMIT: Duration = Duration::from_secs(30);
 // not start the same failing read again at once.
 const FAILED_HISTORY_KEPT: Duration = Duration::from_secs(30);
 // A path list serves every search of its checkout, so one failed read must
-// not hold them all up for that long.
-pub(super) const FAILED_INDEX_KEPT: Duration = Duration::from_secs(2);
+// not hold them all up for that long. The same holds for the checkout's facts,
+// its landed commits and a commit's change. This outlasts the time a client
+// takes to ask again, so a failure after its request's hold still reaches it.
+pub(super) const FAILED_READ_KEPT: Duration = Duration::from_secs(2);
 // A name search reads working text, which changes without a stamp: its
 // answer serves this long after it was read.
 const FIND_KEPT: Duration = Duration::from_secs(10);
@@ -728,8 +730,12 @@ impl Lane {
         let spare_job = (full && reserve == 0)
             .then(|| state.spare_job(&root))
             .flatten();
-        let failure_kept = if matches!(work.query, Query::Index(_)) {
-            FAILED_INDEX_KEPT
+        let read_again_soon = matches!(
+            work.query,
+            Query::Index(_) | Query::Identify | Query::Landed { .. }
+        );
+        let failure_kept = if read_again_soon {
+            FAILED_READ_KEPT
         } else {
             FAILED_HISTORY_KEPT
         };
@@ -743,18 +749,18 @@ impl Lane {
                 .find(|item| {
                     // The checkout's facts are kept apart, with the inputs
                     // they were read from: a kept report never stands in for
-                    // facts that failed that check. A running one does.
+                    // facts that failed that check. A running one does. Of
+                    // the question itself, only a failure is kept.
                     read_kept
-                        && work.query != Query::Identify
+                        && (work.query != Query::Identify || item.query == Query::Identify)
                         && item.repo == work.repo
                         && (work.query.is_catalog() || Arc::ptr_eq(&item.listing, &work.listing))
-                        && (!matches!(
-                            (&work.query, item.ready.answer.as_ref()),
-                            (
-                                Query::Index(_),
+                        && (!read_again_soon
+                            || !matches!(
+                                item.ready.answer.as_ref(),
                                 Answer::GitFailed(_) | Answer::RepositoryRefused
                             )
-                        ) || Arc::ptr_eq(&item.listing, &work.listing))
+                            || Arc::ptr_eq(&item.listing, &work.listing))
                         && item.query.covers(&work.query)
                         && (!item.query.is_catalog()
                             || !matches!(
@@ -1174,9 +1180,15 @@ impl CheckoutSlot {
                                 | Answer::CommitFiles(_)
                                 | Answer::CommitFilePatch(_)
                         ) | (
-                            Query::Together { .. } | Query::Index(_),
+                            Query::Together { .. }
+                                | Query::Index(_)
+                                | Query::Identify
+                                | Query::Landed { .. },
                             Answer::GitFailed(_)
-                        ) | (Query::Index(_), Answer::RepositoryRefused)
+                        ) | (
+                            Query::Index(_) | Query::Identify | Query::Landed { .. },
+                            Answer::RepositoryRefused
+                        )
                     ) || (flight.work.query.kept_bound().is_some()
                         && !matches!(ready.answer.as_ref(), Answer::Superseded))
                 } else if matches!(flight.work.query, Query::WorkSearch(_)) {

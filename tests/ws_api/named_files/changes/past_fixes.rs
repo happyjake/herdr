@@ -172,6 +172,14 @@ fn a_card_says_whether_the_tip_it_is_kept_for_holds_the_commit() {
     assert_eq!(reply["result"]["landed"], false, "{reply}");
 }
 
+/// Asks until git's failure is no longer kept: the landed commits are read.
+fn commits_after_a_failure(fixture: &NamedFileServer, pane: &str) {
+    until(|| {
+        let reply = fixture.request("pane.commits", json!({"pane_id":pane}));
+        (reply["result"]["landed"][0]["subject"] == "create story").then_some(())
+    });
+}
+
 fn git_failed_commits() -> Value {
     json!({
         "type":"pane_commits","checkout":null,"landed":[],"more":false,
@@ -205,11 +213,64 @@ fn a_git_failure_while_the_checkout_is_read_is_answered_and_not_waited_out() {
         let reply = answered(fixture, method, params);
         assert_eq!(code(&reply), "git_failed", "{method}: {reply}");
     }
-    // The failure is not kept.
     fs::remove_file(&fail).unwrap();
-    assert_eq!(
-        commits(fixture, &pane)["landed"][0]["subject"],
-        "create story"
+    commits_after_a_failure(fixture, &pane);
+}
+
+/// Asks once while `stall` holds git, lets git fail after the reply, and
+/// asks again: the second reply must be the failure of that one process.
+fn failure_after_the_hold(stall: &Path, fail: &Path, command: &str, stand_in: &StandIn) {
+    let fixture = &stand_in.fixture;
+    let (_root, pane) = story(fixture);
+    if command == " log " {
+        // The log is read once the checkout is known.
+        listed(fixture, &pane);
+        lane_quiet(stand_in);
+    }
+    fs::write(stall, "").unwrap();
+    fs::write(fail, "").unwrap();
+    let ran = || {
+        lane_calls(stand_in)
+            .iter()
+            .filter(|line| line.contains(command))
+            .count()
+    };
+    let ask = || fixture.request("pane.commits", json!({"pane_id":pane}));
+    let after = stand_in.calls().lines().count();
+    let reply = ask();
+    assert_eq!(reply["result"]["partial"], true, "{reply}");
+    stand_in.child_matching(after, |line| line.contains(command));
+    fs::remove_file(stall).unwrap();
+    lane_quiet(stand_in);
+    assert_eq!(ran(), 1);
+    let reply = ask();
+    assert_eq!(reply["result"], git_failed_commits(), "{reply}");
+    assert_eq!(ran(), 1, "the failure started git again");
+    fs::remove_file(fail).unwrap();
+    commits_after_a_failure(fixture, &pane);
+}
+
+#[test]
+fn a_checkout_git_fails_to_read_after_the_hold_answers_the_next_request() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let (stall, fail) = (
+        base(&stand_in).join("stall-status-story"),
+        base(&stand_in).join("fail-status-story"),
+    );
+    failure_after_the_hold(&stall, &fail, " status ", &stand_in);
+}
+
+#[test]
+fn landed_commits_git_fails_to_read_after_the_hold_answer_the_next_request() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let git_dir = stand_in.fixture.home.join("proj/story/.git");
+    failure_after_the_hold(
+        &git_dir.join("stall-history"),
+        &git_dir.join("fail-history"),
+        " log ",
+        &stand_in,
     );
 }
 

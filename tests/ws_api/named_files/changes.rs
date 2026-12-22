@@ -184,7 +184,10 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             fi;;
         *' log '*)
             while [ -e "$cwd/.git/stall-history" ]; do sleep .04; done
-            if [ -e "$cwd/.git/fail-history" ]; then exit 75; fi;;
+            if [ -e "$cwd/.git/fail-history" ]; then
+                if [ -n "$CHANGE_TEST_LOG_ENDS" ]; then printf '%s\tend\n' "$$" >> "$CHANGE_TEST_LOG"; fi
+                exit 75
+            fi;;
         *' worktree list '*)
             while [ -e "$CHANGE_TEST_ROOT/stall-worktrees-${cwd##*/}" ]; do sleep .04; done
             while [ -e "$CHANGE_TEST_ROOT/stall-worktrees" ]; do sleep .04; done;;

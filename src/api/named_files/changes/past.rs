@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::api::schema::{
     ChangeListReason, CommitChange, CommitChangeKind, CommitChangeResult, HistoryCommit,
@@ -19,7 +19,7 @@ use super::super::policy::Policy;
 use super::super::{PaneFiles, SharedNamedFiles};
 use super::checkout::{self, invalid, ms, required, Answer, Query, Work};
 use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Given, NoFacts};
-use super::git_lane::{path_from_git, Command, Git, GitFailure};
+use super::git_lane::{path_from_git, Command, Git, GitFailure, FAILED_READ_KEPT};
 use super::repository::Repository;
 use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
 use super::{
@@ -30,9 +30,6 @@ const HISTORY: usize = 50;
 const UNLANDED_READ: &str = "1000";
 const PATCH_LIMIT: usize = 1_048_576;
 const CHUNK: usize = 32 * 1024;
-// A commit's change that git could not read answers the requests that waited
-// for it. One made later than this reads it again.
-const FAILED_CHANGE_KEPT: Duration = Duration::from_secs(2);
 
 // A line's last change.
 
@@ -808,7 +805,7 @@ pub(in crate::api) fn handle_line_change(
     let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
         Ok(checkout) => checkout,
         Err(NoFacts::Pending) => return pending_line(id, line),
-        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::GitFailed(_)) => return failure(id, "git_failed"),
         Err(NoFacts::RepositoryRefused) => {
             return no_line_checkout(id, ChangeListReason::NoCheckout)
         }
@@ -960,7 +957,7 @@ pub(in crate::api) fn handle_file_history(
     let checkout = match checkout_facts(shared, &listing, &context, &repo, deadline) {
         Ok(checkout) => checkout,
         Err(NoFacts::Pending) => return pending_history(id),
-        Err(NoFacts::GitFailed) => return failure(id, "git_failed"),
+        Err(NoFacts::GitFailed(_)) => return failure(id, "git_failed"),
         Err(NoFacts::RepositoryRefused) => return no_history(id, ChangeListReason::NoCheckout),
     };
     let Ok((head, tip)) = tips(&repo, checkout.default_branch.as_deref()) else {
@@ -1189,7 +1186,7 @@ pub(in crate::api) fn handle_commit_change(
                 matches!(
                     ready.answer.as_ref(),
                     Answer::CommitGone | Answer::GitFailed(_)
-                ) && ready.finished.elapsed() >= FAILED_CHANGE_KEPT
+                ) && ready.finished.elapsed() >= FAILED_READ_KEPT
             });
             if old_failure {
                 shared.changes.submit_uncached(work)

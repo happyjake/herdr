@@ -2135,7 +2135,8 @@ checkout is known the reply has `checkout: null`, `partial: true`, zero
 timings, and `retry_ms: 500`; while the commits are read it has the same
 fields with the checkout. `checkout: null` with a `reason`, and
 `checkout_unknown`, follow `pane.changes`: when Git fails, for the
-checkout or for its commits, the `reason` is `git_failed`.
+checkout or for its commits, the `reason` is `git_failed` for two seconds,
+and a later request asks Git again.
 
 **Commit card.** Call `pane.commit.card` with `{pane_id, id}` using a
 commit id from `pane.commits` for the same pane. The `pane_commit` reply
