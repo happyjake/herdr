@@ -109,7 +109,11 @@ fn written_files_unchanged_config_reload_keeps_marks_and_git_results() {
     let fixture = &probe.fixture;
     let root = fixture.home.join("checkout");
     let file = edited(&root);
-    let pane = fixture.pane_at(&root);
+    let pane = fixture.pane();
+    let work_pane = fixture.pane();
+    let reporter = work::agent(fixture, &work_pane);
+    work::started(&reporter, &work_pane, &root);
+    reporter.stop();
     name_file(fixture, &pane, &file);
     let transcript = record(fixture, "session");
     write_record(&transcript, &claude_write(&file, "write", 1));
@@ -121,13 +125,13 @@ fn written_files_unchanged_config_reload_keeps_marks_and_git_results() {
             .any(|row| row["name"] == "base.txt" && row["written"] == true)
     };
     assert!(marked_base(&ready(fixture, &pane, NAMED)));
-    let tree = || complete(fixture, "pane.tree", json!({"pane_id":pane}));
-    let before = tree();
-    let entry = &before["result"]["entries"][0];
-    assert_eq!(entry["name"], "base.txt", "{before}");
+    let work = || complete(fixture, WORK, json!({"pane_id":work_pane}));
+    let before = work();
+    let entry = &before["result"]["sections"][0]["files"][0];
+    assert_eq!(entry["path"], "base.txt", "{before}");
     assert!(settled_calls(&probe, 0)
         .iter()
-        .any(|call| call.contains(" ls-files ")));
+        .any(|call| call.contains(" status ")));
 
     // A fresh record job can't republish the marks while we check the reload.
     let gate = hold(fixture);
@@ -135,14 +139,20 @@ fn written_files_unchanged_config_reload_keeps_marks_and_git_results() {
     fixture.reload("");
     let after = ask(fixture, &pane, NAMED);
     fs::remove_file(gate).unwrap();
+    let work_after = work();
+    let calls = settled_calls(&probe, offset);
+    assert!(
+        calls.is_empty(),
+        "the reload dropped the work cache: {calls:?}"
+    );
+    assert_eq!(
+        work_after["result"]["sections"][0]["files"][0], *entry,
+        "{work_after}"
+    );
     assert!(
         marked_base(&after),
         "the reload dropped a settled mark: {after}"
     );
-    let after = tree();
-    assert_eq!(after["result"]["entries"][0], *entry, "{after}");
-    let calls = settled_calls(&probe, offset);
-    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[test]
