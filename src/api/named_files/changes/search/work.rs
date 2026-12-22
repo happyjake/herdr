@@ -276,7 +276,9 @@ fn queue(
                 && !job.flight.wait(Duration::ZERO).is_some_and(|ready| {
                     match ready.answer.as_ref() {
                         Answer::Superseded => true,
-                        Answer::GitFailed(_) => ready.finished.elapsed() >= FAILED_READ_KEPT,
+                        Answer::GitFailed(_) | Answer::RepositoryRefused => {
+                            ready.finished.elapsed() >= FAILED_READ_KEPT
+                        }
                         _ => false,
                     }
                 })

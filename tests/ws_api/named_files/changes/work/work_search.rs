@@ -1070,6 +1070,39 @@ fn work_search_finds_files_in_a_moved_linked_worktree_before_work_is_read() {
 }
 
 #[test]
+fn work_search_reads_a_refused_group_again_after_two_seconds() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, _, roots) = family(fixture, &[1, 1]);
+    counted(fixture, &pane, 2);
+    let (git_dir, away) = (roots[1].join(".git"), roots[1].join("git-dir"));
+    fs::write(git_dir.join("stall-index"), "").unwrap();
+    search(fixture, &pane, "needle");
+    let read = stand_in.child_matching(0, |line| {
+        line.contains("/repo-01 ") && line.contains(" ls-files ")
+    });
+    // The folder resolves to another repository just as its read ends.
+    fs::rename(&git_dir, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &git_dir).unwrap();
+    fs::remove_file(git_dir.join("stall-index")).unwrap();
+    until(|| (!alive(read)).then_some(()));
+    thread::sleep(Duration::from_millis(500));
+    fs::remove_file(&git_dir).unwrap();
+    fs::rename(&away, &git_dir).unwrap();
+    let refused = search(fixture, &pane, "needle");
+    assert_eq!(refused["partial"], false, "{refused}");
+    assert_eq!(groups(&refused).len(), 1, "{refused}");
+
+    thread::sleep(Duration::from_millis(2100));
+    let answer = until(|| {
+        let answer = search(fixture, &pane, "needle");
+        (groups(&answer).len() == 2 && answer["partial"] == false).then_some(answer)
+    });
+    assert_eq!(group(&answer, "repo-01")["total"], 1, "{answer}");
+}
+
+#[test]
 fn work_search_stops_a_commit_confirmation_that_holds_its_checkout() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);
