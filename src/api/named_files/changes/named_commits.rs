@@ -129,6 +129,12 @@ impl Judgment {
             .iter()
             .find(|entry| entry.repo.common_dir == repository)
     }
+
+    fn gained_repositories(&self, before: Option<&Self>) -> bool {
+        self.repositories
+            .iter()
+            .any(|entry| before.is_none_or(|before| before.entry(&entry.repo.common_dir).is_none()))
+    }
 }
 
 impl State {
@@ -140,14 +146,7 @@ impl State {
         {
             return;
         }
-        let gained = judgment.repositories.iter().any(|entry| {
-            self.reach.as_ref().is_none_or(|held| {
-                !held
-                    .repositories
-                    .iter()
-                    .any(|before| before.repo.common_dir == entry.repo.common_dir)
-            })
-        });
+        let gained = judgment.gained_repositories(self.reach.as_deref());
         self.reach = Some(judgment);
         if gained {
             for word in self.words.values_mut() {
@@ -530,7 +529,7 @@ impl Job {
         words.sort_unstable();
         let mut all_answered = judgment.is_some();
         let mut blocked = HashSet::new();
-        if let Some(judgment) = judgment {
+        if let Some(judgment) = &judgment {
             for (index, reachable) in judgment.repositories.iter().enumerate() {
                 if words.is_empty() {
                     break;
@@ -625,15 +624,22 @@ impl Job {
             .unwrap_or_else(PoisonError::into_inner);
         let after = started + interval(NEGATIVE_AGE, "HERDR_TEST_COMMIT_RETRY_MS");
         state.retry_after = (!all_answered).then_some(after);
+        // Reach can expand while Git is answering an earlier judgment.
+        let gained = state
+            .reach
+            .as_ref()
+            .is_some_and(|reach| reach.gained_repositories(judgment.as_deref()));
         for text in words {
             if let Some(word) = state.words.get_mut(&text) {
-                word.verdict = if all_answered {
+                word.verdict = if !all_answered {
+                    Verdict::Unfinished { after }
+                } else if gained {
+                    Verdict::Queued
+                } else {
                     Verdict::Negative {
                         checked: Instant::now(),
                         printed: word.printed,
                     }
-                } else {
-                    Verdict::Unfinished { after }
                 };
             }
         }

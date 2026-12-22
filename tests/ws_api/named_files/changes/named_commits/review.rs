@@ -105,6 +105,53 @@ fn named_commits_later_repositories_answer_after_a_failure() {
 }
 
 #[test]
+fn named_commits_retry_a_miss_when_reach_grows_during_confirmation() {
+    let _lock = test_lock();
+    let stand = stand_in(&[]);
+    let f = &stand.fixture;
+    let own = checkout(f, "own");
+    let other = checkout(f, "second");
+    let pane = f.pane_at(&own);
+    let prior = show(f, &pane, &tip(&own));
+    let here = next_commit(&own, "here.txt");
+    let there = next_commit(&other, "there.txt");
+
+    let stall = stand.log.with_file_name("stall-message");
+    fs::write(&stall, "").unwrap();
+    let before = lane_calls(&stand).len();
+    print(f, &pane, &format!("{here}\n{there}"));
+    read(f, &pane, true, 24);
+    let pid = stand.child_matching(before, |call| call.contains(" cat-file "));
+    name_file(f, &pane, &other.join("base.txt"));
+    // The existing group's branch shows when the new reach judgment was published.
+    git(&own, &["branch", "-m", "renamed"]);
+    assert!(
+        until_time(Duration::from_secs(10), || {
+            let checkout = group(&named(f, &pane), &prior)?;
+            (checkout["branch"] == "renamed").then_some(())
+        })
+        .is_some(),
+        "reach did not refresh during confirmation"
+    );
+    assert!(alive(pid), "confirmation ended before reach changed");
+    fs::remove_file(stall).unwrap();
+
+    assert!(
+        until_time(Duration::from_secs(6), || {
+            let list = named(f, &pane);
+            let other = list["groups"]
+                .as_array()?
+                .iter()
+                .find(|group| group["checkout"]["name"] == "second")?;
+            let short = other["commits"][0]["short"].as_str()?;
+            there.starts_with(short).then_some(())
+        })
+        .is_some(),
+        "the first batch missed the new repository and never retried the hash"
+    );
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn named_commits_interrupted_word_retries_on_the_same_text() {
     let _lock = test_lock();
