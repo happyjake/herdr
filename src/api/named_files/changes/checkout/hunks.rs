@@ -47,11 +47,7 @@ pub(super) fn tracked(
                 .filter(|id| id.bytes().any(|byte| byte != b'0')),
         )
     };
-    let mut result = empty(target, hash, output.binary);
-    if symbolic_link {
-        result.hunks = None;
-        result.whole = false;
-    }
+    let mut result = empty(target, hash, output.binary, symbolic_link);
     if let Some(hunks) = result.hunks.as_mut() {
         *hunks = output.hunks;
         result.total = output.total;
@@ -61,7 +57,11 @@ pub(super) fn tracked(
     Ok(Some(result))
 }
 
-pub(super) fn from_patch(target: &Target, patch: ChangeOpenResult) -> Option<ChangeHunks> {
+pub(super) fn from_patch(
+    target: &Target,
+    patch: ChangeOpenResult,
+    symbolic_link: bool,
+) -> Option<ChangeHunks> {
     let ChangeOpenResult::Ready {
         hash,
         binary,
@@ -72,7 +72,7 @@ pub(super) fn from_patch(target: &Target, patch: ChangeOpenResult) -> Option<Cha
     else {
         return None;
     };
-    let mut result = empty(target, hash, binary);
+    let mut result = empty(target, hash, binary, symbolic_link);
     result.from_commit = from_commit;
     result.to_commit = to_commit;
     Some(result)
@@ -89,7 +89,7 @@ pub(in crate::api::named_files::changes) fn committed(
 ) -> io::Result<ChangeHunks> {
     let whole = matches!(target.kind, ChangeKind::New | ChangeKind::Deleted);
     let output = parse(reader, whole)?;
-    let mut result = empty(target, hash, binary || output.binary);
+    let mut result = empty(target, hash, binary || output.binary, false);
     result.version = version;
     result.from_commit = from_commit;
     result.to_commit = to_commit;
@@ -102,8 +102,8 @@ pub(in crate::api::named_files::changes) fn committed(
     Ok(result)
 }
 
-fn empty(target: &Target, hash: String, binary: bool) -> ChangeHunks {
-    let text = !binary && target.kind != ChangeKind::Submodule;
+fn empty(target: &Target, hash: String, binary: bool, symbolic_link: bool) -> ChangeHunks {
+    let text = !binary && !symbolic_link && target.kind != ChangeKind::Submodule;
     ChangeHunks {
         path: target.path.to_string_lossy().into_owned(),
         kind: target.kind,

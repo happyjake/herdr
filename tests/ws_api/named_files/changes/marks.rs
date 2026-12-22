@@ -103,6 +103,24 @@ fn hunks_for_changed_links_do_not_mark_the_target_file() {
 }
 
 #[test]
+fn hunks_for_an_untracked_link_do_not_mark_the_target_file() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    std::os::unix::fs::symlink("base.txt", root.join("link.txt")).unwrap();
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let row = file(&report, "link.txt");
+    let answer = hunks(&fixture, &pane, &row["id"]);
+    assert_eq!(answer["hash"], row["hash"], "{answer}");
+    assert!(answer.get("hunks").is_none(), "{answer}");
+    assert!(answer.get("version").is_none(), "{answer}");
+    assert!(answer.get("whole").is_none(), "{answer}");
+    assert_eq!(answer["total"], 0, "{answer}");
+}
+
+#[test]
 fn hunks_for_an_unchanged_binary_rename_report_binary() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

@@ -743,14 +743,17 @@ fn prepare(
             _ => None,
         };
         let marks = matches!(work.query, Query::Hunks(_));
-        let valid = stamps.map_or(!marks, |(version, comparison, inputs)| {
-            (!marks || comparison.is_some())
-                && inputs.is_some()
-                && checkout::snapshot::HunkInputs::read(&repo, path) == *inputs
-                && (comparison.is_none()
-                    || checkout::snapshot::ComparisonStamp::read(&repo) == *comparison)
-                && access.working_version(&policy.policy, &root.join(path)) == *version
-        });
+        let working = root.join(path);
+        let valid = !working
+            .symlink_metadata()
+            .is_ok_and(|stat| stat.is_symlink())
+            && stamps.map_or(!marks, |(version, comparison, inputs)| {
+                comparison.is_some()
+                    && inputs.is_some()
+                    && checkout::snapshot::HunkInputs::read(&repo, path) == *inputs
+                    && checkout::snapshot::ComparisonStamp::read(&repo) == *comparison
+                    && access.working_version(&policy.policy, &working) == *version
+            });
         if !valid {
             if submission.flight.is_some() {
                 submission.kept = None;

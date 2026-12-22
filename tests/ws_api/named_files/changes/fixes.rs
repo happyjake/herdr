@@ -96,6 +96,32 @@ fn a_kept_missing_patch_checks_for_new_edits() {
 }
 
 #[test]
+fn a_kept_missing_link_patch_does_not_hide_a_new_link_spelling() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    let link = root.join("link.txt");
+    let set_target = |target| {
+        if link.symlink_metadata().is_ok() {
+            fs::remove_file(&link).unwrap();
+        }
+        std::os::unix::fs::symlink(target, &link).unwrap();
+    };
+    set_target("base.txt");
+    commit(&root);
+    set_target("./base.txt");
+    let pane = fixture.pane_at(&root);
+    let report = listed(&fixture, &pane);
+    let id = &file(&report, "link.txt")["id"];
+    set_target("base.txt");
+    assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_gone");
+    set_target("./base.txt");
+    let answer = open(&fixture, &pane, id);
+    assert_eq!(answer["result"]["kind"], "edited", "{answer}");
+}
+
+#[test]
 fn an_expired_patch_reports_busy_when_no_checkout_slot_is_available() {
     let _lock = test_lock();
     let stand_in = StandIn::start();

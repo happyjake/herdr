@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::platform::named_file::{self, Facts};
 
 use super::Repository;
 
-const REF_LIMIT: usize = 4_096;
+const REF_LIMIT: usize = 1_024;
+const REF_BUDGET: Duration = Duration::from_millis(50);
 const CONFIG_LIMIT: u64 = 64 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -16,13 +18,16 @@ pub(in crate::api::named_files::changes) struct ComparisonStamp(BTreeMap<PathBuf
 
 impl ComparisonStamp {
     pub(in crate::api::named_files::changes) fn read(repo: &Repository) -> Option<Self> {
+        let deadline = Instant::now() + REF_BUDGET;
         // The fast path needs a witness for the actual ref store. Other
         // layouts can still resolve the comparison through Git.
         if !missing(&repo.common_dir.join("reftable")) {
             return None;
         }
         let mut files = BTreeMap::new();
-        for dir in [&repo.git_dir, &repo.common_dir] {
+        let mut remaining = REF_LIMIT;
+        let common = (repo.git_dir != repo.common_dir).then_some(&repo.common_dir);
+        for dir in std::iter::once(&repo.git_dir).chain(common) {
             for name in [
                 "HEAD",
                 "config",
@@ -34,9 +39,9 @@ impl ComparisonStamp {
                 let path = dir.join(name);
                 files.insert(path.clone(), facts(&path).ok()?);
             }
-            inspect_refs(&dir.join("refs"), &mut files, 0).ok()?;
+            inspect_refs(&dir.join("refs"), &mut files, 0, &mut remaining, deadline).ok()?;
         }
-        Some(Self(files))
+        (Instant::now() < deadline).then_some(Self(files))
     }
 }
 
@@ -44,8 +49,10 @@ fn inspect_refs(
     directory: &Path,
     files: &mut BTreeMap<PathBuf, Option<Facts>>,
     depth: usize,
+    remaining: &mut usize,
+    deadline: Instant,
 ) -> io::Result<()> {
-    if depth > 32 {
+    if depth > 32 || Instant::now() >= deadline {
         return Err(io::ErrorKind::InvalidData.into());
     }
     match directory.symlink_metadata() {
@@ -54,13 +61,14 @@ fn inspect_refs(
         _ => return Err(io::ErrorKind::InvalidData.into()),
     }
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if files.len() >= REF_LIMIT {
+        if Instant::now() >= deadline {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        *remaining = remaining.checked_sub(1).ok_or(io::ErrorKind::InvalidData)?;
+        let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            inspect_refs(&path, files, depth + 1)?;
+            inspect_refs(&path, files, depth + 1, remaining, deadline)?;
         } else {
             files.insert(path.clone(), facts(&path)?);
         }
@@ -170,5 +178,34 @@ fn facts(path: &Path) -> io::Result<Option<Facts>> {
         Ok(facts) => Ok(Some(facts)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_does_not_read_past_a_bounded_ref_walk() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "comparison-refs-{:016x}",
+            u64::from_ne_bytes(nonce)
+        )));
+        let refs = dir.0.join(".git/refs/heads");
+        fs::create_dir_all(&refs).unwrap();
+        let repo = Repository::for_test(&dir.0.canonicalize().unwrap());
+        for index in 0..1_100 {
+            fs::write(refs.join(index.to_string()), "ref\n").unwrap();
+        }
+        assert!(ComparisonStamp::read(&repo).is_none());
     }
 }

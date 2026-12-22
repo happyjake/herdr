@@ -174,7 +174,7 @@ pub(super) fn untracked_open(
     root: &Path,
     target: &Target,
     render_patch: bool,
-) -> io::Result<ChangeOpenResult> {
+) -> io::Result<(ChangeOpenResult, bool)> {
     let mut input = Input::open(&root.join(&target.path))?;
     let mode = input.mode;
     let mut chunk = [0; CHUNK];
@@ -225,7 +225,7 @@ pub(super) fn untracked_open(
             patch.bytes += addition.body.bytes - addition.body.prefix.len() as u64;
         }
     }
-    Ok(patch.finish(
+    let result = patch.finish(
         target,
         hash,
         Rendered {
@@ -233,7 +233,8 @@ pub(super) fn untracked_open(
             from_commit: None,
             to_commit: None,
         },
-    ))
+    );
+    Ok((result, mode == "120000"))
 }
 
 pub(super) fn added_file_hash(

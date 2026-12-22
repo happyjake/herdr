@@ -745,7 +745,7 @@ impl Work {
             } else {
                 patch::tracked(git, root, &target, &comparison.base, delta, false)?
                     .map_or(Answer::Gone, |result| {
-                        rendered(target.clone(), result, marks)
+                        rendered(target.clone(), result, marks, delta.symbolic_link())
                     })
             };
             return Ok(if target.allowed(root, policy) {
@@ -767,7 +767,9 @@ impl Work {
             return Ok(Answer::Refused);
         }
         match patch::untracked_open(git, root, &target, !marks) {
-            Ok(patch) if target.allowed(root, policy) => Ok(rendered(target, patch, marks)),
+            Ok((patch, symbolic_link)) if target.allowed(root, policy) => {
+                Ok(rendered(target, patch, marks, symbolic_link))
+            }
             Ok(_) => Ok(Answer::Refused),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Answer::Gone),
             Err(_) if !target.allowed(root, policy) => Ok(Answer::Refused),
@@ -811,7 +813,7 @@ impl Work {
                 .map(|result| marked(target.clone(), result, delta.symbolic_link()))
         } else {
             patch::tracked(git, root, target, &list.base, delta, true)?
-                .map(|result| rendered(target.clone(), result, false))
+                .map(|result| rendered(target.clone(), result, false, false))
         };
         if !target.allowed(root, policy) {
             return Ok(Some(Answer::Refused));
@@ -849,10 +851,10 @@ fn marked(target: Target, result: ChangeHunks, symbolic_link: bool) -> Answer {
     }
 }
 
-fn rendered(target: Target, result: ChangeOpenResult, marks: bool) -> Answer {
+fn rendered(target: Target, result: ChangeOpenResult, marks: bool, symbolic_link: bool) -> Answer {
     if marks {
-        hunks::from_patch(&target, result)
-            .map_or(Answer::Gone, |result| marked(target, result, false))
+        hunks::from_patch(&target, result, symbolic_link)
+            .map_or(Answer::Gone, |result| marked(target, result, symbolic_link))
     } else {
         Answer::Opened {
             result: Box::new(result),
