@@ -1000,3 +1000,45 @@ fn walk_flat(named: &ListedFile, policy: &Policy) -> io::Result<FlatListing> {
         truncated: walk.truncated,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{named_files::ConfirmedMark, schema::NamedFilePart};
+
+    #[test]
+    fn named_folders_evict_the_first_printed_folder_in_a_read() {
+        let pane = PaneFiles::default();
+        let batch = |start, count| {
+            (0..count)
+                .map(|line| {
+                    let name = format!("folder-{}/", start + line);
+                    ConfirmedMark {
+                        file: Arc::new(ListedFile {
+                            canonical: name.as_str().into(),
+                            spelling: name.as_str().into(),
+                        }),
+                        parts: vec![NamedFilePart {
+                            line,
+                            start: 0,
+                            end: name.len(),
+                            text: name.clone(),
+                        }],
+                        at: None,
+                        printed: name.into(),
+                    }
+                })
+                .collect()
+        };
+        let (_, first) = pane.publish_marks(Vec::new(), batch(0, 129), &[]);
+        assert_eq!(first.len(), 128);
+        assert_eq!(first[0].parts[0].text, "folder-1/");
+        for start in [129, 257, 385] {
+            pane.publish_marks(Vec::new(), batch(start, 128), &[]);
+        }
+        pane.publish_marks(Vec::new(), batch(513, 1), &[]);
+        let tree = pane.tree.lock();
+        assert!(tree.named_folder(&first[0].id).is_none());
+        assert!(tree.named_folder(&first[1].id).is_some());
+    }
+}

@@ -614,7 +614,13 @@ fn choose_marks(singles: Vec<ConfirmedMark>, mut wraps: Vec<ConfirmedMark>) -> V
             .iter()
             .map(|&index| coverage(&singles[index]))
             .sum();
-        if coverage(&wrap) <= covered {
+        let joined = coverage(&wrap);
+        if joined < covered
+            || (joined == covered
+                && !overlapping
+                    .iter()
+                    .any(|&index| singles[index].printed.ends_with('/')))
+        {
             continue;
         }
         for part in &wrap.parts {
@@ -943,10 +949,10 @@ impl PaneFiles {
             .collect();
         table.evict_oldest_except(marks.iter().map(|mark| mark.id.as_str()));
         drop(table);
-        let mut folder_marks: Vec<_> = folders
+        let skip = folders.len().saturating_sub(128);
+        let folder_marks = folders
             .into_iter()
-            .rev()
-            .take(128)
+            .skip(skip)
             .filter_map(|mark| {
                 let newly_printed = mark
                     .parts
@@ -963,7 +969,6 @@ impl PaneFiles {
                 })
             })
             .collect();
-        folder_marks.reverse();
         (marks, folder_marks)
     }
 
@@ -1123,22 +1128,28 @@ impl IdTable {
     }
 
     fn evict_oldest_except<'a>(&mut self, published: impl Iterator<Item = &'a str>) {
-        let mut excess = self.by_id.len().saturating_sub(MAX_PANE_FILES);
+        let excess = self.by_id.len().saturating_sub(MAX_PANE_FILES);
         if excess == 0 {
             return;
         }
         let published: HashSet<_> = published.collect();
-        self.oldest_first.retain(|id| {
-            if excess == 0 || published.contains(id.as_str()) {
-                return true;
-            }
-            if let Some(entry) = self.by_id.remove(id) {
+        let evicted: Vec<_> = self
+            .by_printing
+            .iter()
+            .filter(|(_, id)| !published.contains(id.as_str()))
+            .take(excess)
+            .map(|(&printing, _)| printing)
+            .collect();
+        for printing in evicted {
+            if let Some(entry) = self
+                .by_printing
+                .remove(&printing)
+                .and_then(|id| self.by_id.remove(&id))
+            {
                 self.by_path.remove(&entry.file.canonical);
-                self.by_printing.remove(&(entry.named_at, entry.seq));
-                excess -= 1;
             }
-            false
-        });
+        }
+        self.oldest_first.retain(|id| self.by_id.contains_key(id));
     }
 }
 
@@ -1403,6 +1414,16 @@ mod tests {
         assert_eq!(marks[1].parts.len(), 1);
         assert_eq!(marks[1].parts[0].text, "bar.md");
         assert_ne!(marks[0].id, marks[1].id);
+    }
+
+    #[test]
+    fn named_files_wrap_joins_a_folder_prefix_on_tie() {
+        let rows = format!("{}\nbase.txt", at_pane_edge("./src/", 60));
+        let marks = list_fixture(&rows, 60, &["./src/base.txt", "./src/", "base.txt"]);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].parts.len(), 2);
+        assert_eq!(marks[0].parts[0].text, "./src/");
+        assert_eq!(marks[0].parts[1].text, "base.txt");
     }
 
     #[test]
@@ -2267,6 +2288,35 @@ mod tests {
         assert!(reply.iter().all(|mark| table.lookup(&mark.id).is_some()));
         assert!(table.lookup(&initial[1].id).is_none());
         assert_eq!(table.ids.lock().unwrap().by_id.len(), MAX_PANE_FILES);
+    }
+
+    #[test]
+    fn named_files_reprint_protects_an_old_id_from_eviction() {
+        let table = PaneFiles::default();
+        let initial = table.publish(
+            (0..MAX_PANE_FILES)
+                .map(|line| {
+                    let path = format!("report-{line}.md");
+                    mark(line, listed(&path, &path))
+                })
+                .collect(),
+        );
+        let (reprint, _) = table.publish_marks(
+            vec![mark(0, listed("report-0.md", "report-0.md"))],
+            Vec::new(),
+            &[true],
+        );
+        assert_eq!(reprint[0].id, initial[0].id);
+        let newest = table.publish(vec![mark(0, listed("new.md", "new.md"))]);
+        assert!(table.lookup(&newest[0].id).is_some());
+        assert!(
+            table.lookup(&initial[0].id).is_some(),
+            "the reprint was evicted"
+        );
+        assert!(
+            table.lookup(&initial[1].id).is_none(),
+            "the oldest printing was kept"
+        );
     }
 
     #[test]
