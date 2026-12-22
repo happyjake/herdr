@@ -606,18 +606,14 @@ fn section_fresh_for(own: bool) -> Duration {
     }
 }
 
-fn refresh_needed(
-    entry: &Entry,
-    count_only: bool,
-    section: bool,
-    beyond: bool,
-    named_at: Option<Instant>,
-) -> bool {
+/// Whether a checkout is due for a read: one in a `place` of the list after a
+/// short while, any other after a minute or a new name or write in it.
+fn refresh_needed(entry: &Entry, count_only: bool, place: bool, named_at: Option<Instant>) -> bool {
     let candidate = &entry.candidate;
     let Some(read) = entry.evidence.work_read else {
         return true;
     };
-    if section && !beyond {
+    if place {
         let Some(kept) = &entry.evidence.latest else {
             return true;
         };
@@ -637,6 +633,12 @@ fn refresh_needed(
     }
 }
 
+/// Starts the reads that are due, for a bounded number of checkouts at a
+/// time: first those in the list, then those never read, newest pane first,
+/// then the ones read longest ago. The bound lies below the number of
+/// checkouts whose answers the lane keeps. Until its first turn a checkout
+/// started from the pane is only counted in the reply's `more`, and one that
+/// was merely named or written to is not shown at all.
 fn queue(
     prepared: Prepared,
     count_only: bool,
@@ -659,7 +661,8 @@ fn queue(
         .collect();
     entries.sort_unstable_by_key(order);
     let mut work = 0;
-    for entry in &mut entries {
+    let mut due = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
         let candidate = &entry.candidate;
         if !candidate.in_reach {
             continue;
@@ -667,35 +670,34 @@ fn queue(
         let section = candidate.definite()
             || candidate.named_in(entry.evidence.listed.as_ref())
             || candidate.written_in(entry.evidence.listed.as_ref(), &prepared.written);
-        work += usize::from(section && !entry.evidence.refused());
-        // A section beyond the limit is only counted, and less often. The
-        // time of its last change decides whether it takes another's place.
-        let beyond = section && work > section_limit();
-        if beyond && work > checkouts::limit() {
-            continue;
-        }
+        let shown = section && !entry.evidence.refused();
+        work += usize::from(shown);
+        let place = candidate.own || (shown && work <= section_limit());
+        // A section beyond the limit is only counted. The time of its last
+        // change decides whether it takes another's place.
+        let count_only = count_only || (section && !place);
         let named_at = candidate
             .named
             .as_ref()
             .and_then(|named| named.newest_at(&prepared.table))
             .map(|at| at.time);
-        let count_only = count_only || beyond;
-        if refresh_needed(
-            entry,
-            count_only,
-            section,
-            beyond,
-            named_at.max(candidate.written_at),
-        ) {
-            entry.wants = true;
-            entry.flight = queue_listing(
-                &candidate.repo,
-                &prepared.table,
-                shared,
-                listing,
-                count_only,
-            );
+        if refresh_needed(entry, count_only, place, named_at.max(candidate.written_at)) {
+            let read = entry.evidence.work_read.filter(|_| !place);
+            due.push((!place, read, index, count_only));
         }
+    }
+    // The index keeps the order of the list among equals.
+    due.sort_unstable();
+    for (_, _, index, count_only) in due.into_iter().take(checkouts::limit()) {
+        let entry = &mut entries[index];
+        entry.wants = true;
+        entry.flight = queue_listing(
+            &entry.candidate.repo,
+            &prepared.table,
+            shared,
+            listing,
+            count_only,
+        );
     }
     Queued {
         cwd: prepared.cwd,
@@ -974,8 +976,11 @@ fn render(
         }
         let named = candidate.named_in(entry.evidence.listed.as_ref());
         let agent_wrote = candidate.written_in(entry.evidence.listed.as_ref(), &written);
+        // Only a first read can add a section. A repeated one is not worth
+        // a quick retry, even when the lane has dropped the last answer.
+        let first_read = held.is_none() && entry.evidence.work_read.is_none();
         if !candidate.definite() && !named && !agent_wrote {
-            if held.is_none() {
+            if first_read {
                 pending += usize::from(running);
                 partial |= entry.wants;
             }
@@ -984,8 +989,7 @@ fn render(
         work += 1;
         if work > section_limit() {
             more += 1;
-            // Its first count can still give it a place.
-            if held.is_none() {
+            if first_read {
                 pending += usize::from(running);
                 partial |= entry.wants;
             }

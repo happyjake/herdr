@@ -2,6 +2,125 @@
 //! The bounds are lowered for these tests, which release builds do not allow.
 use super::*;
 
+fn read_at_least_once(stand_in: &StandIn, names: &[String]) -> bool {
+    names.iter().all(|name| status_reads(stand_in, name) > 0)
+}
+
+/// Clean linked worktrees of `root`, each holding a file the pane has named.
+fn named_worktrees(fixture: &NamedFileServer, pane: &str, root: &Path, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|index| {
+            let name = format!("named-{index}");
+            let folder = linked(root, &name).canonicalize().unwrap();
+            name_file(fixture, pane, &folder.join("base.txt"));
+            name
+        })
+        .collect()
+}
+
+#[test]
+fn work_starts_no_more_reads_than_its_budget_at_once() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+        ("HERDR_TEST_CHECKOUTS_LIMIT", "4"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let mut all = named_worktrees(fixture, &pane, &own, 8);
+    all.push("own".to_owned());
+    let stall = base(&stand_in).join("stall-status");
+    fs::write(&stall, "").unwrap();
+    work_until(fixture, &pane, true, |reply| {
+        reply["pending"].as_u64().unwrap_or(0) >= 4
+    });
+    work(fixture, &pane, true);
+    fs::remove_file(stall).unwrap();
+    super::super::checkouts::settled_calls(&stand_in, 0);
+    let read: Vec<_> = all
+        .iter()
+        .filter(|name| status_reads(&stand_in, name) > 0)
+        .collect();
+    assert_eq!(read.len(), 4, "{read:?}");
+    assert!(read.iter().any(|name| *name == "own"), "{read:?}");
+
+    // The others follow, each once.
+    work_until(fixture, &pane, true, |reply| {
+        reply["partial"] == false && read_at_least_once(&stand_in, &all)
+    });
+    for name in &all[..8] {
+        assert_eq!(status_reads(&stand_in, name), 1, "{name}");
+    }
+}
+
+#[test]
+fn work_does_not_repeat_reads_whose_answers_the_lane_dropped() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+        ("HERDR_TEST_CHECKOUTS_LIMIT", "3"),
+        ("HERDR_TEST_KEPT_CHECKOUTS", "5"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let root = fixture.home.join("root");
+    repo(&root, "main");
+    let pane = fixture.pane();
+    let named = named_worktrees(fixture, &pane, &root, 8);
+    work_until(fixture, &pane, true, |reply| {
+        reply["partial"] == false && read_at_least_once(&stand_in, &named)
+    });
+    lane_quiet(&stand_in);
+    let before = lane_calls(&stand_in).len();
+    for _ in 0..8 {
+        let reply = work(fixture, &pane, true);
+        assert_eq!(reply["partial"], false, "{reply}");
+        thread::sleep(Duration::from_millis(200));
+    }
+    lane_quiet(&stand_in);
+    let calls = lane_calls(&stand_in)[before..].to_vec();
+    assert!(calls.is_empty(), "{calls:#?}");
+}
+
+#[test]
+fn work_gives_a_new_checkout_and_the_longest_unread_ones_a_turn() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[
+        ("CHANGE_TEST_LOG_ENDS", "1"),
+        ("HERDR_TEST_CHECKOUTS_LIMIT", "3"),
+        ("HERDR_TEST_WORK_SECTION_LIMIT", "2"),
+        ("HERDR_TEST_WORK_NAMED_REFRESH_MS", "2000"),
+    ]);
+    let fixture = &stand_in.fixture;
+    let own = fixture.home.join("own");
+    repo(&own, "main");
+    let pane = fixture.pane_at(&own);
+    let by = agent(fixture, &pane);
+    let clean: Vec<_> = (0..5).map(|index| format!("clean-{index}")).collect();
+    for name in &clean {
+        started(&by, &pane, &linked(&own, name));
+    }
+    work_until(fixture, &pane, true, |reply| {
+        reply["pending"] == 0 && read_at_least_once(&stand_in, &clean)
+    });
+
+    let late = linked(&own, "late");
+    fs::write(late.join("base.txt"), "changed\n").unwrap();
+    started(&by, &pane, &late);
+    by.stop();
+    work_until(fixture, &pane, true, |reply| {
+        names(reply) == ["own", "late"]
+    });
+    for name in &clean {
+        fs::write(fixture.home.join(name).join("base.txt"), "changed later\n").unwrap();
+        let reply = work_until(fixture, &pane, true, |reply| {
+            names(reply) == ["own", name.as_str()]
+        });
+        assert_eq!(reply["more"], 5, "{reply}");
+    }
+}
+
 #[test]
 fn work_dates_a_checkout_that_other_reads_keep_fresh() {
     let _lock = test_lock();
