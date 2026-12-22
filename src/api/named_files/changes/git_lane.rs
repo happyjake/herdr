@@ -478,6 +478,14 @@ impl Lane {
         if state.foreground_queue.len() >= 256 {
             return None;
         }
+        // One question queues a job for each of its checkouts, and they share
+        // the queue. A place whose job is already ending serves them all.
+        let held = state.running_jobs().filter(|job| job.wanted()).count();
+        if held >= JOBS {
+            if let Some(job) = state.spare_job(&work.repo.root) {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
         let flight = Arc::new(Flight::new(work));
         state.foreground_queue.push_back(flight.clone());
         drop(state);
@@ -666,18 +674,7 @@ impl Lane {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let full = state.running + reserve >= JOBS;
         let spare_job = (full && reserve == 0)
-            .then(|| {
-                state
-                    .checkouts
-                    .values()
-                    .filter_map(|slot| slot.running.as_ref())
-                    .filter(|job| job.wanted())
-                    .filter(|job| {
-                        job.confirms_names() || matches!(job.work.query, Query::WorkList { .. })
-                    })
-                    .min_by_key(|job| !job.confirms_names())
-                    .cloned()
-            })
+            .then(|| state.spare_job(&root))
             .flatten();
         let failure_kept = if matches!(work.query, Query::Index(_)) {
             FAILED_INDEX_KEPT
@@ -925,6 +922,23 @@ impl Lane {
 }
 
 impl State {
+    fn running_jobs(&self) -> impl Iterator<Item = &Arc<Flight>> {
+        self.checkouts
+            .values()
+            .filter_map(|slot| slot.running.as_ref())
+    }
+
+    /// The job to stop when a request someone waits for finds every place
+    /// taken: one that holds the checkout `root` itself, or else a commit
+    /// confirmation before a work read.
+    fn spare_job(&self, root: &Path) -> Option<Arc<Flight>> {
+        self.running_jobs()
+            .filter(|job| job.wanted())
+            .filter(|job| job.confirms_names() || matches!(job.work.query, Query::WorkList { .. }))
+            .min_by_key(|job| (job.work.repo.root != root, !job.confirms_names()))
+            .cloned()
+    }
+
     fn make_room(&mut self, root: &Path) {
         if self.checkouts.len() >= CHECKOUTS && !self.checkouts.contains_key(root) {
             let oldest = self
@@ -2365,6 +2379,80 @@ mod tests {
             let error = repo.run(operation, &args).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert!(GitFailure::is_missing(&error));
+        }
+    }
+
+    fn listed_work(folder: &str, query: Query, owner: &Arc<PaneFiles>) -> Work {
+        static LISTING: OnceLock<Arc<Listing>> = OnceLock::new();
+        Work {
+            repo: Repository::for_test(Path::new(folder)),
+            query,
+            listing: LISTING.get_or_init(Arc::default).clone(),
+            checkout_id: folder.to_owned(),
+            owner: Arc::downgrade(owner),
+            access: Arc::default(),
+        }
+    }
+
+    fn confirmation() -> Query {
+        Query::NamedBatch {
+            words: Vec::new(),
+            deadline: Instant::now() + JOB_LIMIT,
+        }
+    }
+
+    /// A lane whose places are all taken, so nothing it queues starts.
+    fn full_lane(running: [(&str, Query); JOBS], owner: &Arc<PaneFiles>) -> Lane {
+        let lane = Lane::default();
+        let mut state = lane.state.lock().unwrap();
+        state.running = JOBS;
+        for (folder, query) in running {
+            let flight = Arc::new(Flight::new(listed_work(folder, query, owner)));
+            let slot = state.checkouts.entry(PathBuf::from(folder)).or_default();
+            slot.running = Some(flight);
+        }
+        drop(state);
+        lane
+    }
+
+    fn stopped(lane: &Lane) -> Vec<PathBuf> {
+        let state = lane.state.lock().unwrap();
+        let mut stopped: Vec<_> = state
+            .checkouts
+            .iter()
+            .filter(|(_, slot)| {
+                let job = slot.running.as_ref().unwrap();
+                job.cancelled.load(Ordering::Acquire)
+            })
+            .map(|(root, _)| root.clone())
+            .collect();
+        stopped.sort();
+        stopped
+    }
+
+    #[test]
+    fn foreground_reads_stop_one_spare_job_of_a_full_lane() {
+        let pane = Arc::new(PaneFiles::default());
+        let list = || Query::List { count_only: false };
+        let count = || Query::WorkList { count_only: true };
+        for (jobs, wanted) in [
+            // A confirmation goes before a work read.
+            ([count(), confirmation(), list(), list()], Some("/1")),
+            ([list(), list(), count(), list()], Some("/2")),
+            // Reads that a request waits for keep their places.
+            ([list(), list(), list(), list()], None),
+            // The asked checkout is of no use until its own job ends.
+            ([list(), confirmation(), list(), count()], Some("/3")),
+        ] {
+            let mut folders = ["/0", "/1", "/2", "/3"].into_iter();
+            let running = jobs.map(|query| (folders.next().unwrap(), query));
+            let lane = full_lane(running, &pane);
+            for folder in ["/3", "/asked", "/another"] {
+                let work = listed_work(folder, Query::Identify, &pane);
+                assert!(lane.queue_foreground(work).is_some());
+            }
+            let wanted: Vec<_> = wanted.into_iter().map(PathBuf::from).collect();
+            assert_eq!(stopped(&lane), wanted);
         }
     }
 }

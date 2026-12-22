@@ -229,8 +229,17 @@ fn queue(
             }
         })
         .collect();
+    let owner = Arc::downgrade(table);
     let mut jobs = question.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-    jobs.retain(|path, _| groups.iter().any(|group| group.checkout.repo.root == *path));
+    // A read this question no longer uses must not hold its checkout's place
+    // in the lane until the lease ends.
+    jobs.retain(|path, job| {
+        let used = groups.iter().any(|group| group.checkout.repo.root == *path);
+        if !used {
+            job.flight.withdraw(&owner);
+        }
+        used
+    });
     let mut warm = Vec::new();
     let mut cold = Vec::new();
     for group in &mut groups {
@@ -252,7 +261,7 @@ fn queue(
             repo: repo.clone(),
             query: Query::WorkSearch(query.clone()),
             listing: listing.clone(),
-            owner: Arc::downgrade(table),
+            owner: owner.clone(),
             access: shared.access.clone(),
         };
         let listing_ref = Arc::downgrade(listing);
@@ -286,6 +295,9 @@ fn queue(
             break;
         }
         let repo = &group.checkout.repo;
+        if let Some(replaced) = jobs.remove(&repo.root) {
+            replaced.flight.withdraw(&owner);
+        }
         if let Some(flight) = shared.changes.queue_foreground(work) {
             group.flight = Some(flight.clone());
             jobs.insert(

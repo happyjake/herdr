@@ -951,3 +951,70 @@ fn work_search_reads_a_failed_group_again_after_two_seconds() {
     assert!(group(&answer, "repo-01").get("reason").is_none());
     assert_eq!(group(&answer, "repo-00"), group(&failed, "repo-00"));
 }
+
+#[test]
+fn work_search_stops_reads_for_groups_it_drops_or_reads_anew() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (pane, children, roots) = family(fixture, &[1, 1, 1]);
+    counted(fixture, &pane, 3);
+    for root in &roots[1..] {
+        fs::write(root.join(".git/stall-index"), "").unwrap();
+    }
+    let list_of = |name: &'static str| {
+        move |line: &str| line.contains(&format!("/{name} ")) && line.contains(" ls-files ")
+    };
+    search(fixture, &pane, "needle");
+    let changed = stand_in.child_matching(0, list_of("repo-01"));
+    let closed = stand_in.child_matching(0, list_of("repo-02"));
+    // One checkout gets a new index and the other leaves the pane's work.
+    fs::write(roots[1].join("needle-new.txt"), "tracked\n").unwrap();
+    commit(&roots[1]);
+    close(fixture, &children[1]);
+    let after = stand_in.calls().lines().count();
+    assert!(alive(changed) && alive(closed));
+
+    let answer = search(fixture, &pane, "needle");
+    let start = Instant::now();
+    // Without a reader's withdrawal each read lives out its five-second lease.
+    while alive(changed) || alive(closed) {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "an obsolete path read kept its checkout: {answer}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(alive(stand_in.child_matching(after, list_of("repo-01"))));
+    fs::remove_file(roots[1].join(".git/stall-index")).unwrap();
+    let answer = whole(fixture, &pane, "needle");
+    assert_eq!(groups(&answer).len(), 2, "{answer}");
+    assert_eq!(group(&answer, "repo-01")["total"], 2, "{answer}");
+}
+
+#[test]
+fn work_search_takes_a_place_from_a_work_read_when_the_lane_is_full() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);
+    let fixture = &stand_in.fixture;
+    let worker = eight(fixture);
+    let foreground: Vec<_> = (0..2)
+        .map(|n| fixture.pane_at(&checkout(fixture, &format!("foreground-{n}"))))
+        .collect();
+    let searcher = fixture.pane_at(&checkout(fixture, "searched"));
+    let stall = base(&stand_in).join("stall-status");
+    fs::write(&stall, "").unwrap();
+    work(fixture, &worker, true);
+    until(|| (most_at_once(&stand_in, "status") == 2).then_some(()));
+    for pane in &foreground {
+        fixture.request("pane.changes", json!({"pane_id":pane,"count_only":true}));
+    }
+    until(|| (most_at_once(&stand_in, "status") == 4).then_some(()));
+
+    let answer = until(|| {
+        let answer = search(fixture, &searcher, "base");
+        (answer["partial"] == false).then_some(answer)
+    });
+    assert_eq!(group(&answer, "searched")["total"], 1, "{answer}");
+    fs::remove_file(stall).unwrap();
+}
