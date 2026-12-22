@@ -2023,8 +2023,14 @@ impl PinnedGit<'_> {
         read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
     ) -> io::Result<Option<T>> {
         let result = self.run_command(operation, args, excludes, read);
-        if matches!(operation, Command::CommitPatch | Command::CommitPatchAlone)
-            && result.as_ref().is_err_and(GitFailure::is_missing)
+        // Each of these names its commit first.
+        if matches!(
+            operation,
+            Command::CommitPatch
+                | Command::CommitPatchAlone
+                | Command::Message
+                | Command::IsAncestor
+        ) && result.as_ref().is_err_and(GitFailure::is_missing)
             && !self.commit_missing(args)
         {
             let kind = io::ErrorKind::InvalidData;
@@ -2219,7 +2225,11 @@ impl PinnedGit<'_> {
             }
             if status.code() == Some(128) {
                 match operation {
-                    Command::Blame | Command::CommitPatch | Command::CommitPatchAlone => {
+                    Command::Blame
+                    | Command::CommitPatch
+                    | Command::CommitPatchAlone
+                    | Command::Message
+                    | Command::IsAncestor => {
                         let kind = io::ErrorKind::NotFound;
                         return Err(io::Error::new(kind, GitFailure { kind }));
                     }
@@ -2450,6 +2460,24 @@ mod tests {
         // Git that cannot answer does not say the file is missing.
         repo.git(&["config", "--local", "core.warnAmbiguousRefs", "unusable"]);
         assert!(!missing("[ab].txt"));
+    }
+
+    #[test]
+    fn a_failed_card_command_asks_whether_the_commit_is_missing() {
+        let repo = TestRepository::new();
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let none = "1".repeat(head.trim().len());
+        let missing = |command: Command, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            GitFailure::is_missing(&repo.run(command, &args).unwrap_err())
+        };
+        let head = head.trim();
+        assert!(missing(Command::Message, &[&none]));
+        assert!(missing(Command::IsAncestor, &[&none, head]));
+        assert!(!missing(Command::IsAncestor, &[head, &none]));
+        repo.git(&["config", "--local", "core.warnAmbiguousRefs", "unusable"]);
+        assert!(!missing(Command::Message, &[head]));
+        assert!(!missing(Command::IsAncestor, &[head, head]));
     }
 
     #[test]

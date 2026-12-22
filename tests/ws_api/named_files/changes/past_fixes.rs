@@ -120,6 +120,42 @@ fn a_commit_git_holds_again_is_read_again() {
 }
 
 #[test]
+fn a_card_git_fails_to_read_is_gone_only_when_its_commit_is() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let (root, pane) = story(fixture);
+    let landed = commits(fixture, &pane)["landed"].clone();
+    let params = json!({"pane_id":pane,"id":landed[1]["id"]});
+    let object = |revision: &str| {
+        let oid = rev(&root, revision, "%H");
+        root.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+    };
+    let (tip, commit) = (object("main"), object("main~1"));
+    let away = root.join(".git/object-away");
+
+    // Git holds the commit, and not the branch tip it is compared with.
+    fs::rename(&tip, &away).unwrap();
+    let reply = answered(fixture, "pane.commit.card", params.clone());
+    fs::rename(&away, &tip).unwrap();
+    assert_eq!(code(&reply), "git_failed", "{reply}");
+
+    let fail = root.join(".git/fail");
+    fs::write(&fail, "").unwrap();
+    let reply = answered(fixture, "pane.commit.card", params.clone());
+    fs::remove_file(&fail).unwrap();
+    assert_eq!(code(&reply), "git_failed", "{reply}");
+
+    fs::rename(&commit, &away).unwrap();
+    let reply = answered(fixture, "pane.commit.card", params.clone());
+    fs::rename(&away, &commit).unwrap();
+    assert_eq!(code(&reply), "commit_gone", "{reply}");
+
+    let reply = answered(fixture, "pane.commit.card", params);
+    assert_eq!(reply["result"]["landed"], true, "{reply}");
+}
+
+#[test]
 fn landed_commits_are_those_of_the_tip_they_are_kept_for() {
     let _lock = test_lock();
     let stand_in = stand_in(&[("CHANGE_TEST_LOG_ENDS", "1")]);

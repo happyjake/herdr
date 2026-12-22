@@ -16,7 +16,7 @@ use crate::platform::named_file::Facts;
 
 use super::super::{Listing, SharedNamedFiles};
 use super::checkout::{ms, required, Answer, Query, Work};
-use super::git_lane::{Command, Git, Ready, Submission};
+use super::git_lane::{Command, Git, GitFailure, Ready, Submission};
 use super::repository::Repository;
 use super::search::{history::Head, index, Hold};
 use super::{
@@ -319,37 +319,34 @@ struct Message {
     truncated: bool,
 }
 
-/// Reads the message and its relationship to the default branch.
+/// Reads the message and its relationship to the default branch. Only a
+/// commit git says it does not hold is gone: any other failure is git's.
 pub(super) fn card(git: &Git<'_>, repo: &Repository, query: &CardQuery) -> io::Result<Answer> {
-    let root = &repo.root;
+    match card_parts(git, &repo.root, query) {
+        Ok(parts) => Ok(Answer::Card(Box::new(parts))),
+        Err(error) if GitFailure::is_missing(&error) => Ok(Answer::CommitGone),
+        Err(error) => Err(error),
+    }
+}
+
+fn card_parts(git: &Git<'_>, root: &Path, query: &CardQuery) -> io::Result<CardParts> {
+    let oid = OsStr::new(&query.oid);
     let message = if query.message {
-        let args = [OsStr::new(&query.oid)];
-        match required(git, root, Command::Message, &args, None) {
-            Ok(bytes) => Some(message(&bytes)),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                return Ok(Answer::CommitGone)
-            }
-            Err(error) => return Err(error),
-        }
+        let object = required(git, root, Command::Message, &[oid], None)?;
+        Some(message(&object))
     } else {
         None
     };
     let landed = match &query.landed {
         Some(branch) => {
             let revision = query.tip.revision(branch);
-            let args = [OsStr::new(&query.oid), OsStr::new(&revision)];
-            match git.output(root, Command::IsAncestor, &args, None) {
-                Ok(answer) => Some(answer.is_some()),
-                // The commit is gone, or the branch moved on mid-read.
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    return Ok(Answer::CommitGone)
-                }
-                Err(error) => return Err(error),
-            }
+            let args = [oid, OsStr::new(&revision)];
+            let answer = git.output(root, Command::IsAncestor, &args, None)?;
+            Some(answer.is_some())
         }
         None => None,
     };
-    Ok(Answer::Card(Box::new(CardParts { message, landed })))
+    Ok(CardParts { message, landed })
 }
 
 /// The message of a commit object: the text after its header, with bytes
