@@ -614,6 +614,36 @@ fn written_files_a_deleted_file_brings_its_linked_checkout_into_work() {
 }
 
 #[test]
+fn written_files_marks_a_pi_write_relative_to_the_parent_directory() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    let path = edited(&root);
+    let nested = root.canonicalize().unwrap().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let pane = fixture.pane_at(&root);
+    let transcript = record(&fixture, "session");
+    let header = json!({"type":"session","cwd":nested});
+    let call = json!({"type":"message","message":{"role":"assistant","content":[
+        {"type":"toolCall","name":"write","id":"write","arguments":{"path":"../base.txt","content":MARKER}}
+    ]}});
+    let result = json!({"type":"message","timestamp":"1970-01-01T00:00:01Z",
+        "message":{"role":"toolResult","toolCallId":"write","isError":false}});
+    write_record(&transcript, &format!("{header}\n{call}\n{result}\n"));
+    name_file(&fixture, &pane, &path);
+    let agent = work::agent(&fixture, &pane);
+    report_session(&fixture, &pane, "pi", "session", Some(&transcript), 1);
+
+    let named = ready(&fixture, &pane, NAMED);
+    let file = rows(&named)
+        .iter()
+        .find(|row| row["name"] == "base.txt")
+        .expect("the pane should name the written file");
+    assert_eq!(file["written"], true, "{file}");
+    agent.stop();
+}
+
+#[test]
 fn written_files_outside_caps_rows_and_rejudges_file_ids() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
