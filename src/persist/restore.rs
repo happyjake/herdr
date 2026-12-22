@@ -866,7 +866,9 @@ fn restore_tab(
                     runtime.set_full_lifecycle_authority_active(
                         terminal.full_lifecycle_hook_authority_active(),
                     );
-                    runtime.set_self_reported_agent_active(terminal.self_reported_agent_active());
+                    runtime.set_self_reported_agent_active(
+                        terminal.watch_self_reported_agent_shell_return(),
+                    );
                 }
                 #[cfg(unix)]
                 if let Some((state_change_seq, completion_seq, baseline)) = handoff_sequences {

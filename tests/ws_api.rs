@@ -4099,5 +4099,9 @@ fn preface_places_the_seam_between_a_real_screen_and_a_reported_record() {
 #[path = "ws_api/pictures.rs"]
 mod pictures;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "ws_api/agent_lifecycle.rs"]
+mod agent_lifecycle;
+
 #[path = "ws_api/named_files.rs"]
 mod named_files;

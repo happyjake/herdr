@@ -2161,6 +2161,12 @@ impl TerminalState {
         })
     }
 
+    /// A pane command can be a shell script with no child processes. Its
+    /// runtime reports exit directly, so only watch panes launched as shells.
+    pub(crate) fn watch_self_reported_agent_shell_return(&self) -> bool {
+        self.launch_argv.is_none() && self.self_reported_agent_active()
+    }
+
     /// `observed_at` is when the idle shell was seen; a claim made after that
     /// belongs to a newer agent and must survive the delayed signal.
     pub fn clear_self_reported_agent(

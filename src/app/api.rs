@@ -673,7 +673,9 @@ impl App {
                     runtime.set_full_lifecycle_authority_active(
                         terminal.full_lifecycle_hook_authority_active(),
                     );
-                    runtime.set_self_reported_agent_active(terminal.self_reported_agent_active());
+                    runtime.set_self_reported_agent_active(
+                        terminal.watch_self_reported_agent_shell_return(),
+                    );
                 }
             }
         }
