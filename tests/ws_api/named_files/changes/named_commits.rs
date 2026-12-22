@@ -651,27 +651,47 @@ fn commit_files_remain_readable_when_a_directory_replaces_the_file() {
 }
 
 #[test]
-fn commit_diffs_read_attributes_from_the_commit() {
+fn commit_diffs_use_commit_attributes_when_git_supports_them() {
     let _lock = test_lock();
-    let fixture = NamedFileServer::start();
+    let path = std::env::var("PATH").unwrap();
+    let fixture = NamedFileServer::start_with(unique_test_dir(), "", &[("PATH", &path)]);
     let root = checkout(&fixture, "own");
     let attrs = root.join(".gitattributes");
     fs::write(&attrs, "base.txt diff\n").unwrap();
     fs::write(root.join("base.txt"), "committed\n").unwrap();
     commit(&root);
+    let revision = tip(&root);
     let pane = fixture.pane_at(&root);
-    let commit_id = show(&fixture, &pane, &tip(&root));
+    let commit_id = show(&fixture, &pane, &revision);
     fs::write(&attrs, "base.txt -diff\n").unwrap();
+
+    let probe = git_command(&root)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_ATTR_SOURCE", &revision)
+        .args(["check-attr", "diff", "--", "base.txt"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    let binary = match probe.stdout.as_slice() {
+        b"base.txt: diff: set\n" => false,
+        b"base.txt: diff: unset\n" => true,
+        _ => panic!("unexpected Git attribute: {probe:?}"),
+    };
 
     let listing = files(&fixture, &pane, &commit_id);
     let row = file(&listing, "base.txt");
-    assert_ne!(row["binary"], true, "{listing}");
+    assert_eq!(row["binary"] == true, binary, "{listing}");
     let args = json!({"pane_id":pane,"id":row["id"]});
     let hunks = complete(&fixture, "pane.change.hunks", args.clone());
-    assert_eq!(
-        hunks["result"]["hunks"][0]["removed"], "original\n",
-        "{hunks}"
-    );
+    assert_eq!(hunks["result"]["binary"] == true, binary, "{hunks}");
+    if binary {
+        assert!(hunks["result"].get("hunks").is_none(), "{hunks}");
+    } else {
+        assert_eq!(
+            hunks["result"]["hunks"][0]["removed"], "original\n",
+            "{hunks}"
+        );
+    }
     let patch = complete(&fixture, "pane.change.open", args);
     let found = complete(
         &fixture,
@@ -685,12 +705,18 @@ fn commit_diffs_read_attributes_from_the_commit() {
         json!({"pane_id":pane,"id":commit_id,"file_id":work_file["id"]}),
     );
     for reply in [patch, change] {
-        assert!(
-            reply["result"]["patch"]
-                .as_str()
-                .is_some_and(|patch| patch.contains("-original\n+committed\n")),
-            "{reply}"
-        );
+        let result = &reply["result"];
+        assert_eq!(result["binary"] == true, binary, "{reply}");
+        if binary {
+            assert!(result.get("patch").is_none(), "{reply}");
+        } else {
+            assert!(
+                result["patch"]
+                    .as_str()
+                    .is_some_and(|patch| patch.contains("-original\n+committed\n")),
+                "{reply}"
+            );
+        }
     }
 }
 

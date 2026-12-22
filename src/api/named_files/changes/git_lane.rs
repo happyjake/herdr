@@ -2039,6 +2039,7 @@ impl PinnedGit<'_> {
                 | Command::CommitPatch
                 | Command::CommitPatchAlone
         ) {
+            // Git before 2.41 ignores GIT_ATTR_SOURCE and uses working-tree attributes.
             // These commands pass the commit just before the path separator.
             if let Some(commit) = args.iter().copied().take_while(|arg| *arg != "--").last() {
                 command.env("GIT_ATTR_SOURCE", commit);

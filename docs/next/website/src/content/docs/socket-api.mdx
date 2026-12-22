@@ -2187,6 +2187,8 @@ These file ids open the commit's own content with `pane.file.open` and
 use `file_busy` while the blob is being read. Patch and hunks use their
 existing pending replies. Binary patches omit `from_commit` and
 `to_commit`. When hunks carry those fields, they identify commits.
+With Git before 2.41, commit file listings and diffs, including
+`pane.commit.change`, use the working tree's attributes.
 The server refuses out-of-reach commits with
 `commit_unknown`, unissued commit-file ids with `change_unknown`, and
 file paths that fail the hand-over rule with `change_refused`.
