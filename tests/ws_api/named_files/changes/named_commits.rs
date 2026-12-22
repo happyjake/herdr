@@ -651,6 +651,50 @@ fn commit_files_remain_readable_when_a_directory_replaces_the_file() {
 }
 
 #[test]
+fn commit_diffs_read_attributes_from_the_commit() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "own");
+    let attrs = root.join(".gitattributes");
+    fs::write(&attrs, "base.txt diff\n").unwrap();
+    fs::write(root.join("base.txt"), "committed\n").unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let commit_id = show(&fixture, &pane, &tip(&root));
+    fs::write(&attrs, "base.txt -diff\n").unwrap();
+
+    let listing = files(&fixture, &pane, &commit_id);
+    let row = file(&listing, "base.txt");
+    assert_ne!(row["binary"], true, "{listing}");
+    let args = json!({"pane_id":pane,"id":row["id"]});
+    let hunks = complete(&fixture, "pane.change.hunks", args.clone());
+    assert_eq!(
+        hunks["result"]["hunks"][0]["removed"], "original\n",
+        "{hunks}"
+    );
+    let patch = complete(&fixture, "pane.change.open", args);
+    let found = complete(
+        &fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"base.txt"}),
+    );
+    let work_file = file(&found["result"], "base.txt");
+    let change = complete(
+        &fixture,
+        "pane.commit.change",
+        json!({"pane_id":pane,"id":commit_id,"file_id":work_file["id"]}),
+    );
+    for reply in [patch, change] {
+        assert!(
+            reply["result"]["patch"]
+                .as_str()
+                .is_some_and(|patch| patch.contains("-original\n+committed\n")),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
 fn stalled_commit_files_answer_pending_then_return_the_cached_listing() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);

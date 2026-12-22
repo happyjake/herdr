@@ -1930,6 +1930,18 @@ impl PinnedGit<'_> {
             )
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if matches!(
+            operation,
+            Command::CommitFiles
+                | Command::CommitFilePatch { .. }
+                | Command::CommitPatch
+                | Command::CommitPatchAlone
+        ) {
+            // These commands pass the commit just before the path separator.
+            if let Some(commit) = args.iter().copied().take_while(|arg| *arg != "--").last() {
+                command.env("GIT_ATTR_SOURCE", commit);
+            }
+        }
         if !matches!(operation, Command::Layout | Command::NamedLayout) {
             // Data commands use the paths the layout probe verified.
             command
