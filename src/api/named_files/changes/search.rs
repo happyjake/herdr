@@ -29,7 +29,7 @@ use crate::platform::named_file;
 use super::super::{
     policy::{Policy, Refusal},
     policy_cache::PolicySnapshot,
-    Listing, PaneFiles, SharedNamedFiles,
+    written, Listing, PaneFiles, SharedNamedFiles,
 };
 use super::checkout::{self, ms, Answer, Query, Work};
 use super::git_lane::{Ready, Submission};
@@ -514,16 +514,7 @@ fn handle(
             let paths = matches.iter().map(|found| found.path);
             let published = Publisher::new(&prepared, &policy.policy, paths);
             let written = prepared.written.view(&listing);
-            let files = matches
-                .into_iter()
-                .filter_map(|found| {
-                    Some(FileSearchMatch {
-                        file: published.file(found.path)?,
-                        changed: found.changed,
-                        written: written.contains(&prepared.repo.root.join(found.path)),
-                    })
-                })
-                .collect();
+            let files = published.search_matches(&prepared.table, matches, &written);
             if let Some(grant) = &prepared.grant {
                 prepared.table.tree.remember_checkout(
                     policy.generation,
@@ -1026,6 +1017,28 @@ impl<'a> Publisher<'a> {
             path: path.to_string_lossy().into_owned(),
             printed,
         })
+    }
+
+    fn search_matches(
+        &self,
+        pane: &PaneFiles,
+        matches: Vec<ranking::Match<'_>>,
+        written: &written::View,
+    ) -> Vec<FileSearchMatch> {
+        let named = pane.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        matches
+            .into_iter()
+            .filter_map(|found| {
+                let file = self.file(found.path)?;
+                let path = self.root.join(found.path);
+                Some(FileSearchMatch {
+                    file,
+                    named: named.by_path.get(&path).cloned(),
+                    changed: found.changed,
+                    written: written.contains(&path),
+                })
+            })
+            .collect()
     }
 }
 

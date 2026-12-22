@@ -10987,6 +10987,10 @@
             "id": {
               "type": "string"
             },
+            "named": {
+              "description": "The pane's Named file id for the same path on disk.",
+              "type": "string"
+            },
             "path": {
               "type": "string"
             },

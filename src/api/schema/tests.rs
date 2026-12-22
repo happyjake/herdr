@@ -454,6 +454,27 @@ fn file_checkout_path_is_an_optional_wire_string() {
 }
 
 #[test]
+fn file_search_match_named_id_is_an_optional_wire_string() {
+    let schema = protocol_schema_document();
+    let entry = &schema["schemas"]["success_response"]["$defs"]["FileSearchMatch"];
+    assert_eq!(entry["properties"]["named"]["type"], "string");
+    assert!(!entry["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|key| key == "named"));
+
+    let legacy =
+        serde_json::json!({"id":"g_test","path":"src/report.txt","printed":"src/report.txt"});
+    let mut current = legacy.clone();
+    current["named"] = "f_test".into();
+    for wire in [legacy, current] {
+        let entry: FileSearchMatch = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap(), wire);
+    }
+}
+
+#[test]
 fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     use serde_json::json;
 

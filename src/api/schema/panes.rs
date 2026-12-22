@@ -1539,6 +1539,10 @@ pub struct CheckoutFile {
 pub struct FileSearchMatch {
     #[serde(flatten)]
     pub file: CheckoutFile,
+    /// The pane's Named file id for the same path on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub named: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

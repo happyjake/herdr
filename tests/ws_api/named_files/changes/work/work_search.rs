@@ -125,6 +125,53 @@ fn work_search_uses_published_headers_while_status_is_stalled() {
 }
 
 #[test]
+fn work_search_links_named_files_only_in_their_own_worktree() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    let path = "needle-named.txt";
+    let unnamed = "needle-unnamed.txt";
+    for path in [path, unnamed] {
+        fs::write(root.join(path), "tracked\n").unwrap();
+    }
+    commit(&root);
+    let sibling = linked(&root, "sibling");
+    let pane = fixture.pane_at(&root);
+    let reporter = agent(&fixture, &pane);
+    started(&reporter, &pane, &sibling);
+    reporter.stop();
+    counted(&fixture, &pane, 2);
+
+    let before = whole(&fixture, &pane, "needle");
+    let row = file(group(&before, "checkout"), path);
+    assert!(row.get("named").is_none(), "{before}");
+
+    name_files(&fixture, &pane, &[format!("./{path}")]);
+    let named = fixture.request("pane.files", json!({"pane_id":pane}));
+    let named = &named["result"]["files"][0];
+    assert_eq!(named["name"], path);
+
+    let after = whole(&fixture, &pane, "needle");
+    let own = group(&after, "checkout");
+    let sibling = group(&after, "sibling");
+    let hit = file(own, path);
+    assert_eq!(hit["id"], row["id"], "{after}");
+    assert_ne!(hit["id"], named["id"], "{after}");
+    assert!(file(own, unnamed).get("named").is_none(), "{after}");
+    let sibling_hit = file(sibling, path);
+    assert_ne!(sibling_hit["id"], hit["id"], "{after}");
+    assert!(sibling_hit.get("named").is_none(), "{after}");
+
+    let sibling_reply = complete(
+        &fixture,
+        "pane.file.search",
+        json!({"pane_id":pane,"query":"needle","checkout_id":sibling["checkout"]["id"]}),
+    );
+    assert_eq!(file(&sibling_reply["result"], path), sibling_hit);
+    assert_eq!(hit["named"], named["id"], "{after}");
+}
+
+#[test]
 fn each_work_checkout_has_its_own_matches_and_row_limit() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

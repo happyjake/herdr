@@ -28,6 +28,41 @@ fn paths(rows: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn file_search_links_a_named_match_without_changing_its_checkout_id() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = fixture.home.join("checkout");
+    repo(&root, "main");
+    let path = "src/needle-named.txt";
+    let unnamed = "src/needle-unnamed.txt";
+    let link = "src/needle-link.txt";
+    write(&root, path, "original\n");
+    write(&root, unnamed, "unchanged\n");
+    std::os::unix::fs::symlink("needle-named.txt", root.join(link)).unwrap();
+    commit(&root);
+    write(&root, path, "edited\n");
+    let pane = fixture.pane_at(&root);
+    let changes = listed(&fixture, &pane);
+    let before = search(&fixture, &pane, "needle");
+    assert!(file(&before, path).get("named").is_none(), "{before}");
+
+    super::checkouts::name_file(&fixture, &pane, &root.join(path));
+    let named = fixture.request("pane.files", json!({"pane_id":pane}));
+    let named = &named["result"]["files"][0];
+    assert_eq!(named["name"], "needle-named.txt");
+
+    let after = search(&fixture, &pane, "needle");
+    let row = file(&after, path);
+    assert_eq!(row["id"], file(&before, path)["id"], "{after}");
+    assert_eq!(row["id"], file(&changes, path)["id"], "{after}");
+    assert_eq!(row["changed"], true, "{after}");
+    assert_ne!(row["id"], named["id"], "{after}");
+    assert!(file(&after, unnamed).get("named").is_none(), "{after}");
+    assert!(file(&after, link).get("named").is_none(), "{after}");
+    assert_eq!(row["named"], named["id"], "{after}");
+}
+
+#[test]
 fn file_search_ranks_terms_and_prefers_kept_changes() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

@@ -446,7 +446,7 @@ fn render(
     table: &PaneFiles,
     cwd: Option<&Path>,
     snapshot: &PolicySnapshot,
-    written: &super::super::super::written::View,
+    written: &written::View,
     lane: &Lane,
     listing: &Arc<Listing>,
     groups: Vec<Group>,
@@ -536,18 +536,7 @@ fn render(
                     policy,
                     matches.iter().map(|found| found.path),
                 );
-                group.files = Some(
-                    matches
-                        .into_iter()
-                        .filter_map(|found| {
-                            Some(FileSearchMatch {
-                                file: published.file(found.path)?,
-                                changed: found.changed,
-                                written: written.contains(&repo.root.join(found.path)),
-                            })
-                        })
-                        .collect(),
-                );
+                group.files = Some(published.search_matches(table, matches, written));
                 group.total = Some(ranked.matches.total());
                 group.truncated = ranked.truncated;
                 if let Some(ready) = &ready {

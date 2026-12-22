@@ -1882,6 +1882,10 @@ followed by shorter paths and then path byte order. Those changed files
 carry `changed: true`.
 With the Written files capability, a matched row can also carry
 `written: true`.
+File search and work search matches carry `named` when the same path on
+disk has an ID in this pane's `pane.files` list. This association is
+specific to the file in its own worktree. The match keeps its checkout
+file `id`, so older clients can keep using it as before.
 
 The `pane_file_search` reply includes up to 50 `files` and their true
 match count in `total`. Each file has `id`, `path`, and `printed` as in
