@@ -62,6 +62,25 @@ fn cleanup_spawned_herdr(spawned: SpawnedHerdr, base: PathBuf) {
     cleanup_test_base(&base);
 }
 
+#[test]
+fn in_pane_reporter_does_not_start_for_model_listing() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let pi =
+        support::InPaneReporter::write_showing(&base, "pi", &base.join("herdr.sock"), "Working...");
+    pi.stop();
+    let output = std::process::Command::new(pi.command())
+        .arg("--list-models")
+        .output()
+        .unwrap();
+    cleanup_test_base(&base);
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "a model query drew the pane screen"
+    );
+}
+
 fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -853,7 +872,7 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
         .unwrap()
         .to_string();
     let command = format!(
-        "/bin/sh -c 'cd {} && printf %s $$ > {} && touch {} && sleep 30; :'",
+        "/bin/sh -c 'cd {} && printf %s $$ > {} && touch {} && exec sleep 30'",
         foreground.display(),
         pid_file.display(),
         marker.display()
@@ -882,6 +901,15 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
     wait_for_path(&marker, Duration::from_secs(5));
 
     let foreground_pid: u32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+    let comm_path = format!("/proc/{foreground_pid}/comm");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(&comm_path).is_ok_and(|comm| comm.trim_end() == "sleep") {
+        assert!(
+            Instant::now() < deadline,
+            "foreground job did not exec sleep"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(
         fs::read_link(format!("/proc/{foreground_pid}/cwd")).unwrap(),
         foreground
@@ -925,20 +953,15 @@ fn pane_info_reports_foreground_cwd_without_changing_pane_cwd() {
     assert_eq!(process_info["foreground_process_group_id"], foreground_pid);
     assert!(process_info.get("tty").is_none());
     let foreground_processes = process_info["foreground_processes"].as_array().unwrap();
-    let foreground_shell = foreground_processes
-        .iter()
-        .find(|process| process["pid"] == foreground_pid)
-        .expect("foreground shell should be reported");
-    assert_eq!(foreground_shell["name"], "sh");
-    assert_eq!(foreground_shell["cwd"], foreground.display().to_string());
-    assert!(foreground_shell.get("argv0").is_none());
-    assert!(foreground_shell["argv"].is_array());
-    assert!(foreground_shell["cmdline"].is_string());
     let foreground_sleep = foreground_processes
         .iter()
-        .find(|process| process["name"] == "sleep" && process["pid"] != foreground_pid)
-        .expect("foreground sleep child should be reported separately");
+        .find(|process| process["pid"] == foreground_pid)
+        .expect("foreground job should be reported");
+    assert_eq!(foreground_sleep["name"], "sleep");
     assert_eq!(foreground_sleep["cwd"], foreground.display().to_string());
+    assert!(foreground_sleep.get("argv0").is_none());
+    assert!(foreground_sleep["argv"].is_array());
+    assert!(foreground_sleep["cmdline"].is_string());
 
     let reported = send_request(
         &socket_path,

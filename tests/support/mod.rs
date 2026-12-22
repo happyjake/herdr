@@ -368,6 +368,7 @@ impl InPaneReporter {
         let stop = dir.join(format!("{agent}-stop"));
         let script = dir.join(agent);
         let body = r#"#!/bin/sh
+[ "$#" -eq 0 ] || exit 0
 export HERDR_AGENT=@AGENT@
 inbox=@INBOX@
 [ -n @SCREEN@ ] && printf '%s\n' @SCREEN@
