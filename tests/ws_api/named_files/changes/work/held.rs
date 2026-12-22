@@ -154,10 +154,12 @@ fn work_drops_a_displaced_repository_after_named_discovery_finishes() {
     name_file(fixture, &pane, &file);
     fs::remove_file(&file).unwrap();
     // Filling the reach slots can take longer than the own listing's age.
-    // Start the displacement with both displayed sections settled.
+    // Start the displacement with both displayed sections settled, and the
+    // own one young enough to stay so for the next request.
     let held = work_until(fixture, &pane, false, |report| {
         report["partial"] == false
             && sections(report).len() == 2
+            && section(report, "own")["age_ms"].as_u64().unwrap() < 1000
             && sections(report)
                 .iter()
                 .all(|section| section["files"].is_array())
