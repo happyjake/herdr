@@ -1,0 +1,14 @@
+{
+  "format": "font",
+  "title": "TrueType font",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "TrueType" },
+      { "label": "Family", "value": "Example Slow" },
+      { "label": "Style", "value": "Regular" },
+      { "label": "Version", "value": "1.000" },
+      { "label": "Glyphs", "value": "29" },
+      { "label": "Scripts", "value": "Latin" }
+    ] }
+  ]
+}

@@ -8,7 +8,7 @@ use std::io::Read;
 
 use ttf_parser::{name::Name, Face, PlatformId, RawFaceTables};
 
-use super::{display, Malformed, Names, Source, READ_BUDGET};
+use super::{display, Malformed, Names, Source};
 use crate::api::schema::{FormatInfo, InfoPage, InfoPart, InfoRow};
 
 const COLLECTION: &[u8] = b"ttcf";
@@ -21,21 +21,46 @@ const SINGLE: [&[u8]; 3] = [&[0, 1, 0, 0], b"true", b"OTTO"];
 const MAX_FACES: u32 = 4096;
 /// The longest a table other than the outlines gets.
 const MAX_TABLE: u64 = 4 * 1024 * 1024;
-/// The most outlines a picture is drawn from.
-const MAX_OUTLINES: u64 = READ_BUDGET;
+/// The most a run unpacks and rebuilds, all tables together, those it passes
+/// over too. Past it a font loses its picture, or is too large when a table
+/// its rows come from was not reached.
+const UNPACK_BUDGET: u64 = 128 * 1024 * 1024;
+/// The longest a name is shown.
+const MAX_NAME_CHARS: usize = 300;
 
 type Tag = [u8; 4];
 type Tables = HashMap<Tag, Vec<u8>>;
 
-/// The tables a font is read from. Those with the outlines come last, so that
-/// they take only the reading the others leave.
-const WANTED: [&Tag; 11] = [
-    b"head", b"bhed", b"hhea", b"maxp", b"hmtx", b"name", b"cmap", b"loca", b"glyf", b"CFF ",
-    b"CFF2",
-];
+/// The tables the rows come from.
+const ROWS: [&Tag; 6] = [b"head", b"bhed", b"hhea", b"maxp", b"name", b"cmap"];
+/// The tables only the picture needs. The outlines come last, so that they
+/// take only the reading the others leave.
+const PICTURE: [&Tag; 6] = [b"hmtx", b"fvar", b"loca", b"glyf", b"CFF ", b"CFF2"];
 
 fn is_outline(tag: &Tag) -> bool {
     [b"glyf", b"CFF ", b"CFF2"].contains(&tag)
+}
+
+fn is_wanted(tag: &Tag) -> bool {
+    ROWS.contains(&tag) || PICTURE.contains(&tag)
+}
+
+/// What is left of [`UNPACK_BUDGET`].
+struct Budget(u64);
+
+impl Budget {
+    /// Whether that many more bytes may be unpacked. They are then spent.
+    fn take(&mut self, len: u64) -> bool {
+        let left = self.0.checked_sub(len);
+        self.0 = left.unwrap_or(self.0);
+        left.is_some()
+    }
+}
+
+/// End the run as too large, not as malformed.
+fn too_large(source: &mut Source) -> Malformed {
+    source.overdrawn = true;
+    Malformed
 }
 
 pub(super) fn matches(head: &[u8]) -> bool {
@@ -72,7 +97,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         _ => ("TrueType font", load(&entries(source, 0)?, source)?),
     };
 
-    let face = face(&tables)?;
+    let face = face(raw_tables(&tables)?)?;
     let name_table = tables.get(b"name").map_or(&[][..], Vec::as_slice);
     let names = parse_names(name_table)?;
     let scripts = specimen::scripts(&face);
@@ -110,7 +135,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             },
         ]
     };
-    parts.extend(specimen::draw(&face, &names.full));
+    parts.extend(specimen::draw(tables, names.full));
     Ok(FormatInfo {
         format: String::new(),
         title: title.into(),
@@ -149,7 +174,7 @@ fn collection(source: &mut Source) -> Result<(Tables, Names), Malformed> {
         let entries = entries(source, word(&offsets, at * 4)?.into())?;
         let mut name = entries.iter().filter(|entry| &entry.tag == b"name");
         let name = match name.next() {
-            Some(entry) => load_one(source, entry)?.unwrap_or_default(),
+            Some(entry) => read_name_table(source, entry)?,
             None => Vec::new(),
         };
         faces.push(stated(&parse_names(&name)?.full).as_bytes());
@@ -158,6 +183,11 @@ fn collection(source: &mut Source) -> Result<(Tables, Names), Malformed> {
     // Last, so that its outlines take only what the names leave.
     let tables = load(&first.ok_or(Malformed)?, source)?;
     Ok((tables, faces))
+}
+
+fn read_name_table(source: &mut Source, entry: &Entry) -> Result<Vec<u8>, Malformed> {
+    // Nothing in a collection is compressed.
+    Ok(load_one(source, entry, &mut Budget(0))?.unwrap_or_default())
 }
 
 /// The table directory of the face at `start`.
@@ -177,11 +207,18 @@ fn entries(source: &mut Source, start: u64) -> Result<Vec<Entry>, Malformed> {
         .collect()
 }
 
-fn woff_entries(source: &mut Source) -> Result<Vec<Entry>, Malformed> {
-    let header = source.bytes(0, 44)?;
-    if u64::from(word(&header, 8)?) > source.size {
+/// Hold a WOFF file to the length it states: what follows is not the font's.
+fn end_at(source: &mut Source, length: u32) -> Result<(), Malformed> {
+    if u64::from(length) > source.size {
         return Err(Malformed);
     }
+    source.size = length.into();
+    Ok(())
+}
+
+fn woff_entries(source: &mut Source) -> Result<Vec<Entry>, Malformed> {
+    let header = source.bytes(0, 44)?;
+    end_at(source, word(&header, 8)?)?;
     let directory = source.bytes(44, u64::from(half(&header, 12)?) * 20)?;
     directory
         .chunks_exact(20)
@@ -217,10 +254,18 @@ impl Entry {
 }
 
 fn load(entries: &[Entry], source: &mut Source) -> Result<Tables, Malformed> {
+    load_within(entries, source, Budget(UNPACK_BUDGET))
+}
+
+fn load_within(
+    entries: &[Entry],
+    source: &mut Source,
+    mut budget: Budget,
+) -> Result<Tables, Malformed> {
     let mut tables = Tables::new();
-    for wanted in WANTED {
+    for wanted in ROWS.into_iter().chain(PICTURE) {
         if let Some(entry) = entries.iter().find(|entry| &entry.tag == wanted) {
-            if let Some(table) = load_one(source, entry)? {
+            if let Some(table) = load_one(source, entry, &mut budget)? {
                 tables.insert(entry.tag, table);
             }
         }
@@ -228,26 +273,27 @@ fn load(entries: &[Entry], source: &mut Source) -> Result<Tables, Malformed> {
     Ok(tables)
 }
 
-/// Whether a table of this length is held. Outlines may be passed over, and
-/// their font has no picture then; the other tables never get this long.
-fn is_held(tag: &Tag, len: u64) -> Result<bool, Malformed> {
-    if is_outline(tag) {
-        Ok(len <= MAX_OUTLINES)
-    } else if len <= MAX_TABLE {
-        Ok(true)
-    } else {
-        Err(Malformed)
-    }
-}
-
-/// One table as it was before any compression, when it is held.
-fn load_one(source: &mut Source, entry: &Entry) -> Result<Option<Vec<u8>>, Malformed> {
-    let beyond = is_outline(&entry.tag) && entry.packed > source.left;
-    if beyond || !is_held(&entry.tag, entry.len)? {
-        return Ok(None);
+/// One table as it was before any compression. None for one that only the
+/// picture needs and that is past a limit; the font has no picture then.
+fn load_one(
+    source: &mut Source,
+    entry: &Entry,
+    budget: &mut Budget,
+) -> Result<Option<Vec<u8>>, Malformed> {
+    let is_packed = entry.packed < entry.len;
+    let outline = is_outline(&entry.tag);
+    let fits = (outline || entry.len <= MAX_TABLE)
+        && !(outline && entry.packed > source.left)
+        && (!is_packed || budget.take(entry.len));
+    if !fits {
+        return if ROWS.contains(&&entry.tag) {
+            Err(too_large(source))
+        } else {
+            Ok(None)
+        };
     }
     let packed = read_long(source, entry.offset, entry.packed)?;
-    if entry.packed == entry.len {
+    if !is_packed {
         return Ok(Some(packed));
     }
     let mut inflated = flate2::read::ZlibDecoder::new(packed.as_slice());
@@ -288,7 +334,8 @@ fn read_long(source: &mut Source, offset: u64, len: u64) -> Result<Vec<u8>, Malf
     Ok(bytes)
 }
 
-fn face(tables: &Tables) -> Result<Face<'_>, Malformed> {
+/// The tables the rows come from, for the font parser.
+fn raw_tables(tables: &Tables) -> Result<RawFaceTables<'_>, Malformed> {
     let table = |tag: &Tag| tables.get(tag).map(Vec::as_slice);
     // Apple's fonts of bitmaps alone have the same header under another name,
     // and no metrics.
@@ -296,18 +343,16 @@ fn face(tables: &Tables) -> Result<Face<'_>, Malformed> {
         Some(head) => (head, table(b"hhea").ok_or(Malformed)?),
         None => (table(b"bhed").ok_or(Malformed)?, &[0; 36][..]),
     };
-    let raw = RawFaceTables {
+    Ok(RawFaceTables {
         head,
         hhea,
         maxp: table(b"maxp").ok_or(Malformed)?,
-        hmtx: table(b"hmtx"),
         cmap: table(b"cmap"),
-        loca: table(b"loca"),
-        glyf: table(b"glyf"),
-        cff: table(b"CFF "),
-        cff2: table(b"CFF2"),
         ..Default::default()
-    };
+    })
+}
+
+fn face(raw: RawFaceTables) -> Result<Face, Malformed> {
     let has_characters = raw.cmap.is_some();
     let face = Face::from_raw_tables(raw).map_err(|_| Malformed)?;
     // A table that does not parse is left out without a word.
@@ -353,7 +398,7 @@ fn parse_names(table: &[u8]) -> Result<FaceNames, Malformed> {
     }
     let mut full = find(FULL_NAME);
     if full.is_empty() {
-        full = format!("{family} {style}").trim().to_owned();
+        full = cut(format!("{family} {style}").trim());
     }
     Ok(FaceNames {
         family,
@@ -390,7 +435,16 @@ fn text(name: &Name) -> String {
         // Mac Roman, which is ASCII but for letters names seldom hold.
         display(name.name)
     };
-    text.trim().to_owned()
+    cut(text.trim())
+}
+
+/// A name no longer than [`MAX_NAME_CHARS`]. Rows and a picture's words are
+/// not cut later, as lists are.
+fn cut(name: &str) -> String {
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some(_) => name.chars().take(MAX_NAME_CHARS - 1).chain(['…']).collect(),
+        None => name.to_owned(),
+    }
 }
 
 /// The version as the font words it, or else as the number in its header.
@@ -537,6 +591,85 @@ mod tests {
         let info = read(&mut source).unwrap();
         assert_eq!(info.parts.len(), 1);
         assert!(!source.overdrawn);
+    }
+
+    #[test]
+    fn a_table_past_the_length_a_woff_file_states_is_malformed() {
+        for (name, stated) in [("dots.woff", 1220_u32), ("dots.woff2", 74)] {
+            let mut font = fixture(name);
+            // The names start at the one, the compressed tables at the other.
+            font[8..12].copy_from_slice(&stated.to_be_bytes());
+            assert_eq!(read_bytes(font), Err(Malformed), "{name}");
+            // What follows the stated length is not read.
+            let mut font = fixture(name);
+            font.extend_from_slice(b"more");
+            assert!(read_bytes(font).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_table_too_far_into_the_stream_is_too_large_when_the_rows_need_it() {
+        let font = fixture("too-large/rows-far-in.woff2");
+        let mut source = Source::new(std::io::Cursor::new(font)).unwrap();
+        assert_eq!(read(&mut source), Err(Malformed));
+        assert!(source.overdrawn);
+    }
+
+    #[test]
+    fn unpacked_tables_of_a_woff_share_one_budget() {
+        let outlines = |budget| {
+            let font = std::io::Cursor::new(fixture("dots.woff"));
+            let mut source = Source::new(font).unwrap();
+            let entries = woff_entries(&mut source).unwrap();
+            let tables = load_within(&entries, &mut source, Budget(budget));
+            let found = tables.map(|tables| tables.contains_key(b"glyf"));
+            (found, source.overdrawn)
+        };
+        assert_eq!(outlines(UNPACK_BUDGET), (Ok(true), false));
+        assert_eq!(outlines(1500), (Ok(false), false));
+        assert_eq!(outlines(50), (Err(Malformed), true));
+    }
+
+    #[test]
+    fn a_glyph_past_the_count_covers_no_script() {
+        let mut font = fixture("dots.ttf");
+        // The step from a letter to its glyph, which made T the glyph 84.
+        assert_ne!(font[506..508], [0, 0]);
+        font[506..508].fill(0);
+        let info = read_bytes(font).unwrap();
+        let InfoPart::Rows { rows, .. } = &info.parts[0] else {
+            panic!("{info:?}");
+        };
+        assert_eq!(rows[5].value, "none recognized");
+    }
+
+    #[test]
+    fn a_variable_font_is_drawn_as_its_default_instance() {
+        let plain = picture(&read_bytes(fixture("bars.otf")).unwrap());
+        assert!(plain.is_some());
+        assert!(picture(&read_bytes(fixture("variable.otf")).unwrap()) == plain);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_ends_in_an_ellipsis() {
+        // Three names that share one string, in the Mac's encoding.
+        let table = |len: u16| {
+            let mut table = vec![0, 0, 0, 3, 0, 42];
+            for id in [1_u16, 2, 5] {
+                for field in [1, 0, 0, id, len, 0] {
+                    table.extend_from_slice(&u16::to_be_bytes(field));
+                }
+            }
+            table.extend(std::iter::repeat_n(b'n', len.into()));
+            parse_names(&table).unwrap()
+        };
+        let names = table(300);
+        assert_eq!(names.family, "n".repeat(300));
+        for names in [table(301), table(u16::MAX)] {
+            for name in [&names.family, &names.style, &names.version, &names.full] {
+                assert_eq!(*name, "n".repeat(299) + "…");
+            }
+        }
     }
 
     #[test]

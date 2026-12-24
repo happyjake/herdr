@@ -1,6 +1,11 @@
 //! WOFF2: every table in one Brotli stream, the outlines in a form of their own.
 
-use super::{inflate, is_held, skip, Tables, Tag, WANTED};
+use brotli_decompressor::{BrotliDecoderParameter, Decompressor};
+
+use super::{
+    end_at, inflate, is_outline, is_wanted, read_long, skip, too_large, Budget, Tables, Tag,
+    MAX_TABLE, ROWS, UNPACK_BUDGET,
+};
 use crate::file_info::{Malformed, Source};
 
 /// The tables a directory names by number. The number 63 is followed by a tag.
@@ -25,31 +30,51 @@ struct Entry {
 }
 
 pub(super) fn tables(source: &mut Source) -> Result<Tables, Malformed> {
+    tables_within(source, Budget(UNPACK_BUDGET))
+}
+
+fn tables_within(source: &mut Source, mut budget: Budget) -> Result<Tables, Malformed> {
     let header = source.bytes(0, HEADER)?;
     let mut header = Bytes(&header);
     header.take(8)?;
-    let length = header.u32()?;
+    end_at(source, header.u32()?)?;
     let count = header.u16()?;
     header.take(6)?;
     let packed = u64::from(header.u32()?);
-    if u64::from(length) > source.size || count == 0 {
-        return Err(Malformed);
-    }
-    let most = (u64::from(count) * MAX_ENTRY).min(source.size - HEADER);
-    let directory = source.bytes(HEADER, most)?;
+    let room = source.size.checked_sub(HEADER).ok_or(Malformed)?;
+    let directory = source.bytes(HEADER, room.min(u64::from(count) * MAX_ENTRY))?;
     let mut rest = Bytes(&directory);
     let entries = (0..count)
         .map(|_| Entry::read(&mut rest))
         .collect::<Result<Vec<_>, _>>()?;
     let start = HEADER + (directory.len() - rest.0.len()) as u64;
-    let stream = super::read_long(source, start, packed)?;
+    let stream = read_long(source, start, packed)?;
 
-    let mut stream = brotli_decompressor::Decompressor::new(stream.as_slice(), 64 * 1024);
-    let mut tables = Tables::default();
+    let mut stream = Decompressor::new(stream.as_slice(), 64 * 1024);
+    // WOFF2 has no such windows, and one can take a gigabyte.
+    stream.set_parameter(BrotliDecoderParameter::BROTLI_DECODER_PARAM_LARGE_WINDOW, 0);
+    let mut tables = Tables::new();
     let mut transformed = Vec::new();
-    for entry in entries {
-        let wanted = WANTED.contains(&&entry.tag) && !tables.contains_key(&entry.tag);
-        if !wanted || !is_held(&entry.tag, entry.len)? {
+    let last = entries.iter().rposition(|entry| is_wanted(&entry.tag));
+    for (at, entry) in entries
+        .iter()
+        .enumerate()
+        .take(last.map_or(0, |last| last + 1))
+    {
+        if !budget.take(entry.len) {
+            if entries[at..].iter().any(|entry| ROWS.contains(&&entry.tag)) {
+                return Err(too_large(source));
+            }
+            break;
+        }
+        if !is_wanted(&entry.tag) || tables.contains_key(&entry.tag) {
+            skip(&mut stream, entry.len)?;
+            continue;
+        }
+        if entry.len > MAX_TABLE && !is_outline(&entry.tag) {
+            if ROWS.contains(&&entry.tag) {
+                return Err(too_large(source));
+            }
             skip(&mut stream, entry.len)?;
             continue;
         }
@@ -58,21 +83,25 @@ pub(super) fn tables(source: &mut Source) -> Result<Tables, Malformed> {
             transformed.push(entry.tag);
         }
     }
+    // Only the picture needs these two. It is lost with what does not rebuild.
     if transformed.contains(b"hmtx") {
-        let hhea = tables.get(b"hhea").ok_or(Malformed)?;
-        let metrics = Bytes(hhea.get(34..).ok_or(Malformed)?).u16()?;
-        let advances = advances(tables.get(b"hmtx").ok_or(Malformed)?, metrics)?;
-        tables.insert(*b"hmtx", advances);
+        if let Some(advances) = advances(&tables) {
+            tables.insert(*b"hmtx", advances);
+        } else {
+            tables.remove(b"hmtx");
+        }
     }
     if transformed.contains(b"glyf") {
-        let (glyf, loca) = outlines(tables.get(b"glyf").ok_or(Malformed)?)?;
-        tables.insert(*b"glyf", glyf);
-        tables.insert(*b"loca", loca);
-        // The offsets rebuilt here are the long form, whatever they were.
-        let head = tables.get_mut(b"head").ok_or(Malformed)?;
-        head.get_mut(50..52)
-            .ok_or(Malformed)?
-            .copy_from_slice(&[0, 1]);
+        let glyf = tables.remove(b"glyf").unwrap_or_default();
+        let head = tables
+            .get_mut(b"head")
+            .and_then(|head| head.get_mut(50..52));
+        if let (Some(format), Ok((glyf, loca))) = (head, outlines(&glyf, &mut budget)) {
+            // The offsets rebuilt here are the long form, whatever they were.
+            format.copy_from_slice(&[0, 1]);
+            tables.insert(*b"glyf", glyf);
+            tables.insert(*b"loca", loca);
+        }
     }
     Ok(tables)
 }
@@ -103,19 +132,22 @@ impl Entry {
 
 /// An `hmtx` table with the advances of a transformed one. Its side bearings,
 /// which no picture needs, are zero.
-fn advances(table: &[u8], metrics: u16) -> Result<Vec<u8>, Malformed> {
-    let mut table = Bytes(table);
-    table.u8()?;
-    let advances = table.take(usize::from(metrics) * 2)?;
-    Ok(advances
-        .chunks_exact(2)
-        .flat_map(|advance| [advance[0], advance[1], 0, 0])
-        .collect())
+fn advances(tables: &Tables) -> Option<Vec<u8>> {
+    let metrics = Bytes(tables.get(b"hhea")?.get(34..)?).u16().ok()?;
+    let advances = tables.get(b"hmtx")?.get(1..)?;
+    let advances = advances.get(..usize::from(metrics) * 2)?;
+    Some(
+        advances
+            .chunks_exact(2)
+            .flat_map(|advance| [advance[0], advance[1], 0, 0])
+            .collect(),
+    )
 }
 
 /// Plain `glyf` and long `loca` tables from a transformed `glyf`. The bounding
-/// boxes and instructions, which no picture needs, are left out.
-fn outlines(table: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Malformed> {
+/// boxes and instructions, which no picture needs, are left out. What it
+/// builds is larger than what it reads, so all of it is paid for first.
+fn outlines(table: &[u8], budget: &mut Budget) -> Result<(Vec<u8>, Vec<u8>), Malformed> {
     let mut table = Bytes(table);
     table.take(4)?;
     let glyphs = table.u16()?;
@@ -133,19 +165,29 @@ fn outlines(table: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Malformed> {
     let mut places = stream(3)?;
     let mut composites = stream(4)?;
 
+    let mut pay = |len: usize| budget.take(len as u64).then_some(()).ok_or(Malformed);
+    pay((usize::from(glyphs) + 1) * 4)?;
     let mut glyf = Vec::new();
     let mut loca = vec![0; 4];
     for _ in 0..glyphs {
         let count = contours.u16()?;
         if count > 0 {
+            pay(10)?;
             glyf.extend_from_slice(&count.to_be_bytes());
             glyf.extend_from_slice(&[0; 8]);
         }
         match count {
             0 => {}
-            0xffff => composite(&mut composites, &mut places, &mut glyf)?,
+            0xffff => composite(&mut composites, &mut places, &mut glyf, &mut pay)?,
             0x8000.. => return Err(Malformed),
-            _ => simple(count, &mut points, &mut flags, &mut places, &mut glyf)?,
+            _ => simple(
+                count,
+                &mut points,
+                &mut flags,
+                &mut places,
+                &mut glyf,
+                &mut pay,
+            )?,
         }
         let end = u32::try_from(glyf.len()).map_err(|_| Malformed)?;
         loca.extend_from_slice(&end.to_be_bytes());
@@ -159,7 +201,9 @@ fn simple(
     flags: &mut Bytes,
     places: &mut Bytes,
     glyf: &mut Vec<u8>,
+    pay: &mut impl FnMut(usize) -> Result<(), Malformed>,
 ) -> Result<(), Malformed> {
+    pay(usize::from(contours) * 2 + 2)?;
     let mut count = 0_u16;
     for _ in 0..contours {
         count = count.checked_add(points.short()?).ok_or(Malformed)?;
@@ -169,6 +213,7 @@ fn simple(
     // No instructions.
     glyf.extend_from_slice(&[0; 2]);
     let flags = flags.take(count.into())?;
+    pay(flags.len() * 5)?;
     // The first bit says that a point is on the curve. Without the others
     // each step is a whole word.
     glyf.extend(flags.iter().map(|flag| u8::from(flag & 0x80 == 0)));
@@ -231,6 +276,7 @@ fn composite(
     composites: &mut Bytes,
     places: &mut Bytes,
     glyf: &mut Vec<u8>,
+    pay: &mut impl FnMut(usize) -> Result<(), Malformed>,
 ) -> Result<(), Malformed> {
     const WORDS: u16 = 1;
     const SCALE: u16 = 1 << 3;
@@ -252,6 +298,7 @@ fn composite(
             0
         };
         let rest = 2 + if flags & WORDS != 0 { 4 } else { 2 } + scale;
+        pay(2 + rest)?;
         glyf.extend_from_slice(&flags.to_be_bytes());
         glyf.extend_from_slice(composites.take(rest)?);
         if flags & MORE == 0 {
@@ -339,6 +386,26 @@ mod tests {
         ] {
             assert_eq!(Bytes(bytes).short(), value, "{bytes:x?}");
         }
+    }
+
+    #[test]
+    fn rebuilt_outlines_are_paid_for_like_unpacked_ones() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/file-info/font/dots.woff2"
+        );
+        let outlines = |budget| {
+            let font = std::io::Cursor::new(std::fs::read(path).unwrap());
+            let mut source = Source::new(font).unwrap();
+            let tables = tables_within(&mut source, Budget(budget)).unwrap();
+            assert!(tables.contains_key(b"name"));
+            tables.get(b"glyf").map(Vec::len)
+        };
+        // The tables up to the last one read take 3,567 bytes.
+        let rebuilt = outlines(UNPACK_BUDGET).unwrap() as u64;
+        let whole = 3567 + rebuilt + 30 * 4;
+        assert!(outlines(whole).is_some());
+        assert_eq!(outlines(whole - 1), None);
     }
 
     #[test]

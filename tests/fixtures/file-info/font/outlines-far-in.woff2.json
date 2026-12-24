@@ -1,0 +1,14 @@
+{
+  "format": "font",
+  "title": "WOFF2 font",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "WOFF2" },
+      { "label": "Family", "value": "Example Dots" },
+      { "label": "Style", "value": "Regular" },
+      { "label": "Version", "value": "1.250" },
+      { "label": "Glyphs", "value": "29" },
+      { "label": "Scripts", "value": "Latin" }
+    ] }
+  ]
+}

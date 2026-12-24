@@ -1,0 +1,14 @@
+{
+  "format": "font",
+  "title": "OpenType font",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "OpenType" },
+      { "label": "Family", "value": "Example Damaged" },
+      { "label": "Style", "value": "Regular" },
+      { "label": "Version", "value": "1.000" },
+      { "label": "Glyphs", "value": "29" },
+      { "label": "Scripts", "value": "Latin" }
+    ] }
+  ]
+}

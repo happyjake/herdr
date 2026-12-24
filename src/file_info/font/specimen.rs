@@ -1,9 +1,14 @@
 //! The scripts a font covers, and a line of text drawn in it.
 
+use std::sync::mpsc;
+use std::time::Duration;
+
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
 use base64::Engine as _;
-use ttf_parser::{Face, GlyphId, OutlineBuilder, PlatformId};
+use ttf_parser::cmap::{Format, Subtable};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, PlatformId, RawFaceTables};
 
+use super::{Tables, Tag};
 use crate::api::schema::InfoPart;
 
 struct Script {
@@ -62,6 +67,8 @@ const SCRIPTS: &[Script] = &[
     script("Hangul", "가나다라마바사아자차카타파하"),
 ];
 
+/// The longest a picture may take, of the five seconds a whole request has.
+const TIME_LIMIT: Duration = Duration::from_secs(1);
 /// How many glyphs stand in for a line of text in a font of no script above.
 const LOOSE_GLYPHS: usize = 16;
 const WIDTH: usize = 640;
@@ -91,17 +98,32 @@ impl Script {
     }
 }
 
+/// The glyph a font has for a letter.
 fn glyph(face: &Face, ch: char) -> Option<GlyphId> {
-    let found = face.glyph_index(ch).or_else(|| {
-        // Old fonts for the Mac alone map its own characters, ASCII first.
-        let characters = face.tables().cmap.filter(|_| ch.is_ascii())?.subtables;
-        characters
-            .into_iter()
-            .filter(|table| (table.platform_id, table.encoding_id) == (PlatformId::Macintosh, 0))
-            .find_map(|table| table.glyph_index(ch.into()))
-    })?;
-    // The first glyph stands for a missing one.
-    (found.0 != 0).then_some(found)
+    let maps = face.tables().cmap?.subtables;
+    let is_unicode = |map: &Subtable| {
+        let has_letters = !matches!(
+            map.format,
+            Format::MixedCoverage | Format::UnicodeVariationSequences(_)
+        );
+        map.is_unicode() && has_letters
+    };
+    let has_unicode = maps.into_iter().any(|map| is_unicode(&map));
+    maps.into_iter()
+        .filter(|map| {
+            if has_unicode {
+                // A map of many letters to one glyph is a last resort's, which
+                // shows that a letter is missing.
+                is_unicode(map) && !matches!(map.format, Format::ManyToOneRangeMappings(_))
+            } else {
+                // Old fonts for the Mac alone map its own characters, ASCII
+                // first. Beside a Unicode map these slots hold other signs.
+                (map.platform_id, map.encoding_id) == (PlatformId::Macintosh, 0) && ch.is_ascii()
+            }
+        })
+        .filter_map(|map| map.glyph_index(ch.into()))
+        // The first glyph stands for a missing one.
+        .find(|glyph| (1..face.number_of_glyphs()).contains(&glyph.0))
 }
 
 pub(super) fn scripts(face: &Face) -> Vec<&'static str> {
@@ -112,8 +134,33 @@ pub(super) fn scripts(face: &Face) -> Vec<&'static str> {
         .collect()
 }
 
-/// A line in the font's own glyphs. None when they have no outlines.
-pub(super) fn draw(face: &Face, name: &str) -> Option<InfoPart> {
+/// A line in the font's own glyphs, drawn aside. None when the font has no
+/// outlines, and when drawing takes too long or panics: a font made for that,
+/// or a damaged one, still has its rows.
+pub(super) fn draw(tables: Tables, name: String) -> Option<InfoPart> {
+    let (send, drawn) = mpsc::channel();
+    let work = move || {
+        // The receiver may be gone by now.
+        let _ = send.send(draw_line(&tables, &name));
+    };
+    // A thread past its time ends with this process.
+    crate::thread_spawn::spawn_named("herdr-file-helper-specimen", work).ok()?;
+    drawn.recv_timeout(TIME_LIMIT).ok()?
+}
+
+fn draw_line(tables: &Tables, name: &str) -> Option<InfoPart> {
+    let table = |tag: &Tag| tables.get(tag).map(Vec::as_slice);
+    let face = &super::face(RawFaceTables {
+        hmtx: table(b"hmtx"),
+        // Without its axes a variable font is drawn at the end of all of them.
+        fvar: table(b"fvar"),
+        loca: table(b"loca"),
+        glyf: table(b"glyf"),
+        cff: table(b"CFF "),
+        cff2: table(b"CFF2"),
+        ..super::raw_tables(tables).ok()?
+    })
+    .ok()?;
     let covered = SCRIPTS
         .iter()
         .find_map(|script| Some((script.sample, script.glyphs(face)?)));
