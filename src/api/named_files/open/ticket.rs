@@ -361,7 +361,7 @@ impl OpenState {
         self.tickets.renew(id, ticket, &binding)
     }
 
-    fn check_version(&self, opened: &OpenedFile, version: &str) -> Result<(), Failure> {
+    pub(super) fn check_version(&self, opened: &OpenedFile, version: &str) -> Result<(), Failure> {
         let facts = named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
         (self.version(facts)? == version)
             .then_some(())

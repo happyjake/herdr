@@ -26,10 +26,13 @@ fn assert_unknown_at_every_open(fixture: &NamedFileServer, pane: &str, id: &str,
         "pane.file.open",
         "pane.file.stat",
         "pane.file.chunk",
+        "pane.file.bytes",
         "pane.file.ticket",
     ] {
         let params = match method {
-            "pane.file.chunk" => json!({"pane_id":pane,"file_id":id,"version":version,"offset":0}),
+            "pane.file.chunk" | "pane.file.bytes" => {
+                json!({"pane_id":pane,"file_id":id,"version":version,"offset":0})
+            }
             "pane.file.ticket" => json!({"pane_id":pane,"file_id":id,"version":version}),
             _ => json!({"pane_id":pane,"file_id":id}),
         };

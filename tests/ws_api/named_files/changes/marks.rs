@@ -597,7 +597,7 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
             method,
             match method {
                 "pane.file.open" => json!({"pane_id":pane,"file_id":id,"preview":2}),
-                "pane.file.chunk" => {
+                "pane.file.chunk" | "pane.file.bytes" => {
                     json!({"pane_id":pane,"file_id":id,"version":version,"offset":0})
                 }
                 "pane.file.ticket" => json!({"pane_id":pane,"file_id":id,"version":version}),
@@ -629,6 +629,7 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
         ("pane.file.open", "pane_file"),
         ("pane.file.stat", "pane_file_stat"),
         ("pane.file.chunk", "pane_file_chunk"),
+        ("pane.file.bytes", "pane_file_bytes"),
     ] {
         let changed = request_file(method, &pane, text_id, version);
         assert_eq!(changed["result"]["type"], result_type, "{changed}");
@@ -636,7 +637,7 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
             changed,
             request_file(method, &pane, &json!(named["base.txt"]), version)
         );
-        if method == "pane.file.chunk" {
+        if matches!(method, "pane.file.chunk" | "pane.file.bytes") {
             assert_eq!(
                 STANDARD
                     .decode(changed["result"]["bytes_b64"].as_str().unwrap())
@@ -662,6 +663,7 @@ fn change_review_changed_ids_use_named_file_reads_and_ticket_judgment() {
         "pane.file.open",
         "pane.file.stat",
         "pane.file.chunk",
+        "pane.file.bytes",
         "pane.file.ticket",
     ] {
         for (owner, id, code) in [

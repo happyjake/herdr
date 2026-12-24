@@ -1515,6 +1515,18 @@ pub struct PaneFileChunkParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileBytesParams {
+    pub pane_id: String,
+    pub file_id: String,
+    pub version: String,
+    /// Any byte offset. One at or past the end of the file returns no bytes.
+    pub offset: u64,
+    /// The advertised limit when absent. A larger length is cut to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneFileTicketParams {
     pub pane_id: String,
     pub file_id: String,

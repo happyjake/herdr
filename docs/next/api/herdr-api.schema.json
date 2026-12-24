@@ -3220,6 +3220,41 @@
           ],
           "type": "object"
         },
+        "PaneFileBytesParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "length": {
+              "description": "The advertised limit when absent. A larger length is cut to it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "offset": {
+              "description": "Any byte offset. One at or past the end of the file returns no bytes.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id",
+            "version",
+            "offset"
+          ],
+          "type": "object"
+        },
         "PaneFileChunkParams": {
           "properties": {
             "file_id": {
@@ -7562,6 +7597,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.bytes",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileBytesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.file.ticket",
               "type": "string"
             },
@@ -11660,6 +11711,15 @@
             "byte_places": {
               "description": "The server supports the two byte places in `pane.file.open`.",
               "type": "boolean"
+            },
+            "bytes": {
+              "description": "The server supports `pane.file.bytes`. The value is the most bytes one request returns.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "change_marks": {
               "description": "The server supports `pane.change.hunks` and changed-file ids in named-file requests.",
@@ -16975,6 +17035,35 @@
                 "offset",
                 "bytes_b64",
                 "eof"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "bytes_b64": {
+                  "type": "string"
+                },
+                "offset": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "size": {
+                  "description": "The size of the whole file.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "pane_file_bytes",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "offset",
+                "size",
+                "bytes_b64"
               ],
               "type": "object"
             },

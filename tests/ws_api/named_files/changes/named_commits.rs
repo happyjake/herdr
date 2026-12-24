@@ -592,6 +592,13 @@ fn commit_file_bytes_and_hunks_survive_working_tree_edits_and_deletion() {
         code(&fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}))),
         "invalid_params"
     );
+    assert_eq!(
+        code(&fixture.request(
+            "pane.file.bytes",
+            json!({"pane_id":pane,"file_id":first_id,"version":first_version,"offset":0})
+        )),
+        "invalid_params"
+    );
     fs::remove_file(root.join(".git/objects").join(&hash[..2]).join(&hash[2..])).unwrap();
     assert_eq!(code(&open()), "commit_gone");
     assert_eq!(

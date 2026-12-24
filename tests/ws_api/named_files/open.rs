@@ -3,6 +3,8 @@ use std::io::{BufRead, BufReader};
 
 #[path = "byte_places.rs"]
 mod byte_places;
+#[path = "bytes.rs"]
+mod bytes;
 #[path = "chunks.rs"]
 mod chunks;
 #[path = "images.rs"]

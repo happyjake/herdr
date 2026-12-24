@@ -521,6 +521,13 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.file.bytes",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test","offset":1,"length":2}),
+            json!({
+                "type":"pane_file_bytes","offset":1,"size":2,"bytes_b64":"Yg=="
+            }),
+        ),
+        (
             "pane.file.ticket",
             json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test"}),
             json!({
@@ -608,7 +615,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     let schema_replies = schema["schemas"]["success_response"]["$defs"]["ResponseResult"]["oneOf"]
         .as_array()
         .unwrap();
-    let reply_kinds = cases[..6]
+    let reply_kinds = cases[..7]
         .iter()
         .map(|(_, _, result)| result["type"].as_str().unwrap())
         .collect::<Vec<_>>();

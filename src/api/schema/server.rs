@@ -429,4 +429,7 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.file.links` for text previews.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_links: bool,
+    /// The server supports `pane.file.bytes`. The value is the most bytes one request returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }

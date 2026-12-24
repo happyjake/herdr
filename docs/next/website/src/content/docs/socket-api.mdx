@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -1833,8 +1833,8 @@ contains only `type`, `id`, `pending: true`, and `retry_ms: 500`. The
 same policy, refusals, hold, and Git lane limits apply as for the patch.
 
 With this capability, pass a changed-file id from the same pane as
-`file_id` to `pane.file.open`, `pane.file.stat`, `pane.file.chunk`, or
-`pane.file.ticket`. These calls use the named-file limits and validate the
+`file_id` to `pane.file.open`, `pane.file.stat`, `pane.file.chunk`,
+`pane.file.bytes`, or `pane.file.ticket`. These calls use the named-file limits and validate the
 working file on disk under the same policy. File opens may run `git config`
 in the background to resolve the Issue tracker. An id outside the pane's
 table returns `file_unknown`, and a missing working file returns `file_gone`.
@@ -2581,6 +2581,27 @@ A matching version for a file over the ceiling returns `file_too_large`.
 An export is a best-effort copy of a file at rest. A file rewritten in
 place with the same size within the filesystem clock's resolution can
 have the same version.
+
+## Reading bytes at any offset
+
+When the pong advertises `capabilities.named_files.bytes`, call
+`pane.file.bytes` with the `pane_id`, `file_id`, `version` from an open,
+a byte `offset`, and an optional `length`. It reads any kind of file at
+any size. `max_bytes` does not apply, and the offset need not be a chunk
+boundary.
+
+The capability's value is the most bytes one request returns (65,536).
+Leave out `length` to ask for that many. A larger `length` is cut to it.
+
+The reply has `type: "pane_file_bytes"`, the echoed `offset`, `size`, the
+size of the whole file in bytes, and `bytes_b64`. A read that reaches the end
+of the file is shorter than asked. A `length` of zero, or an offset at or
+past the end, returns an empty `bytes_b64`.
+
+Every request checks the current file policy and version, and takes one of
+the server's file reads. The open refusals apply. A stale version returns
+`file_changed`, and a file id from a commit returns `invalid_params`.
+A successful read writes no trace line. Refusals are traced as opens.
 
 ## Streaming a named file
 

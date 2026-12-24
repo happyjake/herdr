@@ -808,7 +808,7 @@ fn named_files_capability_and_listing_follow_live_config() {
     );
     let limits = json!({
         "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
-        "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true
+        "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536
     });
     assert_eq!(
         ws.request(&ping)["result"]["capabilities"]["named_files"],

@@ -874,6 +874,11 @@ fn file_links_ids_recheck_policy_and_targets_on_every_use() {
             json!({"version":version, "offset":0}),
             "pane_file_chunk",
         ),
+        (
+            "pane.file.bytes",
+            json!({"version":version, "offset":0}),
+            "pane_file_bytes",
+        ),
         ("pane.file.related", json!({}), "pane_file_related"),
         ("pane.file.history", json!({}), "pane_file_history"),
         (

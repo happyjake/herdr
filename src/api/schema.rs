@@ -143,6 +143,7 @@ operations::define_operations! {
     PaneFileLinks(PaneFileLinksParams) => "pane.file.links", false, false;
     PaneFileStat(PaneFileStatParams) => "pane.file.stat", false, false;
     PaneFileChunk(PaneFileChunkParams) => "pane.file.chunk", false, false;
+    PaneFileBytes(PaneFileBytesParams) => "pane.file.bytes", false, false;
     PaneFileTicket(PaneFileTicketParams) => "pane.file.ticket", false, false;
     PaneFileTicketDrop(PaneFileTicketDropParams) => "pane.file.ticket.drop", false, false;
     PaneFileSearch(PaneFileSearchParams) => "pane.file.search", false, false;

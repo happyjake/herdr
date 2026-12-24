@@ -1,6 +1,7 @@
 //! Connection-thread access to files already listed by the server.
 
 mod archive;
+mod bytes;
 mod chunk;
 mod head;
 mod image;
@@ -11,6 +12,8 @@ mod text;
 mod ticket;
 mod trace;
 
+pub(in crate::api) use bytes::handle_bytes;
+pub(super) use bytes::READ_BYTES;
 pub(in crate::api) use chunk::handle_chunk;
 pub(in crate::api) use ticket::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,

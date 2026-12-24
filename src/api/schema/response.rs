@@ -350,6 +350,12 @@ pub enum ResponseResult {
         bytes_b64: String,
         eof: bool,
     },
+    PaneFileBytes {
+        offset: u64,
+        /// The size of the whole file.
+        size: u64,
+        bytes_b64: String,
+    },
     PaneFileTicket {
         ticket: String,
         path: String,
