@@ -98,26 +98,28 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             })?,
             (false, 1..=13) | (true, 2..=9 | 12) => {}
             (true, 1) => found.modules += 1,
-            (true, 10) => section(source, start, len, |rest| {
-                let name = rest.extern_name()?;
-                let kind = extern_type(rest)?;
-                found.imports.push(vec![text(name), text(kind)]);
-                Ok(())
-            })?,
-            (true, 11) => section(source, start, len, |rest| {
-                let name = rest.extern_name()?;
-                let kind = component_kind(rest.byte()?)?;
-                if kind == "module" {
-                    // Which core thing it is. Only a module can be one.
-                    rest.byte()?;
-                }
-                rest.number()?;
-                if rest.byte()? != 0 {
-                    extern_type(rest)?;
-                }
-                found.exports.push(vec![text(name), text(kind)]);
-                Ok(())
-            })?,
+            (true, 10) => {
+                component_section(source, start, len, &mut found.imports, |rest, tagged| {
+                    let name = rest.extern_name()?;
+                    let kind = extern_type(rest, tagged)?;
+                    Ok(vec![text(name), text(kind)])
+                })?;
+            }
+            (true, 11) => {
+                component_section(source, start, len, &mut found.exports, |rest, tagged| {
+                    let name = rest.extern_name()?;
+                    let kind = component_kind(rest.byte()?)?;
+                    if kind == "module" {
+                        // Which core thing it is. Only a module can be one.
+                        rest.byte()?;
+                    }
+                    rest.number()?;
+                    if rest.byte()? != 0 {
+                        extern_type(rest, tagged)?;
+                    }
+                    Ok(vec![text(name), text(kind)])
+                })?;
+            }
             _ => return Err(Malformed),
         }
     }
@@ -162,10 +164,35 @@ fn section(
     source: &mut Source,
     start: u64,
     len: u64,
-    mut item: impl FnMut(&mut Bytes) -> Result<(), Malformed>,
+    item: impl FnMut(&mut Bytes) -> Result<(), Malformed>,
+) -> Result<(), Malformed> {
+    items(&source.bytes(start, len)?, item)
+}
+
+/// Read a component's imports or exports. Encoders write the type of a value
+/// alone: a primitive's code or a type's index. The format's text puts a byte
+/// before it, 0 or 1, which are indexes too. So the text's
+/// reading is taken only when the encoders' does not fill the section exactly.
+fn component_section(
+    source: &mut Source,
+    start: u64,
+    len: u64,
+    rows: &mut Rows,
+    row: impl Fn(&mut Bytes, bool) -> Result<Row, Malformed>,
 ) -> Result<(), Malformed> {
     let bytes = source.bytes(start, len)?;
-    let mut rest = Bytes(&bytes);
+    let tagged = items(&bytes, |rest| row(rest, false).map(drop)).is_err();
+    items(&bytes, |rest| {
+        rows.push(row(rest, tagged)?);
+        Ok(())
+    })
+}
+
+fn items(
+    bytes: &[u8],
+    mut item: impl FnMut(&mut Bytes) -> Result<(), Malformed>,
+) -> Result<(), Malformed> {
+    let mut rest = Bytes(bytes);
     for _ in 0..rest.number()? {
         item(&mut rest)?;
     }
@@ -269,8 +296,9 @@ fn component_kind(kind: u8) -> Result<&'static str, Malformed> {
     .ok_or(Malformed)
 }
 
-/// What a component's import or export is, with its type passed over.
-fn extern_type(rest: &mut Bytes) -> Result<&'static str, Malformed> {
+/// What a component's import or export is, with its type passed over. `tagged`
+/// says that a byte stands before the type of a value.
+fn extern_type(rest: &mut Bytes, tagged: bool) -> Result<&'static str, Malformed> {
     let kind = component_kind(rest.byte()?)?;
     match kind {
         "module" => {
@@ -278,10 +306,8 @@ fn extern_type(rest: &mut Bytes) -> Result<&'static str, Malformed> {
             rest.number()?;
         }
         "value" => {
-            // The format's text puts a byte here that says whether an index
-            // or a type follows. Encoders write the type alone.
-            if matches!(rest.0, [0 | 1, ..]) {
-                rest.byte()?;
+            if tagged && rest.byte()? > 1 {
+                return Err(Malformed);
             }
             rest.number()?;
         }
@@ -572,8 +598,19 @@ mod tests {
         );
         assert_eq!(
             imports(b"\x02\x00\x01x\x02\x00\x05\x00\x01f\x01\x00"),
-            Ok(vec![value, function])
+            Ok(vec![value.clone(), function.clone()])
         );
+        // The types with index 0 and 1, whose numbers are the text's bytes.
+        for import in [b"\x00\x01x\x02\x00", b"\x00\x01x\x02\x01"] {
+            assert_eq!(
+                imports(&[&b"\x01"[..], import].concat()),
+                Ok(vec![value.clone()])
+            );
+            assert_eq!(
+                imports(&[&b"\x02"[..], import, b"\x00\x01f\x01\x00"].concat()),
+                Ok(vec![value.clone(), function.clone()])
+            );
+        }
     }
 
     #[test]
