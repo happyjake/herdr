@@ -13391,7 +13391,7 @@
               "type": "string"
             },
             "size": {
-              "description": "Its size in bytes once inflated, when the format tells it.",
+              "description": "Its size in bytes, known once it was read.",
               "format": "uint64",
               "minimum": 0,
               "type": [
@@ -17538,7 +17538,7 @@
                   "type": "integer"
                 },
                 "size": {
-                  "description": "Absent for an archive's entry whose size is not known until it is\nread.",
+                  "description": "Absent for the file in a single compressed one until it was read.",
                   "format": "uint64",
                   "minimum": 0,
                   "type": [
