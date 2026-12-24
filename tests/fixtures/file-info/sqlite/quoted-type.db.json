@@ -1,0 +1,153 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "words",
+          "value": "1 row",
+          "to": "table-1"
+        },
+        {
+          "label": "constraints",
+          "value": "1 row",
+          "to": "table-2"
+        },
+        {
+          "label": "added",
+          "value": "1 row",
+          "to": "table-3"
+        },
+        {
+          "label": "alone",
+          "value": "1 row",
+          "to": "table-4"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "words",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE words (a INTEGER \"generated\" \"always\" PRIMARY KEY, b);"
+          ]
+        }
+      ]
+    },
+    "table-2": {
+      "title": "constraints",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE constraints (a INTEGER \"primary\" \"default\" PRIMARY KEY, b);"
+          ]
+        }
+      ]
+    },
+    "table-3": {
+      "title": "added",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE added (z, a \"text\" int DEFAULT 7);"
+          ]
+        }
+      ]
+    },
+    "table-4": {
+      "title": "alone",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE alone (a \"integer\" PRIMARY KEY, b);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "b"
+          ],
+          "rows": [
+            [
+              1,
+              "foo"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}
