@@ -97,9 +97,10 @@ impl Default for OpenState {
 
 /// Whether a request may hand over any of a file's content. One that may has
 /// the content judged first, where the secret rules ask for it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Content {
-    Read,
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    /// At the version the request names, if it names one.
+    Read(Option<&'a str>),
     Unread,
 }
 
@@ -352,13 +353,11 @@ impl OpenState {
         self.with_file(
             shared,
             || Ok(Some(source)),
+            Some(&params.version),
             &mut OpenFacts::default(),
             |path, policy, mut opened, _, _| {
                 if policy != &snapshot.policy {
                     return Err(Failure::Refused);
-                }
-                if self.version(opened.disk.facts)? != params.version {
-                    return Err(Failure::Changed);
                 }
                 if params.end_byte > opened.size {
                     return Err(Failure::BadLinkWindow);
@@ -403,6 +402,7 @@ impl OpenState {
         let (response, folder, listing, pane) = self.with_file(
             shared,
             lookup,
+            None,
             trace,
             |path, policy, opened, trace, listed| {
                 let listing = shared.current();
@@ -444,10 +444,18 @@ impl OpenState {
         &self,
         shared: &SharedNamedFiles,
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
+        version: Option<&str>,
         trace: &mut OpenFacts,
         read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.with_admitted_file(shared, lookup, || self.admit(), Content::Read, trace, read)
+        self.with_admitted_file(
+            shared,
+            lookup,
+            || self.admit(),
+            Content::Read(version),
+            trace,
+            read,
+        )
     }
 
     /// Hand a judged file to `read`, with an entry's bytes in memory when the
@@ -458,7 +466,7 @@ impl OpenState {
         shared: &SharedNamedFiles,
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         mut admit: impl FnMut() -> Result<SemaphorePermit<'a>, Failure>,
-        content: Content,
+        content: Content<'_>,
         trace: &mut OpenFacts,
         read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
@@ -520,7 +528,7 @@ impl OpenState {
         shared: &SharedNamedFiles,
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         admit: impl FnOnce() -> Result<SemaphorePermit<'a>, Failure>,
-        content: Content,
+        content: Content<'_>,
         trace: &mut OpenFacts,
     ) -> Result<AdmittedFile<'a>, Failure> {
         if !shared.enabled() {
@@ -555,7 +563,7 @@ impl OpenState {
         trace.size = Some(judged.facts.size);
         let disk = open_judged(&judged)?;
         trace.size = Some(disk.facts.size);
-        if content == Content::Read
+        if matches!(content, Content::Read(_))
             && judged_by_content(&listed.file.spelling, &judged.canonical)
             && !holds_only_certificates(&disk.file).map_err(|_| Failure::Refused)?
         {
@@ -563,7 +571,24 @@ impl OpenState {
         }
         if let Some(entry) = &listed.entry {
             trace.size = entry.size;
-            entry.key.judge(&self.version(disk.facts)?, policy)?;
+        }
+        // A stale request learns that before anything else about an entry, and
+        // before a copy is made for it.
+        let version = self.version(disk.facts)?;
+        let of_id = listed.entry.as_ref().map(|entry| entry.key.version());
+        let of_request = match content {
+            Content::Read(version) => version,
+            Content::Unread => None,
+        };
+        if [of_id, of_request]
+            .iter()
+            .flatten()
+            .any(|named| *named != version)
+        {
+            return Err(Failure::Changed);
+        }
+        if let Some(entry) = &listed.entry {
+            entry.key.judge(policy)?;
         }
         Ok(AdmittedFile {
             permit,
@@ -1435,6 +1460,7 @@ mod tests {
                         context: None,
                         entry: None,
                     })),
+                    None,
                     &mut OpenFacts::default(),
                     |_, _, _, _, _| panic!("a fifth reader reached the file"),
                 )
@@ -1466,7 +1492,7 @@ mod tests {
         };
         let mut trace = OpenFacts::default();
         state
-            .with_file(&shared, lookup, &mut trace, |_, _, _, _, _| Ok(()))
+            .with_file(&shared, lookup, None, &mut trace, |_, _, _, _, _| Ok(()))
             .unwrap();
         let result = state.with_admitted_file(
             &shared,
@@ -1480,7 +1506,7 @@ mod tests {
                 shared.wait_for_reloaded_policy();
                 state.admit()
             },
-            Content::Read,
+            Content::Read(None),
             &mut trace,
             |_, _, _, _, _| Ok(()),
         );

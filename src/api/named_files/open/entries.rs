@@ -131,11 +131,13 @@ impl EntryKey {
         })
     }
 
-    /// Judge the entry again, in its archive as that is now. Every read does.
-    pub(super) fn judge(&self, version: &str, policy: &Policy) -> Result<(), Failure> {
-        if self.archive.version != version {
-            return Err(Failure::Changed);
-        }
+    /// The version of the file on disk that lists the entry.
+    pub(super) fn version(&self) -> &str {
+        &self.archive.version
+    }
+
+    /// Judge the entry again, at the version it was listed at. Every read does.
+    pub(super) fn judge(&self, policy: &Policy) -> Result<(), Failure> {
         let secret = is_secret(policy, &self.place.path, self.dir)
             || self
                 .archive
@@ -292,11 +294,9 @@ impl OpenState {
         let (opened, archive, container, opens, question, pane, policy) = self.with_file(
             shared,
             lookup,
+            Some(&params.version),
             trace,
             |path, _, mut opened, trace, listed| {
-                if self.version(opened.disk.facts)? != params.version {
-                    return Err(Failure::Changed);
-                }
                 let archive = match &opened.entry {
                     Some(entry) => entry.as_archive(),
                     None => ArchiveKey {
@@ -546,12 +546,12 @@ mod tests {
             ("certs/chain.pem", Err(Failure::EntryRefused)),
             ("certs/chain.crt", Ok(())),
         ] {
-            assert_eq!(key(path).judge("v_1", &policy), expected, "{path}");
+            assert_eq!(key(path).judge(&policy), expected, "{path}");
         }
         let inside = EntryKey {
             archive: Arc::new(key("chain.pem").as_archive()),
             ..key("a.txt")
         };
-        assert_eq!(inside.judge("v_1", &policy), Err(Failure::EntryRefused));
+        assert_eq!(inside.judge(&policy), Err(Failure::EntryRefused));
     }
 }

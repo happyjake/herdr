@@ -25,6 +25,7 @@ pub(in crate::api) fn handle_bytes(
     let response = state.with_file(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
+        Some(&params.version),
         &mut facts,
         |_, _, opened, _, _| state.bytes(&id, &params, &opened),
     );
@@ -51,9 +52,6 @@ impl OpenState {
         params: &PaneFileBytesParams,
         opened: &OpenedFile,
     ) -> Result<String, Failure> {
-        if self.version(opened.disk.facts)? != params.version {
-            return Err(Failure::Changed);
-        }
         let length = params.length.unwrap_or(READ_BYTES).min(READ_BYTES);
         let range = read_range(opened, params.offset, length);
         // Report a write racing this read as a change, not as a failed read.

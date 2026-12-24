@@ -301,6 +301,39 @@ fn named_file_entry_larger_than_the_limit_is_refused() {
 }
 
 #[test]
+fn named_file_entry_is_judged_at_the_version_of_the_request() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let over = vec![0; 32 * MIB + 1];
+    let contents: &[Content<'_>] = &[
+        ("a.txt", Some(b"abc")),
+        ("over.bin", Some(&over)),
+        ("docs/b.txt", Some(b"abc")),
+        ("plans.txt", Some(b"abc")),
+    ];
+    let archive = Archive::new(&fixture, "bundle.zip", &zip(contents));
+    let held = archive.at("a.txt");
+    let locked = archive.at("plans.txt");
+    fixture.reload("extra_secrets = [\"plans.txt\"]\n");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while code_or_none(&locked.call("pane.file.stat", json!({}))) != Some("entry_refused") {
+        assert!(Instant::now() < deadline, "the entry still answers");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // A current id beside a version that is not: that comes before the secret
+    // list, the folder and the size, and before any copy.
+    for mut file in [held, archive.at("over.bin"), archive.at("docs"), locked] {
+        file.version = "v_stale".into();
+        for (method, more) in reads() {
+            if !matches!(method, "pane.file.open" | "pane.file.stat") {
+                assert_eq!(code(&file.call(method, more)), "file_changed", "{method}");
+            }
+        }
+    }
+    assert_eq!(made(&fixture), []);
+}
+
+#[test]
 fn named_file_entries_open_three_archives_deep() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

@@ -108,11 +108,12 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<(FormatInfo, &'static str), Failure> {
         // The file-read slot is given back here, before the helper's own wait.
-        let (opened, format, policy) =
-            self.with_file(shared, lookup, trace, |path, _, mut opened, trace, _| {
-                if self.version(opened.disk.facts)? != params.version {
-                    return Err(Failure::Changed);
-                }
+        let (opened, format, policy) = self.with_file(
+            shared,
+            lookup,
+            Some(&params.version),
+            trace,
+            |path, _, mut opened, trace, _| {
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
@@ -129,7 +130,8 @@ impl OpenState {
                 });
                 trace.format = Some(format.name);
                 Ok((opened, format, policy))
-            })?;
+            },
+        )?;
         let answer = match self.infos.get(&opened.revision(), format) {
             Some(told) => Ok((told, "cached")),
             None => {

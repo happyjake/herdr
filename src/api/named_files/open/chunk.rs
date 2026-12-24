@@ -22,6 +22,7 @@ pub(in crate::api) fn handle_chunk(
     let response = state.with_file(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
+        Some(&params.version),
         &mut facts,
         |_, _, opened, _, _| state.chunk(&id, &params, opened),
     );
@@ -53,9 +54,6 @@ impl OpenState {
         params: &PaneFileChunkParams,
         opened: OpenedFile,
     ) -> Result<String, Failure> {
-        if self.version(opened.disk.facts)? != params.version {
-            return Err(Failure::Changed);
-        }
         let size = opened.size;
         if size > self.max_bytes {
             return Err(Failure::TooLarge);

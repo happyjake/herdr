@@ -250,18 +250,16 @@ pub(in crate::api) fn handle_ticket(
                 shared,
                 || lookup(api_tx, &params.pane_id, &params.file_id),
                 || state.admit(),
-                super::Content::Read,
+                super::Content::Read(params.version.as_deref()),
                 &mut trace,
             )
             .and(Err(Failure::TicketRefused)),
         (Some(_), Some(version), None) => state.with_file(
             shared,
             || lookup(api_tx, &params.pane_id, &params.file_id),
+            Some(version),
             &mut trace,
             |path, policy, mut opened, trace, listed| {
-                if state.version(opened.disk.facts)? != *version {
-                    return Err(Failure::Changed);
-                }
                 let prefix = opened.sniff_prefix()?;
                 let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
                 trace.kind = Some(if kind == PaneFileKind::Text {
@@ -365,6 +363,7 @@ impl OpenState {
         self.with_file(
             shared,
             || binding.lookup(),
+            Some(&binding.version),
             trace,
             |_, _, opened, _, _| self.check_version(&opened.disk, &binding.version),
         )?;
@@ -446,14 +445,9 @@ fn open_ticket_with_admission<'a>(
             shared,
             || binding.lookup(),
             || slot.take().map_or_else(|| state.wait_for_reader(), Ok),
-            super::Content::Read,
+            super::Content::Read(Some(&binding.version)),
             &mut trace,
-            |_, _, opened, _, _| {
-                if state.version(opened.disk.facts)? != binding.version {
-                    return Err(Failure::Changed);
-                }
-                Ok(opened)
-            },
+            |_, _, opened, _, _| Ok(opened),
         )
     })();
     match file {
