@@ -15,6 +15,8 @@ mod agent_resume;
 mod agent_view_eval;
 mod api;
 mod app;
+#[cfg(unix)]
+mod askpass;
 mod build_info;
 mod checksum;
 mod cli;
@@ -580,6 +582,10 @@ fn finish_cli(outcome: io::Result<cli::CommandOutcome>) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(status) = askpass::dispatch(std::env::args_os()) {
+        std::process::exit(status);
+    }
     api::initialize_server_executable();
 
     let raw_args: Vec<String> = match args_as_utf8(std::env::args_os()) {

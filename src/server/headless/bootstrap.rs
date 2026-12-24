@@ -102,6 +102,9 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    refresh_askpass();
+
     // agy and pi list their models by running a command; start now so the
     // first agent settings answer already holds both lists. pi lists from
     // the shell a new pane runs, as the agents it lists for do.
@@ -304,6 +307,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         crate::platform::defer_server_stop_signals();
         crate::platform::watch_deferred_server_stop();
         server.app.assume_handoff_ownership();
+        refresh_askpass();
         server.app.unpause_handoff_readers();
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {
             warn!(err = %err, "failed to report handoff ownership; continuing as owner");
@@ -318,6 +322,13 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     rt.shutdown_timeout(Duration::from_millis(100));
     crate::logging::shutdown("server");
     result
+}
+
+#[cfg(unix)]
+fn refresh_askpass() {
+    if let Err(err) = crate::askpass::install() {
+        warn!(%err, "could not install the password helper");
+    }
 }
 
 #[cfg(not(unix))]

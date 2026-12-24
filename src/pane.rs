@@ -207,6 +207,8 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     for (key, value) in &launch_env.extra {
         cmd.env(key, value);
     }
+    #[cfg(unix)]
+    crate::askpass::apply_pane_env(cmd);
     cmd.env(crate::HERDR_ENV_VAR, crate::HERDR_ENV_VALUE);
     crate::integration::apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
@@ -5332,6 +5334,38 @@ mod tests {
             Some(OsStr::new("fake-api-key"))
         );
         assert_eq!(cmd.get_env("DISPLAY"), Some(OsStr::new(":42")));
+    }
+
+    #[test]
+    fn pane_launch_env_keeps_inherited_askpass_and_display_values() {
+        let mut cmd = CommandBuilder::new("shell");
+        for (key, value) in [
+            ("SSH_ASKPASS", "existing"),
+            ("SUDO_ASKPASS", ""),
+            ("DISPLAY", ":7"),
+            ("GIT_ASKPASS", "git-helper"),
+        ] {
+            cmd.env(key, value);
+        }
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        assert_eq!(cmd.get_env("SSH_ASKPASS"), Some(OsStr::new("existing")));
+        assert_eq!(cmd.get_env("SUDO_ASKPASS"), Some(OsStr::new("")));
+        assert_eq!(cmd.get_env("DISPLAY"), Some(OsStr::new(":7")));
+        assert_eq!(cmd.get_env("GIT_ASKPASS"), Some(OsStr::new("git-helper")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pane_launch_env_does_not_add_askpass_on_windows() {
+        let mut cmd = CommandBuilder::new("shell");
+        let variables = ["SSH_ASKPASS", "SUDO_ASKPASS", "DISPLAY", "GIT_ASKPASS"];
+        for key in variables {
+            cmd.env_remove(key);
+        }
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        for key in variables {
+            assert!(cmd.get_env(key).is_none());
+        }
     }
 
     #[test]

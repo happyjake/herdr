@@ -1,0 +1,63 @@
+use std::io::{self, IsTerminal as _};
+
+pub(crate) fn stdout_is_terminal_or_file() -> bool {
+    if io::stdout().is_terminal() {
+        return true;
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes the stat structure on success.
+    unsafe {
+        libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) != 0
+            || stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+    }
+}
+
+fn parent_pid() -> u32 {
+    // SAFETY: getppid takes no arguments and returns this process's parent.
+    unsafe { libc::getppid() as u32 }
+}
+
+pub(crate) struct Caller {
+    pid: u32,
+    name: Option<String>,
+    ssh_start: Option<u64>,
+}
+
+impl Caller {
+    pub(crate) fn capture() -> Self {
+        let pid = parent_pid();
+        let name = super::process_name_and_parent(pid).map(|(name, _)| name);
+        let ssh_start = (name.as_deref() == Some("ssh"))
+            .then(|| super::process_start_token(pid))
+            .flatten();
+        Self {
+            pid,
+            name,
+            ssh_start,
+        }
+    }
+
+    pub(crate) fn is_git(&self) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|name| name == "git" || name.starts_with("git-"))
+    }
+
+    pub(crate) fn is_still_parent(&self) -> bool {
+        // The kernel reparents us when the caller exits, even before it is
+        // reaped. This also works for callers whose process metadata is private.
+        self.pid > 1 && parent_pid() == self.pid
+    }
+
+    pub(crate) fn terminate_ssh(&self) {
+        if let Some(start) = self.ssh_start {
+            if self.is_still_parent()
+                && super::process_start_token(self.pid) == Some(start)
+                && super::process_name_and_parent(self.pid).is_some_and(|(name, _)| name == "ssh")
+                && self.is_still_parent()
+            {
+                super::signal_processes(&[self.pid], super::Signal::Terminate);
+            }
+        }
+    }
+}

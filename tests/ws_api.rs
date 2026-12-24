@@ -11,6 +11,10 @@
 pub mod support;
 
 #[cfg(unix)]
+#[path = "ws_api/askpass.rs"]
+mod askpass;
+
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
