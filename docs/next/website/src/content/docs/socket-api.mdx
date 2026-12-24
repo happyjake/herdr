@@ -2489,10 +2489,10 @@ within the export limit. A model whose bytes are text keeps
 
 | Ending | What the bytes must hold |
 | --- | --- |
-| `.stl` | Binary: a size of 84 bytes plus 50 for each triangle counted at byte 80. Text: `solid` as the first word. |
+| `.stl` | Binary: a size of 84 bytes plus 50 for each triangle counted at byte 80. Text: `solid` as the first word, whole within the first 8 KiB. |
 | `.ply` | `ply` and a line ending at the start. |
 | `.glb` | `glTF` and version 2 at the start. |
-| `.3mf` | A ZIP whose index names `3D/3dmodel.model`. The server reads up to 16 MiB to find it. |
+| `.3mf` | A ZIP whose index names `3D/3dmodel.model`. The server reads at most 1 MiB past the first 8 KiB to find it. |
 | `.obj` | In the first 8 KiB, every whole line is blank, a `#` comment, or starts with an OBJ keyword, and at least one has a keyword. |
 | `.gltf` | `{` as the first byte that is not white space. |
 

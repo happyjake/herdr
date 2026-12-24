@@ -74,7 +74,15 @@ pub(super) fn binary(path: &Path, prefix: &[u8], size: u64, file: &File) -> Opti
 /// The media type of a model whose sniffed bytes are text.
 pub(super) fn text(path: &Path, prefix: &[u8], size: u64) -> Option<&'static str> {
     match ending(path)?.as_str() {
-        "stl" => (words(prefix).next() == Some(b"solid")).then_some("model/stl"),
+        "stl" => {
+            let rest = prefix.trim_ascii_start().strip_prefix(b"solid")?;
+            // A word that ends with the sniffed bytes can go on in the file.
+            let whole = match rest.first() {
+                Some(byte) => byte.is_ascii_whitespace(),
+                None => prefix.len() as u64 == size,
+            };
+            whole.then_some("model/stl")
+        }
         "ply" => starts_ply(prefix).then_some("model/ply"),
         "obj" => is_obj(prefix, (prefix.len() as u64) < size).then_some("model/obj"),
         "gltf" => words(prefix)
@@ -161,6 +169,19 @@ mod tests {
             let size = content.len() as u64;
             let found = text(Path::new(name), content.as_bytes(), size);
             assert_eq!(found, expected, "{name}: {content:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_word_that_the_window_cuts_is_not_confirmed() {
+        for (content, rest, expected) in [
+            (" solid", 0, Some("model/stl")),
+            (" solid", 1, None),
+            (" solid\n", 1, Some("model/stl")),
+        ] {
+            let size = content.len() as u64 + rest;
+            let found = text(Path::new("a.stl"), content.as_bytes(), size);
+            assert_eq!(found, expected, "{content:?} and {rest} more");
         }
     }
 }

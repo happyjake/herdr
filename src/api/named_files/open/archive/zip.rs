@@ -6,6 +6,9 @@ use super::{Index, Parsed, Source, Stop, NAME_BYTES, RAW_NAME_BYTES};
 const END: usize = 22;
 const LOCAL: u64 = 30;
 const CENTRAL: u64 = 46;
+/// The most a search for one entry reads past the sniffed bytes. An archive
+/// with a larger index is not one of the packages this looks for.
+const SEARCH_BYTES: u64 = 1024 * 1024;
 const UTF8_FLAG: u16 = 1 << 11;
 const CP437_HIGH: [char; 128] = [
     'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
@@ -24,7 +27,7 @@ struct Directory {
 }
 
 /// Whether the index of a zip names an entry, wherever in the index it is.
-/// An index past the read limit answers no, as a damaged one does.
+/// An index past the search limit answers no, as a damaged one does.
 pub(in super::super) fn holds(
     reader: impl Read + Seek,
     prefix: &[u8],
@@ -35,7 +38,7 @@ pub(in super::super) fn holds(
         reader,
         prefix,
         size,
-        left: super::READ_BYTES,
+        left: SEARCH_BYTES,
         position: 0,
     };
     find(&mut source, entry).unwrap_or(false)
@@ -58,10 +61,12 @@ fn find(source: &mut Source<'_, impl Read + Seek>, entry: &[u8]) -> Parsed<bool>
         }
         let name_end = CENTRAL as usize + usize::from(le16(header, 28));
         let end = name_end + usize::from(le16(header, 30)) + usize::from(le16(header, 32));
+        // A record the index cuts short names nothing.
+        let next = rest.get(end..).ok_or(Stop::Invalid)?;
         if rest.get(CENTRAL as usize..name_end) == Some(entry) {
             return Ok(true);
         }
-        rest = rest.get(end..).ok_or(Stop::Invalid)?;
+        rest = next;
     }
     Ok(false)
 }
