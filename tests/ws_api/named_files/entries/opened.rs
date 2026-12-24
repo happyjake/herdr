@@ -240,6 +240,45 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
 }
 
 #[test]
+fn named_file_entry_reads_on_past_its_first_chunk_and_window() {
+    const CHUNK: usize = 783_360;
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // Two chunks and two windows long.
+    let text: String = (0..135_000).map(|n| format!("line {n}\n")).collect();
+    let text = text.as_bytes();
+    assert!((CHUNK + 1..2 * CHUNK).contains(&text.len()));
+    fs::write(fixture.home.join("notes.md"), text).unwrap();
+    let on_disk = Archive::all(&fixture, &["./notes.md"]).pop().unwrap();
+    let on_disk = on_disk.by_id(on_disk.id.clone().into());
+    for (name, bytes) in every_container(&[("in/notes.md", Some(text))]) {
+        let inside = Archive::new(&fixture, name, &bytes).at("in/notes.md");
+        let window = |file: &Opened<'_>, from: usize| {
+            let place = json!({"preview":2,"place":{"from_byte":from}});
+            let reply = file.call("pane.file.open", place);
+            assert_eq!(reply["result"]["type"], "pane_file", "{reply}");
+            reply["result"]["text"].clone()
+        };
+        let first = window(&inside, 0);
+        let end = first["end_byte"].as_u64().unwrap() as usize;
+        assert!(0 < end && end < text.len(), "{end}");
+        assert_eq!(first["content"].as_str().unwrap().as_bytes(), &text[..end]);
+        let second = window(&inside, end);
+        assert_eq!(second["start_byte"], end);
+        assert_eq!(second["content"].as_str().unwrap().as_bytes(), &text[end..]);
+        assert_eq!(second, window(&on_disk, end), "{name}");
+
+        let chunk = |file: &Opened<'_>| {
+            file.call("pane.file.chunk", json!({"offset":CHUNK}))["result"].clone()
+        };
+        let second = chunk(&inside);
+        assert_eq!(second, chunk(&on_disk), "{name}");
+        let bytes = STANDARD.decode(second["bytes_b64"].as_str().unwrap());
+        assert_eq!(bytes.unwrap(), &text[CHUNK..], "{name}");
+    }
+}
+
+#[test]
 fn named_file_entry_without_a_time_has_its_archives() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
