@@ -95,7 +95,7 @@ impl RealPane {
         .unwrap();
         let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
         let command = format!(
-            "set +m; FIXTURE_COMMAND={} {} --ignored --exact askpass::real::exec_pane_command > {base}/stdout 2> {base}/stderr; printf '%s\\n' \"$?\" > {base}/status; : > {base}/finished",
+            "set +m; FIXTURE_COMMAND={} {} --ignored --exact askpass::real::exec_pane_command; printf '%s\\n' \"$?\" > {base}/status; : > {base}/finished",
             quote(&base), quote(&std::env::current_exe().unwrap()), base = quote(&base),
         );
         pane_command(&self.stop.0, &self.pane, &command);
@@ -189,9 +189,17 @@ fn exec_pane_command() {
         serde_json::from_slice(&fs::read(base.join("argv")).unwrap()).unwrap();
     // SAFETY: the child starts a new session with no controlling terminal.
     assert!(unsafe { libc::setsid() } > 0);
+    // Capture just the exec'd program and its helper. The pane shell can
+    // report a signal exit on its own stderr.
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(base.join("stdout")).unwrap())
+        .stderr(fs::File::create(base.join("stderr")).unwrap());
     fs::write(base.join("pid.tmp"), std::process::id().to_string()).unwrap();
     fs::rename(base.join("pid.tmp"), base.join("pid")).unwrap();
-    let error = Command::new(program).args(args).stdin(Stdio::null()).exec();
+    let error = command.exec();
     panic!("could not exec pane command: {error}");
 }
 

@@ -590,7 +590,11 @@ fn helper_exits_with_caller_despite_an_incomplete_reply() {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    let stopped = stream.read(&mut [0]);
+    assert!(
+        socket_read_reports_close(&stopped),
+        "helper outlived its caller with an incomplete reply: {stopped:?}"
+    );
     assert!(
         support::wait_until(
             Duration::from_secs(2).saturating_sub(began.elapsed()),
@@ -603,6 +607,15 @@ fn helper_exits_with_caller_despite_an_incomplete_reply() {
         ),
         "helper survived its caller"
     );
+}
+
+fn socket_read_reports_close(read: &io::Result<usize>) -> bool {
+    match read {
+        Ok(0) => true,
+        // A peer closing with unread data can report a reset instead of EOF.
+        Err(err) => err.kind() == io::ErrorKind::ConnectionReset,
+        Ok(_) => false,
+    }
 }
 
 fn full_pipe() -> (fs::File, fs::File) {
@@ -679,7 +692,7 @@ fn helper_exits_with_caller_when_a_password_or_notice_write_is_blocked() {
         // Unblock the helper before an assertion fails against an older build.
         let _ = unread.read(&mut [0; 4096]);
         assert!(
-            matches!(stopped, Ok(0)),
+            socket_read_reports_close(&stopped),
             "helper outlived its caller with a full output pipe: {stopped:?}"
         );
     }
