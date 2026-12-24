@@ -2701,7 +2701,8 @@ is `info_unavailable`.
 It reads disk images whose name ends in `.dmg` (`"dmg"`): how they are
 compressed, the size of the disk, whether they are encrypted, and the
 partitions with their file system. `Contents` leads to `@entries` when the
-server can list the volumes. An image without compression has no `format`.
+server can list the volumes. An image without its trailer, which is one a
+system writes to or a download that stopped, has no `format`.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
@@ -2745,8 +2746,8 @@ can be read, `Payload` is a folder of them, and `Scripts` one of its install
 scripts. Where they cannot, that part is a file with its `size`. One that
 reads and holds nothing is an empty folder.
 
-A disk image is a compressed or encrypted `.dmg` file. The open knows one by
-its name and its first bytes.
+A disk image is a `.dmg` file that ends in an image's trailer, its last 512
+bytes, or starts as an encrypted one.
 
 Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
 the open to list the archive's top folder. Pass a folder's `id` as `dir` to
@@ -2773,7 +2774,9 @@ and `modified_ms` when the archive gives them.
 
 A search matches files and folders whose own name holds the query, not the
 names of the folders above them. It ignores case until the query holds a
-capital. Each match has `path`, the folders above it joined by `/`. It can
+capital, and finds an accented letter whether the archive stores it whole or
+as a letter and its accent. Each match has `path`, the folders above it
+joined by `/`. It can
 name an entry in a secret folder, which then has `secret: true` and no `id`.
 
 A reply holds at most 500 entries, and fewer when their names are very long.
