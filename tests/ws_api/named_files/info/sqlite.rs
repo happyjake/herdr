@@ -22,15 +22,18 @@ fn named_database_is_read_without_touching_its_folder() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/sqlite");
     let folder = fixture.home.join("store");
     fs::create_dir(&folder).unwrap();
-    let bytes = fs::read(source.join("wal.db")).unwrap();
-    fs::write(folder.join("jobs.db"), &bytes).unwrap();
-    // What a writer keeps beside the file while it is open.
-    let mut wal = vec![0x37, 0x7f, 0x06, 0x82, 0, 0x2d, 0xe2, 0x18];
-    wal.resize(32 + 24 + 512, 0);
-    fs::write(folder.join("jobs.db-wal"), &wal).unwrap();
-    fs::write(folder.join("jobs.db-shm"), vec![0; 32768]).unwrap();
+    // A real pair, as SQLite has it while the file is open: the last row is
+    // only in the log, and SQLite would show it.
+    let pair = ["jobs.db", "jobs.db-wal"].map(|name| {
+        let bytes = fs::read(source.join("live").join(name)).unwrap();
+        fs::write(folder.join(name), &bytes).unwrap();
+        (name, bytes)
+    });
+    let last = b"only in the log";
+    let holds = |bytes: &[u8]| bytes.windows(last.len()).any(|part| part == last);
+    assert!(!holds(&pair[0].1) && holds(&pair[1].1));
     let before = listing(&folder);
-    assert_eq!(before.len(), 3);
+    assert_eq!(before.len(), 2);
 
     let id = &listed_here(&fixture, &pane, &["store/jobs.db"])["store/jobs.db"];
     let open = fixture.request(
@@ -43,11 +46,12 @@ fn named_database_is_read_without_touching_its_folder() {
     let params = info_params(&pane, id, &version(&fixture, &pane, id));
     let reply = fixture.request("pane.file.info", params);
     let mut expected: Value =
-        serde_json::from_slice(&fs::read(source.join("wal.db.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(source.join("live/jobs.db.json")).unwrap()).unwrap();
     expected["type"] = "pane_file_info".into();
     assert_eq!(reply["result"], expected);
 
     assert_eq!(listing(&folder), before);
-    assert_eq!(fs::read(folder.join("jobs.db")).unwrap(), bytes);
-    assert_eq!(fs::read(folder.join("jobs.db-wal")).unwrap(), wal);
+    for (name, bytes) in pair {
+        assert_eq!(fs::read(folder.join(name)).unwrap(), bytes, "{name}");
+    }
 }

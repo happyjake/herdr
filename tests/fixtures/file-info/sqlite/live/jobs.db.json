@@ -1,0 +1,79 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Journal",
+          "value": "WAL mode: recent changes may not be shown"
+        },
+        {
+          "label": "Tables",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "jobs",
+          "value": "1 row",
+          "to": "table-1"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "jobs",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE jobs (id integer primary key, state text);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "id",
+            "state"
+          ],
+          "rows": [
+            [
+              1,
+              "in the file"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}
