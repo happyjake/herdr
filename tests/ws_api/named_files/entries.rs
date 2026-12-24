@@ -249,6 +249,51 @@ fn named_file_open_offers_an_archives_listing_only_when_asked() {
     }
 }
 
+/// A tar starts with its first member's name, which may read like the start of
+/// another format.
+#[test]
+fn named_file_open_names_no_format_after_an_archives_first_member() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let example = |path: &str| {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info");
+        fs::read(examples.join(path)).unwrap()
+    };
+    let cases = [
+        ("list.tar", tar(&[("bplist00.txt", Some(b"abc"))]), None),
+        ("data.tar", tar(&[("SQLite format 3", Some(b"abc"))]), None),
+        ("Info.plist", example("plist/Info.plist"), Some("plist")),
+        ("notes.db", example("sqlite/notes.db"), Some("sqlite")),
+    ];
+    for (name, bytes, _) in &cases {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let marks = listed(&fixture, &pane, &cases.each_ref().map(|case| case.0));
+    for (name, _, format) in &cases {
+        let open = |accept: Value| {
+            let reply = fixture.request(
+                "pane.file.open",
+                json!({"pane_id":pane,"file_id":marks[*name],"preview":2,"accept":accept}),
+            );
+            assert_eq!(
+                reply["result"]["file"]["format"].as_str(),
+                *format,
+                "{reply}"
+            );
+            reply["result"].clone()
+        };
+        let both = open(json!(["info", "entries"]));
+        let (kind, listing) = match format {
+            None => ("archive", Some("open")),
+            Some(_) => ("other", None),
+        };
+        assert_eq!(both["file"]["kind"], kind, "{both}");
+        assert_eq!(both["listing"].as_str(), listing, "{both}");
+        assert_eq!(open(json!(["info"]))["file"]["kind"], kind);
+    }
+}
+
 #[test]
 fn named_file_entries_list_a_folder_of_every_container() {
     let _lock = test_lock();

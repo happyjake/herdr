@@ -49,6 +49,9 @@ pub(crate) struct Format {
     matches: fn(&[u8]) -> bool,
     /// A text file of this format opens on its info, with the source second.
     pub(crate) info_first: bool,
+    /// The format is an archive's. An archive's first bytes can be the name of
+    /// a file in it, so only such a format may stand for one.
+    container: bool,
     read: fn(&mut Source) -> Result<FormatInfo, Malformed>,
 }
 
@@ -59,6 +62,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: macho::matches,
         info_first: false,
+        container: false,
         read: macho::read,
     },
     Format {
@@ -66,6 +70,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: elf::matches,
         info_first: false,
+        container: false,
         read: elf::read,
     },
     Format {
@@ -73,6 +78,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: pe::matches,
         info_first: false,
+        container: false,
         read: pe::read,
     },
     // Before any format that takes XML in general.
@@ -81,6 +87,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: plist::matches,
         info_first: false,
+        container: false,
         read: plist::read,
     },
     Format {
@@ -88,6 +95,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: class::matches,
         info_first: false,
+        container: false,
         read: class::read,
     },
     Format {
@@ -95,6 +103,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: dex::matches,
         info_first: false,
+        container: false,
         read: dex::read,
     },
     Format {
@@ -102,6 +111,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: wasm::matches,
         info_first: false,
+        container: false,
         read: wasm::read,
     },
     Format {
@@ -109,6 +119,7 @@ const FORMATS: &[Format] = &[
         endings: &[".ttf", ".otf", ".ttc", ".woff", ".woff2"],
         matches: font::matches,
         info_first: false,
+        container: false,
         read: font::read,
     },
     Format {
@@ -116,6 +127,7 @@ const FORMATS: &[Format] = &[
         endings: &[],
         matches: sqlite::matches,
         info_first: false,
+        container: false,
         read: sqlite::read,
     },
 ];
@@ -129,8 +141,21 @@ fn formats() -> impl Iterator<Item = &'static Format> {
 
 /// The format a file has, by its name's ending and then its first bytes.
 pub(crate) fn recognize(name: &str, head: &[u8]) -> Option<&'static Format> {
+    recognize_among(formats(), name, head)
+}
+
+/// The format of a file already known to be an archive.
+pub(crate) fn recognize_archive(name: &str, head: &[u8]) -> Option<&'static Format> {
+    recognize_among(formats().filter(|format| format.container), name, head)
+}
+
+fn recognize_among(
+    mut formats: impl Iterator<Item = &'static Format>,
+    name: &str,
+    head: &[u8],
+) -> Option<&'static Format> {
     let name = name.to_ascii_lowercase();
-    formats().find(|format| {
+    formats.find(|format| {
         (format.endings.is_empty() || format.endings.iter().any(|ending| name.ends_with(ending)))
             && (format.matches)(head)
     })

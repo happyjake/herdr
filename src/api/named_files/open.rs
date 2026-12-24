@@ -743,10 +743,12 @@ impl Sniffed {
     /// The format whose info stands for a file of this kind. The kinds a
     /// client draws itself have none.
     fn format(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
-        if !matches!(self, Self::Text | Self::Archive(_) | Self::Other(_)) {
-            return None;
+        let name = path.file_name()?.to_string_lossy();
+        match self {
+            Self::Text | Self::Other(_) => crate::file_info::recognize(&name, prefix),
+            Self::Archive(_) => crate::file_info::recognize_archive(&name, prefix),
+            Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
         }
-        crate::file_info::recognize(&path.file_name()?.to_string_lossy(), prefix)
     }
 }
 

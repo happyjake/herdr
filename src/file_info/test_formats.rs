@@ -14,6 +14,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:sleep\n"),
         info_first: false,
+        container: false,
         read: |_| loop {
             std::thread::sleep(Duration::from_secs(60));
         },
@@ -23,6 +24,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:panic\n"),
         info_first: false,
+        container: false,
         read: |_| panic!("the reader stops here"),
     },
     Format {
@@ -30,6 +32,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:flood\n"),
         info_first: false,
+        container: false,
         // Past the child's own checks, as a broken helper would.
         read: |_| {
             std::io::stdout().write_all(&vec![b'x'; 8 * 1024 * 1024])?;
@@ -44,6 +47,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:large\n"),
         info_first: false,
+        container: false,
         read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 125))),
     },
     // Pictures inside the rules and outside them, told apart by their `alt`.
@@ -52,6 +56,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:pictures\n"),
         info_first: false,
+        container: false,
         read: |_| Ok(pictures()),
     },
     // Shows the file's bytes as they are a second after the reader started.
@@ -60,6 +65,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:late\n"),
         info_first: false,
+        container: false,
         read: |source| {
             std::thread::sleep(Duration::from_secs(1));
             text(source)
@@ -70,6 +76,7 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[".herdr-test-text"],
         matches: |_| true,
         info_first: true,
+        container: false,
         read: text,
     },
 ];
