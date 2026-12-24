@@ -49,6 +49,29 @@ fn with_env(env: &[(&str, &str)]) -> NamedFileServer {
 }
 
 #[test]
+fn named_file_ticket_reads_the_media_in_a_compressed_single() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let media = Archive::new(&fixture, "track.mp3.gz", &fixtures::gzip(MP3));
+    let open = media.by_id(media.id.clone().into()).open();
+    assert_eq!(open["result"]["file"]["kind"], "archive", "{open}");
+    let single = &open["result"]["single"];
+    assert_eq!(single["name"], "track.mp3", "{open}");
+    assert_eq!(single.get("size"), None, "{open}");
+    let issued = media.by_id(single["id"].clone()).ticket();
+    plays(&fixture, &issued);
+
+    let text = Archive::new(&fixture, "notes.txt.gz", &fixtures::gzip(b"some notes"));
+    let open = text.by_id(text.id.clone().into()).open();
+    let single = &open["result"]["single"];
+    assert_eq!(single["name"], "notes.txt", "{open}");
+    let reply = text
+        .by_id(single["id"].clone())
+        .call("pane.file.ticket", json!({}));
+    assert_eq!(code(&reply), "ticket_refused", "{reply}");
+}
+
+#[test]
 fn named_file_entry_ticket_reads_like_a_files() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
