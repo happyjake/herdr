@@ -1,0 +1,22 @@
+{
+  "format": "pe",
+  "title": "PE executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "PE 64-bit" },
+      { "label": "Type", "value": "executable" },
+      { "label": "CPU", "value": "x86_64" },
+      { "label": "Subsystem", "value": "Windows GUI" },
+      { "label": "Links", "value": "3 libraries", "to": "links" },
+      { "label": "Timestamp", "value": "2026-12-24 05:06:07 UTC" }
+    ] },
+    { "type": "rows", "title": "Signature", "rows": [
+      { "label": "Signed by", "value": "Example Corp" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["KERNEL32.dll", "answer.dll", "USER32.dll"] }
+    ] }
+  }
+}

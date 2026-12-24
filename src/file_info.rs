@@ -9,6 +9,7 @@ mod elf;
 pub(crate) mod helper;
 mod links;
 mod macho;
+mod pe;
 mod plist;
 #[cfg(debug_assertions)]
 mod test_formats;
@@ -59,6 +60,13 @@ const FORMATS: &[Format] = &[
         matches: elf::matches,
         info_first: false,
         read: elf::read,
+    },
+    Format {
+        name: "pe",
+        endings: &[],
+        matches: pe::matches,
+        info_first: false,
+        read: pe::read,
     },
     // Before any format that takes XML in general.
     Format {

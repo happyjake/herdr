@@ -1,6 +1,6 @@
 //! Mach-O executables and libraries, thin and universal.
 
-mod signature;
+pub(super) mod signature;
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -464,6 +464,10 @@ pub(super) struct Fields<'a> {
 impl<'a> Fields<'a> {
     fn big(bytes: &'a [u8]) -> Self {
         Self { bytes, big: true }
+    }
+
+    pub(super) fn little(bytes: &'a [u8]) -> Self {
+        Self { bytes, big: false }
     }
 
     fn array<const N: usize>(self, at: usize) -> Result<[u8; N], Malformed> {

@@ -82,7 +82,7 @@ impl Signature {
 }
 
 /// The common name of the certificate a CMS message's first signer names.
-fn signer(cms: &[u8]) -> Option<String> {
+pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
     const SEQUENCE: u8 = 0x30;
     const SET: u8 = 0x31;
     const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];

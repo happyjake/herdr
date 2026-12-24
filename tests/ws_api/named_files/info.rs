@@ -540,3 +540,35 @@ fn named_file_info_describes_the_file_the_server_judged() {
     let reply = slow_request(&socket, "pane.file.info", params);
     assert!(reply.to_string().contains("swapped"), "{reply}");
 }
+
+#[test]
+fn named_file_open_names_linux_and_windows_executables() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let files = [
+        ("app", "elf"),
+        ("libanswer.so", "elf"),
+        ("app.exe", "pe"),
+        ("answer.dll", "pe"),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info");
+    for (name, format) in files {
+        fs::copy(root.join(format).join(name), fixture.home.join(name)).unwrap();
+    }
+    let marks = listed_here(&fixture, &pane, &files.map(|(name, _)| name));
+    for (name, format) in files {
+        let id = &marks[name];
+        let open = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2,"accept":["info"]}),
+        );
+        let file = &open["result"]["file"];
+        assert_eq!(file["format"], format, "{open}");
+        assert_eq!(file["kind"], "other", "{open}");
+        let version = file["version"].as_str().unwrap();
+        let reply = fixture.request("pane.file.info", info_params(&pane, id, version));
+        assert_eq!(reply["result"]["format"], format, "{reply}");
+        assert!(reply["result"]["pages"]["links"].is_object(), "{reply}");
+    }
+}

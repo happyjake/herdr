@@ -2593,6 +2593,11 @@ It reads ELF executables, libraries and object files (`"elf"`): the type,
 CPU, interpreter, needed libraries, build id, and whether symbols were
 stripped.
 
+It reads Windows PE executables and libraries (`"pe"`): the type, CPU,
+subsystem, imported libraries, the timestamp in the header, and the signer
+when the file carries a signature, which is not verified. A reproducible
+build has no time to show.
+
 It reads binary and XML property lists, whatever the file's name, into one
 `tree`. An XML one stays a `text` file with its source, unless it is UTF-16;
 one that declares an encoding other than UTF-8 or UTF-16 has no `format`. A

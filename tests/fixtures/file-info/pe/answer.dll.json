@@ -1,0 +1,19 @@
+{
+  "format": "pe",
+  "title": "PE library",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "PE 32-bit" },
+      { "label": "Type", "value": "library" },
+      { "label": "CPU", "value": "i386" },
+      { "label": "Subsystem", "value": "Windows GUI" },
+      { "label": "Links", "value": "1 library", "to": "links" },
+      { "label": "Timestamp", "value": "none (reproducible build)" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["KERNEL32.dll"] }
+    ] }
+  }
+}

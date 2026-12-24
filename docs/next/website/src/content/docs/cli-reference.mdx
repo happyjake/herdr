@@ -139,7 +139,7 @@ herdr server reload-agent-manifests
 herdr file info <path> [--json]
 ```
 
-`herdr file info` prints what a file's format says about it: for a Mach-O executable or library, its CPUs, minimum OS, linked libraries, build id and signer; for a property list, binary or XML, its content as a tree. It reads Linux ELF files too. It needs no running server and reads any file you can read. Pass `--json` for the result `pane.file.info` returns, without its `type`. On a refusal it exits 1, and with `--json` it prints `{"error":{"code":"info_unavailable","message":"..."}}`.
+`herdr file info` prints what a file's format says about it: for a Mach-O executable or library, its CPUs, minimum OS, linked libraries, build id and signer; for a property list, binary or XML, its content as a tree. It reads Linux ELF and Windows PE files too. It needs no running server and reads any file you can read. Pass `--json` for the result `pane.file.info` returns, without its `type`. On a refusal it exits 1, and with `--json` it prints `{"error":{"code":"info_unavailable","message":"..."}}`.
 
 ## Pairing
 
