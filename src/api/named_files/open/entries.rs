@@ -10,7 +10,7 @@ use crate::api::credentials::CredentialContext;
 use crate::api::schema::{PaneFileEntriesParams, PaneFileEntry, PaneFileKind, ResponseResult};
 use crate::api::server::MAX_INITIAL_REQUEST_BYTES;
 use crate::api::ApiRequestSender;
-use crate::file_info::listing::{self, Container, Listing, Question};
+use crate::file_info::listing::{self, Container, EntryPath, Listing, Question};
 use crate::file_info::{display, helper};
 
 use super::super::policy::Policy;
@@ -49,7 +49,7 @@ struct EntryKey {
     file_id: String,
     version: String,
     /// The entry's path inside the archive.
-    path: String,
+    path: EntryPath,
     dir: bool,
 }
 
@@ -104,7 +104,7 @@ impl EntryIds {
     }
 
     /// The path of the folder `id` names in this archive.
-    fn folder(&mut self, id: &str, file_id: &str, version: &str) -> Result<String, Failure> {
+    fn folder(&mut self, id: &str, file_id: &str, version: &str) -> Result<EntryPath, Failure> {
         let entry = self
             .touch(id)
             .filter(|entry| entry.file_id == file_id)
@@ -173,18 +173,21 @@ impl OpenState {
                 }
                 let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
-                // A folder's id is judged before the bytes: at another version
-                // the file may be no archive any more.
-                let question = question(params, &pane.entry_ids, &policy.policy)?;
+                let question = question(params, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
-                let Sniffed::Archive(format) = kind.with_packages(path, &prefix) else {
-                    return Err(Failure::ArchiveMalformed);
+                let container = match kind.with_packages(path, &prefix) {
+                    Sniffed::Archive(format) => listing::container(format.name()),
+                    _ => None,
                 };
-                let container =
-                    listing::container(format.name()).ok_or(Failure::ArchiveMalformed)?;
-                trace.kind = Some(PaneFileKind::Archive);
-                trace.container = Some(container.name);
+                if let Some(container) = container {
+                    trace.kind = Some(PaneFileKind::Archive);
+                    trace.container = Some(container.name);
+                }
+                // A folder's id is judged before the bytes: at another version
+                // the file may be no archive any more.
+                let question = question?;
+                let container = container.ok_or(Failure::ArchiveMalformed)?;
                 Ok((opened, container, question, pane, policy))
             },
         )?;
@@ -279,22 +282,32 @@ fn question(
         return Ok(Question::Search(query[..end].to_owned()));
     }
     let Some(dir) = &params.dir else {
-        return Ok(Question::Folder(String::new()));
+        return Ok(Question::Folder(Vec::new()));
     };
     let folder = ids.lock().unwrap_or_else(PoisonError::into_inner).folder(
         dir,
         &params.file_id,
         &params.version,
     )?;
-    if policy.refuses_entry(&folder, true) {
+    if is_secret(policy, &folder, true) {
         return Err(Failure::EntryRefused);
     }
-    Ok(Question::Folder(folder))
+    Ok(Question::Folder(folder.bytes().to_owned()))
+}
+
+/// Whether the secret rules refuse the entry where it is, or by a folder its
+/// stored path passes on the way there.
+fn is_secret(policy: &Policy, path: &EntryPath, dir: bool) -> bool {
+    policy.refuses_entry(&path.text, dir)
+        || path
+            .spelling
+            .as_deref()
+            .is_some_and(|spelling| policy.refuses_entry(spelling, dir))
 }
 
 /// An entry as clients see it, still without its id.
 fn describe(listed: &listing::Listed, policy: &Policy, searched: bool) -> PaneFileEntry {
-    let (folder, name) = listing::split(&listed.path);
+    let (folder, name) = listing::split(&listed.path.text);
     let dir = listed.children.is_some();
     PaneFileEntry {
         id: None,
@@ -305,7 +318,7 @@ fn describe(listed: &listing::Listed, policy: &Policy, searched: bool) -> PaneFi
         size: listed.facts.size,
         packed: listed.facts.packed,
         modified_ms: listed.facts.modified_ms,
-        secret: policy.refuses_entry(&listed.path, dir),
+        secret: is_secret(policy, &listed.path, dir),
     }
 }
 
@@ -313,11 +326,19 @@ fn describe(listed: &listing::Listed, policy: &Policy, searched: bool) -> PaneFi
 mod tests {
     use super::*;
 
+    fn at(text: String) -> EntryPath {
+        EntryPath {
+            text,
+            stored: None,
+            spelling: None,
+        }
+    }
+
     fn entry(path: String) -> EntryKey {
         EntryKey {
             file_id: "f_archive".into(),
             version: "v_1".into(),
-            path,
+            path: at(path),
             dir: true,
         }
     }
@@ -330,13 +351,13 @@ mod tests {
             .collect();
         assert!(given.iter().all(|id| id.len() == ID_BYTES));
         let folder = |ids: &mut EntryIds, id: &str| ids.folder(id, "f_archive", "v_1");
-        assert_eq!(folder(&mut ids, &given[0]), Ok("0".into()));
+        assert_eq!(folder(&mut ids, &given[0]), Ok(at("0".into())));
         assert_eq!(ids.remember(entry("1".into())).as_ref(), Some(&given[1]));
 
         ids.remember(entry("new".into())).unwrap();
         assert_eq!(folder(&mut ids, &given[2]), Err(Failure::EntryUnknown));
         for kept in [0, 1, 3] {
-            assert_eq!(folder(&mut ids, &given[kept]), Ok(kept.to_string()));
+            assert_eq!(folder(&mut ids, &given[kept]), Ok(at(kept.to_string())));
         }
         assert_eq!(ids.by_id.len(), MAX_PANE_FILES);
         assert_eq!(ids.by_entry.len(), MAX_PANE_FILES);

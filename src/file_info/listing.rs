@@ -5,6 +5,7 @@
 //! the folders, the search and the bounds from them, the same for every
 //! container. Like the format readers, this runs only in the helper process.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -67,8 +68,9 @@ pub(crate) fn container(name: &str) -> Option<&'static Container> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Question {
-    /// The folder at this path, empty for the top.
-    Folder(String),
+    /// The folder at this path as [`EntryPath::bytes`] gives it, empty for
+    /// the top.
+    Folder(Vec<u8>),
     /// Every entry whose own name holds this text.
     Search(String),
 }
@@ -82,10 +84,27 @@ pub(crate) struct Listing {
     pub(crate) more: bool,
 }
 
+/// Where an entry is in its archive, with `.` and `..` followed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct EntryPath {
+    /// The path as text, not yet cleaned for display.
+    pub(crate) text: String,
+    /// The path's bytes in the archive, when the text does not hold them.
+    pub(crate) stored: Option<Vec<u8>>,
+    /// The text before a `..` in it was followed.
+    pub(crate) spelling: Option<String>,
+}
+
+impl EntryPath {
+    /// What tells this entry from every other. Two entries can have one text.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.stored.as_deref().unwrap_or(self.text.as_bytes())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Listed {
-    /// The whole path inside the archive, not yet cleaned for display.
-    pub(crate) path: String,
+    pub(crate) path: EntryPath,
     /// How many entries a folder holds itself. Absent for a file.
     pub(crate) children: Option<u64>,
     #[serde(flatten)]
@@ -110,14 +129,21 @@ impl Container {
     }
 }
 
-/// An entry's folder and its own name.
+/// An entry's folder and its own name, as text.
 pub(crate) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-/// Every path of an archive, the folders it never listed included.
+/// The folder in a path of stored bytes.
+fn folder(path: &[u8]) -> &[u8] {
+    let slash = path.iter().rposition(|&byte| byte == b'/');
+    &path[..slash.unwrap_or(0)]
+}
+
+/// Every path of an archive by its stored bytes, the folders it never listed
+/// included.
 struct Tree {
-    nodes: HashMap<String, Node>,
+    nodes: HashMap<Vec<u8>, Node>,
     total: Option<u64>,
     room: usize,
 }
@@ -127,9 +153,20 @@ struct Node {
     dir: bool,
     children: u64,
     facts: Facts,
+    /// The path as text, when the bytes are not that text.
+    text: Option<Box<str>>,
+    /// The path as the archive spells it, when it has a `..`.
+    spelling: Option<Box<str>>,
 }
 
 impl Node {
+    fn text<'a>(&'a self, path: &'a [u8]) -> &'a str {
+        self.text
+            .as_deref()
+            .or_else(|| std::str::from_utf8(path).ok())
+            .unwrap_or_default()
+    }
+
     /// A path that holds others is a folder, whatever its own entry says.
     fn is_folder(&self) -> bool {
         self.dir || self.children != 0
@@ -145,21 +182,33 @@ impl Sink for Tree {
     }
 
     fn push(&mut self, entry: Entry<'_>) -> Parsed<bool> {
-        let name = if entry.backslashes {
-            entry.name.replace('\\', "/")
-        } else {
-            entry.name.to_owned()
-        };
-        if name.len() > MAX_PATH_BYTES {
+        let (mut name, mut stored) = (Cow::Borrowed(entry.name), Cow::Borrowed(entry.stored));
+        if entry.backslashes {
+            name = Cow::Owned(name.replace('\\', "/"));
+            for byte in stored.to_mut() {
+                if *byte == b'\\' {
+                    *byte = b'/';
+                }
+            }
+        }
+        if name.len().max(stored.len()) > MAX_PATH_BYTES {
             return Err(Stop::Limit);
         }
-        let path = resolve(&name)?;
+        let Resolved {
+            path,
+            text,
+            spelling,
+        } = resolve(&stored, &name)?;
         if path.is_empty() {
             // The archive's own top folder.
             return Ok(true);
         }
-        self.add_parents(&path)?;
+        self.add_parents(&path, &text)?;
+        self.spend(spelling.as_ref().map_or(0, String::len))?;
+        let other = other_text(&path, &text);
         let node = self.nodes.entry(path).or_default();
+        node.text = other;
+        node.spelling = spelling.map(String::into_boxed_str);
         node.dir = entry.dir || name.ends_with('/');
         node.facts = Facts {
             size: exact(entry.size),
@@ -170,22 +219,45 @@ impl Sink for Tree {
     }
 }
 
-/// The path as text, with `.` and `..` followed and never above the top.
-fn resolve(name: &str) -> Parsed<String> {
-    let mut parts = Vec::new();
-    for part in name.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    if parts.len() > MAX_FOLDERS + 1 {
+struct Resolved {
+    path: Vec<u8>,
+    text: String,
+    spelling: Option<String>,
+}
+
+/// The path with `.` and `..` followed, never above the top. The bytes and
+/// their text divide at the same places.
+fn resolve(stored: &[u8], text: &str) -> Parsed<Resolved> {
+    let spelled: Vec<_> = stored
+        .split(|&byte| byte == b'/')
+        .zip(text.split('/'))
+        .filter(|(_, part)| !matches!(*part, "" | "."))
+        .collect();
+    if spelled.len() > MAX_FOLDERS + 1 {
         return Err(Stop::Limit);
     }
-    Ok(parts.join("/"))
+    let mut parts = Vec::new();
+    for &(stored, text) in &spelled {
+        if text == ".." {
+            parts.pop();
+        } else {
+            parts.push((stored, text));
+        }
+    }
+    let join = |parts: &[(&[u8], &str)]| {
+        let text: Vec<_> = parts.iter().map(|part| part.1).collect();
+        text.join("/")
+    };
+    let stored: Vec<_> = parts.iter().map(|part| part.0).collect();
+    Ok(Resolved {
+        path: stored.join(&b'/'),
+        text: join(&parts),
+        spelling: (parts.len() != spelled.len()).then(|| join(&spelled)),
+    })
+}
+
+fn other_text(path: &[u8], text: &str) -> Option<Box<str>> {
+    (path != text.as_bytes()).then(|| text.into())
 }
 
 impl Tree {
@@ -197,39 +269,45 @@ impl Tree {
         }
     }
 
+    fn spend(&mut self, bytes: usize) -> Parsed<()> {
+        self.room = self.room.checked_sub(bytes).ok_or(Stop::Limit)?;
+        Ok(())
+    }
+
     /// Count a new path in its folder, and make the folders it needs.
-    fn add_parents(&mut self, path: &str) -> Parsed<()> {
-        let mut path = path;
+    fn add_parents(&mut self, path: &[u8], text: &str) -> Parsed<()> {
+        let (mut path, mut text) = (path, text);
         let mut new = !self.nodes.contains_key(path);
         while new {
-            self.room = self
-                .room
-                .checked_sub(path.len() + NODE_BYTES)
-                .ok_or(Stop::Limit)?;
-            let (folder, _) = split(path);
-            if folder.is_empty() {
+            let other = other_text(path, text).map_or(0, |text| text.len());
+            self.spend(path.len() + NODE_BYTES + other)?;
+            path = folder(path);
+            text = split(text).0;
+            if path.is_empty() {
                 break;
             }
-            new = !self.nodes.contains_key(folder);
-            self.nodes.entry(folder.to_owned()).or_default().children += 1;
-            path = folder;
+            new = !self.nodes.contains_key(path);
+            let node = self.nodes.entry(path.to_owned()).or_insert_with(|| Node {
+                text: other_text(path, text),
+                ..Node::default()
+            });
+            node.children += 1;
         }
         Ok(())
     }
 
     fn answer(self, question: &Question) -> Listing {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|(path, node)| (path.as_slice(), node.text(path), node));
         let mut found: Vec<_> = match question {
-            Question::Folder(folder) => self
-                .nodes
-                .iter()
-                .filter(|(path, _)| split(path).0 == folder)
-                .collect(),
+            Question::Folder(at) => nodes.filter(|(path, ..)| folder(path) == at).collect(),
             Question::Search(query) => {
                 let exact = query.chars().any(char::is_uppercase);
-                self.nodes
-                    .iter()
-                    .filter(|(path, _)| {
-                        let name = split(path).1;
+                nodes
+                    .filter(|(_, text, _)| {
+                        let name = split(text).1;
                         if exact {
                             name.contains(query)
                         } else {
@@ -239,11 +317,10 @@ impl Tree {
                     .collect()
             }
         };
-        fn order<'a>((path, node): (&'a String, &Node)) -> (bool, &'a str, &'a str) {
-            let (folder, name) = split(path);
-            (!node.is_folder(), name, folder)
-        }
-        found.sort_unstable_by(|&a, &b| order(a).cmp(&order(b)));
+        found.sort_unstable_by_key(|&(path, text, node)| {
+            let (folder, name) = split(text);
+            (!node.is_folder(), name, folder, path)
+        });
         let more = found.len() > MAX_ENTRIES;
         found.truncate(MAX_ENTRIES);
         Listing {
@@ -253,8 +330,12 @@ impl Tree {
             },
             entries: found
                 .into_iter()
-                .map(|(path, node)| Listed {
-                    path: path.clone(),
+                .map(|(path, text, node)| Listed {
+                    path: EntryPath {
+                        text: text.to_owned(),
+                        stored: node.text.is_some().then(|| path.to_owned()),
+                        spelling: node.spelling.as_deref().map(str::to_owned),
+                    },
                     children: node.is_folder().then_some(node.children),
                     facts: if node.is_folder() {
                         Facts::default()

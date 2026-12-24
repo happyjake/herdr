@@ -177,6 +177,9 @@ pub(crate) type Parsed<T> = Result<T, Stop>;
 /// One entry as its archive writes it.
 pub(crate) struct Entry<'a> {
     pub(crate) name: &'a str,
+    /// The bytes the name was read from. They tell names apart whose text is
+    /// the same, and divide into folders at the same places.
+    pub(crate) stored: &'a [u8],
     /// The name separates its folders with backslashes.
     pub(crate) backslashes: bool,
     pub(crate) dir: bool,

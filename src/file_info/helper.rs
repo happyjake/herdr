@@ -23,8 +23,10 @@ pub(crate) const COMMAND: &str = "file-helper";
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// How many helpers one process runs at once.
 const HELPERS: usize = 2;
-/// The most a listing takes: every path of the longest, each byte escaped.
-const MAX_LISTING_BYTES: usize = listing::MAX_ENTRIES * (6 * listing::MAX_PATH_BYTES + 256);
+/// The most a listing takes: every path of the longest, with each byte of its
+/// text and its spelling escaped and its stored bytes as numbers.
+const MAX_LISTING_BYTES: usize =
+    listing::MAX_ENTRIES * ((6 + 6 + 4) * listing::MAX_PATH_BYTES + 512);
 
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program

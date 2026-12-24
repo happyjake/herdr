@@ -198,6 +198,7 @@ pub(crate) fn walk<S: Sink>(mut stream: impl Stream, sink: &mut S) -> Parsed<boo
         });
         let entry = Entry {
             name: &String::from_utf8_lossy(name),
+            stored: name,
             backslashes: false,
             dir: kind == b'5',
             size: logical_size,

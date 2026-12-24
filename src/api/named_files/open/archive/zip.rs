@@ -150,6 +150,7 @@ pub(crate) fn walk<S: Sink>(
         let attributes = le32(&header, 38);
         let dir =
             name.ends_with(b"/") || attributes & 0x10 != 0 || attributes >> 16 & 0xf000 == 0x4000;
+        let stored = unicode_name.map_or(name, str::as_bytes);
         let name = unicode_name.map_or_else(
             || decode_name(name, le16(&header, 8), S::NAME_BYTES),
             Cow::Borrowed,
@@ -158,6 +159,7 @@ pub(crate) fn walk<S: Sink>(
             // Some writers on Windows use the separator of their own paths.
             backslashes: header[5] == 0 && !name.contains('/'),
             name: &name,
+            stored,
             dir,
             size,
             packed: Some(compressed),
