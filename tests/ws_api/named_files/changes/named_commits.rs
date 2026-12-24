@@ -1034,11 +1034,14 @@ fn named_commits_files_ignore_the_parts_a_client_accepts() {
     let id = show(fixture, &pane, &tip(&root));
     let list = files(fixture, &pane, &id);
     for (name, kind) in [("shape.obj", "text"), ("part.stl", "other")] {
-        let mut params = json!({"pane_id":pane,"file_id":file(&list, name)["id"],"preview":2});
-        let today = file_read(fixture, "pane.file.open", params.clone());
-        assert_eq!(today["result"]["file"]["kind"], kind, "{today}");
-        params["accept"] = json!(["info", "entries", "model"]);
-        assert_eq!(file_read(fixture, "pane.file.open", params), today);
+        let plain = json!({"pane_id":pane,"file_id":file(&list, name)["id"],"preview":2});
+        let mut accepting = plain.clone();
+        accepting["accept"] = json!(["info", "entries", "model"]);
+        // The first open renders the file and later ones can reuse the reply.
+        let first = file_read(fixture, "pane.file.open", accepting);
+        assert_eq!(first["result"]["file"]["kind"], kind, "{first}");
+        assert_eq!(first["result"]["file"].get("model"), None, "{first}");
+        assert_eq!(file_read(fixture, "pane.file.open", plain), first);
     }
 
     // The same bytes in the checkout do answer to it.
