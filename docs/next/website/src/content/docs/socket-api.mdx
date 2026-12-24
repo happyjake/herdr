@@ -1219,6 +1219,8 @@ Servers advertise this API with `pong.capabilities.password_requests: true`.
   `next` as `before` to continue with the same filter. The cursor remains usable
   as new entries arrive, and entries removed during rotation are skipped.
   The last page omits `next`. An invalid limit or cursor returns `invalid_params`.
+  If the record cannot be read within two seconds or is unavailable, the call
+  returns `internal_error`.
 
 `PaneInfo.password_requests` and both forms of `pane.agent_status_changed`
 carry open requests by earliest expiry, oldest first on a tie. The field is
@@ -1248,8 +1250,9 @@ in Unix seconds, `pane_id`, and `outcome`. They include `pane_label` and `agent`
 when present at completion. An answered entry carries `"with":"typed"`.
 Answered and declined entries carry `by.tier` (`managing` or `limited`). A
 limited credential's display label appears as `by.label` when set. The server
-keeps the current record and one older generation, each up to 5 MiB with mode
-0600 on Unix. The record contains neither the password nor its length.
+passes through unfamiliar words in `asks`, `outcome`, `with`, and `by.tier`.
+It keeps the current record and one older generation, each up to 5 MiB with
+mode 0600 on Unix. The record contains neither the password nor its length.
 
 The server gives each WebSocket message up to five seconds to write. For a
 message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded

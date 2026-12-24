@@ -56,6 +56,13 @@ impl HeadlessServer {
 
         self.handoff_in_progress = true;
         self.app.end_password_requests_for_shutdown();
+        if !self.app.password_requests.record.drain() {
+            self.rollback_handoff_before_commit(&socket_path, &[]);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "password request record did not finish before handoff",
+            ));
+        }
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
 
@@ -72,7 +79,6 @@ impl HeadlessServer {
 
         // The replacement replays this file before accepting new reports.
         self.app.drain_logbook();
-        self.app.password_requests.record.drain();
         let snapshot = crate::persist::capture(
             &self.app.state.workspaces,
             &self.app.state.terminals,
@@ -500,7 +506,9 @@ impl HeadlessServer {
 
         // Reject only the requests already queued when shutdown reached cleanup.
         self.reject_queued_api_requests_for_shutdown();
-        self.app.password_requests.record.drain();
+        if !self.app.password_requests.record.drain() {
+            warn!("password request record did not finish before shutdown");
+        }
 
         // Close all client connections.
         let staged_files = self

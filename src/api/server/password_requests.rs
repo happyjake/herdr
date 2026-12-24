@@ -15,7 +15,9 @@ use crate::api::schema::{
     PasswordRequestAskParams, PasswordRequestRecordParams, PasswordRequestTarget, ResponseResult,
     SuccessResponse,
 };
-use crate::password_request::{Password, Record, Resolution, SecretBytes, Transfer};
+use crate::password_request::{
+    Password, Record, RecordPageError, Resolution, SecretBytes, Transfer,
+};
 
 /// Inspect one complete JSON object without decoding or copying its params.
 /// This separates password-bearing messages before ordinary request parsing.
@@ -303,12 +305,22 @@ pub(super) fn read_record(
     params: PasswordRequestRecordParams,
     record: &Record,
 ) -> String {
-    let Some((entries, next)) = record.page(params) else {
-        return error_response_json(
-            id,
-            "invalid_params",
-            "invalid record limit or cursor".into(),
-        );
+    let (entries, next) = match record.page(params) {
+        Ok(page) => page,
+        Err(RecordPageError::InvalidParams) => {
+            return error_response_json(
+                id,
+                "invalid_params",
+                "invalid record limit or cursor".into(),
+            );
+        }
+        Err(RecordPageError::Unavailable) => {
+            return error_response_json(
+                id,
+                "internal_error",
+                "could not read password request record".into(),
+            );
+        }
     };
     serde_json::to_string(&SuccessResponse {
         id: id.clone(),
@@ -330,4 +342,44 @@ fn mark_read<T: ApiTransport>(
         id: envelope.id,
         method: Method::PasswordRequestMarkRead(params),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn record_response(record: &Record) -> serde_json::Value {
+        serde_json::from_str(&read_record(
+            "record".into(),
+            PasswordRequestRecordParams::default(),
+            record,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn record_read_returns_an_error_while_the_worker_is_stalled() {
+        let (record, release_worker) = Record::stalled_worker_for_test();
+        let (done, completion) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = done.send(record_response(&record));
+            });
+            let response = completion.recv_timeout(Duration::from_secs(3));
+            release_worker();
+            let response =
+                response.expect("record read must return while its page is still queued");
+            assert_eq!(response["error"]["code"], "internal_error");
+        });
+    }
+
+    #[test]
+    fn record_read_reports_a_disconnected_worker() {
+        let (record, release_worker) = Record::stalled_worker_for_test();
+        release_worker();
+        let response = record_response(&record);
+        assert_eq!(response["error"]["code"], "internal_error");
+    }
 }

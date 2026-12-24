@@ -781,13 +781,16 @@ fn a_limited_answer_races_a_managing_answer_and_only_one_password_is_delivered()
         let two = limited.request(&second_call);
         (one.join().unwrap(), two)
     });
-    let winner = if one["result"]["type"] == "ok" {
+    let (winner, winner_by) = if one["result"]["type"] == "ok" {
         assert_eq!(two["error"]["code"], "password_request_closed");
-        first
+        (first, json!({"tier": "managing"}))
     } else {
         assert_eq!(one["error"]["code"], "password_request_closed");
         assert_eq!(two["result"]["type"], "ok");
-        second
+        (
+            second,
+            json!({"tier": "limited", "label": "linked browser"}),
+        )
     };
     let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
     assert_eq!(ended["result"]["outcome"], "answered");
@@ -796,6 +799,13 @@ fn a_limited_answer_races_a_managing_answer_and_only_one_password_is_delivered()
         dir.join("closed-0").exists().then_some(())
     });
     assert!(fixture.get(&pane).get("password_requests").is_none());
+    let entries = record_entries(&mut limited);
+    let raced = entries
+        .iter()
+        .find(|entry| entry["id"] == request_id)
+        .unwrap();
+    assert_eq!(raced["outcome"], "answered");
+    assert_eq!(raced["by"], winner_by);
 
     let (dir, request_id) = open_one(&fixture, &pane, "wait", "limited");
     let reply = limited.request(&call(
@@ -873,6 +883,17 @@ fn request_record_is_readable_with_both_credential_tiers() {
 }
 
 #[test]
+fn request_record_reports_a_generation_that_cannot_be_read() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    fs::create_dir(fixture.record_path()).unwrap();
+    let response = fixture
+        .ws()
+        .request(&call("record", "password_request.record", json!({})));
+    assert_eq!(response["error"]["code"], "internal_error");
+}
+
+#[test]
 fn request_record_pages_through_rotation_and_skips_unreadable_lines() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -889,7 +910,11 @@ fn request_record_pages_through_rotation_and_skips_unreadable_lines() {
     let lost = line(1, "w1:p1");
     let second = line(2, "w1:p1");
     let other = line(3, "w1:p2");
-    let anchor = line(4, "w1:p1");
+    let mut anchor = line(4, "w1:p1");
+    anchor["outcome"] = json!("future_outcome");
+    anchor["with"] = json!("future_source");
+    anchor["asks"] = json!("future_prompt_kind");
+    anchor["by"] = json!({"tier": "future_tier", "label": "future device"});
     let partial = line(5, "w1:p1");
     fs::write(&older, format!("{lost}\n")).unwrap();
     fs::write(
@@ -1022,7 +1047,12 @@ fn request_record_write_failure_leaves_answers_working_and_warns_once() {
         let ended = helper_reply(&dir, &format!("ended-{index}"), Duration::from_secs(2));
         assert!(ended["result"]["password"] == password);
     }
-    assert!(record_entries(&mut ws).is_empty());
+    let record = ws.request(&call("record", "password_request.record", json!({})));
+    if current.is_dir() {
+        assert_eq!(record["error"]["code"], "internal_error");
+    } else {
+        assert_eq!(record["result"]["entries"], json!([]));
+    }
     drop(permissions);
     if current.is_dir() {
         fs::remove_dir(&current).unwrap();

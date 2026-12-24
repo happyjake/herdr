@@ -9958,12 +9958,6 @@
           ],
           "type": "object"
         },
-        "AnswerMethod": {
-          "enum": [
-            "typed"
-          ],
-          "type": "string"
-        },
         "ArchiveEntriesCapability": {
           "properties": {
             "depth": {
@@ -10714,40 +10708,6 @@
             "close"
           ],
           "type": "string"
-        },
-        "EndedBy": {
-          "oneOf": [
-            {
-              "properties": {
-                "tier": {
-                  "const": "managing",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "tier"
-              ],
-              "type": "object"
-            },
-            {
-              "properties": {
-                "label": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "tier": {
-                  "const": "limited",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "tier"
-              ],
-              "type": "object"
-            }
-          ]
         },
         "EventData": {
           "oneOf": [
@@ -16608,6 +16568,23 @@
           ],
           "type": "string"
         },
+        "RecordActor": {
+          "properties": {
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tier": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tier"
+          ],
+          "type": "object"
+        },
         "RecordEntry": {
           "properties": {
             "again": {
@@ -16630,7 +16607,7 @@
             "by": {
               "anyOf": [
                 {
-                  "$ref": "#/schemas/success_response/$defs/EndedBy"
+                  "$ref": "#/schemas/success_response/$defs/RecordActor"
                 },
                 {
                   "type": "null"
@@ -16661,7 +16638,7 @@
               "type": "string"
             },
             "outcome": {
-              "$ref": "#/schemas/success_response/$defs/Outcome"
+              "type": "string"
             },
             "pane_id": {
               "type": "string"
@@ -16685,13 +16662,9 @@
               "type": "array"
             },
             "with": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/AnswerMethod"
-                },
-                {
-                  "type": "null"
-                }
+              "type": [
+                "string",
+                "null"
               ]
             }
           },

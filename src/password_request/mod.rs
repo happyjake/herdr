@@ -18,7 +18,7 @@ use crate::platform::password_request::ProcessIdentity;
 use crate::terminal::TerminalId;
 
 pub use record::RecordEntry;
-pub(crate) use record::{Record, RecordPane};
+pub(crate) use record::{Record, RecordPageError, RecordPane};
 pub(crate) use secret::{wipe, Password, SecretBytes};
 
 pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
@@ -77,14 +77,9 @@ pub enum Outcome {
     ServerEnded,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "tier", rename_all = "snake_case")]
-pub enum EndedBy {
+pub(crate) enum EndedBy {
     Managing,
-    Limited {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-    },
+    Limited { label: Option<String> },
 }
 
 pub(crate) struct Judgment {

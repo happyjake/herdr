@@ -4,7 +4,8 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,7 @@ use crate::platform::named_file::{open_read, open_readable_log, read_exact_at};
 const FILE_NAME: &str = "password-requests.log";
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CURSOR_VERSION: &str = "1.";
+const WORKER_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct RecordPane {
@@ -37,17 +39,31 @@ pub struct RecordEntry {
     ended_at: u64,
     #[serde(flatten)]
     pane: RecordPane,
-    outcome: Outcome,
+    outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    with: Option<AnswerMethod>,
+    with: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    by: Option<EndedBy>,
+    by: Option<RecordActor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum AnswerMethod {
-    Typed,
+struct RecordActor {
+    tier: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+impl From<EndedBy> for RecordActor {
+    fn from(actor: EndedBy) -> Self {
+        let (tier, label) = match actor {
+            EndedBy::Managing => ("managing", None),
+            EndedBy::Limited { label } => ("limited", label),
+        };
+        Self {
+            tier: tier.into(),
+            label,
+        }
+    }
 }
 
 impl RecordEntry {
@@ -65,9 +81,18 @@ impl RecordEntry {
             again: info.again,
             ended_at: crate::pane::unix_now_secs(),
             pane,
-            outcome,
-            with: (outcome == Outcome::Answered).then_some(AnswerMethod::Typed),
-            by: by.filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined)),
+            outcome: match outcome {
+                Outcome::Answered => "answered",
+                Outcome::Declined => "declined",
+                Outcome::Expired => "expired",
+                Outcome::CommandEnded => "command_ended",
+                Outcome::ServerEnded => "server_ended",
+            }
+            .into(),
+            with: (outcome == Outcome::Answered).then(|| "typed".into()),
+            by: by
+                .filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined))
+                .map(RecordActor::from),
         }
     }
 }
@@ -79,9 +104,14 @@ pub(crate) struct Record {
 
 type Page = (Vec<RecordEntry>, Option<String>);
 
+pub(crate) enum RecordPageError {
+    InvalidParams,
+    Unavailable,
+}
+
 enum Job {
     Append(Box<RecordEntry>),
-    Page(Query, Sender<Page>),
+    Page(Query, Instant, Sender<io::Result<Page>>),
     Drain(Sender<()>),
 }
 
@@ -121,6 +151,17 @@ impl Query {
 }
 
 impl Record {
+    #[cfg(test)]
+    pub(crate) fn stalled_worker_for_test() -> (Self, impl FnOnce()) {
+        let (worker, jobs) = mpsc::channel();
+        (
+            Self {
+                worker: Some(worker),
+            },
+            move || drop(jobs),
+        )
+    }
+
     pub(crate) fn for_server() -> Self {
         if !super::SUPPORTED {
             return Self::default();
@@ -141,8 +182,10 @@ impl Record {
                                 warned = true;
                             }
                         }
-                        Job::Page(query, done) => {
-                            let _ = done.send(read_page(&dir, MAX_BYTES, query));
+                        Job::Page(query, deadline, done) => {
+                            if Instant::now() < deadline {
+                                let _ = done.send(read_page(&dir, MAX_BYTES, query));
+                            }
                         }
                         Job::Drain(done) => {
                             let _ = done.send(());
@@ -166,23 +209,31 @@ impl Record {
         }
     }
 
-    /// Wait only at shutdown or before a replacement can open the same files.
-    pub(crate) fn drain(&self) {
-        if let Some(worker) = &self.worker {
-            let (done, result) = mpsc::channel();
-            let _ = worker.send(Job::Drain(done));
-            let _ = result.recv();
-        }
-    }
-
-    pub(crate) fn page(&self, params: PasswordRequestRecordParams) -> Option<Page> {
-        let query = Query::parse(params)?;
+    /// False means the worker could still be writing at the deadline.
+    pub(crate) fn drain(&self) -> bool {
         let Some(worker) = &self.worker else {
-            return Some(Page::default());
+            return true;
         };
         let (done, result) = mpsc::channel();
-        let _ = worker.send(Job::Page(query, done));
-        Some(result.recv().unwrap_or_default())
+        worker.send(Job::Drain(done)).is_err()
+            || result.recv_timeout(WORKER_WAIT) != Err(RecvTimeoutError::Timeout)
+    }
+
+    pub(crate) fn page(
+        &self,
+        params: PasswordRequestRecordParams,
+    ) -> Result<Page, RecordPageError> {
+        let query = Query::parse(params).ok_or(RecordPageError::InvalidParams)?;
+        let worker = self.worker.as_ref().ok_or(RecordPageError::Unavailable)?;
+        let (done, result) = mpsc::channel();
+        let deadline = Instant::now() + WORKER_WAIT;
+        worker
+            .send(Job::Page(query, deadline, done))
+            .map_err(|_| RecordPageError::Unavailable)?;
+        result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| RecordPageError::Unavailable)?
+            .map_err(|_| RecordPageError::Unavailable)
     }
 }
 
@@ -232,22 +283,24 @@ fn discard_partial_line(file: &File, len: u64) -> io::Result<u64> {
     Ok(complete)
 }
 
-fn read_page(dir: &Path, max_bytes: u64, query: Query) -> Page {
-    let Ok(dir) = dir.canonicalize() else {
-        return Page::default();
+fn read_page(dir: &Path, max_bytes: u64, query: Query) -> io::Result<Page> {
+    let dir = match dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Page::default()),
+        Err(error) => return Err(error),
     };
     let current = dir.join(FILE_NAME);
     let mut entries: Vec<RecordEntry> = Vec::new();
     let mut before = query.before.as_deref();
 
     for path in [&current, &older_path(&current)] {
-        let Ok(file) = open_read(path) else {
-            continue;
+        let file = match open_read(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
         let mut bytes = Vec::new();
-        if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
+        file.take(max_bytes).read_to_end(&mut bytes)?;
         // An unterminated line may have been left by an interrupted write.
         let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
             continue;
@@ -276,12 +329,12 @@ fn read_page(dir: &Path, max_bytes: u64, query: Query) -> Page {
                 let next = entries
                     .last()
                     .map(|entry| format!("{CURSOR_VERSION}{}", entry.id));
-                return (entries, next);
+                return Ok((entries, next));
             }
             entries.push(entry);
         }
     }
-    (entries, None)
+    Ok((entries, None))
 }
 
 fn older_path(path: &Path) -> PathBuf {
@@ -294,6 +347,7 @@ mod tests {
     use base64::Engine as _;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
 
     struct TestDir(PathBuf);
 
@@ -326,6 +380,20 @@ mod tests {
     }
 
     #[test]
+    fn drain_returns_while_the_record_worker_is_stalled() {
+        let (record, release_worker) = Record::stalled_worker_for_test();
+        let (done, completion) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = done.send(record.drain());
+            });
+            let result = completion.recv_timeout(Duration::from_secs(3));
+            release_worker();
+            assert!(!result.expect("drain must return while the worker still holds the barrier"));
+        });
+    }
+
+    #[test]
     fn rotation_keeps_one_private_older_generation() {
         let dir = TestDir::new();
         let current = dir.0.join(FILE_NAME);
@@ -344,7 +412,7 @@ mod tests {
         assert_eq!(older.metadata().unwrap().len(), limit);
         let query = Query::parse(PasswordRequestRecordParams::default()).unwrap();
         assert_eq!(
-            read_page(&dir.0, limit, query),
+            read_page(&dir.0, limit, query).unwrap(),
             (vec![entry(5), entry(4), entry(3)], None)
         );
     }
@@ -361,7 +429,7 @@ mod tests {
 
         let query = Query::parse(PasswordRequestRecordParams::default()).unwrap();
         assert_eq!(
-            read_page(&dir.0, MAX_BYTES, query),
+            read_page(&dir.0, MAX_BYTES, query).unwrap(),
             (vec![entry(3), entry(1)], None)
         );
     }
