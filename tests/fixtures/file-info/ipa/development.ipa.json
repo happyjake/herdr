@@ -1,0 +1,44 @@
+{
+  "format": "ipa",
+  "title": "iOS package",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Bundle ID",
+          "value": "com.example.answer"
+        },
+        {
+          "label": "Version",
+          "value": "1.4.0"
+        },
+        {
+          "label": "Build",
+          "value": "42"
+        },
+        {
+          "label": "Minimum iOS",
+          "value": "16.0"
+        },
+        {
+          "label": "Team",
+          "value": "Example Team (TEAM123456)"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Expires",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Contents",
+          "value": "7 entries",
+          "to": "@entries"
+        }
+      ]
+    }
+  ]
+}

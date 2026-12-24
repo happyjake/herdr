@@ -2686,13 +2686,14 @@ are. Without that entry a file of the same suffix is a plain archive with no
   `@0x7f0b0001`. The signer is the first one of the newest signature scheme in
   the file.
 - `"ipa"`, from the first `Payload/*.app/Info.plist`: the bundle id, version,
-  build, and minimum iOS.
+  build, and minimum iOS. With an `embedded.mobileprovision` beside it, also
+  the profile's team and expiry; without one these rows are absent.
 - `"jar"`, from `META-INF/MANIFEST.MF`: the name, version, main class,
   module, and the tool that made it, each when the manifest has it.
 
-An APK's signature is not verified, and the row `Verified` says so. The
-`Contents` row of a package has `"to": "@entries"`, which stands for the
-listing `pane.file.entries` gives. An entry read for the info may inflate to
+Neither an APK's signature nor an IPA's profile is verified, and the row
+`Verified` says so. The `Contents` row of a package has `"to": "@entries"`,
+which stands for the listing `pane.file.entries` gives. An entry read for the info may inflate to
 8 MiB; a larger one is `info_too_large`. When the current secret rules lock an
 entry the info comes from, as `pane.file.entries` marks with `secret`, the info
 is `info_unavailable`.

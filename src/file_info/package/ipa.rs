@@ -2,8 +2,8 @@
 
 use serde_json::Value;
 
-use super::super::plist;
-use super::{content, contents, display, info, stated, too_large, walk, Found};
+use super::super::{mobileprovision, plist};
+use super::{content, contents, display, info, stated, walk, Found};
 use super::{Malformed, Source, MAX_CONTENT_BYTES};
 use crate::api::schema::{FormatInfo, InfoRow};
 
@@ -49,7 +49,7 @@ pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malf
     ];
     // What was left out of the tree could be a row that is missing.
     if tree.cut && rows.iter().any(|(_, value)| value.is_none()) {
-        return Err(too_large(source));
+        return Err(source.too_large());
     }
     let mut rows: Vec<_> = rows
         .into_iter()
@@ -60,11 +60,22 @@ pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malf
     Ok(info("iOS package", rows))
 }
 
-/// What the `embedded.mobileprovision` in the app's folder states: the team and
-/// when it expires. No reader takes a profile's signed envelope yet, so there
-/// are no rows.
-fn profile_rows(_source: &mut Source, _folder: &[u8]) -> Result<Vec<InfoRow>, Malformed> {
-    Ok(Vec::new())
+/// What the profile in the app's folder states: the team, and when it expires.
+/// A package without one, as from the store, has no such rows.
+fn profile_rows(source: &mut Source, folder: &[u8]) -> Result<Vec<InfoRow>, Malformed> {
+    let name = [folder, b"/embedded.mobileprovision"].concat();
+    let mut profile = None;
+    walk(source, |entry, place| {
+        if entry.stored == name {
+            profile = Some(Found::new(entry, place)?);
+        }
+        Ok(())
+    })?;
+    let Some(profile) = profile else {
+        return Ok(Vec::new());
+    };
+    let message = content(source, profile)?;
+    mobileprovision::embedded_rows(source, &message)
 }
 
 #[cfg(test)]

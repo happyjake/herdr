@@ -306,8 +306,7 @@ impl Source {
     /// Note an entry before anything in it, or its name, goes into the info.
     fn tells_of(&mut self, entry: EntryPath) -> Result<(), Malformed> {
         if self.origins.len() == MAX_ORIGINS {
-            self.overdrawn = true;
-            return Err(Malformed);
+            return Err(self.too_large());
         }
         self.origins.push(entry);
         Ok(())

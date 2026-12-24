@@ -12,7 +12,7 @@ fn named_packages_are_archives_with_an_info() {
     let pane = fixture.pane();
     let packages = [
         ("app.apk", "apk", "apk/release.apk"),
-        ("app.ipa", "ipa", "ipa/no-profile.ipa"),
+        ("app.ipa", "ipa", "ipa/development.ipa"),
         ("App.JAR", "jar", "jar/answer.jar"),
     ];
     for (name, _, from) in packages {
@@ -207,6 +207,7 @@ fn a_pattern_locks_an_info_that_was_already_answered() {
         ("one.apk", "apk/release.apk"),
         ("old.apk", "apk/old-signature.apk"),
         ("one.jar", "jar/answer.jar"),
+        ("one.ipa", "ipa/development.ipa"),
     ];
     for (name, from) in files {
         fs::write(fixture.home.join(name), package(from)).unwrap();
@@ -223,13 +224,16 @@ fn a_pattern_locks_an_info_that_was_already_answered() {
         assert_eq!(reply["result"]["type"], "pane_file_info", "{reply}");
     }
     for (pattern, locked) in [
-        ("AndroidManifest.xml", [true, true, false]),
-        ("arm64-v8a", [true, true, false]),
-        ("libanswer.so", [true, true, false]),
+        ("AndroidManifest.xml", [true, true, false, false]),
+        ("arm64-v8a", [true, true, false, false]),
+        ("libanswer.so", [true, true, false, false]),
         // The newer signature is no entry, and its signer is the one told.
-        ("*.EC", [false, true, false]),
-        ("META-INF", [false, true, true]),
-        ("resources.arsc", [false, false, false]),
+        ("*.EC", [false, true, false, false]),
+        ("META-INF", [false, true, true, false]),
+        ("embedded.mobileprovision", [false, false, false, true]),
+        // An extension's own profile tells nothing here.
+        ("Words.appex", [false, false, false, false]),
+        ("resources.arsc", [false, false, false, false]),
     ] {
         fixture.reload(&format!("extra_secrets = [\"{pattern}\"]\n"));
         for (at, params) in params.iter().enumerate() {

@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::ber::Element;
 use super::macho::signature::signer;
@@ -27,37 +27,75 @@ pub(super) fn matches(head: &[u8]) -> bool {
     inside.is_some_and(|inside| inside.starts_with(SIGNED_DATA))
 }
 
-pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
-    let message = source.bytes(0, source.size)?;
-    let payload = payload(&message).ok_or(Malformed)?;
-    let tree = plist::tree(&payload, MAX_INFO_BYTES)?;
-    if tree.cut {
-        // What was left out could be any row below.
-        source.overdrawn = true;
-        return Err(Malformed);
+/// What a profile's property list says.
+struct Profile {
+    payload: Vec<u8>,
+    values: Map<String, Value>,
+}
+
+impl Profile {
+    fn read(source: &mut Source, message: &[u8]) -> Result<Self, Malformed> {
+        let payload = payload(message).ok_or(Malformed)?;
+        let tree = plist::tree(&payload, MAX_INFO_BYTES)?;
+        if tree.cut {
+            // What was left out could be any row.
+            return Err(source.too_large());
+        }
+        let Value::Object(values) = tree.value else {
+            return Err(Malformed);
+        };
+        Ok(Self { payload, values })
     }
-    let Value::Object(profile) = tree.value else {
-        return Err(Malformed);
-    };
-    let text = |value: Option<&Value>| match value {
+
+    fn team(&self) -> InfoRow {
+        let id = self.values.get("TeamIdentifier").and_then(|ids| ids.get(0));
+        let team = match (self.values.get("TeamName"), id) {
+            (Some(name), Some(id)) => format!("{} ({})", text(Some(name)), text(Some(id))),
+            (name, id) => text(name.or(id)),
+        };
+        InfoRow::new("Team", team)
+    }
+
+    fn expires(&self) -> InfoRow {
+        let expires = text(self.values.get("ExpirationDate"));
+        InfoRow::new("Expires", expires.replace('T', " ").replace('Z', " UTC"))
+    }
+}
+
+fn text(value: Option<&Value>) -> String {
+    match value {
         Some(Value::String(text)) => display(text.as_bytes()),
         _ => "not stated".into(),
-    };
+    }
+}
+
+/// The rows of a profile inside a package: who may ship the app, and until
+/// when. Nothing here checks that the profile is what it says.
+pub(super) fn embedded_rows(
+    source: &mut Source,
+    message: &[u8],
+) -> Result<Vec<InfoRow>, Malformed> {
+    let profile = Profile::read(source, message)?;
+    Ok(vec![
+        profile.team(),
+        InfoRow::new("Verified", "not checked"),
+        profile.expires(),
+    ])
+}
+
+pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
+    let message = source.bytes(0, source.size)?;
+    let whole = Profile::read(source, &message)?;
+    let profile = &whole.values;
     let entitlements = profile.get("Entitlements");
     let app_id = ["application-identifier", "com.apple.application-identifier"]
         .iter()
         .find_map(|key| entitlements?.get(key));
-    let team_id = profile.get("TeamIdentifier").and_then(|ids| ids.get(0));
-    let team = match (profile.get("TeamName"), team_id) {
-        (Some(name), Some(id)) => format!("{} ({})", text(Some(name)), text(Some(id))),
-        (name, id) => text(name.or(id)),
-    };
-    let expires = text(profile.get("ExpirationDate"));
     let mut rows = vec![
         InfoRow::new("Name", text(profile.get("Name"))),
         InfoRow::new("App ID", text(app_id)),
-        InfoRow::new("Team", team),
-        InfoRow::new("Expires", expires.replace('T', " ").replace('Z', " UTC")),
+        whole.team(),
+        whole.expires(),
     ];
     let mut pages = BTreeMap::new();
 
@@ -89,7 +127,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         },
     );
     // The tree holds their lengths alone, which show that these are the same.
-    let found = certificates(&payload).filter(|found| {
+    let found = certificates(&whole.payload).filter(|found| {
         let lengths = found
             .iter()
             .map(|data| format!("<data, {} bytes>", data.len()));

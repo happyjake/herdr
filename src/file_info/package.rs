@@ -76,15 +76,9 @@ fn zipped<T>(
     let reading = Reading { source, at: 0 };
     match read(archive::Source::new(reading, size, u64::MAX)) {
         Ok(value) => Ok(value),
-        Err(Stop::Limit) => Err(too_large(source)),
+        Err(Stop::Limit) => Err(source.too_large()),
         Err(Stop::Invalid | Stop::Eof) => Err(Malformed),
     }
-}
-
-/// The refusal of a package whose info would take too much reading.
-fn too_large(source: &mut Source) -> Malformed {
-    source.overdrawn = true;
-    Malformed
 }
 
 /// A file in the package that has something to tell.

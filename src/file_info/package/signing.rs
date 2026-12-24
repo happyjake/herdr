@@ -5,7 +5,7 @@ use sha2::{Digest as _, Sha256};
 use super::super::macho::signature::{certificate_name, signer_certificate};
 use super::super::macho::Fields;
 use super::super::region::Region;
-use super::{content, too_large, zip, zipped, Found, Malformed, Source};
+use super::{content, zip, zipped, Found, Malformed, Source};
 use crate::api::schema::InfoRow;
 
 const MAGIC: &[u8] = b"APK Sig Block 42";
@@ -90,7 +90,7 @@ fn in_block(source: &mut Source) -> Result<Option<Vec<u8>>, Malformed> {
             break;
         }
         if count == MAX_PARTS {
-            return Err(too_large(source));
+            return Err(source.too_large());
         }
         let head = parts.first(12)?.bytes(source)?;
         let head = Fields::little(&head);
