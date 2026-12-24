@@ -1,9 +1,10 @@
 use super::password_request::*;
-use crate::password_requester::{judge, Unknown};
+use crate::password_request::requester::judge;
+use crate::platform::password_request_ancestry;
 use std::{
     fs,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
 };
 
@@ -59,13 +60,12 @@ fn reads_live_process_words_and_excludes_uncollected_exits() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let (identity, facts) = read_requester_facts(pid, None, Path::new("")).unwrap();
+    let identity = ProcessIdentity::read(pid).unwrap();
+    let (caller, facts) = read_requester_facts(identity, None, None).unwrap();
     assert_eq!(identity.pid, pid);
-    assert_eq!(live_process_identity(pid), Some(identity));
-    assert_eq!(
-        requester_process_placement(pid).unwrap().ancestry.unwrap()[..2],
-        [pid, std::process::id()]
-    );
+    assert_eq!(identity, caller);
+    assert_eq!(parent(pid), Some(std::process::id()));
+    assert_eq!(password_request_ancestry(pid).unwrap(), [pid]);
     let Some(CommandLine::Words(words)) = facts.command else {
         panic!("expected exact arguments");
     };
@@ -85,8 +85,8 @@ fn reads_live_process_words_and_excludes_uncollected_exits() {
         },
         0
     );
-    assert_eq!(live_process_identity(pid), None);
-    assert!(read_requester_facts(pid, None, Path::new("")).is_none());
+    assert_eq!(ProcessIdentity::read(pid), None);
+    assert!(read_requester_facts(identity, None, None).is_none());
 }
 
 #[test]
@@ -100,7 +100,8 @@ fn an_empty_first_word_does_not_shift_the_command_line() {
             .spawn()
             .unwrap(),
     );
-    let (_, facts) = read_requester_facts(child.0.id(), None, Path::new("")).unwrap();
+    let identity = ProcessIdentity::read(child.0.id()).unwrap();
+    let (_, facts) = read_requester_facts(identity, None, None).unwrap();
     let Some(CommandLine::Words(words)) = facts.command else {
         panic!("expected exact arguments");
     };
@@ -116,11 +117,13 @@ fn direct_socket_peer_is_the_requester() {
     let _client = crate::ipc::connect_local_stream(&path).unwrap();
     let server = listener.accept().unwrap();
     fs::remove_file(path).unwrap();
-    let peer = crate::ipc::local_stream_peer_pid(&server).unwrap();
-    let (caller, facts) = read_requester_facts(peer, None, Path::new("")).unwrap();
+    let peer = crate::ipc::local_stream_peer_pid(&server)
+        .and_then(ProcessIdentity::read)
+        .unwrap();
+    let (caller, facts) = read_requester_facts(peer, None, None).unwrap();
     assert_eq!(caller.pid, std::process::id());
     let judged = judge(&facts, "Password:");
-    assert_eq!(judged.unknown, [Unknown::Caller]);
+    assert_eq!(judged.unknown, ["caller"]);
     let test_exe = std::env::current_exe().unwrap();
     assert_eq!(
         judged.requester.program,
@@ -148,10 +151,10 @@ fn ssh_mark_is_cached_per_executable_file() {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use crate::password_requester::Asks;
     use interprocess::local_socket::{traits::Listener as _, ListenerNonblockingMode};
     use std::{
         os::unix::fs::{symlink, PermissionsExt},
+        path::Path,
         thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -194,22 +197,24 @@ mod macos {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
             Err(error) => panic!("{error}"),
         });
-        let peer = crate::ipc::local_stream_peer_pid(&stream).unwrap();
-        let (caller, facts) = read_requester_facts(peer, None, &helper).unwrap();
+        let peer = crate::ipc::local_stream_peer_pid(&stream)
+            .and_then(ProcessIdentity::read)
+            .unwrap();
+        let (caller, facts) = read_requester_facts(peer, None, Some(&helper)).unwrap();
         let judged = judge(&facts, "Password:");
-        assert_eq!(caller.pid, peer);
-        assert_eq!(judged.unknown, [Unknown::Caller]);
+        assert_eq!(caller, peer);
+        assert_eq!(judged.unknown, ["caller"]);
         assert_eq!(judged.requester.program, "nc");
         assert!(judged.command.unwrap().contains("nc -U"));
 
         let replacement = dir.0.join("new-helper");
         symlink("/usr/bin/nc", &replacement).unwrap();
         fs::rename(&replacement, &helper).unwrap();
-        let (caller, facts) = read_requester_facts(peer, None, &helper).unwrap();
+        let (caller, facts) = read_requester_facts(peer, None, Some(&helper)).unwrap();
         assert_eq!(caller.pid, child.0.id());
         let judged = judge(&facts, "operator@localhost's password: ");
         assert!(judged.requester.system);
-        assert_eq!(judged.unknown, [Unknown::Options]);
+        assert_eq!(judged.unknown, ["options"]);
         assert_eq!(judged.requester.path.as_deref(), Some(SYSTEM_SSH));
         // Closing the connection releases nc, and the guard reaps ssh.
         drop(stream);
@@ -271,7 +276,7 @@ exit 1
                 .unwrap(),
             release: helper.with_extension("release"),
         };
-        let (peer, parent) = wait_for(|| {
+        let (peer, helper_parent) = wait_for(|| {
             let pids = fs::read_to_string(helper.with_extension("pid")).ok()?;
             let mut words = pids.split_whitespace();
             Some((
@@ -281,7 +286,9 @@ exit 1
         });
         // The script's executable is the shell. The test uses it in place of
         // the installed helper binary while sudo performs the real call.
-        let (caller, facts) = read_requester_facts(peer, None, Path::new("/bin/bash")).unwrap();
+        let peer = ProcessIdentity::read(peer).unwrap();
+        let (caller, facts) =
+            read_requester_facts(peer, None, Some(Path::new("/bin/bash"))).unwrap();
         assert!(
             facts.own_helper,
             "shell executable for the helper was not recognized"
@@ -289,21 +296,18 @@ exit 1
         let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
         let account = std::str::from_utf8(&account.stdout).unwrap().trim_end();
         assert_ne!(account, "root");
-        assert_eq!(caller.pid, parent);
+        assert_eq!(caller.pid, helper_parent);
         assert!(u128::from(caller.start_time) >= before_spawn);
-        assert_eq!(live_process_identity(caller.pid), Some(caller));
-        let ancestry = requester_process_placement(caller.pid)
-            .unwrap()
-            .ancestry
-            .unwrap();
+        assert_eq!(ProcessIdentity::read(caller.pid), Some(caller));
+        let ancestry = password_request_ancestry(caller.pid).unwrap();
         assert!(ancestry.contains(&sudo.child.id()));
-        assert!(ancestry.contains(&std::process::id()));
+        assert_eq!(parent(sudo.child.id()), Some(std::process::id()));
         assert!(matches!(facts.command, Some(CommandLine::Display(_))));
         let prompt = fs::read_to_string(helper.with_extension("prompt")).unwrap();
         assert_eq!(prompt, "Permit this command? ");
         let judged = judge(&facts, &prompt);
         assert!(judged.checked, "{judged:?}");
-        assert_eq!(judged.asks, Asks::Other);
+        assert_eq!(judged.asks, "other");
         assert_eq!(judged.requester.account.as_deref(), Some(account));
         assert_eq!(judged.requester.path.as_deref(), Some(SYSTEM_SUDO));
         assert_eq!(

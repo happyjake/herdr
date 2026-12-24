@@ -1,3 +1,4 @@
+use super::{RequestFacts, Requester};
 use crate::platform::password_request::{
     CommandLine, HelperUser, RequesterFacts, SYSTEM_SSH, SYSTEM_SUDO,
 };
@@ -6,46 +7,7 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Asks {
-    Password,
-    Passphrase,
-    Other,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Unknown {
-    Caller,
-    Program,
-    Options,
-    Mark,
-    Command,
-    Account,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Requester {
-    pub(crate) program: String,
-    pub(crate) path: Option<String>,
-    pub(crate) system: bool,
-    pub(crate) account: Option<String>,
-    pub(crate) host: Option<String>,
-    pub(crate) key: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Judgment {
-    pub(crate) checked: bool,
-    pub(crate) unknown: Vec<Unknown>,
-    pub(crate) asks: Asks,
-    pub(crate) requester: Requester,
-    pub(crate) command: Option<String>,
-    pub(crate) command_cut: bool,
-    pub(crate) prompt: String,
-    pub(crate) far: bool,
-}
-
-pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> Judgment {
+pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
     let path = facts.path.as_deref();
     let sudo = (facts.root_owned && path == Some(Path::new(SYSTEM_SUDO)))
         || (path.is_none() && facts.root_sudo_without_path && facts.name == "sudo");
@@ -61,10 +23,10 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> Judgment {
         }
         None => (None, false),
     };
-    let mut judgment = Judgment {
+    let mut judgment = RequestFacts {
         checked: true,
         unknown: Vec::new(),
-        asks: Asks::Other,
+        asks: "other".into(),
         requester: Requester {
             program: path.and_then(Path::file_name).map_or_else(
                 || facts.name.clone(),
@@ -78,23 +40,22 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> Judgment {
         },
         command,
         command_cut,
-        prompt: escape_text(prompt, 400, |value| value.chars().count()).0,
         far: false,
     };
     if !facts.own_helper {
-        judgment.unknown.push(Unknown::Caller);
+        judgment.unknown.push("caller".into());
     } else if sudo {
         if judgment.command.is_none() {
-            judgment.unknown.push(Unknown::Command);
+            judgment.unknown.push("command".into());
         } else if let Some(user) = &facts.helper_user {
             if matches!(prompt, "Password:" | "Password: ")
                 || prompt == format!("[sudo] password for {}: ", user.name)
             {
-                judgment.asks = Asks::Password;
+                judgment.asks = "password".into();
             }
             judgment.requester.account = Some(user.name.clone());
         } else {
-            judgment.unknown.push(Unknown::Account);
+            judgment.unknown.push("account".into());
         }
     } else if ssh {
         let destination = match &facts.command {
@@ -102,13 +63,13 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> Judgment {
             _ => None,
         };
         if destination.is_none() {
-            judgment.unknown.push(Unknown::Options);
+            judgment.unknown.push("options".into());
         }
         if facts.command.is_none() {
-            judgment.unknown.push(Unknown::Command);
+            judgment.unknown.push("command".into());
         }
         if !facts.ssh_mark {
-            judgment.unknown.push(Unknown::Mark);
+            judgment.unknown.push("mark".into());
         }
         if let Some((user, host)) = destination.filter(|_| judgment.unknown.is_empty()) {
             judge_ssh_prompt(
@@ -120,7 +81,7 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> Judgment {
             );
         }
     } else {
-        judgment.unknown.push(Unknown::Program);
+        judgment.unknown.push("program".into());
     }
     judgment.checked = judgment.unknown.is_empty();
     judgment
@@ -251,7 +212,7 @@ fn plain_identity(value: &str) -> Option<&str> {
 }
 
 fn judge_ssh_prompt(
-    judgment: &mut Judgment,
+    judgment: &mut RequestFacts,
     user: Option<&str>,
     host: &str,
     helper: Option<&HelperUser>,
@@ -277,7 +238,7 @@ fn judge_ssh_prompt(
         })
     {
         if user.is_none_or(|user| user == prompt_user) {
-            judgment.asks = Asks::Password;
+            judgment.asks = "password".into();
             judgment.requester.account = Some(prompt_user.to_owned());
         }
     } else if let Some(path) = prompt
@@ -285,7 +246,7 @@ fn judge_ssh_prompt(
         .and_then(|text| text.strip_suffix("': "))
         .filter(|path| !path.is_empty())
     {
-        judgment.asks = Asks::Passphrase;
+        judgment.asks = "passphrase".into();
         if path.len() < 100 && path.starts_with('/') {
             let under_home = helper
                 .and_then(|helper| helper.home.to_str())
@@ -304,6 +265,10 @@ fn needs_escape(ch: char) -> bool {
         || matches!(ch,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         )
+}
+
+pub(super) fn display_prompt(prompt: &str) -> String {
+    escape_text(prompt, 400, |value| value.chars().count()).0
 }
 
 fn escape_text(text: &str, mut room: usize, width: impl Fn(&str) -> usize) -> (String, bool) {

@@ -962,75 +962,6 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     process_bsdinfo(pid).map(|info| bsdinfo_start_token(&info))
 }
 
-fn process_short_bsdinfo(pid: u32) -> Option<libc::proc_bsdshortinfo> {
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as libc::c_int;
-    // The short flavor is readable across user boundaries.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
-            size,
-        )
-    };
-    (read == size).then_some(info)
-}
-
-pub(crate) fn password_request_parent(pid: u32) -> Option<u32> {
-    process_short_bsdinfo(pid).map(|info| info.pbsi_ppid)
-}
-
-pub(crate) fn password_request_start_token(pid: u32) -> Option<u64> {
-    // kinfo_proc starts with extern_proc, whose first member is a union
-    // containing p_starttime. Only that public ABI prefix is needed here.
-    let mut buf = std::mem::MaybeUninit::<[libc::timeval; 64]>::uninit();
-    let mut len = std::mem::size_of_val(&buf);
-    let mut mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        pid as libc::c_int,
-    ];
-    let status = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as _,
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || len < std::mem::size_of::<libc::timeval>() {
-        return None;
-    }
-    // SAFETY: sysctl initialized at least a timeval in the aligned buffer.
-    let start = unsafe { buf.as_ptr().cast::<libc::timeval>().read() };
-    let info = process_short_bsdinfo(pid)?;
-    if info.pbsi_status == libc::SZOMB {
-        return None;
-    }
-    let seconds = u64::try_from(start.tv_sec).ok()?;
-    let micros = u64::try_from(start.tv_usec).ok()?;
-    (seconds > 0 && micros < 1_000_000).then_some(seconds * 1_000_000 + micros)
-}
-
-pub(crate) fn password_request_executable(pid: u32) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut bytes = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let read = unsafe {
-        libc::proc_pidpath(
-            pid as libc::c_int,
-            bytes.as_mut_ptr().cast(),
-            bytes.len() as _,
-        )
-    };
-    let path = std::ffi::CStr::from_bytes_until_nul(&bytes).ok()?;
-    (read > 0).then(|| std::ffi::OsStr::from_bytes(path.to_bytes()).into())
-}
-
 /// Process group of `pid` while that same process, matched by its start
 /// token, is alive on the terminal of the pane shell `shell_pid`. A stopped or
 /// backgrounded job still counts.
@@ -1086,7 +1017,6 @@ fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     (ret == size).then_some(info)
 }
 
-#[cfg(test)]
 pub(super) mod password_request {
     use super::{bsdinfo_start_token, comm_from_bsdinfo, kern_procargs2, process_bsdinfo};
     use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
@@ -1145,6 +1075,10 @@ pub(super) mod password_request {
         // SAFETY: A complete read initialized the buffer.
         let info = unsafe { info.assume_init() };
         (info.pbsi_pid == pid && info.pbsi_status != libc::SZOMB).then_some(info)
+    }
+
+    pub(in crate::platform) fn parent(pid: u32) -> Option<u32> {
+        Some(short_info(pid)?.pbsi_ppid)
     }
 
     pub(in crate::platform) fn live_identity(pid: u32) -> Option<ProcessIdentity> {

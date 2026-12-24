@@ -706,19 +706,6 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     process_job_stat(pid).map(|stat| stat.start_time)
 }
 
-pub(crate) fn password_request_start_token(pid: u32) -> Option<u64> {
-    let stat = process_job_stat(pid)?;
-    (!matches!(stat.state, 'Z' | 'X')).then_some(stat.start_time)
-}
-
-pub(crate) fn password_request_parent(pid: u32) -> Option<u32> {
-    process_parent_and_tty(pid).map(|(parent, _)| parent)
-}
-
-pub(crate) fn password_request_executable(pid: u32) -> Option<std::path::PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-
 /// Process group of `pid` while that same process, matched by its start
 /// token, is alive in the terminal session of the pane shell `shell_pid`.
 /// A stopped or backgrounded job still counts.
@@ -757,9 +744,11 @@ fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
     })
 }
 
-#[cfg(test)]
 pub(super) mod password_request {
-    use super::{process_job_stat, process_job_stat_from_stat, process_ppid_and_comm_from_stat};
+    use super::{
+        process_job_stat, process_job_stat_from_stat, process_parent_and_name,
+        process_ppid_and_comm_from_stat,
+    };
     use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
     use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt, path::PathBuf};
 
@@ -784,6 +773,10 @@ pub(super) mod password_request {
 
     pub(in crate::platform) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
         identity(pid, process_job_stat(pid)?)
+    }
+
+    pub(in crate::platform) fn parent(pid: u32) -> Option<u32> {
+        process_parent_and_name(pid).map(|(parent, _)| parent)
     }
 
     fn identity(pid: u32, job: super::ProcessJobStat) -> Option<ProcessIdentity> {

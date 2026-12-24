@@ -35,10 +35,6 @@ mod logging;
 mod metadata_tokens;
 mod noninteractive_process;
 mod pane;
-// The request lifecycle will own this module once it can call the reader.
-#[cfg(test)]
-#[path = "password_request/requester.rs"]
-mod password_requester;
 use ghostty_vt::pane_graphics_files;
 mod password_request;
 mod persist;

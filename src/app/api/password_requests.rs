@@ -185,7 +185,8 @@ mod tests {
     use super::*;
     use crate::app::AppPolicy;
     use crate::ipc::LocalStream;
-    use crate::password_request::ProcessIdentity;
+    use crate::password_request::judge_requester;
+    use crate::platform::password_request::ProcessIdentity;
     use crate::terminal::TerminalRuntime;
     use crate::workspace::Workspace;
     use std::io::{BufRead, BufReader, Read};
@@ -232,7 +233,7 @@ mod tests {
                 stream: LocalStream::UdSocket(held.into()),
                 peer: identity,
                 ancestry: vec![identity.pid, shell_pid],
-                prompt: "Fixture".into(),
+                judgment: judge_requester(identity, None, "Fixture").unwrap(),
             }),
         );
         drop(caller.stdin.take());

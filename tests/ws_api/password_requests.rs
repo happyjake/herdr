@@ -3,6 +3,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
+const FIXTURE_PROMPT: &str = "Fixture\n\u{202e}prompt";
 
 struct Fixture {
     server: Option<WsTestServer>,
@@ -10,7 +11,10 @@ struct Fixture {
 
 impl Fixture {
     fn start(extra_env: &[(&str, &str)]) -> Self {
-        let base = unique_test_dir();
+        Self::start_at(unique_test_dir(), extra_env)
+    }
+
+    fn start_at(base: PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
         let bin = base.join("bin");
@@ -65,12 +69,43 @@ impl Fixture {
     }
 
     fn launch(&self, pane: &str, mode: &str, count: usize, tag: &str) -> PathBuf {
+        self.launch_with_prompt(pane, mode, count, tag, FIXTURE_PROMPT)
+    }
+
+    fn launch_with_prompt(
+        &self,
+        pane: &str,
+        mode: &str,
+        count: usize,
+        tag: &str,
+        prompt: &str,
+    ) -> PathBuf {
         let dir = self.server().base.join(tag);
         fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("prompt"), prompt).unwrap();
         let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
         let exe = quote(&std::env::current_exe().unwrap());
+        let invoke = if mode == "wide" {
+            let argv0 = dir.join("argv0");
+            fs::write(&argv0, format!("helper\n\u{202e}{}", "x".repeat(4096))).unwrap();
+            format!(
+                r#"/bin/bash -c 'exec -a "$(/bin/cat "$1")" "$2" --ignored --exact password_requests::ask_child' _ {} {exe}"#,
+                quote(&argv0)
+            )
+        } else {
+            format!("{exe} --ignored --exact password_requests::ask_child")
+        };
+        let invoke = if mode == "ssh-parent" {
+            let proxy = format!("ProxyCommand={invoke}");
+            format!(
+                "/usr/bin/ssh -F /dev/null -o {} localhost",
+                quote(Path::new(&proxy)),
+            )
+        } else {
+            invoke
+        };
         let mut command = format!(
-            "set +m; PW_TEST_DIR={} PW_TEST_SOCKET={} PW_TEST_MODE={mode} PW_TEST_COUNT={count} {exe} --ignored --exact password_requests::ask_child &",
+            "set +m; PW_TEST_DIR={} PW_TEST_SOCKET={} PW_TEST_MODE={mode} PW_TEST_COUNT={count} {invoke} &",
             quote(&dir), quote(&self.server().socket_path),
         );
         if mode == "daemon" {
@@ -88,6 +123,11 @@ impl Fixture {
         );
         assert_eq!(enter["result"]["type"], "ok");
         dir
+    }
+
+    fn install_stand_in_helper(&self) {
+        let helper = server_log_path(&self.server().config_home).with_file_name("herdr-askpass");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), helper).unwrap();
     }
 }
 
@@ -158,6 +198,7 @@ fn ask_child() {
         fs::write(dir.join("state"), "fixture shell PATH is not private").unwrap();
         panic!("fixture shell PATH is not private");
     }
+    let prompt = fs::read_to_string(dir.join("prompt")).unwrap();
     if mode == "detached" {
         assert!(unsafe { libc::setsid() } >= 0);
     }
@@ -167,7 +208,7 @@ fn ask_child() {
         helper.send_line(&call(
             "ask",
             "password_request.ask",
-            json!({"prompt": "Fixture\n\u{202e}prompt"}),
+            json!({"prompt": prompt}),
         ));
         let opened = helper.read_raw_line(ASK_TIMEOUT);
         fs::write(dir.join(format!("opened-{index}")), &opened).unwrap();
@@ -242,6 +283,164 @@ fn password_request_without_a_pane_is_refused() {
     let fixture = Fixture::start(&[]);
     let reply = fixture.local("password_request.ask", json!({"prompt": "Test prompt"}));
     assert_eq!(reply["error"]["code"], "password_request_unplaced");
+}
+
+#[test]
+fn a_fresh_helper_for_the_same_caller_and_answered_prompt_is_again() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    fixture.install_stand_in_helper();
+    let pane = fixture.pane();
+    let mut ws = fixture.ws();
+    let common_prefix = "q".repeat(400);
+    let prompt = format!("{common_prefix} first");
+    let other_prompt = format!("{common_prefix} second");
+    let mut previous_id = None;
+
+    for (tag, raw_prompt, again) in [
+        ("first", &prompt, false),
+        ("other", &other_prompt, false),
+        ("repeated", &prompt, true),
+    ] {
+        let dir = fixture.launch_with_prompt(&pane, "wait", 1, tag, raw_prompt);
+        let opened = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
+        assert_eq!(
+            opened["result"]["type"], "password_request_opened",
+            "{opened}"
+        );
+        let id = opened["result"]["request_id"].as_str().unwrap().to_owned();
+        assert_ne!(previous_id.as_ref(), Some(&id));
+        let requests = fixture.get(&pane)["password_requests"].clone();
+        let request = &requests[0];
+        assert_eq!(request["id"], id);
+        assert_eq!(request["prompt"], common_prefix);
+        assert_eq!(request.get("again"), again.then_some(&Value::Bool(true)));
+        let program = request["requester"]["program"].as_str().unwrap();
+        assert!(["sh", "bash", "dash"].contains(&program), "{request}");
+        assert_eq!(request["unknown"], json!(["program"]));
+
+        let (method, params, outcome) = if tag == "first" {
+            let word = format!("fixture-{}-{tag}", std::process::id());
+            (
+                "password_request.answer",
+                json!({"request_id": id, "password": word}),
+                "answered",
+            )
+        } else {
+            (
+                "password_request.decline",
+                json!({"request_id": id}),
+                "declined",
+            )
+        };
+        assert_eq!(
+            ws.request(&call(tag, method, params))["result"]["type"],
+            "ok"
+        );
+        assert_eq!(
+            helper_reply(&dir, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+            outcome
+        );
+        wait_for(ASK_TIMEOUT, || dir.join("closed-0").exists().then_some(()));
+        previous_id = Some(id);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_installed_stand_in_helper_projects_its_system_ssh_parent() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    fixture.install_stand_in_helper();
+    let pane = fixture.pane();
+    let (dir, id) = open_one(&fixture, &pane, "ssh-parent", "ssh");
+
+    let requests = fixture.get(&pane)["password_requests"].clone();
+    let request = &requests[0];
+    assert_eq!(request["requester"]["program"], "ssh");
+    assert_eq!(request["requester"]["path"], "/usr/bin/ssh");
+    assert_eq!(request["requester"]["system"], true);
+    assert_eq!(request["checked"], false);
+    assert_eq!(request["asks"], "other");
+    assert_eq!(request["unknown"], json!(["options"]));
+    assert_eq!(request["prompt"], r"Fixture\n\u{202e}prompt");
+    assert_eq!(
+        request["ends_at"].as_u64().unwrap() - request["asked_at"].as_u64().unwrap(),
+        100
+    );
+    assert!(request.get("far").is_none());
+    assert!(request["requester"].get("host").is_none());
+    assert!(request["command"]
+        .as_str()
+        .unwrap()
+        .contains("ProxyCommand="));
+
+    let reply = fixture.ws().request(&call(
+        "decline",
+        "password_request.decline",
+        json!({"request_id": id}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&dir, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+        "declined"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_requester_read_leaves_panes_and_other_requests_responsive() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let probe = base.join("judgment-probe");
+    fs::create_dir_all(&probe).unwrap();
+    let fixture = Fixture::start_at(
+        base,
+        &[("HERDR_TEST_PASSWORD_REQUEST_PROBE", probe.to_str().unwrap())],
+    );
+    let pane = fixture.pane();
+    let mut ws = fixture.ws();
+    fs::write(probe.join("hold"), b"").unwrap();
+    let slow = fixture.launch(&pane, "wait", 1, "slow");
+    wait_for(ASK_TIMEOUT, || probe.join("started").exists().then_some(()));
+
+    ws.send(&call("read", "pane.get", json!({"pane_id": pane})));
+    let pane_reply = ws
+        .try_read_json(Duration::from_secs(2))
+        .expect("the app still answers pane requests during a requester read");
+    assert_eq!(pane_reply["result"]["pane"]["pane_id"], pane);
+    assert!(pane_reply["result"]["pane"]
+        .get("password_requests")
+        .is_none());
+    let (fast, request_id) = open_one(&fixture, &pane, "wait", "fast");
+    let reply = ws.request(&call(
+        "fast",
+        "password_request.decline",
+        json!({"request_id": request_id}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&fast, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+        "declined"
+    );
+    assert!(
+        !slow.join("opened-0").exists(),
+        "slow judgment completed while held"
+    );
+
+    fs::remove_file(probe.join("hold")).unwrap();
+    let opened = helper_reply(&slow, "opened-0", ASK_TIMEOUT);
+    assert_eq!(opened["result"]["type"], "password_request_opened");
+    let reply = ws.request(&call(
+        "slow",
+        "password_request.decline",
+        json!({"request_id": opened["result"]["request_id"]}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&slow, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+        "declined"
+    );
 }
 
 #[test]
@@ -417,7 +616,7 @@ fn open_read_and_end_publish_without_changing_pane_status() {
         subscriber.request(&sub)["result"]["type"],
         "subscription_started"
     );
-    let (dir, request_id) = open_one(&fixture, &pane, "wait", "asker");
+    let (dir, request_id) = open_one(&fixture, &pane, "wide", "asker");
     let mut ws = fixture.ws();
     let pong = ws.request(&call("ping", "ping", json!({})));
     assert_eq!(pong["result"]["capabilities"]["password_requests"], true);
@@ -426,8 +625,12 @@ fn open_read_and_end_publish_without_changing_pane_status() {
     let requests = &current["password_requests"];
     assert_eq!(requests[0]["id"], request_id);
     assert_eq!(requests[0]["checked"], false);
-    assert_eq!(requests[0]["unknown"], json!(["program"]));
+    assert_eq!(requests[0]["unknown"], json!(["caller"]));
     assert_eq!(requests[0]["prompt"], "Fixture\\n\\u{202e}prompt");
+    assert_eq!(requests[0]["command_cut"], true);
+    let command = requests[0]["command"].as_str().unwrap();
+    assert!(command.starts_with(r"helper\n\u{202e}"));
+    assert_eq!(command.len(), 4096);
     assert_eq!(
         requests[0]["ends_at"].as_u64().unwrap() - requests[0]["asked_at"].as_u64().unwrap(),
         600
@@ -750,10 +953,18 @@ fn requests_end_when_the_connection_or_caller_closes() {
         dir.join("alive-after-disconnect").exists().then_some(())
     });
 
-    let (dir, _) = open_one(&fixture, &pane, "exit", "exit");
+    let (dir, request_id) = open_one(&fixture, &pane, "exit", "exit");
     fs::write(dir.join("release"), b"").unwrap();
     let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
     assert_eq!(ended["result"]["outcome"], "command_ended");
+    let answer = fixture.ws().request(&call(
+        "late",
+        "password_request.answer",
+        json!({
+            "request_id": request_id, "password": format!("test-{}", std::process::id()),
+        }),
+    ));
+    assert_eq!(answer["error"]["code"], "password_request_closed");
     assert!(ended["result"].get("password").is_none());
 }
 

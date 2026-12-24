@@ -39,6 +39,14 @@ pub(crate) fn initialize() {
     RUNNING_EXECUTABLE.get_or_init(RunningExecutable::capture);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn running_identity() -> Option<crate::platform::ExecutableFileIdentity> {
+    RUNNING_EXECUTABLE
+        .get_or_init(RunningExecutable::capture)
+        .as_ref()
+        .map(|executable| executable.identity)
+}
+
 pub(crate) fn path_for_pong() -> Option<String> {
     RUNNING_EXECUTABLE
         .get_or_init(RunningExecutable::capture)

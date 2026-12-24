@@ -1,5 +1,7 @@
 //! Runtime-only requests tied to a local helper connection and a terminal.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod requester;
 mod secret;
 
 use std::io::{self, Write};
@@ -8,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use crate::api::schema::{ResponseResult, SuccessResponse};
 use crate::ipc::{poll_local_stream_read, LocalStream, LocalStreamRead};
+use crate::platform::password_request::ProcessIdentity;
 use crate::terminal::TerminalId;
 
 pub(crate) use secret::{wipe, Password, SecretBytes};
@@ -83,72 +85,55 @@ pub(crate) enum EndedBy {
 }
 
 pub(crate) struct Judgment {
-    pub caller: ProcessIdentity,
-    pub facts: RequestFacts,
+    pub(crate) caller: ProcessIdentity,
+    facts: RequestFacts,
+    prompt: String,
+    prompt_digest: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ProcessIdentity {
-    pub pid: u32,
-    pub start: u64,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn helper_path() -> io::Result<std::path::PathBuf> {
+    std::path::absolute(crate::session::data_dir().join("herdr-askpass"))
 }
 
-impl ProcessIdentity {
-    pub(crate) fn read(pid: u32) -> Option<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            Some(Self {
-                pid,
-                start: crate::platform::password_request_start_token(pid)?,
-            })
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = pid;
-            None
-        }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn judge_requester(
+    peer: ProcessIdentity,
+    server: Option<crate::platform::ExecutableFileIdentity>,
+    prompt: &str,
+) -> Option<Judgment> {
+    use sha2::{Digest as _, Sha256};
+
+    #[cfg(debug_assertions)]
+    hold_requester_probe();
+    let helper_path = helper_path().ok();
+    let (caller, observed) = crate::platform::password_request::read_requester_facts(
+        peer,
+        server,
+        helper_path.as_deref(),
+    )?;
+    Some(Judgment {
+        caller,
+        facts: requester::judge(&observed, prompt),
+        prompt: requester::display_prompt(prompt),
+        prompt_digest: Sha256::digest(prompt.as_bytes()).into(),
+    })
+}
+
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+fn hold_requester_probe() {
+    let Some(dir) =
+        std::env::var_os("HERDR_TEST_PASSWORD_REQUEST_PROBE").map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let hold = dir.join("hold");
+    if !hold.exists() || std::fs::File::create_new(dir.join("started")).is_err() {
+        return;
     }
-
-    fn is_live(self) -> bool {
-        Self::read(self.pid) == Some(self)
-    }
-}
-
-pub(crate) fn judge_requester(peer: ProcessIdentity, _prompt: &str) -> Judgment {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let (executable, name, command) = (
-        crate::platform::password_request_executable(peer.pid),
-        crate::platform::process_parent_and_name(peer.pid).map(|(_, name)| name),
-        crate::platform::process_argv(peer.pid).map(|argv| argv.join(" ")),
-    );
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let (executable, name, command): (Option<std::path::PathBuf>, _, _) = (None, None, None);
-
-    let program = executable
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .or(name)
-        .unwrap_or_else(|| "program".into());
-    Judgment {
-        caller: peer,
-        facts: RequestFacts {
-            asks: "other".into(),
-            checked: false,
-            unknown: vec!["program".into()],
-            requester: Requester {
-                program,
-                path: executable.map(|path| path.to_string_lossy().into_owned()),
-                system: false,
-                account: None,
-                host: None,
-                key: None,
-            },
-            command,
-            command_cut: false,
-            far: false,
-        },
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && hold.exists() {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -188,7 +173,7 @@ pub struct Ask {
     pub(crate) stream: LocalStream,
     pub(crate) peer: ProcessIdentity,
     pub(crate) ancestry: Vec<u32>,
-    pub(crate) prompt: String,
+    pub(crate) judgment: Judgment,
 }
 
 pub struct Resolution {
@@ -244,13 +229,12 @@ impl Requests {
         {
             return Err("password_request_busy");
         }
-        let judgment = judge_requester(ask.peer, &ask.prompt);
-        let mut facts = judgment.facts;
-        if let Some(command) = facts.command.as_mut() {
-            let (bounded, cut) = display_text(command, 4096, str::len);
-            *command = bounded;
-            facts.command_cut |= cut;
-        }
+        let Judgment {
+            caller,
+            facts,
+            prompt,
+            prompt_digest,
+        } = ask.judgment;
         let mut random = [0u8; 12];
         getrandom::fill(&mut random).map_err(|_| "server_unavailable")?;
         let id = format!(
@@ -264,7 +248,6 @@ impl Requests {
             .and_then(|now| now.checked_add(lifetime))
             .ok_or("server_unavailable")?;
         let asked_at = crate::pane::unix_now_secs();
-        let prompt_digest = Sha256::digest(ask.prompt.as_bytes()).into();
         let mut request = OpenRequest {
             stream: ask.stream,
             envelope_id: envelope_id.into(),
@@ -273,14 +256,14 @@ impl Requests {
             info: PasswordRequestInfo {
                 id: id.clone(),
                 facts,
-                prompt: display_text(&ask.prompt, 400, |text| text.chars().count()).0,
+                prompt,
                 asked_at,
                 ends_at: asked_at + lifetime.as_secs(),
-                again: self.answered.contains(&(judgment.caller, prompt_digest)),
+                again: self.answered.contains(&(caller, prompt_digest)),
                 read: false,
             },
             peer: ask.peer,
-            caller: judgment.caller,
+            caller,
             deadline,
             prompt_digest,
         };
@@ -453,34 +436,6 @@ thread_local! {
     static SIMULATED_SUSPEND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
-fn display_text(text: &str, limit: usize, measure: impl Fn(&str) -> usize) -> (String, bool) {
-    let mut output = String::new();
-    let mut remaining = limit;
-    for ch in text.chars() {
-        let mut utf8 = [0; 4];
-        let escaped;
-        let part = match ch {
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            ch if ch.is_control()
-                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                escaped = format!("\\u{{{:x}}}", u32::from(ch));
-                &escaped
-            }
-            ch => ch.encode_utf8(&mut utf8),
-        };
-        let len = measure(part);
-        if len > remaining {
-            return (output, true);
-        }
-        output.push_str(part);
-        remaining -= len;
-    }
-    (output, false)
-}
-
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
@@ -498,7 +453,7 @@ mod tests {
                     stream: LocalStream::UdSocket(stream.into()),
                     peer,
                     ancestry: vec![peer.pid],
-                    prompt: "Fixture".into(),
+                    judgment: judge_requester(peer, None, "Fixture").unwrap(),
                 },
                 "ask",
                 TerminalId::alloc(),
@@ -520,7 +475,7 @@ mod tests {
         let running = ProcessIdentity::read(std::process::id()).unwrap();
         assert!(running.is_live());
         assert!(!ProcessIdentity {
-            start: running.start + 1,
+            start_time: running.start_time + 1,
             ..running
         }
         .is_live());
@@ -573,7 +528,7 @@ mod tests {
                 })
             })
             .expect("a root-owned process in the system process list");
-        assert_eq!(crate::platform::password_request_parent(pid), Some(parent));
+        assert_eq!(crate::platform::password_request::parent(pid), Some(parent));
         assert!(ProcessIdentity::read(pid).is_some());
         #[cfg(target_os = "macos")]
         if unsafe { libc::geteuid() } != 0 {
@@ -597,7 +552,22 @@ mod tests {
                 shell_pid: peer.pid,
                 info: PasswordRequestInfo {
                     id: id.into(),
-                    facts: judge_requester(peer, "").facts,
+                    facts: RequestFacts {
+                        asks: "other".into(),
+                        checked: false,
+                        unknown: vec!["program".into()],
+                        requester: Requester {
+                            program: program.into(),
+                            path: None,
+                            system: false,
+                            account: None,
+                            host: None,
+                            key: None,
+                        },
+                        command: None,
+                        command_cut: false,
+                        far: false,
+                    },
                     prompt: String::new(),
                     asked_at: 1,
                     ends_at: 1 + request_lifetime(program).as_secs(),

@@ -1218,7 +1218,19 @@ carry open requests by earliest expiry, oldest first on a tie. The field is
 omitted when no requests are open. Each entry has an `id`, `asks`, `checked`,
 `requester`, `prompt`, and Unix-second `asked_at` and `ends_at` fields.
 Entries can also carry `unknown`, `command`, `command_cut`, `far`, `again`,
-and `read`. Opening, reading, or ending a request publishes `pane.updated`
+and `read`. The server checks the requester using local process information.
+An unchecked request asks `other` and omits `account`, `host`, and `key`.
+Its `unknown` array gives one or more reasons, including `program`, `caller`,
+`options`, `mark`, `command`, and `account`.
+
+A checked SSH request carries `far: true` for a prompt worded by the remote
+server. A request carries `again: true` when the same process previously
+received an answer for the same prompt. The display escapes controls, line
+breaks, and bidirectional formatting characters in `command` and `prompt`.
+Commands are limited to 4,096 bytes and carry `command_cut: true` when
+shortened. Prompts are limited to 400 characters.
+
+Opening, reading, or ending a request publishes `pane.updated`
 and `pane.agent_status_changed` with the existing status, status date,
 completion sequence, and state labels. Requests follow the terminal when its
 pane moves. Saved sessions, handoff manifests, and plugin hooks carry no

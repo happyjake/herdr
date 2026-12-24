@@ -174,12 +174,20 @@ fn serve_ask(
 ) -> io::Result<Option<Request>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use crate::password_request::{Ask, ProcessIdentity};
+        use crate::password_request::{judge_requester, Ask};
+        use crate::platform::password_request::ProcessIdentity;
         use interprocess::TryClone as _;
 
-        let Some((peer, ancestry)) = crate::ipc::local_stream_peer_pid(stream)
+        // These facts can involve blocking process inspection and file reads.
+        // Resolve them on this connection before contacting the app.
+        let Some((peer, judgment, ancestry)) = crate::ipc::local_stream_peer_pid(stream)
             .and_then(ProcessIdentity::read)
-            .and_then(|peer| Some((peer, crate::platform::password_request_ancestry(peer.pid)?)))
+            .and_then(|peer| {
+                let server = crate::api::server_executable::running_identity();
+                let judgment = judge_requester(peer, server, &params.prompt)?;
+                let ancestry = crate::platform::password_request_ancestry(judgment.caller.pid)?;
+                Some((peer, judgment, ancestry))
+            })
         else {
             return refuse(
                 stream,
@@ -193,7 +201,7 @@ fn serve_ask(
             stream: stream.try_clone()?,
             peer,
             ancestry,
-            prompt: params.prompt,
+            judgment,
         });
         let response = dispatch_to_app_with_timeout(
             Request {

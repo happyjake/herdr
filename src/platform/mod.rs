@@ -5,14 +5,16 @@
 
 pub(crate) mod named_file;
 
-// The request lifecycle will enable the reader when it is wired in.
-#[cfg(test)]
 pub(crate) mod password_request {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::{ffi::OsString, path::PathBuf};
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) const SYSTEM_SUDO: &str = "/usr/bin/sudo";
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) const SYSTEM_SSH: &str = "/usr/bin/ssh";
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) struct RequesterFacts {
         pub(crate) own_helper: bool,
         pub(crate) name: String,
@@ -24,24 +26,50 @@ pub(crate) mod password_request {
         pub(crate) ssh_mark: bool,
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) enum CommandLine {
         Words(Vec<OsString>),
+        // macOS can obtain joined text from ps when exact arguments are private.
+        #[cfg_attr(target_os = "linux", allow(dead_code))]
         Display(String),
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) struct HelperUser {
         pub(crate) name: String,
         pub(crate) home: PathBuf,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) struct ProcessIdentity {
+        pub(crate) pid: u32,
+        pub(crate) start_time: u64,
+    }
+
+    impl ProcessIdentity {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        pub(crate) fn read(pid: u32) -> Option<Self> {
+            native::os::live_identity(pid)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        pub(crate) fn read(_pid: u32) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn is_live(self) -> bool {
+            Self::read(self.pid) == Some(self)
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     mod native {
-        use super::{HelperUser, RequesterFacts, SYSTEM_SSH};
+        use super::{HelperUser, ProcessIdentity, RequesterFacts, SYSTEM_SSH};
         #[cfg(target_os = "linux")]
-        use crate::platform::linux::password_request as os;
+        pub(super) use crate::platform::linux::password_request as os;
         #[cfg(target_os = "macos")]
-        use crate::platform::macos::password_request as os;
-        use crate::platform::{ExecutableFileIdentity, ProcessPlacement};
+        pub(super) use crate::platform::macos::password_request as os;
+        use crate::platform::ExecutableFileIdentity;
         use std::{
             collections::HashMap,
             ffi::{CStr, OsStr},
@@ -51,12 +79,6 @@ pub(crate) mod password_request {
             path::{Path, PathBuf},
             sync::{Arc, LazyLock, Mutex, OnceLock},
         };
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub(crate) struct ProcessIdentity {
-            pub(crate) pid: u32,
-            pub(crate) start_time: u64,
-        }
 
         pub(in crate::platform) struct Process {
             pub(in crate::platform) identity: ProcessIdentity,
@@ -96,24 +118,27 @@ pub(crate) mod password_request {
         }
 
         /// Read on the connection worker. Process and account reads can block.
-        /// The peer PID must come from the local socket.
+        /// The peer identity must come from the local socket's peer PID.
         pub(crate) fn read_requester_facts(
-            peer_pid: u32,
+            peer_identity: ProcessIdentity,
             server: Option<ExecutableFileIdentity>,
-            helper_path: &Path,
+            helper_path: Option<&Path>,
         ) -> Option<(ProcessIdentity, RequesterFacts)> {
-            let peer = os::process(peer_pid)?;
-            let peer_exe = os::executable(peer_pid);
+            let peer = os::process(peer_identity.pid)?;
+            if peer.identity != peer_identity {
+                return None;
+            }
+            let peer_exe = os::executable(peer_identity.pid);
             let own_helper = peer_exe
                 .as_ref()
                 .ok()
                 .and_then(Executable::identity)
                 .is_some_and(|running| {
                     Some(running) == server
-                        || crate::platform::executable_file_identity(helper_path).ok()
+                        || helper_path
+                            .and_then(|path| crate::platform::executable_file_identity(path).ok())
                             == Some(running)
                 });
-            let peer_identity = peer.identity;
             let helper_user = own_helper.then(|| lookup_user(peer.real_uid)).flatten();
             let (caller, executable) = if own_helper {
                 let parent = os::process(peer.parent)?;
@@ -134,9 +159,7 @@ pub(crate) mod password_request {
                 && executable
                     .as_ref()
                     .is_some_and(|exe| exe.path == Path::new(SYSTEM_SSH) && cached_ssh_mark(exe));
-            if live_process_identity(pid) != Some(caller.identity)
-                || (own_helper && live_process_identity(peer_pid) != Some(peer_identity))
-            {
+            if !caller.identity.is_live() || (own_helper && !peer_identity.is_live()) {
                 return None;
             }
             let facts = RequesterFacts {
@@ -150,19 +173,6 @@ pub(crate) mod password_request {
                 ssh_mark,
             };
             Some((caller.identity, facts))
-        }
-
-        pub(crate) fn live_process_identity(pid: u32) -> Option<ProcessIdentity> {
-            os::live_identity(pid)
-        }
-
-        /// Placement for password requests can follow parent links through a
-        /// privileged process whose terminal information is inaccessible.
-        pub(crate) fn requester_process_placement(pid: u32) -> Option<ProcessPlacement> {
-            crate::platform::process_placement_with(pid, |pid| {
-                crate::platform::process_parent_and_tty(pid)
-                    .or_else(|| Some((os::process(pid)?.parent, None)))
-            })
         }
 
         fn lookup_user(uid: libc::uid_t) -> Option<HelperUser> {
@@ -252,12 +262,17 @@ pub(crate) mod password_request {
         }
     }
 
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(in crate::platform) use native::cached_ssh_mark;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(in crate::platform) use native::{cached_ssh_mark, Executable, Process};
+    pub(crate) use native::read_requester_facts;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) use native::{
-        live_process_identity, read_requester_facts, requester_process_placement, ProcessIdentity,
-    };
+    pub(in crate::platform) use native::{Executable, Process};
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn parent(pid: u32) -> Option<u32> {
+        native::os::parent(pid)
+    }
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -1276,16 +1291,8 @@ pub fn is_shared_agent_daemon_argv(argv: &[String]) -> bool {
 /// Placement of a live process, or `None` when it cannot be read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn process_placement(pid: u32) -> Option<ProcessPlacement> {
-    process_placement_with(pid, process_parent_and_tty)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn process_placement_with(
-    pid: u32,
-    parent_and_tty: impl Fn(u32) -> Option<(u32, Option<u64>)>,
-) -> Option<ProcessPlacement> {
-    let (parent, tty) = parent_and_tty(pid)?;
-    let ancestry = process_ancestry(pid, parent, parent_and_tty);
+    let (parent, tty) = process_parent_and_tty(pid)?;
+    let ancestry = process_ancestry(pid, parent);
     let shared_daemon = ancestry.as_ref().and_then(|chain| {
         chain.iter().copied().find(|&link| {
             link > 1 && process_argv(link).is_some_and(|argv| is_shared_agent_daemon_argv(&argv))
@@ -1299,11 +1306,7 @@ fn process_placement_with(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn process_ancestry(
-    pid: u32,
-    parent: u32,
-    parent_and_tty: impl Fn(u32) -> Option<(u32, Option<u64>)>,
-) -> Option<Vec<u32>> {
+fn process_ancestry(pid: u32, parent: u32) -> Option<Vec<u32>> {
     let mut chain = vec![pid];
     let mut current = parent;
     for _ in 0..MAX_PROCESS_ANCESTRY {
@@ -1311,7 +1314,7 @@ fn process_ancestry(
         if current <= 1 {
             return Some(chain);
         }
-        current = parent_and_tty(current)?.0;
+        current = process_parent_and_tty(current)?.0;
     }
     None
 }
@@ -1330,7 +1333,7 @@ pub(crate) fn password_request_ancestry(pid: u32) -> Option<Vec<u32>> {
             return None;
         }
         chain.push(current);
-        current = password_request_parent(current)?;
+        current = password_request::parent(current)?;
     }
     None
 }
