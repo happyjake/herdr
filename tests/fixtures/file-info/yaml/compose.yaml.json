@@ -1,0 +1,37 @@
+{
+  "format": "yaml",
+  "title": "YAML",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "x-shared": {
+          "restart": "always",
+          "environment": { "LOG": "info", "RETRIES": 3 }
+        },
+        "services": {
+          "web": {
+            "<<": {
+              "restart": "always",
+              "environment": { "LOG": "info", "RETRIES": 3 }
+            },
+            "image": "example/web:1.10",
+            "ports": ["8080:80", 9090],
+            "command": "serve --port 80\n--verbose\n"
+          },
+          "worker": {
+            "<<": {
+              "restart": "always",
+              "environment": { "LOG": "info", "RETRIES": 3 }
+            },
+            "environment": { "LOG": "info", "RETRIES": 3 },
+            "image": "example/worker",
+            "replicas": 0.5,
+            "debug": false,
+            "labels": null
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# Two services that share their settings.
+x-shared: &shared
+  restart: always
+  environment: &env
+    LOG: info
+    RETRIES: 3
+
+services:
+  web:
+    <<: *shared
+    image: "example/web:1.10"
+    ports: ["8080:80", 9090]
+    command: |
+      serve --port 80
+      --verbose
+  worker:
+    <<: *shared
+    environment: *env
+    image: example/worker
+    replicas: 0.5
+    debug: false
+    labels:

@@ -19,7 +19,11 @@ mod region;
 mod sqlite;
 #[cfg(debug_assertions)]
 mod test_formats;
+mod toml;
+mod tree;
 mod wasm;
+mod xml;
+mod yaml;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -32,6 +36,8 @@ use crate::api::schema::{FormatInfo, InfoPart};
 pub(crate) const HEAD_BYTES: usize = 8192;
 /// The most JSON one file's info may take.
 const MAX_INFO_BYTES: usize = 1_000_000;
+/// The largest file of a [`PARSED`] format.
+const MAX_PARSED_BYTES: u64 = 1024 * 1024;
 /// The most bytes [`Source::bytes`] reads at once, whatever length a file claims.
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes [`Source::bytes`] hands out in one run, all reads together.
@@ -132,16 +138,49 @@ const FORMATS: &[Format] = &[
     },
 ];
 
+/// Text formats, read whole and so only up to [`MAX_PARSED_BYTES`]. A name and
+/// a first look are all that names them, so they are tried after [`FORMATS`].
+const PARSED: &[Format] = &[
+    Format {
+        name: "yaml",
+        endings: &[".yaml", ".yml"],
+        matches: tree::matches,
+        info_first: false,
+        container: false,
+        read: yaml::read,
+    },
+    Format {
+        name: "toml",
+        endings: &[".toml"],
+        matches: tree::matches,
+        info_first: false,
+        container: false,
+        read: toml::read,
+    },
+    Format {
+        name: "xml",
+        endings: &[".xml"],
+        matches: xml::matches,
+        info_first: false,
+        container: false,
+        read: xml::read,
+    },
+];
+
 fn formats() -> impl Iterator<Item = &'static Format> {
     #[cfg(debug_assertions)]
-    return FORMATS.iter().chain(test_formats::FORMATS);
+    return FORMATS.iter().chain(PARSED).chain(test_formats::FORMATS);
     #[cfg(not(debug_assertions))]
-    FORMATS.iter()
+    FORMATS.iter().chain(PARSED)
 }
 
-/// The format a file has, by its name's ending and then its first bytes.
-pub(crate) fn recognize(name: &str, head: &[u8]) -> Option<&'static Format> {
-    recognize_among(formats(), name, head)
+/// The format a file of `size` bytes has, by its name's ending and then its
+/// first bytes. The whole file can still turn out not to read as it.
+pub(crate) fn recognize(name: &str, head: &[u8], size: u64) -> Option<&'static Format> {
+    let too_long = |format: &Format| {
+        size > MAX_PARSED_BYTES && PARSED.iter().any(|parsed| parsed.name == format.name)
+    };
+    recognize_among(formats().filter(|format| !too_long(format)), name, head)
 }
 
 /// The format of a file already known to be an archive.
@@ -221,6 +260,13 @@ impl Source {
         let mut bytes = vec![0; len as usize];
         self.inner.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// The refusal of a file that reads as its format but holds more than an
+    /// info can say. The run ends as if it had read too much.
+    fn too_large(&mut self) -> Malformed {
+        self.overdrawn = true;
+        Malformed
     }
 }
 

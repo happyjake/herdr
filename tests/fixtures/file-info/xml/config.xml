@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Attributes start with @, text beside them is #text. -->
+<project xmlns:x="urn:example" name="demo">
+  <title>A &amp; B &#60;3</title>
+  <x:owner id="7">Example</x:owner>
+  <item size="1">first</item>
+  <item>second</item>
+  <item/>
+  <empty></empty>
+  <flag on="yes"/>
+  <script><![CDATA[if (a < b && c) { }]]></script>
+</project>

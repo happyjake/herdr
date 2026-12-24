@@ -381,6 +381,126 @@ fn a_database_locked_by_a_writer_is_read() {
 }
 
 #[test]
+fn a_text_that_grows_or_nests_without_end_is_too_large() {
+    let dir = TempDir::new("bombs");
+    // Nine aliases of nine aliases, ten levels deep: ten characters each.
+    let mut bomb = "a0: &a0 [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n".to_owned();
+    for level in 1..10 {
+        let below = format!("*a{}", level - 1);
+        let aliases = vec![below; 9].join(", ");
+        bomb.push_str(&format!("a{level}: &a{level} [{aliases}]\n"));
+    }
+    let mut chain = "a0: &a0 [end]\n".to_owned();
+    for level in 1..200 {
+        chain.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+    }
+    let nested = |open: &str, close: &str, depth| open.repeat(depth) + &close.repeat(depth);
+    let block: String = (0..300)
+        .map(|depth| " ".repeat(depth) + "a:\n")
+        .collect::<String>();
+    let started = std::time::Instant::now();
+    for (name, text) in [
+        ("bomb.yaml", bomb),
+        ("chain.yaml", chain),
+        ("itself.yaml", "a: &a [1, *a]\n".to_owned()),
+        ("flow.yaml", nested("[", "]", 65)),
+        ("deeper.yaml", nested("[", "]", 2000)),
+        ("longer.yaml", nested("[\n", "]\n", 100_000)),
+        ("block.yaml", block),
+        ("array.toml", format!("a = {}", nested("[", "]", 64))),
+        ("deeper.toml", format!("a = {}", nested("[", "]", 5000))),
+        ("table.toml", format!("[{}a]\n", "a.".repeat(5000))),
+        ("elements.xml", nested("<a>", "</a>", 65)),
+        ("deeper.xml", nested("<a>", "</a>", 100_000)),
+        ("lists.xml", nested("<a><a/>", "</a>", 40)),
+    ] {
+        assert_eq!(
+            refusal(&dir.file(name, text.as_bytes())),
+            "info_too_large",
+            "{name}"
+        );
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(elapsed < 30.0, "{elapsed}");
+
+    // The deepest that is shown.
+    for (name, text) in [
+        ("flow.yaml", nested("[", "]", 64)),
+        ("array.toml", format!("a = {}", nested("[", "]", 63))),
+        ("elements.xml", nested("<a>", "</a>", 64)),
+    ] {
+        let (status, reply) = info(&dir.file(name, text.as_bytes()));
+        assert_eq!(status, Some(0), "{name}: {reply}");
+        assert_eq!(reply["parts"][0].get("cut"), None, "{name}");
+    }
+}
+
+#[test]
+fn a_text_has_a_tree_up_to_a_size_and_a_long_tree_is_cut() {
+    const BOUND: usize = 1024 * 1024;
+    let dir = TempDir::new("trees");
+    let files = [
+        ("list.yaml", "- \n".repeat(340_000)),
+        ("list.toml", format!("a = [{}]", "1e9,".repeat(250_000))),
+        ("list.xml", format!("<a>{}</a>", "<b/>".repeat(250_000))),
+    ];
+    for (name, text) in files {
+        assert!(
+            (900_000..=BOUND).contains(&text.len()),
+            "{name}: {}",
+            text.len()
+        );
+        let (status, reply) = info(&dir.file(name, text.as_bytes()));
+        assert_eq!(status, Some(0), "{name}: {reply}");
+        let part = &reply["parts"][0];
+        assert_eq!(part["type"], "tree");
+        assert_eq!(part["cut"], true, "{name}");
+        let len = serde_json::to_vec(&reply).unwrap().len();
+        assert!((900_000..=1_000_000).contains(&len), "{name}: {len}");
+
+        let padded = text.clone() + &"\n".repeat(BOUND - text.len());
+        assert_eq!(
+            info(&dir.file(name, padded.as_bytes())).0,
+            Some(0),
+            "{name}"
+        );
+        let over = padded + "\n";
+        assert_eq!(
+            refusal(&dir.file(name, over.as_bytes())),
+            "info_unavailable",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_text_has_a_tree_only_under_its_own_ending_and_root() {
+    let dir = TempDir::new("endings");
+    let tree = |name: &str, text: &[u8]| info(&dir.file(name, text)).1["format"].clone();
+    assert_eq!(tree("a.YML", b"a: 1"), "yaml");
+    assert_eq!(tree("a.xml", b"\xef\xbb\xbf<a/>"), "xml");
+    for (name, text) in [
+        ("a.txt", &b"a: 1"[..]),
+        ("yaml", b"a: 1"),
+        ("empty.yaml", b"\n"),
+        ("binary.yaml", b"a: \0"),
+        ("latin.xml", b"<a>\xe9</a>"),
+        (
+            "drawing.xml",
+            b"<?xml version='1.0'?><!-- a --><svg><a/></svg>",
+        ),
+    ] {
+        assert_eq!(refusal(&dir.file(name, text)), "info_unavailable", "{name}");
+    }
+    // Its root lies past the first look, and it reads as any other XML.
+    let late = format!("<!-- {} --><svg><a/></svg>", "x".repeat(8192));
+    assert_eq!(tree("late.xml", late.as_bytes()), "xml");
+    // A property list is another format's, or none's.
+    let list = b"<?xml version='1.0'?><plist><dict/></plist>";
+    assert_ne!(tree("list.xml", list), "xml");
+}
+
+#[test]
 fn readable_text_names_the_rows_and_the_pages() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho/unsigned");

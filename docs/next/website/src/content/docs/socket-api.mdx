@@ -2513,6 +2513,11 @@ read the file's format, such as `"macho"`. The kind stays the same. Treat
 the source second. The server ignores words in `accept` that it does not
 know. Commit files ignore `accept`.
 
+A text file of up to 1 MiB whose name ends in `.yaml`, `.yml`, `.toml`, or
+`.xml` has that `format`. The open does not parse it: one that does not read
+as its format answers `info_malformed` when its info is asked, and its text
+is in the open's reply either way. An SVG has no `format`.
+
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
 use ordinary text windows. At preview level 1, PDF carries `application/pdf` with
@@ -2631,6 +2636,22 @@ too long, the count reads `at least N rows` and the `table` has `cut: true`.
 The server reads only the database file, takes no lock, and leaves nothing
 beside it. For a database in WAL mode the info says that recent changes may not
 be shown.
+
+It reads `.yaml`, `.yml`, `.toml`, and `.xml` files into one `tree` each:
+
+- A date is text. So is an integer past 2^53 or a number that is not finite.
+- Several YAML documents are a list of them. An alias is a copy of what it
+  names, a merge key stays under `<<`, `!!binary` is `<data, N bytes>`, and
+  any other tag is an object with the tag as its key: `{"!Ref": "Bucket"}`.
+- An XML attribute is a key that starts with `@`, and the text beside
+  attributes or children is `#text`: `<a id="7">x</a>` is
+  `{"a": {"@id": "7", "#text": "x"}}`. An element with only text is that
+  text, and an empty one is `null`. Children that share a name are a list,
+  and so are the pieces of a text between children. Entities the document
+  declares stay as written.
+- A file longer than the result allows is cut and says `cut: true`. One that
+  nests more than 64 deep, or whose YAML aliases outgrow the result, is
+  `info_too_large`.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most

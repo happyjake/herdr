@@ -496,7 +496,7 @@ impl OpenState {
             kind
         };
         if params.accepts("info") {
-            if let Some(format) = kind.format(path, &prefix) {
+            if let Some(format) = kind.format(path, &prefix, file.size) {
                 file.format = Some(format.name.into());
                 file.info_first = format.info_first && matches!(kind, Sniffed::Text);
             }
@@ -557,11 +557,12 @@ impl OpenState {
                     &self.text_windows,
                 )?;
                 // Bytes past the sniffed ones can still turn out not to be text.
-                if let (TextPreview::Window(file, None), Some(media_type)) =
-                    (&mut preview, binary_model)
-                {
-                    file.kind = PaneFileKind::Model;
-                    file.media_type = media_type.into();
+                if let TextPreview::Window(file, None) = &mut preview {
+                    file.format = None;
+                    if let Some(media_type) = binary_model {
+                        file.kind = PaneFileKind::Model;
+                        file.media_type = media_type.into();
+                    }
                 }
                 trace.kind = Some(preview.kind());
                 return preview.encode(id, head_b64);
@@ -742,10 +743,15 @@ impl Sniffed {
 
     /// The format whose info stands for a file of this kind. The kinds a
     /// client draws itself have none.
-    fn format(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
+    fn format(
+        &self,
+        path: &Path,
+        prefix: &[u8],
+        size: u64,
+    ) -> Option<&'static crate::file_info::Format> {
         let name = path.file_name()?.to_string_lossy();
         match self {
-            Self::Text | Self::Other(_) => crate::file_info::recognize(&name, prefix),
+            Self::Text | Self::Other(_) => crate::file_info::recognize(&name, prefix, size),
             Self::Archive(_) => crate::file_info::recognize_archive(&name, prefix),
             Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
         }

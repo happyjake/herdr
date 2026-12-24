@@ -1,0 +1,23 @@
+exact: 9007199254740992
+past exact: 9007199254740993
+hex: 0xff
+octal: 0o17
+float: 0.1
+large: 6.02e23
+infinite: -.inf
+not a number: .nan
+nothing: ~
+quoted number: "12"
+text by tag: !!str 12
+number by tag: !!int "12"
+date: 2026-12-24
+time: 2026-12-24T10:00:00Z
+data: !!binary |
+  aGVs
+  bG8=
+own tag: !Ref Bucket
+own list: !Join [",", [a, b]]
+yes: no
+1.10: a key as it is written
+? [a, b]
+: a list as a key

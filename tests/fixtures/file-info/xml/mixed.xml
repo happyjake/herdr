@@ -1,0 +1,8 @@
+<!DOCTYPE note [
+  <!ENTITY who "someone">
+  <!ENTITY more "&who;&who;&who;&who;">
+]>
+<note to="&who;">
+  Hello <b>big</b> world<!-- a comment ends no text -->, says &more;<?skip this?>.
+  <text>no attribute</text>
+</note>

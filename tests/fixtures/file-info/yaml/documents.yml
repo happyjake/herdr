@@ -1,0 +1,9 @@
+---
+kind: Service
+port: 80
+---
+- one
+- two
+---
+just text
+...

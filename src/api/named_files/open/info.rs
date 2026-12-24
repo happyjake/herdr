@@ -107,7 +107,9 @@ impl OpenState {
                 }
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
-                let format = kind.format(path, &prefix).ok_or(Failure::InfoUnavailable)?;
+                let format = kind
+                    .format(path, &prefix, opened.facts.size)
+                    .ok_or(Failure::InfoUnavailable)?;
                 trace.kind = Some(match kind {
                     Sniffed::Text => PaneFileKind::Text,
                     Sniffed::Archive(_) => PaneFileKind::Archive,
@@ -165,7 +167,7 @@ mod tests {
             parts: Vec::new(),
             pages: Default::default(),
         };
-        let format = crate::file_info::recognize("", &[0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        let format = crate::file_info::recognize("", &[0xcf, 0xfa, 0xed, 0xfe], 4).unwrap();
         let cache = Cache::default();
         for size in 0..CACHED_INFOS as u64 {
             facts.size = size;

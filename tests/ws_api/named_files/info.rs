@@ -7,6 +7,8 @@ mod macho_fixture;
 mod plist;
 #[path = "info/sqlite.rs"]
 mod sqlite;
+#[path = "info/trees.rs"]
+mod trees;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

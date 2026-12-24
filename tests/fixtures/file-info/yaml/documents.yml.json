@@ -1,0 +1,10 @@
+{
+  "format": "yaml",
+  "title": "YAML, 3 documents",
+  "parts": [
+    {
+      "type": "tree",
+      "value": [{ "kind": "Service", "port": 80 }, ["one", "two"], "just text"]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "format": "toml",
+  "title": "TOML",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "title": "example",
+        "dotted.key": "C:\\path",
+        "package": {
+          "version": "1.10.0",
+          "published": "2026-12-24T10:00:00+08:00",
+          "day": "2026-12-24",
+          "at": "07:32:00",
+          "owner": { "name": "Example" }
+        },
+        "limits": {
+          "exact": 9007199254740992,
+          "past-exact": "-9007199254740993",
+          "mask": 255,
+          "ratio": 0.25,
+          "top": "inf",
+          "low": "-inf",
+          "unknown": "nan",
+          "on": true
+        },
+        "target": [
+          { "name": "first", "flags": ["a", ["b", 1]] },
+          {
+            "name": "second",
+            "point": { "x": 1, "y": 2 },
+            "notes": "two\nlines"
+          }
+        ]
+      }
+    }
+  ]
+}

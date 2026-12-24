@@ -1,0 +1,31 @@
+{
+  "format": "yaml",
+  "title": "YAML",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "exact": 9007199254740992,
+        "past exact": "9007199254740993",
+        "hex": 255,
+        "octal": 15,
+        "float": 0.1,
+        "large": 6.02e23,
+        "infinite": "-.inf",
+        "not a number": ".nan",
+        "nothing": null,
+        "quoted number": "12",
+        "text by tag": "12",
+        "number by tag": 12,
+        "date": "2026-12-24",
+        "time": "2026-12-24T10:00:00Z",
+        "data": "<data, 5 bytes>",
+        "own tag": { "!Ref": "Bucket" },
+        "own list": { "!Join": [",", ["a", "b"]] },
+        "yes": "no",
+        "1.10": "a key as it is written",
+        "[\"a\",\"b\"]": "a list as a key"
+      }
+    }
+  ]
+}

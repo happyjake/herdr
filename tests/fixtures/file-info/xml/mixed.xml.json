@@ -1,0 +1,17 @@
+{
+  "format": "xml",
+  "title": "XML",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "note": {
+          "@to": "&who;",
+          "#text": ["Hello", "world, says &more;."],
+          "b": "big",
+          "text": "no attribute"
+        }
+      }
+    }
+  ]
+}

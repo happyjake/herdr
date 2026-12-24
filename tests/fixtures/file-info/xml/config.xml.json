@@ -1,0 +1,21 @@
+{
+  "format": "xml",
+  "title": "XML",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "project": {
+          "@xmlns:x": "urn:example",
+          "@name": "demo",
+          "title": "A & B <3",
+          "x:owner": { "@id": "7", "#text": "Example" },
+          "item": [{ "@size": "1", "#text": "first" }, "second", null],
+          "empty": null,
+          "flag": { "@on": "yes" },
+          "script": "if (a < b && c) { }"
+        }
+      }
+    }
+  ]
+}
