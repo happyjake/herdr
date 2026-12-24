@@ -557,12 +557,11 @@ impl OpenState {
                     &self.text_windows,
                 )?;
                 // Bytes past the sniffed ones can still turn out not to be text.
-                if let TextPreview::Window(file, None) = &mut preview {
-                    file.format = None;
-                    if let Some(media_type) = binary_model {
-                        file.kind = PaneFileKind::Model;
-                        file.media_type = media_type.into();
-                    }
+                if let (TextPreview::Window(file, None), Some(media_type)) =
+                    (&mut preview, binary_model)
+                {
+                    file.kind = PaneFileKind::Model;
+                    file.media_type = media_type.into();
                 }
                 trace.kind = Some(preview.kind());
                 return preview.encode(id, head_b64);
@@ -751,7 +750,10 @@ impl Sniffed {
     ) -> Option<&'static crate::file_info::Format> {
         let name = path.file_name()?.to_string_lossy();
         match self {
-            Self::Text | Self::Other(_) => crate::file_info::recognize(&name, prefix, size),
+            Self::Text => crate::file_info::recognize(&name, prefix, size),
+            Self::Other(_) => {
+                crate::file_info::recognize(&name, prefix, size).filter(|format| !format.is_text())
+            }
             Self::Archive(_) => crate::file_info::recognize_archive(&name, prefix),
             Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
         }

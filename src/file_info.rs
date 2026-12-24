@@ -167,6 +167,13 @@ const PARSED: &[Format] = &[
     },
 ];
 
+impl Format {
+    /// Whether only a text file has this format.
+    pub(crate) fn is_text(&self) -> bool {
+        PARSED.iter().any(|parsed| parsed.name == self.name)
+    }
+}
+
 fn formats() -> impl Iterator<Item = &'static Format> {
     #[cfg(debug_assertions)]
     return FORMATS.iter().chain(PARSED).chain(test_formats::FORMATS);
@@ -177,10 +184,8 @@ fn formats() -> impl Iterator<Item = &'static Format> {
 /// The format a file of `size` bytes has, by its name's ending and then its
 /// first bytes. The whole file can still turn out not to read as it.
 pub(crate) fn recognize(name: &str, head: &[u8], size: u64) -> Option<&'static Format> {
-    let too_long = |format: &Format| {
-        size > MAX_PARSED_BYTES && PARSED.iter().any(|parsed| parsed.name == format.name)
-    };
-    recognize_among(formats().filter(|format| !too_long(format)), name, head)
+    let formats = formats().filter(|format| size <= MAX_PARSED_BYTES || !format.is_text());
+    recognize_among(formats, name, head)
 }
 
 /// The format of a file already known to be an archive.
