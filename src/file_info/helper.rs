@@ -1,0 +1,216 @@
+//! The helper process: this program run once more, for one request about one file.
+//!
+//! The child gets the open file as its standard input and never a path. It
+//! answers on its standard output: a line naming its build, then the answer.
+//! The parent bounds how long it waits and how much it reads, and kills a
+//! child that overruns either.
+
+use std::io::{self, Read as _, Write as _};
+use std::process::{Child, Stdio};
+use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::{cut_to_fit, formats, Format, Source, MAX_INFO_BYTES};
+use crate::api::schema::FormatInfo;
+
+/// The hidden subcommand a child runs.
+pub(crate) const COMMAND: &str = "file-helper";
+/// How long a whole request may take, the wait for a turn included.
+pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
+/// How many helpers one process runs at once.
+const HELPERS: usize = 2;
+
+/// What a child is asked, passed as one JSON argument.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Request {
+    /// Read the file's info with the named format's reader.
+    Info { format: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InfoAnswer {
+    Info(FormatInfo),
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Busy,
+    Timeout,
+    TooLarge,
+    Malformed,
+    Crashed,
+    Unavailable,
+}
+
+impl Refusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Busy => "file_busy",
+            Self::Timeout => "info_timeout",
+            Self::TooLarge => "info_too_large",
+            Self::Malformed => "info_malformed",
+            Self::Crashed => "info_crashed",
+            Self::Unavailable => "helper_unavailable",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Busy => "the server is at its limit of format readers",
+            Self::Timeout => "the file took too long to read",
+            Self::TooLarge => "the file's info is too large",
+            Self::Malformed => "the file does not read as its format",
+            Self::Crashed => "the format reader stopped",
+            Self::Unavailable => "the file helper is missing or is another build",
+        }
+    }
+}
+
+/// Read `file`'s info in a child process.
+pub(crate) fn info(
+    format: &Format,
+    file: std::fs::File,
+    deadline: Instant,
+) -> Result<FormatInfo, Refusal> {
+    let request = Request::Info {
+        format: format.name.into(),
+    };
+    // The answer's own JSON around the info.
+    let body = run(&request, file, deadline, MAX_INFO_BYTES + 16)?;
+    match serde_json::from_slice(&body) {
+        Ok(InfoAnswer::Info(info)) => Ok(info),
+        Ok(InfoAnswer::Malformed) => Err(Refusal::Malformed),
+        Err(_) => Err(Refusal::Crashed),
+    }
+}
+
+/// Run one child to its end. Gives everything it wrote after its build line,
+/// at most `max_bytes`; an answer cut short by a crash comes back as it is.
+fn run(
+    request: &Request,
+    file: std::fs::File,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Refusal> {
+    let _turn = TURNS.take(deadline).ok_or(Refusal::Busy)?;
+    let executable = crate::api::server_executable_path().ok_or(Refusal::Unavailable)?;
+    let request = serde_json::to_string(request).map_err(|_| Refusal::Unavailable)?;
+    let mut command = crate::noninteractive_process::command(executable);
+    command
+        .args([COMMAND, &request])
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::platform::git_job::configure(&mut command);
+    let mut child = KillOnDrop(command.spawn().map_err(|_| Refusal::Unavailable)?);
+    let stdout = child.0.stdout.take().ok_or(Refusal::Unavailable)?;
+
+    let build_line = build_line();
+    let limit = build_line.len() + max_bytes;
+    let (send, answer) = mpsc::channel();
+    // Ends when the child does, which is no later than this function's return.
+    crate::thread_spawn::spawn_named("herdr-file-helper", move || {
+        let mut bytes = Vec::new();
+        let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
+        let _ = send.send(read.map(|_| bytes));
+    })
+    .map_err(|_| Refusal::Unavailable)?;
+    let bytes = answer
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| Refusal::Timeout)?
+        .map_err(|_| Refusal::Crashed)?;
+    let body = bytes
+        .strip_prefix(build_line.as_bytes())
+        .ok_or(Refusal::Unavailable)?;
+    if body.len() > max_bytes {
+        return Err(Refusal::TooLarge);
+    }
+    Ok(body.to_vec())
+}
+
+fn build_line() -> String {
+    let committed_at = crate::build_info::committed_at().map_or(0, |stamp| stamp.get());
+    format!(
+        "herdr {} {committed_at}\n",
+        crate::build_info::version().replace('\n', " ")
+    )
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        crate::platform::git_job::kill(&mut self.0);
+        let _ = self.0.wait();
+    }
+}
+
+static TURNS: Turns = Turns {
+    free: Mutex::new(HELPERS),
+    freed: Condvar::new(),
+};
+
+struct Turns {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct Turn(&'static Turns);
+
+impl Turns {
+    fn take(&'static self, deadline: Instant) -> Option<Turn> {
+        let free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (mut free, _) = self
+            .freed
+            .wait_timeout_while(free, left, |free| *free == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *free = free.checked_sub(1)?;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The child's side: answer the one request in `args` about standard input.
+pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
+    // Outlives no parent that died before it could kill this process.
+    crate::thread_spawn::spawn_named("herdr-file-helper-limit", || {
+        std::thread::sleep(TIME_LIMIT * 2);
+        std::process::exit(1);
+    })?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(build_line().as_bytes())?;
+    stdout.flush()?;
+    let [request] = args else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    match serde_json::from_str(request)? {
+        Request::Info { format } => {
+            let format = formats()
+                .find(|known| known.name == format)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let file = crate::platform::named_file::standard_input()?;
+            let answer = match (format.read)(&mut Source::new(file)?) {
+                Ok(mut info) => {
+                    info.format = format.name.into();
+                    cut_to_fit(&mut info, MAX_INFO_BYTES)?;
+                    InfoAnswer::Info(info)
+                }
+                Err(super::Malformed) => InfoAnswer::Malformed,
+            };
+            serde_json::to_writer(&mut stdout, &answer)?;
+        }
+    }
+    stdout.flush()
+}

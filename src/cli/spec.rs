@@ -42,6 +42,20 @@ pub(super) fn command() -> Command {
                 .subcommand(Command::new("plan").about("List candidates and spared panes")),
         )
         .subcommand(api_command())
+        .subcommand(
+            Command::new("file")
+                .about("Read files without a server")
+                .subcommand(
+                    Command::new("info")
+                        .about("Print what a file's format says about it")
+                        .arg(
+                            Arg::new("path")
+                                .required(true)
+                                .value_hint(ValueHint::FilePath),
+                        )
+                        .arg(json_flag()),
+                ),
+        )
         .subcommand(workspace_command())
         .subcommand(worktree_command())
         .subcommand(tab_command())

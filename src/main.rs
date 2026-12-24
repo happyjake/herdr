@@ -23,6 +23,7 @@ mod config;
 mod copy_mode;
 mod detect;
 mod events;
+mod file_info;
 use ghostty_vt as ghostty;
 mod handoff_runtime;
 mod input;
@@ -588,6 +589,10 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
+    // A child that reads one file for its parent, before any launch setup.
+    if raw_args.get(1).map(String::as_str) == Some(file_info::helper::COMMAND) {
+        return file_info::helper::run_child(&raw_args[2..]);
+    }
     #[cfg(windows)]
     if let Some(result) = platform::maybe_activate_desktop_notification(&raw_args) {
         return result;
@@ -690,6 +695,7 @@ fn main() -> io::Result<()> {
         println!("       herdr server stop");
         println!("       herdr server reload-config");
         println!("       herdr api <subcommand> ...");
+        println!("       herdr file info <path> [--json]");
         println!("       herdr completion <shell>");
         println!("       herdr config <subcommand> ...");
         println!("       herdr channel <subcommand> ...");

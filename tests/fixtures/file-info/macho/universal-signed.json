@@ -1,0 +1,28 @@
+{
+  "format": "macho",
+  "title": "Mach-O executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "Mach-O universal" },
+      { "label": "Type", "value": "executable" },
+      { "label": "CPU", "value": "x86_64 · arm64" },
+      { "label": "Minimum OS", "value": "macOS 10.15 (x86_64) · macOS 14.0 (arm64)" },
+      { "label": "Links", "value": "2 libraries", "to": "links" },
+      { "label": "Build ID (x86_64)", "value": "C9C4D8CB-CCCD-4E56-AC04-B0807C7A9898", "mono": true },
+      { "label": "Build ID (arm64)", "value": "545127DF-5CA4-4A07-87B0-4B6C42418309", "mono": true },
+      { "label": "Stripped", "value": "no (x86_64) · yes (arm64)" }
+    ] },
+    { "type": "rows", "title": "Signature", "rows": [
+      { "label": "Signed by", "value": "ad hoc (x86_64) · Developer ID Application: Example Corp (ABCDE12345) (arm64)" },
+      { "label": "Hardened runtime", "value": "yes" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": [
+        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        "/usr/lib/libSystem.B.dylib"
+      ] }
+    ] }
+  }
+}

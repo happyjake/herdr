@@ -1,0 +1,24 @@
+{
+  "format": "macho",
+  "title": "Mach-O library",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "Mach-O 64-bit" },
+      { "label": "Type", "value": "library" },
+      { "label": "CPU", "value": "arm64" },
+      { "label": "Minimum OS", "value": "macOS 12.3" },
+      { "label": "Links", "value": "1 library", "to": "links" },
+      { "label": "Build ID", "value": "CCAC5972-931D-3845-91F4-AACE827478B3", "mono": true },
+      { "label": "Stripped", "value": "yes" }
+    ] },
+    { "type": "rows", "title": "Signature", "rows": [
+      { "label": "Signed by", "value": "ad hoc" },
+      { "label": "Hardened runtime", "value": "no" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["/usr/lib/libSystem.B.dylib"] }
+    ] }
+  }
+}

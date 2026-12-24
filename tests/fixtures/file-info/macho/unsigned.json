@@ -1,0 +1,23 @@
+{
+  "format": "macho",
+  "title": "Mach-O executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "Mach-O 64-bit" },
+      { "label": "Type", "value": "executable" },
+      { "label": "CPU", "value": "x86_64" },
+      { "label": "Minimum OS", "value": "macOS 11.0" },
+      { "label": "Links", "value": "1 library", "to": "links" },
+      { "label": "Build ID", "value": "DF81FF78-A310-4E09-BD03-CF55689C82CA", "mono": true },
+      { "label": "Stripped", "value": "no" }
+    ] },
+    { "type": "rows", "title": "Signature", "rows": [
+      { "label": "Signed by", "value": "not signed" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["/usr/lib/libSystem.B.dylib"] }
+    ] }
+  }
+}

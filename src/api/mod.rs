@@ -30,7 +30,9 @@ pub(crate) use pi_models::warm as warm_pi_models;
 pub(crate) use search_sessions::handle_active_session_snapshot;
 pub use server::ServerHandle;
 pub(crate) use server::{api_method_name, start_server_with_stop_control};
-pub(crate) use server_executable::initialize as initialize_server_executable;
+pub(crate) use server_executable::{
+    initialize as initialize_server_executable, path_for_pong as server_executable_path,
+};
 pub(crate) use server_name::resolve_server_name;
 pub use server_name::SharedServerName;
 pub use server_reach::SharedServerReach;

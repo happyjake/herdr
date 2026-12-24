@@ -133,6 +133,14 @@ herdr server reload-agent-manifests
 
 `herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes. `agent-manifests` shows the active agent detection manifest sources, cached remote versions, and last remote update results. `update-agent-manifests` fetches remote manifest updates immediately, reloads them into the running server, and prints the updated manifest status; pass `--json` for the raw status response. `reload-agent-manifests` reloads agent detection manifests into the running server after local override edits.
 
+## File info
+
+```bash
+herdr file info <path> [--json]
+```
+
+`herdr file info` prints what a file's format says about it: for a Mach-O executable or library, its CPUs, minimum OS, linked libraries, build id and signer. It needs no running server and reads any file you can read. Pass `--json` for the result `pane.file.info` returns, without its `type`. On a refusal it exits 1, and with `--json` it prints `{"error":{"code":"info_unavailable","message":"..."}}`.
+
 ## Pairing
 
 ```bash

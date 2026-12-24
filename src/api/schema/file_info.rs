@@ -1,0 +1,112 @@
+//! What a format reader found in a file, in one vocabulary for every format.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileInfoParams {
+    pub pane_id: String,
+    pub file_id: String,
+    pub version: String,
+}
+
+/// The info of one file. Clients draw the parts and need not know the format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FormatInfo {
+    /// The format's short name. Clients treat it as an opaque word.
+    pub format: String,
+    pub title: String,
+    pub parts: Vec<InfoPart>,
+    /// Further pages, by the key a row's `to` names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<String, InfoPage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InfoPage {
+    pub title: String,
+    pub parts: Vec<InfoPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InfoPart {
+    Rows {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        rows: Vec<InfoRow>,
+    },
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        items: Vec<String>,
+        /// How many items there are, when the list was cut.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+    },
+    Tree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Any JSON, nested at most 64 deep.
+        value: serde_json::Value,
+        /// The reader stopped early.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    },
+    Table {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        columns: Vec<String>,
+        rows: Vec<Vec<Option<InfoCell>>>,
+        /// How many rows there are, when the table was cut.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+    },
+    Picture {
+        media_type: String,
+        b64: String,
+        px: [u32; 2],
+        alt: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InfoRow {
+    pub label: String,
+    pub value: String,
+    /// The key of the page this row leads to, or `@entries` for the archive's contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Draw the value in the fixed-width face.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mono: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum InfoCell {
+    Text(String),
+    Number(serde_json::Number),
+}
+
+impl InfoRow {
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            to: None,
+            mono: false,
+        }
+    }
+
+    pub fn to(mut self, page: &str) -> Self {
+        self.to = Some(page.into());
+        self
+    }
+
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+}
