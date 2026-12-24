@@ -8,6 +8,7 @@ mod signing;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+use super::listing::{self, EntryPath};
 use super::{display, Format, Malformed, Source};
 use crate::api::named_files::archive::{self, zip, Entry, Parsed, Sink, Stop};
 use crate::api::schema::{FormatInfo, InfoPart, InfoRow};
@@ -86,17 +87,33 @@ fn too_large(source: &mut Source) -> Malformed {
     Malformed
 }
 
-/// Look at the stored name and the place of every file in the index, in its
-/// order, and give the index's own count of its entries.
-fn walk(source: &mut Source, each: impl FnMut(&[u8], zip::Place)) -> Result<u64, Malformed> {
+/// A file in the package that has something to tell.
+struct Found {
+    path: EntryPath,
+    place: zip::Place,
+}
+
+impl Found {
+    fn new(entry: &Entry<'_>, place: zip::Place) -> Parsed<Self> {
+        let path = listing::entry_path(entry)?;
+        Ok(Self { path, place })
+    }
+}
+
+/// Look at every file in the index and its place, in the index's order, and
+/// give the index's own count of its entries.
+fn walk(
+    source: &mut Source,
+    each: impl FnMut(&Entry<'_>, zip::Place) -> Parsed<()>,
+) -> Result<u64, Malformed> {
     struct Files<F> {
         each: F,
         next: Option<zip::Place>,
         total: u64,
     }
 
-    impl<F: FnMut(&[u8], zip::Place)> Sink for Files<F> {
-        const NAME_BYTES: usize = 0;
+    impl<F: FnMut(&Entry<'_>, zip::Place) -> Parsed<()>> Sink for Files<F> {
+        const NAME_BYTES: usize = listing::NAME_BYTES;
 
         fn total(&mut self, count: u64) {
             self.total = count;
@@ -108,7 +125,7 @@ fn walk(source: &mut Source, each: impl FnMut(&[u8], zip::Place)) -> Result<u64,
 
         fn push(&mut self, entry: Entry<'_>) -> Parsed<bool> {
             if let Some(place) = self.next.take().filter(|_| !entry.dir) {
-                (self.each)(entry.stored, place);
+                (self.each)(&entry, place)?;
             }
             Ok(true)
         }
@@ -123,7 +140,10 @@ fn walk(source: &mut Source, each: impl FnMut(&[u8], zip::Place)) -> Result<u64,
     Ok(files.total)
 }
 
-fn content(source: &mut Source, place: zip::Place) -> Result<Vec<u8>, Malformed> {
+/// The content of an entry, which the info then comes from.
+fn content(source: &mut Source, entry: Found) -> Result<Vec<u8>, Malformed> {
+    let Found { path, place } = entry;
+    source.tells_of(path)?;
     zipped(source, |mut zip| {
         zip::content(&mut zip, place, MAX_CONTENT_BYTES)
     })
@@ -233,9 +253,13 @@ mod tests {
 
     fn content_of(file: File) -> (Result<usize, Malformed>, bool) {
         let mut source = source(zip_of(&[file], b""));
-        let mut place = None;
-        assert_eq!(walk(&mut source, |_, at| place = Some(at)), Ok(1));
-        let len = content(&mut source, place.unwrap()).map(|bytes| bytes.len());
+        let mut found = None;
+        let total = walk(&mut source, |entry, place| {
+            found = Some(Found::new(entry, place)?);
+            Ok(())
+        });
+        assert_eq!(total, Ok(1));
+        let len = content(&mut source, found.unwrap()).map(|bytes| bytes.len());
         (len, source.overdrawn)
     }
 
@@ -277,11 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn an_info_comes_from_a_bounded_number_of_entries() {
+        let mut source = source(Vec::new());
+        let entry = EntryPath {
+            text: "a".into(),
+            stored: None,
+            spelling: None,
+        };
+        for _ in 0..32 {
+            assert_eq!(source.tells_of(entry.clone()), Ok(()));
+        }
+        assert!(!source.overdrawn);
+        assert_eq!(source.tells_of(entry), Err(Malformed));
+        assert!(source.overdrawn);
+    }
+
+    #[test]
     fn what_a_package_reads_counts_against_the_run() {
         let mut source = source(zip_of(&[file("a", b""), file("b", b"")], b""));
         // Room for the longest read, the whole file, and not for all of them.
         source.left = source.size + 100;
-        assert_eq!(walk(&mut source, |_, _| {}), Err(Malformed));
+        assert_eq!(walk(&mut source, |_, _| Ok(())), Err(Malformed));
         assert!(source.overdrawn);
     }
 }

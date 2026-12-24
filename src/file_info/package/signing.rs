@@ -5,7 +5,7 @@ use sha2::{Digest as _, Sha256};
 use super::super::macho::signature::{certificate_name, signer_certificate};
 use super::super::macho::Fields;
 use super::super::region::Region;
-use super::{content, too_large, zip, zipped, Malformed, Source};
+use super::{content, too_large, zip, zipped, Found, Malformed, Source};
 use crate::api::schema::InfoRow;
 
 const MAGIC: &[u8] = b"APK Sig Block 42";
@@ -31,7 +31,7 @@ pub(super) fn is_block_file(name: &[u8]) -> bool {
 /// index or, without one, from the entry `block_file`.
 pub(super) fn rows(
     source: &mut Source,
-    block_file: Option<zip::Place>,
+    block_file: Option<Found>,
 ) -> Result<Vec<InfoRow>, Malformed> {
     if let Some(certificate) = in_block(source)? {
         return Ok(name(Some(&certificate)));

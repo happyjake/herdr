@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::super::plist;
-use super::{content, contents, display, info, stated, too_large, walk};
+use super::{content, contents, display, info, stated, too_large, walk, Found};
 use super::{Malformed, Source, MAX_CONTENT_BYTES};
 use crate::api::schema::{FormatInfo, InfoRow};
 
@@ -16,21 +16,22 @@ pub(super) fn app_folder(name: &[u8]) -> Option<&[u8]> {
 }
 
 pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
-    let mut app: Option<(Vec<u8>, _)> = None;
-    let total = walk(source, |name, place| {
-        let Some(folder) = app_folder(name) else {
-            return;
+    let mut app: Option<(Vec<u8>, Found)> = None;
+    let total = walk(source, |entry, place| {
+        let Some(folder) = app_folder(entry.stored) else {
+            return Ok(());
         };
         // The first app is the one told, and of two entries with one name the
         // later one counts.
         match &mut app {
-            None => app = Some((folder.to_owned(), place)),
-            Some((known, at)) if known == folder => *at = place,
+            None => app = Some((folder.to_owned(), Found::new(entry, place)?)),
+            Some((known, list)) if known == folder => *list = Found::new(entry, place)?,
             Some(_) => {}
         }
+        Ok(())
     })?;
-    let (folder, place) = app.ok_or(Malformed)?;
-    let bytes = content(source, place)?;
+    let (folder, list) = app.ok_or(Malformed)?;
+    let bytes = content(source, list)?;
     let tree = plist::tree(&bytes, MAX_CONTENT_BYTES as usize)?;
     let Value::Object(app) = &tree.value else {
         return Err(Malformed);

@@ -37,6 +37,8 @@ use serde::Serialize;
 
 use crate::api::schema::{FormatInfo, InfoPart};
 
+use listing::EntryPath;
+
 /// How much of a file's start a format is recognized by.
 pub(crate) const HEAD_BYTES: usize = 8192;
 /// The most JSON one file's info may take.
@@ -48,6 +50,8 @@ const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes [`Source::bytes`] hands out in one run, all reads together.
 /// This bounds what a reader can hold, whatever counts and offsets a file claims.
 const READ_BUDGET: u64 = 64 * 1024 * 1024;
+/// The most entries of an archive one info may be read from.
+const MAX_ORIGINS: usize = 32;
 const MAX_PICTURE_BYTES: usize = 262_144;
 const MAX_PICTURE_PIXELS: u64 = 4_194_304;
 
@@ -281,6 +285,9 @@ struct Source {
     /// The reader asked for more than one read or the whole run may take. The
     /// run then ends as too large, whatever the reader made of the refusal.
     overdrawn: bool,
+    /// The entries of the archive that this run told something of. Only the
+    /// server knows which entries are locked, so it gets to see these.
+    origins: Vec<EntryPath>,
 }
 
 impl Source {
@@ -292,7 +299,18 @@ impl Source {
             size,
             left: READ_BUDGET,
             overdrawn: false,
+            origins: Vec::new(),
         })
+    }
+
+    /// Note an entry before anything in it, or its name, goes into the info.
+    fn tells_of(&mut self, entry: EntryPath) -> Result<(), Malformed> {
+        if self.origins.len() == MAX_ORIGINS {
+            self.overdrawn = true;
+            return Err(Malformed);
+        }
+        self.origins.push(entry);
+        Ok(())
     }
 
     /// Whether a range the file names lies inside it.

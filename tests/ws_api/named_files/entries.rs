@@ -11,7 +11,7 @@ fn deflate(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A zip whose entries can be read back, each last changed on 1980-01-01.
-fn zip(contents: &[Content<'_>]) -> Vec<u8> {
+pub(super) fn zip(contents: &[Content<'_>]) -> Vec<u8> {
     let (mut bytes, mut index) = (Vec::new(), Vec::new());
     for (name, content) in contents {
         let packed = content.map(deflate).unwrap_or_default();

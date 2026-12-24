@@ -300,7 +300,7 @@ fn question(
 /// Whether the secret rules refuse the entry where it is, or by a folder its
 /// stored path passes on the way there. Backslashes are tried as separators
 /// too, whatever wrote the archive: many writers on Windows leave them in.
-fn is_secret(policy: &Policy, path: &EntryPath, dir: bool) -> bool {
+pub(super) fn is_secret(policy: &Policy, path: &EntryPath, dir: bool) -> bool {
     let stored = path.spelling.as_deref().unwrap_or(&path.text);
     policy.refuses_entry(&path.text, dir)
         || path.spelling.is_some() && policy.refuses_entry(stored, dir)

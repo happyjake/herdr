@@ -19,6 +19,9 @@ use crate::api::named_files::archive::{
 pub(crate) const MAX_ENTRIES: usize = 500;
 /// The longest path an entry may have, as text.
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
+/// How much of an entry's name a path is made from. One more than fits, so that
+/// a longer name shows.
+pub(super) const NAME_BYTES: usize = MAX_PATH_BYTES + 1;
 /// How many folders deep an entry may sit.
 pub(crate) const MAX_FOLDERS: usize = 128;
 /// How much of a zip is read for its index.
@@ -184,31 +187,19 @@ impl Node {
 }
 
 impl Sink for Tree {
-    // One more than fits, so that a longer name shows.
-    const NAME_BYTES: usize = MAX_PATH_BYTES + 1;
+    const NAME_BYTES: usize = NAME_BYTES;
 
     fn total(&mut self, count: u64) {
         self.total = Some(count);
     }
 
     fn push(&mut self, entry: Entry<'_>) -> Parsed<bool> {
-        let (mut name, mut stored) = (Cow::Borrowed(entry.name), Cow::Borrowed(entry.stored));
-        if entry.backslashes {
-            name = Cow::Owned(name.replace('\\', "/"));
-            for byte in stored.to_mut() {
-                if *byte == b'\\' {
-                    *byte = b'/';
-                }
-            }
-        }
-        if name.len().max(stored.len()) > MAX_PATH_BYTES {
-            return Err(Stop::Limit);
-        }
         let Resolved {
             path,
             text,
             spelling,
-        } = resolve(&stored, &name)?;
+            dir,
+        } = resolve_entry(&entry)?;
         self.read = true;
         if path.is_empty() {
             // The archive's own top folder.
@@ -220,7 +211,7 @@ impl Sink for Tree {
         let node = self.nodes.entry(path).or_default();
         node.text = other;
         node.spelling = spelling.map(String::into_boxed_str);
-        node.dir = entry.dir || name.ends_with('/');
+        node.dir = dir;
         node.facts = Facts {
             size: exact(entry.size),
             packed: entry.packed.and_then(exact),
@@ -234,6 +225,42 @@ struct Resolved {
     path: Vec<u8>,
     text: String,
     spelling: Option<String>,
+    dir: bool,
+}
+
+/// Where a listing puts this entry, for a reader that takes it from the same
+/// walk. Its name has to come with [`NAME_BYTES`] of it.
+pub(super) fn entry_path(entry: &Entry<'_>) -> Parsed<EntryPath> {
+    let Resolved {
+        path,
+        text,
+        spelling,
+        ..
+    } = resolve_entry(entry)?;
+    Ok(EntryPath {
+        stored: (path != text.as_bytes()).then_some(path),
+        text,
+        spelling,
+    })
+}
+
+fn resolve_entry(entry: &Entry<'_>) -> Parsed<Resolved> {
+    let (mut name, mut stored) = (Cow::Borrowed(entry.name), Cow::Borrowed(entry.stored));
+    if entry.backslashes {
+        name = Cow::Owned(name.replace('\\', "/"));
+        for byte in stored.to_mut() {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    if name.len().max(stored.len()) > MAX_PATH_BYTES {
+        return Err(Stop::Limit);
+    }
+    Ok(Resolved {
+        dir: entry.dir || name.ends_with('/'),
+        ..resolve(&stored, &name)?
+    })
 }
 
 /// The path with `.` and `..` followed, never above the top. The bytes and
@@ -264,6 +291,7 @@ fn resolve(stored: &[u8], text: &str) -> Parsed<Resolved> {
         path: stored.join(&b'/'),
         text: join(&parts),
         spelling: (parts.len() != spelled.len()).then(|| join(&spelled)),
+        dir: false,
     })
 }
 

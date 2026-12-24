@@ -1,7 +1,7 @@
 //! Android packages.
 
 use super::binary_xml::Manifest;
-use super::{content, contents, counted, display, info, signing, stated, walk};
+use super::{content, contents, counted, display, info, signing, stated, walk, Found};
 use super::{Malformed, Source};
 use crate::api::schema::{FormatInfo, InfoPage, InfoPart, InfoRow};
 
@@ -16,19 +16,26 @@ pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malf
     let mut manifest = None;
     let mut signature = None;
     let mut abis: Vec<String> = Vec::new();
-    let total = walk(source, |name, place| {
-        if is_manifest(name) {
+    let mut libraries = Vec::new();
+    let total = walk(source, |entry, place| {
+        if is_manifest(entry.stored) {
             // Of two entries with one name the later one counts.
-            manifest = Some(place);
-        } else if let Some(abi) = abi(name) {
+            manifest = Some(Found::new(entry, place)?);
+        } else if let Some(abi) = abi(entry.stored) {
             let abi = display(abi);
             if abis.len() <= MAX_ABIS && !abis.contains(&abi) {
                 abis.push(abi);
+                libraries.push(Found::new(entry, place)?.path);
             }
-        } else if signature.is_none() && signing::is_block_file(name) {
-            signature = Some(place);
+        } else if signature.is_none() && signing::is_block_file(entry.stored) {
+            signature = Some(Found::new(entry, place)?);
         }
+        Ok(())
     })?;
+    // An ABI is told by the first library in its folder.
+    for library in libraries {
+        source.tells_of(library)?;
+    }
     let manifest = content(source, manifest.ok_or(Malformed)?)?;
     let manifest = Manifest::read(&manifest)?;
     let signature = signing::rows(source, signature)?;

@@ -72,7 +72,7 @@ fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
         })
         .ok_or(("info_unavailable", "no format reader takes this file"))?;
     helper::turn(deadline)
-        .and_then(|turn| helper::info(&turn, format, file, deadline))
+        .and_then(|turn| helper::info(&turn, format, file, deadline)?.info)
         .map_err(|refusal| (refusal.code(), refusal.message()))
 }
 

@@ -1,6 +1,6 @@
 //! Java archives that say what they are in a manifest.
 
-use super::{content, contents, display, info, walk, Malformed, Source};
+use super::{content, contents, display, info, walk, Found, Malformed, Source};
 use crate::api::schema::{FormatInfo, InfoRow};
 
 /// The rows, each with the names its value may have, the best one first.
@@ -28,10 +28,11 @@ pub(super) fn is_manifest(name: &[u8]) -> bool {
 
 pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut manifest = None;
-    let total = walk(source, |name, place| {
-        if is_manifest(name) {
-            manifest = Some(place);
+    let total = walk(source, |entry, place| {
+        if is_manifest(entry.stored) {
+            manifest = Some(Found::new(entry, place)?);
         }
+        Ok(())
     })?;
     let manifest = content(source, manifest.ok_or(Malformed)?)?;
     let mut rows = rows(&manifest);

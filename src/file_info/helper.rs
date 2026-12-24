@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::listing::{self, Container, Listing, Question};
-use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES};
+use super::listing::{self, Container, EntryPath, Listing, Question};
+use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES, MAX_ORIGINS};
 use crate::api::named_files::archive::Stop;
 use crate::api::schema::FormatInfo;
 
@@ -23,15 +23,17 @@ pub(crate) const COMMAND: &str = "file-helper";
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// How many helpers one process runs at once.
 const HELPERS: usize = 2;
-/// The most a listing takes: every path of the longest, with each byte of its
-/// text and its spelling escaped and its stored bytes as numbers.
-const MAX_LISTING_BYTES: usize =
-    listing::MAX_ENTRIES * ((6 + 6 + 4) * listing::MAX_PATH_BYTES + 512);
+/// The most one entry's path takes with its facts: the longest, with each byte
+/// of its text and its spelling escaped and its stored bytes as numbers.
+const MAX_ENTRY_BYTES: usize = (6 + 6 + 4) * listing::MAX_PATH_BYTES + 512;
+const MAX_LISTING_BYTES: usize = listing::MAX_ENTRIES * MAX_ENTRY_BYTES;
+/// The answer's own JSON around the info has room in an entry's.
+const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_BYTES;
 
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 
 /// What a child is asked, passed as one JSON argument.
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,8 +49,14 @@ enum Request {
 }
 
 #[derive(Serialize, Deserialize)]
+struct InfoAnswer {
+    origins: Vec<EntryPath>,
+    outcome: InfoOutcome,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum InfoAnswer {
+enum InfoOutcome {
     Info(FormatInfo),
     Malformed,
     TooLarge,
@@ -105,24 +113,35 @@ pub(crate) fn turn(deadline: Instant) -> Result<Turn, Refusal> {
     Ok(turn)
 }
 
+/// What a child made of a file.
+#[derive(Clone)]
+pub(crate) struct Told {
+    pub(crate) info: Result<FormatInfo, Refusal>,
+    /// The entries of the archive that the info, or its refusal, came from.
+    /// Who asks for a client has to judge them before it answers.
+    pub(crate) origins: Vec<EntryPath>,
+}
+
 /// Read `file`'s info in a child process.
 pub(crate) fn info(
     _turn: &Turn,
     format: &Format,
     file: std::fs::File,
     deadline: Instant,
-) -> Result<FormatInfo, Refusal> {
+) -> Result<Told, Refusal> {
     let request = Request::Info {
         format: format.name.into(),
     };
-    // The answer's own JSON around the info.
-    let body = run(&request, file, deadline, MAX_INFO_BYTES + 16)?;
-    match serde_json::from_slice(&body) {
-        Ok(InfoAnswer::Info(info)) => Ok(info),
-        Ok(InfoAnswer::Malformed) => Err(Refusal::Malformed),
-        Ok(InfoAnswer::TooLarge) => Err(Refusal::TooLarge),
-        Err(_) => Err(Refusal::Crashed),
-    }
+    let body = run(&request, file, deadline, MAX_ANSWER_BYTES)?;
+    let answer: InfoAnswer = serde_json::from_slice(&body).map_err(|_| Refusal::Crashed)?;
+    Ok(Told {
+        info: match answer.outcome {
+            InfoOutcome::Info(info) => Ok(info),
+            InfoOutcome::Malformed => Err(Refusal::Malformed),
+            InfoOutcome::TooLarge => Err(Refusal::TooLarge),
+        },
+        origins: answer.origins,
+    })
 }
 
 /// List a part of the archive in `file` in a child process.
@@ -270,18 +289,22 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                 .ok_or(io::ErrorKind::InvalidInput)?;
             let file = crate::platform::named_file::standard_input()?;
             let mut source = Source::new(file)?;
-            let answer = match (format.read)(&mut source) {
-                _ if source.overdrawn => InfoAnswer::TooLarge,
+            let outcome = match (format.read)(&mut source) {
+                _ if source.overdrawn => InfoOutcome::TooLarge,
                 Ok(mut info) => {
                     info.format = format.name.into();
                     drop_bad_pictures(&mut info);
                     if cut_to_fit(&mut info, MAX_INFO_BYTES)? {
-                        InfoAnswer::Info(info)
+                        InfoOutcome::Info(info)
                     } else {
-                        InfoAnswer::TooLarge
+                        InfoOutcome::TooLarge
                     }
                 }
-                Err(super::Malformed) => InfoAnswer::Malformed,
+                Err(super::Malformed) => InfoOutcome::Malformed,
+            };
+            let answer = InfoAnswer {
+                origins: source.origins,
+                outcome,
             };
             serde_json::to_writer(&mut stdout, &answer)?;
         }
