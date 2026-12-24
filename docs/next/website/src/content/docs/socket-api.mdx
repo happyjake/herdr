@@ -2615,7 +2615,9 @@ methods include those it calls in other files.
 It reads `.ttf`, `.otf`, `.ttc`, `.woff`, and `.woff2` fonts: the family,
 style, version, number of glyphs, the scripts whose letters it has, and a
 picture of a line of text. A collection lists its faces and describes the
-first. A font without outlines has no picture.
+first. A font without outlines has no picture, and neither has one whose
+line takes more than a second to draw or a TrueType font of exactly 65,535
+glyphs. Names longer than 300 characters are cut and end in `…`.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
