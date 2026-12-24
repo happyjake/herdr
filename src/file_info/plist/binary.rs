@@ -201,6 +201,10 @@ impl<'a> Objects<'a> {
             .and_then(|rest| rest.get(..self.offset_size))
             .ok_or(Malformed)?;
         let at = index(entry)?;
+        // Objects lie between the magic and the offset table.
+        if at < MAGIC.len() {
+            return Err(Malformed);
+        }
         let marker = *self.bytes.get(at).ok_or(Malformed)?;
         Ok((marker, at + 1))
     }
