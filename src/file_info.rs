@@ -135,9 +135,10 @@ fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<()> {
             let sizes: Vec<usize> = match &*part {
                 InfoPart::List { items, .. } => encoded_sizes(items)?,
                 InfoPart::Table { rows, .. } => encoded_sizes(rows)?,
-                InfoPart::Rows { .. } | InfoPart::Tree { .. } | InfoPart::Picture { .. } => {
-                    continue
-                }
+                InfoPart::Rows { .. }
+                | InfoPart::Tree { .. }
+                | InfoPart::Picture { .. }
+                | InfoPart::Unknown => continue,
             };
             let sum = sizes.iter().sum();
             if longest.as_ref().is_none_or(|(most, ..)| sum > *most) {
@@ -163,7 +164,10 @@ fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<()> {
                 total.get_or_insert(rows.len() as u64);
                 rows.truncate(keep);
             }
-            InfoPart::Rows { .. } | InfoPart::Tree { .. } | InfoPart::Picture { .. } => {}
+            InfoPart::Rows { .. }
+            | InfoPart::Tree { .. }
+            | InfoPart::Picture { .. }
+            | InfoPart::Unknown => {}
         }
     }
 }

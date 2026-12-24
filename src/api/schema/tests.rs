@@ -3383,3 +3383,21 @@ fn preface_capability_is_advertised_and_defaults_to_absent() {
     let old: ServerCapabilities = serde_json::from_str(r#"{"live_handoff":true}"#).unwrap();
     assert!(!old.preface);
 }
+
+#[test]
+fn an_info_keeps_the_parts_it_knows_beside_an_unknown_one() {
+    use serde_json::json;
+
+    let known = json!({"type":"list","items":["one"]});
+    let later = json!({"type":"later","items":{"any":[1, null]}});
+    let info: FormatInfo = serde_json::from_value(json!({
+        "format":"test","title":"Test","parts":[later, known],
+        "pages":{"more":{"title":"More","parts":[known, later]}}
+    }))
+    .unwrap();
+    let known: InfoPart = serde_json::from_value(known).unwrap();
+    assert_eq!(info.parts.len(), 2);
+    assert_eq!(info.parts[1], known);
+    assert_eq!(info.pages["more"].parts.len(), 2);
+    assert_eq!(info.pages["more"].parts[0], known);
+}

@@ -69,6 +69,10 @@ pub enum InfoPart {
         px: [u32; 2],
         alt: String,
     },
+    /// A future part received by a client.
+    #[serde(other, skip_serializing)]
+    #[schemars(skip)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

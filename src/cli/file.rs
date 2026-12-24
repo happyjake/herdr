@@ -98,7 +98,7 @@ fn title(part: &InfoPart) -> Option<&str> {
         | InfoPart::List { title, .. }
         | InfoPart::Tree { title, .. }
         | InfoPart::Table { title, .. } => title.as_deref(),
-        InfoPart::Picture { .. } => None,
+        InfoPart::Picture { .. } | InfoPart::Unknown => None,
     }
 }
 
@@ -161,5 +161,6 @@ fn push_body(text: &mut String, part: &InfoPart) {
         InfoPart::Picture { px, alt, .. } => {
             text.push_str(&format!("  [picture, {} × {}: {alt}]\n", px[0], px[1]));
         }
+        InfoPart::Unknown => {}
     }
 }
