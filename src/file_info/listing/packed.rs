@@ -221,17 +221,18 @@ struct Frame<R> {
 impl<R> Frame<R> {
     /// Hold all that came out against what the frame says of it.
     fn check(&self) -> io::Result<usize> {
+        // The decoder has zero for a size that is not stated.
+        match self.decoder.content_size() {
+            0 => {}
+            size if self.given < size => return Err(io::ErrorKind::UnexpectedEof.into()),
+            size if self.given > size => return Err(io::ErrorKind::InvalidData.into()),
+            _ => {}
+        }
         let stated = self.decoder.get_checksum_from_data();
         if stated.is_some() && stated != self.decoder.get_calculated_checksum() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        // The decoder has zero for a size that is not stated.
-        match self.decoder.content_size() {
-            0 => Ok(0),
-            size if self.given < size => Err(io::ErrorKind::UnexpectedEof.into()),
-            size if self.given > size => Err(io::ErrorKind::InvalidData.into()),
-            _ => Ok(0),
-        }
+        Ok(0)
     }
 }
 

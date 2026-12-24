@@ -749,28 +749,35 @@ fn named_file_whose_frame_does_not_match_its_checksum_is_damaged() {
     assert_eq!(archives[3].refusal(json!({})), "archive_malformed");
 }
 
+/// Two stored blocks, the first of which can say that it is the last.
+fn stored_zstd_frame(bytes: &[u8], at: usize, early: bool, checksum: Option<[u8; 4]>) -> Vec<u8> {
+    let (first, second) = bytes.split_at(at);
+    let block = |bytes: &[u8], last: bool| {
+        let head = (bytes.len() as u32) << 3 | u32::from(last);
+        [&head.to_le_bytes()[..3], bytes].concat()
+    };
+    let mut frame = b"\x28\xb5\x2f\xfd\xa0".to_vec();
+    frame.extend((bytes.len() as u32).to_le_bytes());
+    let (mut first, mut second) = (block(first, early), block(second, true));
+    if let Some(checksum) = checksum {
+        frame[4] |= 4;
+        let last = if early { &mut first } else { &mut second };
+        last.extend(checksum);
+    }
+    [frame, first, second].concat()
+}
+
 #[test]
 fn named_file_whose_frame_ends_before_its_stated_size_is_cut() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
-    // Two stored blocks, the first of which can say that it is the last.
-    let frame = |bytes: &[u8], at: usize, early: bool| {
-        let (first, second) = bytes.split_at(at);
-        let block = |bytes: &[u8], last: bool| {
-            let head = (bytes.len() as u32) << 3 | u32::from(last);
-            [&head.to_le_bytes()[..3], bytes].concat()
-        };
-        let mut frame = b"\x28\xb5\x2f\xfd\xa0".to_vec();
-        frame.extend((bytes.len() as u32).to_le_bytes());
-        [frame, block(first, early), block(second, true)].concat()
-    };
     let log = b"log line\n".repeat(200);
     let tar = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
     let files = [
-        ("whole.log.zst", frame(&log, 900, false)),
-        ("early.log.zst", frame(&log, 900, true)),
-        ("whole.tar.zst", frame(&tar, 1024, false)),
-        ("early.tar.zst", frame(&tar, 1024, true)),
+        ("whole.log.zst", stored_zstd_frame(&log, 900, false, None)),
+        ("early.log.zst", stored_zstd_frame(&log, 900, true, None)),
+        ("whole.tar.zst", stored_zstd_frame(&tar, 1024, false, None)),
+        ("early.tar.zst", stored_zstd_frame(&tar, 1024, true, None)),
     ];
     let [whole, early, tar, early_tar] = planted(&fixture, &files).try_into().ok().unwrap();
     let whole = whole.single();
@@ -782,6 +789,19 @@ fn named_file_whose_frame_ends_before_its_stated_size_is_cut() {
     assert_eq!(listing.get("cut"), None, "{listing}");
     let listing = early_tar.list(json!({}));
     assert_eq!(names(&listing), ["a.txt"]);
+    assert_eq!(listing["cut"], true, "{listing}");
+}
+
+#[test]
+fn named_file_whose_checksummed_frame_ends_before_its_stated_size_is_cut() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let tar = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    // Use a checksum that disagrees with the bytes in the early last block.
+    let cut = stored_zstd_frame(&tar, 1024, true, Some([0; 4]));
+    let archive = Archive::new(&fixture, "cut.tar.zst", &cut);
+    let listing = archive.list(json!({}));
+    assert_eq!(names(&listing), ["a.txt"], "{listing}");
     assert_eq!(listing["cut"], true, "{listing}");
 }
 
