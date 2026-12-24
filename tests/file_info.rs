@@ -292,6 +292,36 @@ fn a_large_property_list_is_cut_and_says_so() {
 }
 
 #[test]
+fn a_property_list_is_read_up_to_64_mib_and_not_beyond() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let dir = TempDir::new("ceiling");
+    // One data object that fills the file. Its bytes are never written.
+    let plist = |name: &str, size: u64| {
+        let start = 8 + 2 + 8;
+        let end = 1 + 32;
+        let len = size - start - end;
+        let path = dir.file(name, b"bplist00\x4f\x13");
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&len.to_be_bytes()).unwrap();
+        file.seek(SeekFrom::Start(size - end)).unwrap();
+        file.write_all(&[8, 0, 0, 0, 0, 0, 0, 1, 1]).unwrap();
+        for number in [1, 0, size - end] {
+            file.write_all(&number.to_be_bytes()).unwrap();
+        }
+        (path, len)
+    };
+    const MOST: u64 = 64 * 1024 * 1024;
+    let (path, len) = plist("within", MOST);
+    assert_eq!(fs::metadata(&path).unwrap().len(), MOST);
+    let (status, reply) = info(&path);
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["parts"][0]["value"], format!("<data, {len} bytes>"));
+    assert_eq!(refusal(&plist("beyond", MOST + 1).0), "info_too_large");
+}
+
+#[test]
 fn a_number_is_printed_with_every_digit() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/plist");
     for name in ["values", "values-xml"] {

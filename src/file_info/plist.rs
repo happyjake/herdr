@@ -13,8 +13,6 @@ use crate::api::schema::{FormatInfo, InfoPart};
 const MAX_DEPTH: usize = 64;
 /// The most JSON the tree may take, with room left for the info around it.
 const MAX_TREE_BYTES: usize = MAX_INFO_BYTES - 1000;
-/// The largest property list that is held in memory and read.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// The largest integer every JSON client holds exactly.
 const MAX_EXACT_INTEGER: u64 = 1 << 53;
 /// Property lists count time from the start of 2001.
@@ -25,25 +23,22 @@ pub(super) fn matches(head: &[u8]) -> bool {
 }
 
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
-    let head = source.bytes(0, source.size.min(binary::MAGIC.len() as u64))?;
-    let title = if head == binary::MAGIC {
+    // The whole file is held, so the largest one is what a run may read.
+    if source.size > source.left {
+        source.overdrawn = true;
+        return Err(Malformed);
+    }
+    let mut bytes = Vec::with_capacity(source.size as usize);
+    while (bytes.len() as u64) < source.size {
+        let at = bytes.len() as u64;
+        bytes.extend(source.bytes(at, (source.size - at).min(MAX_READ_BYTES))?);
+    }
+    let title = if bytes.starts_with(binary::MAGIC) {
         "Binary property list"
     } else {
         "XML property list"
     };
-    let tree = if source.size > MAX_FILE_BYTES {
-        Tree {
-            value: format!("<plist, {} bytes>", source.size).into(),
-            cut: true,
-        }
-    } else {
-        let mut bytes = Vec::with_capacity(source.size as usize);
-        while (bytes.len() as u64) < source.size {
-            let at = bytes.len() as u64;
-            bytes.extend(source.bytes(at, (source.size - at).min(MAX_READ_BYTES))?);
-        }
-        tree(&bytes, MAX_TREE_BYTES)?
-    };
+    let tree = tree(&bytes, MAX_TREE_BYTES)?;
     Ok(FormatInfo {
         format: String::new(),
         title: title.into(),
@@ -372,6 +367,45 @@ mod tests {
     }
 
     #[test]
+    fn a_document_that_nests_without_end_is_malformed() {
+        let nested = |levels: usize| xml(&("<array>".repeat(levels) + &"</array>".repeat(levels)));
+        let part = tree(&nested(512), MAX_TREE_BYTES).unwrap();
+        assert_eq!((depth(&part.value), part.cut), (MAX_DEPTH, true));
+        assert_eq!(tree(&nested(513), MAX_TREE_BYTES), Err(Malformed));
+        // Elements side by side do not nest.
+        let wide = "<array>".repeat(70) + &"<array></array>".repeat(600) + &"</array>".repeat(70);
+        assert!(tree(&xml(&wide), MAX_TREE_BYTES).unwrap().cut);
+    }
+
+    #[test]
+    fn a_document_in_another_encoding_is_not_read() {
+        let document = |declaration: &str| {
+            format!("<?xml {declaration}?>\n<plist><string>é</string></plist>").into_bytes()
+        };
+        for declaration in [
+            "version=\"1.0\"",
+            "version=\"1.0\" encoding=\"UTF-8\"",
+            "version='1.0' encoding = 'utf-8' standalone='yes'",
+            "version=\"1.0\" encoding=\"utf-16\"",
+        ] {
+            let bytes = document(declaration);
+            assert!(matches(&bytes), "{declaration}");
+            assert_eq!(tree(&bytes, 1000).unwrap().value, "é", "{declaration}");
+        }
+        for declaration in [
+            "version=\"1.0\" encoding=\"ISO-8859-1\"",
+            "version='1.0' encoding = 'windows-1252' standalone='yes'",
+            "encoding=\"\"",
+        ] {
+            let bytes = document(declaration);
+            assert!(!matches(&bytes), "{declaration}");
+            assert_eq!(tree(&bytes, 1000), Err(Malformed), "{declaration}");
+        }
+        // Only the declaration names the document's encoding.
+        assert!(matches(b"<?tool encoding=\"ISO-8859-1\"?><plist>"));
+    }
+
+    #[test]
     fn a_date_no_calendar_reaches_is_told_in_seconds() {
         let date = |seconds: f64| {
             let mut object = vec![0x33];
@@ -399,43 +433,6 @@ mod tests {
         let part = tree(&binary(&objects), MAX_TREE_BYTES).unwrap();
         assert!(part.cut);
         assert!(encoded(&part.value) <= MAX_TREE_BYTES);
-    }
-
-    #[test]
-    fn a_file_too_large_to_hold_is_named_by_its_size() {
-        let file = sparse(b"bplist00", MAX_FILE_BYTES + 1);
-        let info = read(&mut Source::new(file).unwrap()).unwrap();
-        let InfoPart::Tree { value, cut, .. } = &info.parts[0] else {
-            panic!("{info:?}");
-        };
-        assert_eq!(value, "<plist, 67108865 bytes>");
-        assert!(cut);
-    }
-
-    /// `start` and then nothing but zeros up to `len`, without holding them.
-    fn sparse(start: &'static [u8], len: u64) -> impl std::io::Read + std::io::Seek {
-        struct Sparse(&'static [u8], u64, u64);
-        impl std::io::Read for Sparse {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                let len = buffer.len().min((self.1 - self.2) as usize);
-                for byte in &mut buffer[..len] {
-                    *byte = self.0.get(self.2 as usize).copied().unwrap_or(0);
-                    self.2 += 1;
-                }
-                Ok(len)
-            }
-        }
-        impl std::io::Seek for Sparse {
-            fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
-                self.2 = match to {
-                    std::io::SeekFrom::Start(at) => at,
-                    std::io::SeekFrom::End(by) => self.1.saturating_add_signed(by),
-                    std::io::SeekFrom::Current(by) => self.2.saturating_add_signed(by),
-                };
-                Ok(self.2)
-            }
-        }
-        Sparse(start, len, 0)
     }
 
     #[test]

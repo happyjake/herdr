@@ -11,6 +11,10 @@ use time::OffsetDateTime;
 
 use super::{too_deep, Container, Malformed, Map, Room, Value};
 
+/// How deep elements may nest in a document whose tree was cut at its depth.
+/// The parser holds every open element's name.
+const MAX_NESTING: usize = 512;
+
 /// The document as UTF-8 without its byte order mark. UTF-16 always has one.
 fn utf8(bytes: &[u8]) -> Cow<'_, [u8]> {
     let decode = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
@@ -28,6 +32,30 @@ fn utf8(bytes: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+/// Whether the document's declaration names an encoding [`utf8`] does not read.
+fn declares_other_encoding(document: &[u8]) -> bool {
+    let Some(declaration) = document
+        .trim_ascii_start()
+        .strip_prefix(b"<?xml")
+        .filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
+    else {
+        return false;
+    };
+    let mut parts = declaration.split(|byte| matches!(byte, b'"' | b'\''));
+    // A name with its equals sign, then a value, up to the end of the declaration.
+    while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+        if name.contains(&b'>') {
+            break;
+        }
+        let name = name.trim_ascii().strip_suffix(b"=").unwrap_or(name);
+        if name.trim_ascii() == b"encoding" {
+            return !(value.eq_ignore_ascii_case(b"utf-8")
+                || value.eq_ignore_ascii_case(b"utf-16"));
+        }
+    }
+    false
+}
+
 impl From<quick_xml::Error> for Malformed {
     fn from(_: quick_xml::Error) -> Self {
         Self
@@ -37,6 +65,9 @@ impl From<quick_xml::Error> for Malformed {
 /// Whether the document's type or its first element is a property list.
 pub(super) fn matches(head: &[u8]) -> bool {
     let head = utf8(head);
+    if declares_other_encoding(&head) {
+        return false;
+    }
     let mut rest = &*head;
     loop {
         rest = rest.trim_ascii_start();
@@ -63,6 +94,9 @@ pub(super) fn matches(head: &[u8]) -> bool {
 
 pub(super) fn read(bytes: &[u8], room: &mut Room) -> Result<Option<Value>, Malformed> {
     let bytes = utf8(bytes);
+    if declares_other_encoding(&bytes) {
+        return Err(Malformed);
+    }
     let mut reader = Reader::from_str(std::str::from_utf8(&bytes).map_err(|_| Malformed)?);
     reader.config_mut().expand_empty_elements = true;
     let mut document = Document { reader, room };
@@ -133,7 +167,7 @@ impl<'a> Document<'a, '_> {
             Container::Open => {}
             Container::NoRoom => return Ok(None),
             Container::TooDeep => {
-                self.reader.read_to_end(QName(name))?;
+                self.skip(depth)?;
                 return Ok(too_deep(self.room));
             }
         }
@@ -171,6 +205,21 @@ impl<'a> Document<'a, '_> {
         } else {
             Value::Array(items)
         }))
+    }
+
+    /// Pass the element just opened, `depth` containers down, up to its end.
+    fn skip(&mut self, depth: usize) -> Result<(), Malformed> {
+        let mut nested = depth + 1;
+        while nested > depth {
+            match self.reader.read_event()? {
+                Event::Start(_) if nested == MAX_NESTING => return Err(Malformed),
+                Event::Start(_) => nested += 1,
+                Event::End(_) => nested -= 1,
+                Event::Eof => return Err(Malformed),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn scalar(&mut self, name: &str) -> Result<Option<Value>, Malformed> {
