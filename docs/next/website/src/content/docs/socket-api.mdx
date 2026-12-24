@@ -2675,6 +2675,25 @@ the name, app ID, team, expiry, and signer, with the devices and the
 certificates as pages. It verifies neither a certificate nor a profile, and
 the row `Verified` says `not checked`.
 
+It reads three packages, which are ZIPs with an entry that says what they
+are. Without that entry a file of the same suffix is a plain archive with no
+`format`, and its info is `info_unavailable`.
+
+- `"apk"`, from `AndroidManifest.xml`: the app id, version, version code,
+  minimum and target SDK, permissions, the ABIs under `lib/`, and the signer
+  with the SHA-256 of its certificate. A value that refers to a resource is
+  shown as the resource's id, such as `@0x7f0b0001`. The signer is the first
+  one of the newest signature scheme in the file.
+- `"ipa"`, from the first `Payload/*.app/Info.plist`: the bundle id, version,
+  build, and minimum iOS.
+- `"jar"`, from `META-INF/MANIFEST.MF`: the name, version, main class,
+  module, and the tool that made it, each when the manifest has it.
+
+An APK's signature is not verified, and the row `Verified` says so. The
+`Contents` row of a package has `"to": "@entries"`, which stands for the
+listing `pane.file.entries` gives. An entry read for the info may inflate to
+8 MiB; a larger one is `info_too_large`.
+
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server
