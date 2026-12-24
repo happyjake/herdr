@@ -100,7 +100,8 @@ fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
     // unpacked to find out.
     let damaged = [&packed("words.txt.xz")[..12], b"noise"].concat();
     let skipping = [skipped(9), packed("data.json.zst")].concat();
-    let singles: &[(&str, &str, &str, Option<u64>, &[u8])] = &[
+    type Case<'a> = (&'a str, &'a str, &'a str, Option<u64>, &'a [u8]);
+    let singles: &[Case<'_>] = &[
         ("app.log.gz", "app.log", "gzip", Some(11_890), gzip),
         ("data.json.zst", "data.json", "zstd", None, &files[1].2),
         ("words.txt.xz", "words.txt", "x-xz", None, &files[2].2),
@@ -354,6 +355,7 @@ fn named_file_open_of_a_compressed_file_starts_no_helper() {
     ];
     for (archive, (name, _)) in planted(&fixture, &files).iter().zip(&files) {
         let ws_addr = fixture.server.as_ref().unwrap().ws_addr;
+        // How often one was seen, and the reply.
         let ask = |method: &str, more: Value| {
             let mut params = json!({"pane_id":archive.pane,"file_id":archive.id});
             let more = more.as_object().unwrap().clone();
@@ -370,20 +372,26 @@ fn named_file_open_of_a_compressed_file_starts_no_helper() {
                 while !request.is_finished() {
                     seen += helpers(&fixture).len();
                 }
-                let reply = request.join().unwrap();
-                assert!(reply.contains("\"result\""), "{name}: {reply}");
-            });
-            seen
+                let reply: Value = serde_json::from_str(&request.join().unwrap()).unwrap();
+                (seen, reply["result"].clone())
+            })
         };
         let open = json!({"preview":2,"accept":["entries"]});
-        assert_eq!(ask("pane.file.open", open), 0, "{name}");
+        let (seen, reply) = ask("pane.file.open", open);
+        assert_eq!((seen, &reply["file"]["kind"]), (0, &json!("archive")));
+        if *name == "zeros.xz" {
+            // Unpacking does start one, and that one is seen.
+            let params = json!({"file_id":reply["single"]["id"]});
+            assert_ne!(ask("pane.file.open", params).0, 0);
+        }
         // A single file's own listing needs none either.
         if !name.contains("tar") {
             let list = json!({"version":archive.version});
-            assert_eq!(ask("pane.file.entries", list), 0, "{name}");
+            let (seen, reply) = ask("pane.file.entries", list);
+            assert_eq!((seen, reply["entries"].as_array().unwrap().len()), (0, 1));
         }
     }
-    assert_eq!(made(&fixture), []);
+    assert_eq!(made(&fixture).len(), 1);
 }
 
 #[test]
