@@ -158,9 +158,7 @@ pub(crate) enum Stop {
 
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        if error.get_ref().is_some_and(|error| error.is::<ReadLimit>())
-            || error.kind() == io::ErrorKind::OutOfMemory
-        {
+        if is_limit(&error) {
             Self::Limit
         } else if error.kind() == io::ErrorKind::UnexpectedEof {
             Self::Eof
@@ -168,6 +166,18 @@ impl From<io::Error> for Stop {
             Self::Invalid
         }
     }
+}
+
+/// Whether a read was refused for its size. Some decoders wrap the error of
+/// the file they read in one of their own.
+fn is_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let wrapped = error.downcast_ref::<io::Error>();
+    error.is::<ReadLimit>()
+        || wrapped.is_some_and(|error| error.kind() == io::ErrorKind::OutOfMemory)
+        || wrapped
+            .and_then(|error| error.get_ref())
+            .is_some_and(|error| is_limit(error))
+        || error.source().is_some_and(is_limit)
 }
 
 #[derive(Debug)]

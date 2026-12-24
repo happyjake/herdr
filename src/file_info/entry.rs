@@ -39,8 +39,8 @@ impl From<Stop> for Unread {
 }
 
 impl From<io::Error> for Unread {
-    fn from(_: io::Error) -> Self {
-        Self::Archive(Stop::Invalid)
+    fn from(error: io::Error) -> Self {
+        Self::Archive(error.into())
     }
 }
 

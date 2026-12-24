@@ -669,6 +669,27 @@ fn named_file_entries_refuse_damaged_names() {
 }
 
 #[test]
+fn named_file_entries_of_a_package_come_from_every_frame_of_its_files() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let data = tar(&[("one.txt", Some(b"one")), ("two.txt", Some(b"two"))]);
+    let frame = |bytes: &[u8]| {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+        compress_to_vec(bytes, CompressionLevel::Fastest)
+    };
+    // Some writers put a frame between that a decoder skips.
+    let skipped = b"\x50\x2a\x4d\x18\x03\0\0\0abc";
+    let (start, end) = data.split_at(1024);
+    let packed = [&frame(start), &skipped[..], &frame(end)].concat();
+    let start = ("debian-binary", &b"2.0\n"[..]);
+    let deb = ar(&[start, ("data.tar.zst", &packed)]);
+    let archive = Archive::new(&fixture, "frames.deb", &deb);
+    let listing = archive.list(json!({}));
+    assert_eq!(names(&listing), ["one.txt", "two.txt"]);
+    assert_eq!(listing.get("cut"), None);
+}
+
+#[test]
 fn named_file_entries_past_the_limits_of_a_names_only_archive_are_refused() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

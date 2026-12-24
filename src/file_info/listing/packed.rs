@@ -1,12 +1,13 @@
 //! Compressed parts inside an archive, read forward.
 
 use std::cell::Cell;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
-use bzip2::read::MultiBzDecoder;
-use flate2::bufread::MultiGzDecoder;
+use bzip2::bufread::BzDecoder;
+use flate2::bufread::{GzDecoder, MultiGzDecoder};
 use lzma_rust2::{LzmaReader, XzReader};
-use ruzstd::decoding::{errors::FrameDecoderError, FrameDecoder, StreamingDecoder};
+use ruzstd::decoding::errors::{FrameDecoderError, FrameHeaderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use super::{File, Parsed, Stop};
 
@@ -63,36 +64,166 @@ pub(super) fn ended(walked: Parsed<bool>, short: &Cell<bool>) -> Parsed<bool> {
 }
 
 /// The content of a part packed the way its name's ending says.
+///
+/// What a decoder keeps to look back at: gzip 32 KiB, bzip2 at most 4 MB by
+/// its level, zstd the window a frame states, at most 100 MiB, and xz and LZMA
+/// the dictionary they state, at most [`DECODER_KIB`]. Past that the error is
+/// [`io::ErrorKind::OutOfMemory`], a limit and not damage.
 pub(super) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<dyn Read + 'a>> {
     Ok(match ending {
         b"" => Box::new(BufReader::new(part)),
-        b".gz" => Box::new(MultiGzDecoder::new(BufReader::new(part))),
+        b".gz" => Box::new(Streams {
+            open: |source| Ok(Some(GzDecoder::new(source))),
+            close: GzDecoder::into_inner,
+            starts: |first| first == 0x1f,
+            now: Some(GzDecoder::new(BufReader::new(part))),
+        }),
         b".xz" => Box::new(xz(BufReader::new(part))),
         b".lzma" => Box::new(LzmaReader::new_mem_limit(
             BufReader::new(part),
             DECODER_KIB,
             None,
         )?),
-        b".bz2" => Box::new(MultiBzDecoder::new(part)),
-        b".zst" => Box::new(zstd(BufReader::new(part))?),
+        b".bz2" => Box::new(Streams {
+            open: |source| Ok(Some(BzDecoder::new(source))),
+            close: BzDecoder::into_inner,
+            starts: |first| first == b'B',
+            now: Some(BzDecoder::new(BufReader::new(part))),
+        }),
+        b".zst" => Box::new(Streams {
+            open: zstd,
+            close: |frame| frame.source,
+            starts: starts_frame,
+            now: zstd(BufReader::new(part))?,
+        }),
         _ => return Err(Stop::Invalid),
     })
 }
 
-fn zstd<R: Read>(part: R) -> Parsed<StreamingDecoder<R, FrameDecoder>> {
+/// The streams of one packing that follow each other, as the one content they
+/// are. Zeros may fill the space between two. Bytes behind the last stream
+/// that start no other are not part of the content, as the usual tools have it.
+struct Streams<R, D> {
+    now: Option<D>,
+    /// The decoder of the stream that starts here, if one does.
+    open: fn(R) -> io::Result<Option<D>>,
+    /// Gives the source back, right behind the stream.
+    close: fn(D) -> R,
+    /// Whether a stream starts with this byte.
+    starts: fn(u8) -> bool,
+}
+
+impl<R: BufRead, D: Read> Read for Streams<R, D> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        while let Some(stream) = &mut self.now {
+            let count = stream.read(output)?;
+            if count != 0 {
+                return Ok(count);
+            }
+            if let Some(mut source) = self.now.take().map(self.close) {
+                if follows(&mut source, self.starts)? {
+                    self.now = (self.open)(source)?;
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// Whether another stream starts here, behind any zeros.
+fn follows(source: &mut impl BufRead, starts: fn(u8) -> bool) -> io::Result<bool> {
+    loop {
+        let bytes = source.fill_buf()?;
+        let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+        match bytes.get(zeros) {
+            Some(&first) => {
+                source.consume(zeros);
+                return Ok(starts(first));
+            }
+            None if zeros == 0 => return Ok(false),
+            None => source.consume(zeros),
+        }
+    }
+}
+
+/// A frame, or one of the kind that a decoder has to skip.
+fn starts_frame(first: u8) -> bool {
+    first == 0x28 || first & 0xf0 == 0x50
+}
+
+struct Frame<R> {
+    source: R,
+    decoder: FrameDecoder,
+    /// Why the frame cannot be read on, told behind what came before.
+    broken: Option<io::Error>,
+}
+
+impl<R: Read> Read for Frame<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        // What a frame may still look back at is not handed out before its end.
+        while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
+            let some = BlockDecodingStrategy::UptoBytes(output.len());
+            if let Err(error) = self.decoder.decode_blocks(&mut self.source, some) {
+                // An empty last block and a checksum nobody checks. They make
+                // the decoder give what it still holds.
+                const END: &[u8] = &[1, 0, 0, 0, 0, 0, 0];
+                let ended = self.decoder.decode_blocks(END, BlockDecodingStrategy::All);
+                self.broken = Some(io::Error::other(error));
+                ended.map_err(io::Error::other)?;
+            }
+        }
+        match self.decoder.read(output)? {
+            0 => self.broken.take().map_or(Ok(0), Err),
+            count => Ok(count),
+        }
+    }
+}
+
+/// The next zstd frame that holds content.
+fn zstd<R: BufRead>(mut source: R) -> io::Result<Option<Frame<R>>> {
     // The decoder bounds the memory a frame asks for, 100 MiB, but not that of
     // its first frame. So its first is an empty one.
     const EMPTY: &[u8] = b"\x28\xb5\x2f\xfd\x20\0";
     let mut decoder = FrameDecoder::new();
-    decoder.init(EMPTY).map_err(|_| Stop::Invalid)?;
-    StreamingDecoder::new_with_decoder(part, decoder).map_err(|error| match error {
-        FrameDecoderError::WindowSizeTooBig { .. } => Stop::Limit,
-        _ => Stop::Invalid,
-    })
+    decoder.init(EMPTY).map_err(io::Error::other)?;
+    loop {
+        let length = match decoder.init(&mut source) {
+            Ok(()) => {
+                return Ok(Some(Frame {
+                    source,
+                    decoder,
+                    broken: None,
+                }))
+            }
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                length,
+                ..
+            })) => u64::from(length),
+            Err(
+                FrameDecoderError::WindowSizeTooBig { .. }
+                | FrameDecoderError::FrameHeaderError(FrameHeaderError::WindowTooBig { .. }),
+            ) => return Err(io::ErrorKind::OutOfMemory.into()),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        if io::copy(&mut (&mut source).take(length), &mut io::sink())? != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if !follows(&mut source, starts_frame)? {
+            return Ok(None);
+        }
+    }
 }
 
-fn xz<R: Read>(part: R) -> XzReader<R> {
-    XzReader::new_mem_limit(part, true, DECODER_KIB)
+fn xz<R: BufRead>(source: R) -> Streams<R, XzReader<R>> {
+    Streams {
+        now: Some(XzReader::new_mem_limit(source, false, DECODER_KIB)),
+        open: |source| Ok(Some(XzReader::new_mem_limit(source, false, DECODER_KIB))),
+        close: XzReader::into_inner,
+        starts: |first| first == 0xfd,
+    }
 }
 
 /// The content of an installer's payload, by its first bytes.
