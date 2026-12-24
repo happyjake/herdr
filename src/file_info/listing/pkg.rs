@@ -70,15 +70,7 @@ pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
         room = room
             .checked_sub(text.len() + stored.len())
             .ok_or(Stop::Limit)?;
-        tree.push(Entry {
-            name: &text,
-            stored: &stored,
-            backslashes: false,
-            dir: part.dir,
-            size: part.size,
-            packed: Some(part.len),
-            modified_ms: part.modified_ms,
-        })?;
+        tree.push(part.entry(&text, &stored, part.dir))?;
         paths.push((text, stored));
     }
     let mut cut = false;
@@ -98,7 +90,11 @@ pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
             cpio(payload(content)?, &mut folder)
         });
         match ended(walked, &short) {
-            Ok(ended_early) => cut |= ended_early,
+            Ok(ended_early) => {
+                cut |= ended_early;
+                // It reads, so it is a folder even when it holds nothing.
+                tree.push(part.entry(text, stored, true))?;
+            }
             // The file ends before the part, or the part before its own end.
             Err(Stop::Eof) if short.get() || folder.pushed => cut = true,
             Err(Stop::Eof | Stop::Invalid) if !folder.pushed => {}
@@ -121,6 +117,20 @@ struct Named {
     size: u64,
     zlib: bool,
     modified_ms: Option<i128>,
+}
+
+impl Named {
+    fn entry<'a>(&self, text: &'a str, stored: &'a [u8], dir: bool) -> Entry<'a> {
+        Entry {
+            name: text,
+            stored,
+            backslashes: false,
+            dir,
+            size: self.size,
+            packed: Some(self.len),
+            modified_ms: self.modified_ms,
+        }
+    }
 }
 
 /// The elements that are read.

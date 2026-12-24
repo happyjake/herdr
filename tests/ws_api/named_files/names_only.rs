@@ -483,6 +483,36 @@ fn named_file_entries_show_a_payload_that_does_not_read_as_a_file() {
 }
 
 #[test]
+fn named_file_entries_show_a_payload_without_files_as_an_empty_folder() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let info: (&str, &[u8]) = ("PackageInfo", b"<pkg-info/>");
+    let nothing = cpio(&[]);
+    let cases = [
+        ("nothing.pkg", nothing.clone()),
+        ("gzip.pkg", fixtures::gzip(&nothing)),
+        ("top.pkg", cpio(&[(".", None)])),
+    ];
+    for (name, payload) in cases {
+        let parts = [info, ("Payload", &payload), ("Scripts", &payload)];
+        let archive = Archive::new(&fixture, name, &pkg(&parts));
+        let top = archive.list(json!({}));
+        assert_eq!(
+            rows(&top),
+            ["Payload/", "Scripts/", "PackageInfo"],
+            "{name}"
+        );
+        assert!(top.get("cut").is_none(), "{name}");
+        for part in ["Payload", "Scripts"] {
+            let mut shown = entry(&top, part).clone();
+            shown.as_object_mut().unwrap().remove("id");
+            assert_eq!(shown, json!({"name":part,"dir":true,"count":0}), "{name}");
+            assert!(rows(&archive.folder(part)).is_empty(), "{name}");
+        }
+    }
+}
+
+#[test]
 fn named_file_entries_say_when_the_names_are_behind_a_password() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
