@@ -534,4 +534,24 @@ mod tests {
         assert_eq!(ids.oldest.len(), MAX_PANE_FILES);
         assert_ne!(remember(&mut ids, "2".into()).as_ref(), Some(&given[2]));
     }
+
+    #[test]
+    fn a_pem_is_refused_by_its_name_whatever_id_leads_to_it() {
+        let policy = Policy::new(None, [], &[], &[], []);
+        let key = |path: &str| EntryKey {
+            dir: false,
+            ..entry(path.into())
+        };
+        for (path, expected) in [
+            ("certs/chain.pem", Err(Failure::EntryRefused)),
+            ("certs/chain.crt", Ok(())),
+        ] {
+            assert_eq!(key(path).judge("v_1", &policy), expected, "{path}");
+        }
+        let inside = EntryKey {
+            archive: Arc::new(key("chain.pem").as_archive()),
+            ..key("a.txt")
+        };
+        assert_eq!(inside.judge("v_1", &policy), Err(Failure::EntryRefused));
+    }
 }

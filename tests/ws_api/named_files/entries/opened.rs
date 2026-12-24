@@ -152,11 +152,15 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let text: String = (0..60_000).map(|n| format!("line {n}\n")).collect();
-    let files: [(&str, Vec<u8>); 5] = [
+    let files: [(&str, Vec<u8>); 9] = [
         ("notes.md", text.into_bytes()),
         ("wide.png", png(192, 96, [220, 40, 50])),
         ("settings.plist", info_fixture("plist/Info.plist")),
         ("program", info_fixture("macho/unsigned")),
+        ("notes.db", info_fixture("sqlite/notes.db")),
+        ("dots.ttf", info_fixture("font/dots.ttf")),
+        ("compose.yaml", info_fixture("yaml/compose.yaml")),
+        ("server.der", info_fixture("x509/server.der")),
         ("empty.txt", Vec::new()),
     ];
     for (name, bytes) in &files {
@@ -216,10 +220,17 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
         // The comparison is worth something only if the kinds are real.
         let reply = archive.at("in/wide.png").open();
         check_image(&reply, [128, 64], [192, 96]);
-        let reply = archive.at("in/settings.plist").open();
-        assert_eq!(reply["result"]["file"]["format"], "plist");
-        let reply = archive.at("in/program").open();
-        assert_eq!(reply["result"]["file"]["format"], "macho");
+        for (file, format) in [
+            ("settings.plist", "plist"),
+            ("program", "macho"),
+            ("notes.db", "sqlite"),
+            ("dots.ttf", "font"),
+            ("compose.yaml", "yaml"),
+            ("server.der", "x509"),
+        ] {
+            let reply = archive.at(&format!("in/{file}")).open();
+            assert_eq!(reply["result"]["file"]["format"], format, "{file}");
+        }
         let window = archive.at("in/notes.md").open()["result"]["text"].clone();
         let further = json!({"preview":2,"place":{"from_byte":window["end_byte"]}});
         let next = archive.at("in/notes.md").call("pane.file.open", further);
@@ -347,13 +358,21 @@ fn named_file_entries_open_three_archives_deep() {
 fn named_file_entries_are_judged_at_every_read() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
+    // Certificates alone open a `.pem` on disk, and never one in an archive.
+    let chain = info_fixture("x509/chain.pem");
+    fs::write(fixture.home.join("chain.pem"), &chain).unwrap();
+    let on_disk = Archive::all(&fixture, &["./chain.pem"]).pop().unwrap();
+    let on_disk = on_disk.by_id(on_disk.id.clone().into()).open();
+    assert_eq!(on_disk["result"]["file"]["format"], "x509", "{on_disk}");
     let inner = zip(&[
         (".env", Some(b"abc")),
-        ("chain.pem", Some(b"-----BEGIN CERTIFICATE-----\n")),
+        ("chain.pem", Some(&chain)),
         ("free.txt", Some(b"abc")),
         ("plans/budget.txt", Some(b"abc")),
     ]);
     let contents: &[Content<'_>] = &[
+        (".env", Some(b"abc")),
+        ("chain.pem", Some(&chain)),
         ("free.txt", Some(b"abc")),
         ("plans/budget.txt", Some(b"abc")),
         ("inner.zip", Some(&inner)),
@@ -361,11 +380,12 @@ fn named_file_entries_are_judged_at_every_read() {
     ];
     let archive = Archive::new(&fixture, "bundle.zip", &zip(contents));
     let inside = archive.at("inner.zip").archive();
-    let top = inside.list(json!({}));
-    for name in [".env", "chain.pem"] {
-        let entry = entry(&top, name);
-        assert_eq!(entry["secret"], true, "{name}");
-        assert!(entry.get("id").is_none(), "{name}");
+    for top in [archive.list(json!({})), inside.list(json!({}))] {
+        for name in [".env", "chain.pem"] {
+            let entry = entry(&top, name);
+            assert_eq!(entry["secret"], true, "{name}");
+            assert!(entry.get("id").is_none(), "{name}");
+        }
     }
 
     // Ids given out before a rule made their entries secret.

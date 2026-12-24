@@ -233,12 +233,31 @@ fn named_file_open_of_a_text_format_waits_for_no_helper() {
     for (name, text, _) in TEXTS {
         fs::write(fixture.home.join(name), text).unwrap();
     }
+    let mut tar = Vec::new();
+    for (name, text, _) in TEXTS {
+        fixtures::tar_entry(&mut tar, name.as_bytes(), b'0', text.as_bytes());
+    }
+    tar.extend([0; 1024]);
+    fs::write(fixture.home.join("texts.tar"), tar).unwrap();
     let names: Vec<_> = sleepers
         .into_iter()
         .chain(TEXTS.map(|(name, ..)| name))
+        .chain(["texts.tar"])
         .collect();
     let marks = listed_here(&fixture, &pane, &names);
     let socket = socket(&fixture);
+    let tar = &marks["texts.tar"];
+    let params = info_params(&pane, tar, &version(&fixture, &pane, tar));
+    let listing = fixture.request("pane.file.entries", params);
+    let inside = |name: &str| {
+        let mut entries = listing["result"]["entries"].as_array().unwrap().iter();
+        let entry = entries.find(|entry| entry["name"] == name).unwrap();
+        entry["id"].as_str().unwrap()
+    };
+    // Taking an entry out of its archive does need a helper, once.
+    for (name, ..) in TEXTS {
+        open(&fixture, &pane, inside(name));
+    }
     thread::scope(|scope| {
         let asleep = sleepers.map(|name| {
             let id = &marks[name];
@@ -250,6 +269,9 @@ fn named_file_open_of_a_text_format_waits_for_no_helper() {
         let running = helpers(&fixture);
         for (name, text, format) in TEXTS {
             let reply = open(&fixture, &pane, &marks[name]);
+            assert_eq!(result(&reply)["file"]["format"], format, "{name}");
+            assert_eq!(result(&reply)["text"]["content"], text, "{name}");
+            let reply = open(&fixture, &pane, inside(name));
             assert_eq!(result(&reply)["file"]["format"], format, "{name}");
             assert_eq!(result(&reply)["text"]["content"], text, "{name}");
         }

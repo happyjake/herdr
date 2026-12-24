@@ -155,7 +155,7 @@ impl Policy {
         policy
     }
 
-    fn new(
+    pub(super) fn new(
         home: Option<PathBuf>,
         temp_roots: impl IntoIterator<Item = PathBuf>,
         extra_roots: &[String],
