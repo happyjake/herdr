@@ -2698,6 +2698,11 @@ which stands for the listing `pane.file.entries` gives. An entry read for the in
 entry the info comes from, as `pane.file.entries` marks with `secret`, the info
 is `info_unavailable`.
 
+It reads disk images whose name ends in `.dmg` (`"dmg"`): how they are
+compressed, the size of the disk, whether they are encrypted, and the
+partitions with their file system. `Contents` leads to `@entries` when the
+server can list the volumes. An image without compression has no `format`.
+
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server
@@ -2729,9 +2734,9 @@ object, and ZIP packages with `.apk`, `.jar`, or `.ipa` suffixes are
 
 `listing: "names"` marks an archive whose entries are listed and never open:
 7z, RAR 4 and 5, a Debian package, and a flat installer package of macOS with
-the `.pkg` or `.mpkg` suffix. Without `accept: ["entries"]` these are `other`,
+the `.pkg` or `.mpkg` suffix, and a disk image. Without `accept: ["entries"]` these are `other`,
 as before. The open tells them by the signature in their first bytes and reads
-no further, so one that turns out not to read is still an `archive`, and
+no further, a disk image as told below, so one that turns out not to read is still an `archive`, and
 `pane.file.entries` answers `archive_malformed`.
 They list and search as below, but only a folder has an `id`. A
 Debian package shows the files it installs, and its control files under
@@ -2739,6 +2744,9 @@ Debian package shows the files it installs, and its control files under
 can be read, `Payload` is a folder of them, and `Scripts` one of its install
 scripts. Where they cannot, that part is a file with its `size`. One that
 reads and holds nothing is an empty folder.
+
+A disk image is a compressed or encrypted `.dmg` file. The open knows one by
+its name and its first bytes.
 
 Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
 the open to list the archive's top folder. Pass a folder's `id` as `dir` to
@@ -2754,8 +2762,8 @@ ignored beside a `query`, and an empty `query` is no query:
   "more": false }
 ```
 
-`container` is `zip`, `tar`, `tar.gz`, `7z`, `rar`, `pkg`, or `deb`. `total`
-is the entry count the index of a ZIP or a 7z gives. The others have no such
+`container` is `zip`, `tar`, `tar.gz`, `7z`, `rar`, `pkg`, `deb`, or `dmg`. `total`
+is the entry count the index of a ZIP, a 7z or a disk image gives. The others have no such
 index, and a search reply has no `total`. Folders
 come first, then files, each by name in byte order. Folders are made from
 the entries' paths, so an archive need not list them. `count` is how many
@@ -2806,13 +2814,21 @@ every listing, and the packed file lists of a Debian or an installer package
 too. Of a 7z it reads the header, at most 32 MiB, and of a RAR the headers
 between the files. An open's refusals also apply.
 
+A disk image (`container: "dmg"`) lists its HFS+ and APFS volumes, with
+chunks packed by zlib, bzip2, LZFSE, or LZMA. The server reads at most
+64 MiB of the file for it. One volume's entries stand at the top; several
+volumes are a folder each. Files the file system keeps for itself are left
+out, `total` counts the rest, and a file has no `size` when the volume's
+catalog does not tell it. An image with another file system or packing is
+`archive_malformed`; its info is still there.
+
 | Error code | Meaning |
 | --- | --- |
 | `entry_unknown` | The server no longer holds the `dir` id. List again from the top. |
 | `entry_refused` | The folder now has a secret's shape. |
 | `archive_too_large` | The archive could not be read within the limits. The server never sends a part of the list instead. |
 | `archive_malformed` | The file does not read as an archive, or it ended before its first entry. |
-| `archive_encrypted` | The 7z or RAR hides its names behind a password. One that encrypts only its contents is listed. |
+| `archive_encrypted` | The 7z, RAR, or disk image hides its names behind a password. One that encrypts only its contents is listed. |
 | `helper_unavailable` | The server could not start its own program, as for a file's info. |
 | `file_changed` | The version is stale, or `dir` belongs to another version. Open the file again. |
 
