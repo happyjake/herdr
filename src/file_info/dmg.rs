@@ -17,7 +17,7 @@ use crate::api::named_files::archive::{Entry, Parsed, Sink, Stop};
 use crate::api::schema::{FormatInfo, InfoCell, InfoPart, InfoRow};
 use image::{Image, Packing};
 
-pub(super) use image::matches;
+pub(super) use image::{has_trailer, matches};
 
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     info(source).map_err(|stop| {

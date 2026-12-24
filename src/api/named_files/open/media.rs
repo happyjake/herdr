@@ -72,10 +72,14 @@ pub(super) fn starts_zip(bytes: &[u8]) -> bool {
 
 /// The container and media type of an archive that is listed and whose entries
 /// do not open.
-pub(super) fn listed(bytes: &[u8], path: &Path, size: u64) -> Option<(&'static str, &'static str)> {
+pub(super) fn listed(
+    bytes: &[u8],
+    path: &Path,
+    opened: &OpenedFile,
+) -> Option<(&'static str, &'static str)> {
     use crate::file_info::listing::{deb, pkg, rar, seven};
 
-    if seven::matches(bytes, size) {
+    if seven::matches(bytes, opened.facts.size) {
         Some(("7z", "application/x-7z-compressed"))
     } else if rar::matches(bytes) {
         Some(("rar", "application/vnd.rar"))
@@ -83,9 +87,7 @@ pub(super) fn listed(bytes: &[u8], path: &Path, size: u64) -> Option<(&'static s
         Some(("deb", "application/vnd.debian.binary-package"))
     } else if pkg::matches(bytes) && has_extension(path, &["pkg", "mpkg"]) {
         Some(("pkg", "application/x-xar"))
-    } else if crate::file_info::recognize_archive(&path.to_string_lossy(), bytes)
-        .is_some_and(|format| format.name == "dmg")
-    {
+    } else if opened.disk_image(path, bytes).is_some() {
         Some(("dmg", "application/x-apple-diskimage"))
     } else {
         None

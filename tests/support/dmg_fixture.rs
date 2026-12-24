@@ -17,13 +17,18 @@ pub struct Image {
 impl Image {
     /// An image that starts as a real one does, with a packed boot record.
     pub fn new() -> Self {
-        let mut image = Self {
+        let mut image = Self::raw_first();
+        image.table("Boot (MBR : 0)", 1, &[(ZLIB, 1, &zlib(&[0; SECTOR]))]);
+        image
+    }
+
+    /// An image without that record, which starts with the next partition.
+    pub fn raw_first() -> Self {
+        Self {
             data: Vec::new(),
             tables: String::new(),
             sectors: 0,
-        };
-        image.table("Boot (MBR : 0)", 1, &[(ZLIB, 1, &zlib(&[0; SECTOR]))]);
-        image
+        }
     }
 
     /// A partition of `sectors` with chunks of a kind, a length in sectors, and

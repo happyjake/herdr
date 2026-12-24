@@ -176,7 +176,7 @@ impl OpenState {
                 let question = question(params, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
-                let kind = kind.with_packages(path, &prefix, opened.facts.size);
+                let kind = kind.with_packages(path, &prefix, &opened);
                 let container = match kind {
                     Sniffed::Archive(format) => listing::container(format.name()),
                     Sniffed::Listed(container, _) => listing::container(container),

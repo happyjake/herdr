@@ -1,6 +1,11 @@
 use super::preview_kinds::fixtures;
 use super::*;
 
+#[path = "info/disk_images.rs"]
+mod disk_images;
+#[path = "../../support/dmg_fixture.rs"]
+#[allow(dead_code)] // The reader's own tests use other parts of it.
+pub(super) mod dmg_fixture;
 #[path = "../../support/macho_fixture.rs"]
 mod macho_fixture;
 #[path = "info/packages.rs"]

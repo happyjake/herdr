@@ -1,10 +1,7 @@
 //! Disk images, which are listed and whose files do not open.
 
+use super::super::info::dmg_fixture;
 use super::*;
-
-#[path = "../../../support/dmg_fixture.rs"]
-#[allow(dead_code)] // The reader's own tests use other parts of it.
-mod dmg_fixture;
 
 fn real(name: &str) -> Vec<u8> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/dmg");
@@ -26,6 +23,11 @@ fn named_file_open_offers_a_disk_images_names_only_when_asked() {
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let image = real("hfs-zlib.dmg");
+    // Its first chunk stands in the file as it is on the disk.
+    let volume = dmg_fixture::hfs(&[(0, vec![dmg_fixture::folder(1, "Disk", 2)])]);
+    let mut raw = dmg_fixture::Image::raw_first();
+    raw = raw.raw("disk", &volume);
+    let raw = raw.finish();
     let cases: &[(&str, &[u8], bool)] = &[
         ("tool.dmg", &image, true),
         ("TOOL2.DMG", &image, true),
@@ -33,6 +35,10 @@ fn named_file_open_offers_a_disk_images_names_only_when_asked() {
         // Neither the name nor the bytes decide alone.
         ("tool.bin", &image, false),
         ("noise.dmg", b"\x79\0\xff\xfe noise", false),
+        // A download that stopped, and what is left of its first chunk.
+        ("stopped.dmg", &image[..image.len() - 1], false),
+        ("chunk.dmg", &image[..64], false),
+        ("raw.dmg", &raw, true),
     ];
     for (name, bytes, _) in cases {
         fs::write(fixture.home.join(name), bytes).unwrap();
@@ -168,11 +174,11 @@ fn named_file_entries_refuse_a_disk_image_with_a_code_for_each_reason() {
         catalog.push((0, Vec::new()));
         Image::new().raw("disk", &hfs(&catalog)).finish()
     };
-    let whole = real("apfs-zlib.dmg");
+    let hollow = real("refused/hollow.dmg");
     let files: &[(&str, &[u8], &str)] = &[
         ("locked.dmg", &real("encrypted.dmg"), "archive_encrypted"),
         ("large.dmg", &image(2100), "archive_too_large"),
-        ("cut.dmg", &whole[..whole.len() - 1], "archive_malformed"),
+        ("hollow.dmg", &hollow, "archive_malformed"),
         (
             "other.dmg",
             &Image::new().raw("disk", &[7; 4096]).finish(),
@@ -202,4 +208,49 @@ fn named_file_entries_refuse_a_disk_image_with_a_code_for_each_reason() {
     assert_eq!(outcomes, expected);
     let archive = Archive::new(&fixture, "within.dmg", &image(2000));
     assert_eq!(names(&archive.list(json!({}))), ["docs"]);
+}
+
+#[test]
+fn named_file_open_takes_the_word_of_no_name_for_a_disk_image() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // It starts as a zlib stream does.
+    let text = b"x = 1\n".as_slice();
+    // So does the first name in this archive.
+    let packed = tar(&[("x notes.txt", Some(b"words"))]);
+    // The end of an image is text enough to stand in one, but not at its end.
+    let quoted = [b"koly".as_slice(), &[b'\n'; 512]].concat();
+    for (name, bytes) in [
+        ("notes.dmg", text),
+        ("tar.dmg", &packed),
+        ("quoted.dmg", &quoted),
+    ] {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names = ["notes.dmg", "tar.dmg", "quoted.dmg"];
+    let [notes, tar, quoted] = Archive::all(&fixture, &names).try_into().ok().unwrap();
+    let open = |archive: &Archive| {
+        let params = json!({
+            "pane_id":archive.pane, "file_id":archive.id, "preview":2,
+            "accept":["info", "entries"],
+        });
+        fixture.request("pane.file.open", params)["result"].clone()
+    };
+    for (file, content) in [(&notes, text), (&quoted, b"koly\n")] {
+        let reply = open(file);
+        assert_eq!(reply["file"]["kind"], "text", "{reply}");
+        assert_eq!(reply["file"].get("format"), None);
+        assert_eq!(reply.get("listing"), None);
+        let shown = reply["text"]["content"].as_str().unwrap();
+        assert!(shown.as_bytes().starts_with(content), "{reply}");
+        assert_eq!(file.refusal(json!({})), "archive_malformed");
+    }
+    let reply = open(&tar);
+    assert_eq!(reply["file"]["kind"], "archive", "{reply}");
+    assert_eq!(reply["file"].get("format"), None);
+    assert_eq!(reply["listing"], "open");
+    let listing = tar.list(json!({}));
+    assert_eq!(listing["container"], "tar");
+    assert_eq!(super::names(&listing), ["x notes.txt"]);
+    assert!(listing["entries"][0]["id"].is_string());
 }

@@ -116,7 +116,7 @@ impl OpenState {
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
                 let format = kind
-                    .format(path, &prefix, opened.facts.size)
+                    .format(path, &prefix, &opened)
                     .filter(|format| {
                         has_manifest(format, &opened.file, opened.facts.size) != Some(false)
                     })

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::api::schema::{FormatInfo, InfoCell, InfoPart};
 use crate::file_info::{self, helper};
+use crate::platform::named_file;
 
 const USAGE: &str = "usage: herdr file info <path> [--json]";
 
@@ -66,10 +67,11 @@ fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
         .read_to_end(&mut head)
         .map_err(refused)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let format = file_info::recognize(&name, &head, metadata.len())
-        .filter(|format| {
-            file_info::package::has_manifest(format, &file, metadata.len()) != Some(false)
-        })
+    let size = metadata.len();
+    let read_at = |bytes: &mut [u8], at| named_file::read_exact_at(&file, bytes, at);
+    let format = file_info::recognize_disk_image(&name, &head, size, read_at)
+        .or_else(|| file_info::recognize(&name, &head, size))
+        .filter(|format| file_info::package::has_manifest(format, &file, size) != Some(false))
         .ok_or(("info_unavailable", "no format reader takes this file"))?;
     helper::turn(deadline)
         .and_then(|turn| helper::info(&turn, format, file, deadline)?.info)

@@ -10,10 +10,11 @@ use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use super::{be32, be64, field, lzfse, Parsed, Source, Stop, MAX_READ_BYTES};
+use super::{be32, be64, lzfse, Parsed, Source, Stop, MAX_READ_BYTES};
 
 pub(super) const SECTOR: u64 = 512;
 const TRAILER_BYTES: u64 = 512;
+const TRAILER: &[u8] = b"koly";
 /// Where a table's list of chunks starts, and how long each of them is.
 const CHUNKS_AT: usize = 204;
 const CHUNK_BYTES: usize = 40;
@@ -77,7 +78,7 @@ impl<'a> Image<'a> {
             .checked_sub(TRAILER_BYTES)
             .ok_or(Stop::Invalid)?;
         let trailer = read(source, at, TRAILER_BYTES)?;
-        if !trailer.starts_with(b"koly") {
+        if !trailer.starts_with(TRAILER) {
             return Err(Stop::Invalid);
         }
         let data = (be64(&trailer, 24)?, be64(&trailer, 32)?);
@@ -319,12 +320,21 @@ pub(super) fn cipher(source: &mut Source) -> Parsed<Option<&'static str>> {
 
 pub(super) const ENCRYPTED: &[u8] = b"encrcdsa";
 
-/// Whether a file starts as a packed image does: with its first chunk, or with
-/// the header of an encrypted one. The trailer is at the other end, where only
-/// a reader looks.
+/// Whether a file starts as an encrypted image. Every other image is told by
+/// its end, see [`has_trailer`].
 pub(in crate::file_info) fn matches(head: &[u8]) -> bool {
-    let zlib = field::<2>(head, 0)
-        .is_ok_and(|start| start[0] == 0x78 && u16::from_be_bytes(start).is_multiple_of(31));
-    let starts: [&[u8]; 6] = [ENCRYPTED, b"BZh", b"bvx2", b"bvxn", b"bvx-", b"\xfd7zXZ\0"];
-    zlib || starts.iter().any(|start| head.starts_with(start))
+    head.starts_with(ENCRYPTED)
+}
+
+/// Whether a file of `size` bytes ends as an image does. `read_at` fills a
+/// buffer from a place in it.
+pub(in crate::file_info) fn has_trailer(
+    size: u64,
+    read_at: impl FnOnce(&mut [u8], u64) -> io::Result<()>,
+) -> bool {
+    let mut last = [0; TRAILER_BYTES as usize];
+    let read = size
+        .checked_sub(TRAILER_BYTES)
+        .map(|at| read_at(&mut last, at));
+    matches!(read, Some(Ok(()))) && last.starts_with(TRAILER)
 }

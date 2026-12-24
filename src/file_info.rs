@@ -231,6 +231,11 @@ impl Format {
         PARSED.iter().any(|parsed| parsed.name == self.name)
     }
 
+    /// Whether a name in lowercase has an ending this format wants.
+    fn takes(&self, name: &str) -> bool {
+        self.endings.is_empty() || self.endings.iter().any(|ending| name.ends_with(ending))
+    }
+
     /// The largest file that has this format. A larger one could not be read.
     fn max_bytes(&self) -> u64 {
         match self.name {
@@ -260,16 +265,30 @@ pub(crate) fn recognize_archive(name: &str, head: &[u8]) -> Option<&'static Form
     recognize_among(formats().filter(|format| format.container), name, head)
 }
 
+/// The disk image format, for a file that is one: its name says so, and either
+/// its last bytes or the start of an encrypted image do too.
+pub(crate) fn recognize_disk_image(
+    name: &str,
+    head: &[u8],
+    size: u64,
+    read_at: impl FnOnce(&mut [u8], u64) -> io::Result<()>,
+) -> Option<&'static Format> {
+    let format = disk_image()?;
+    let named = format.takes(&name.to_ascii_lowercase());
+    (named && ((format.matches)(head) || dmg::has_trailer(size, read_at))).then_some(format)
+}
+
+pub(crate) fn disk_image() -> Option<&'static Format> {
+    FORMATS.iter().find(|format| format.name == "dmg")
+}
+
 fn recognize_among(
     mut formats: impl Iterator<Item = &'static Format>,
     name: &str,
     head: &[u8],
 ) -> Option<&'static Format> {
     let name = name.to_ascii_lowercase();
-    formats.find(|format| {
-        (format.endings.is_empty() || format.endings.iter().any(|ending| name.ends_with(ending)))
-            && (format.matches)(head)
-    })
+    formats.find(|format| format.takes(&name) && (format.matches)(head))
 }
 
 /// The file does not read as its format.

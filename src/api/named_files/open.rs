@@ -508,13 +508,13 @@ impl OpenState {
         };
         let listing = params.accepts("entries").then_some(PaneFileListing::Open);
         let kind = if listing.is_some() {
-            kind.with_packages(path, &prefix, file.size)
+            kind.with_packages(path, &prefix, &opened)
         } else {
             kind
         };
         if params.accepts("info") {
             // A package is one only with the entry its info is read from.
-            let format = kind.format(path, &prefix, file.size).filter(|format| {
+            let format = kind.format(path, &prefix, &opened).filter(|format| {
                 has_manifest(format, &opened.file, opened.facts.size) == Some(true)
             });
             if let Some(format) = format {
@@ -738,6 +738,15 @@ impl OpenedFile {
         )
         .map_err(|_| Failure::Refused)
     }
+
+    /// The disk image format when this is one. It reads the file's end, and
+    /// that only for a name that ends as an image's.
+    fn disk_image(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
+        let name = path.file_name()?.to_string_lossy();
+        crate::file_info::recognize_disk_image(&name, prefix, self.facts.size, |bytes, at| {
+            named_file::read_exact_at(&self.file, bytes, at)
+        })
+    }
 }
 
 fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
@@ -763,14 +772,14 @@ enum Sniffed {
 impl Sniffed {
     /// The same kind, with what only a client that lists entries is told is
     /// an archive: the packages that are zips, and those listed by name alone.
-    fn with_packages(self, path: &Path, prefix: &[u8], size: u64) -> Self {
+    fn with_packages(self, path: &Path, prefix: &[u8], opened: &OpenedFile) -> Self {
         if !matches!(self, Self::Other(_)) {
             return self;
         }
         if media::starts_zip(prefix) && media::has_extension(path, &["apk", "jar", "ipa"]) {
             return Self::Archive(PaneFileArchiveFormat::Zip);
         }
-        media::listed(prefix, path, size).map_or(self, |(container, media_type)| {
+        media::listed(prefix, path, opened).map_or(self, |(container, media_type)| {
             Self::Listed(container, media_type)
         })
     }
@@ -781,14 +790,16 @@ impl Sniffed {
         &self,
         path: &Path,
         prefix: &[u8],
-        size: u64,
+        opened: &OpenedFile,
     ) -> Option<&'static crate::file_info::Format> {
         let name = path.file_name()?.to_string_lossy();
+        let size = opened.facts.size;
         match self {
             Self::Text => crate::file_info::recognize(&name, prefix, size),
-            Self::Other(_) => {
+            Self::Other(_) => opened.disk_image(path, prefix).or_else(|| {
                 crate::file_info::recognize(&name, prefix, size).filter(|format| !format.is_text())
-            }
+            }),
+            Self::Listed("dmg", _) => crate::file_info::disk_image(),
             Self::Archive(_) | Self::Listed(..) => {
                 crate::file_info::recognize_archive(&name, prefix)
             }
