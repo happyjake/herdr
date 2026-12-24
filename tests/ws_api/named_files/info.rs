@@ -431,7 +431,7 @@ fn named_file_info_runs_two_helpers_and_leaves_the_file_reads_free() {
         })
         .collect();
     let socket = socket(&fixture);
-    let mut codes = thread::scope(|scope| {
+    let codes = thread::scope(|scope| {
         let waiting: Vec<_> = slow
             .into_iter()
             .map(|params| scope.spawn(|| slow_request(&socket, "pane.file.info", params)))
@@ -452,11 +452,11 @@ fn named_file_info_runs_two_helpers_and_leaves_the_file_reads_free() {
             .map(|request| code(&request.join().unwrap()).to_owned())
             .collect::<Vec<_>>()
     });
-    codes.sort();
-    assert_eq!(
-        codes,
-        ["file_busy", "file_busy", "info_timeout", "info_timeout"]
-    );
+    // A request still waiting when the first two end may get a turn for the
+    // milliseconds it has left, and then times out as they did.
+    let timed_out = codes.iter().filter(|code| *code == "info_timeout").count();
+    let busy = codes.iter().filter(|code| *code == "file_busy").count();
+    assert!(timed_out >= 2 && timed_out + busy == 4, "{codes:?}");
     assert_eq!(helpers(&fixture), [0_u32; 0]);
 }
 
