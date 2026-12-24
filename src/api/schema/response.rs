@@ -531,10 +531,14 @@ pub enum ResponseResult {
             skip_serializing,
             deserialize_with = "super::password_requests::discard_value"
         )]
-        #[schemars(!skip_serializing, with = "String")]
+        #[schemars(!skip_serializing, with = "String", transform = omit_password_default)]
         password: (),
     },
     Ok {},
+}
+
+fn omit_password_default(schema: &mut schemars::Schema) {
+    schema.remove("default");
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

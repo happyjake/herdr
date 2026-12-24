@@ -1,11 +1,14 @@
 use std::io;
 
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer as _};
 use serde_json::value::RawValue;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{api_response_outcome, dispatch_to_app_with_timeout};
 use super::{
-    api_response_outcome, dispatch_to_app_with_timeout, error_response_json, parse_api_request,
-    write_message_allow_disconnect, ApiRequestSender, ApiTransport, LocalStream, Method, Request,
+    error_response_json, parse_api_request, write_message_allow_disconnect, ApiRequestSender,
+    ApiTransport, LocalStream, Method, Request,
 };
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{PasswordRequestAskParams, PasswordRequestTarget};
@@ -73,6 +76,41 @@ fn invalid_params<T: ApiTransport>(transport: &mut T, id: String) -> io::Result<
     )
 }
 
+/// A syntax error later in the object can still leave a readable method.
+/// Remember it as the map is read and skip every other value without decoding it.
+fn readable_method(text: &str) -> Option<String> {
+    struct MethodProbe<'a>(&'a mut Option<String>);
+
+    impl<'de> Visitor<'de> for MethodProbe<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an API request object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "method" {
+                    if self.0.take().is_some() {
+                        return Err(serde::de::Error::duplicate_field("method"));
+                    }
+                    *self.0 = Some(map.next_value()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    if !text.starts_with('{') {
+        return None;
+    }
+    let mut method = None;
+    let _ = serde_json::Deserializer::from_str(text).deserialize_map(MethodProbe(&mut method));
+    method
+}
+
 /// Recover only the correlation ID if the envelope is invalid. A bad method,
 /// a duplicate field or a malformed password never appears in a diagnostic.
 fn malformed<T: ApiTransport>(transport: &mut T, text: &str) -> io::Result<Option<Request>> {
@@ -82,6 +120,9 @@ fn malformed<T: ApiTransport>(transport: &mut T, text: &str) -> io::Result<Optio
     }
     if text.is_empty() {
         return Ok(None);
+    }
+    if readable_method(text).is_some_and(|method| !method.starts_with("password_request.")) {
+        return parse_api_request(transport, text);
     }
     let id = if text.starts_with('{') {
         serde_json::from_str::<RequestId>(text)
@@ -120,6 +161,7 @@ pub(super) fn parse_local_request(
         }
         "password_request.answer" | "password_request.decline" => unsupported(stream, envelope.id),
         "password_request.mark_read" => mark_read(stream, envelope),
+        method if method.starts_with("password_request.") => malformed(stream, text),
         _ => parse_api_request(stream, text),
     }
 }
@@ -220,6 +262,7 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
             }))
         }
         "password_request.mark_read" => mark_read(transport, envelope),
+        method if method.starts_with("password_request.") => malformed(transport, text),
         _ => parse_api_request(transport, text),
     }
 }

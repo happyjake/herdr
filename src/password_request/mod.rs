@@ -205,7 +205,7 @@ pub(crate) struct OpenRequest {
     pub(crate) info: PasswordRequestInfo,
     peer: ProcessIdentity,
     caller: ProcessIdentity,
-    deadline: Instant,
+    deadline: Duration,
     prompt_digest: [u8; 32],
 }
 
@@ -259,6 +259,10 @@ impl Requests {
         );
         let lifetime =
             test_lifetime().unwrap_or_else(|| request_lifetime(&facts.requester.program));
+        let deadline = request_time()
+            .ok()
+            .and_then(|now| now.checked_add(lifetime))
+            .ok_or("server_unavailable")?;
         let asked_at = crate::pane::unix_now_secs();
         let prompt_digest = Sha256::digest(ask.prompt.as_bytes()).into();
         let mut request = OpenRequest {
@@ -277,7 +281,7 @@ impl Requests {
             },
             peer: ask.peer,
             caller: judgment.caller,
-            deadline: Instant::now() + lifetime,
+            deadline,
             prompt_digest,
         };
         let response = ResponseResult::PasswordRequestOpened {
@@ -347,14 +351,14 @@ impl OpenRequest {
         }
     }
 
-    pub(crate) fn ended(&mut self, terminal_live: bool, now: Instant) -> Option<Outcome> {
+    pub(crate) fn ended(&mut self, terminal_live: bool) -> Option<Outcome> {
         if !terminal_live
             || !self.connection_live()
             || !self.peer.is_live()
             || !self.caller.is_live()
         {
             Some(Outcome::CommandEnded)
-        } else if now >= self.deadline {
+        } else if !request_time().is_ok_and(|now| now < self.deadline) {
             Some(Outcome::Expired)
         } else {
             None
@@ -408,7 +412,7 @@ impl OpenRequest {
             return Outcome::CommandEnded;
         };
         // Check again at the write boundary, after producing the JSON line.
-        if let Some(outcome) = self.ended(true, Instant::now()) {
+        if let Some(outcome) = self.ended(true) {
             drop(output);
             let _ = self.write_response(&self.end_result(outcome));
             return outcome;
@@ -435,6 +439,18 @@ fn test_lifetime() -> Option<Duration> {
 
 fn request_lifetime(program: &str) -> Duration {
     Duration::from_secs(if program == "ssh" { 100 } else { 600 })
+}
+
+fn request_time() -> io::Result<Duration> {
+    let now = crate::platform::suspend_inclusive_time()?;
+    #[cfg(test)]
+    let now = now + SIMULATED_SUSPEND.get();
+    Ok(now)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIMULATED_SUSPEND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 fn display_text(text: &str, limit: usize, measure: impl Fn(&str) -> usize) -> (String, bool) {
@@ -469,6 +485,35 @@ fn display_text(text: &str, limit: usize, measure: impl Fn(&str) -> usize) -> (S
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn deadline_counts_suspend_even_when_the_scheduler_clock_has_not_advanced() {
+        let peer = ProcessIdentity::read(std::process::id()).unwrap();
+        let (stream, _helper) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut requests = Requests::default();
+        requests
+            .open(
+                Ask {
+                    stream: LocalStream::UdSocket(stream.into()),
+                    peer,
+                    ancestry: vec![peer.pid],
+                    prompt: "Fixture".into(),
+                },
+                "ask",
+                TerminalId::alloc(),
+                peer.pid,
+            )
+            .unwrap();
+        let scheduler_now = Instant::now();
+        assert!(requests.poll_due(scheduler_now));
+        assert!(requests.open[0].ended(true).is_none());
+        SIMULATED_SUSPEND.set(Duration::from_secs(601));
+        assert!(!requests.poll_due(scheduler_now));
+        let outcome = requests.open[0].ended(true);
+        SIMULATED_SUSPEND.set(Duration::ZERO);
+        assert_eq!(outcome, Some(Outcome::Expired));
+    }
 
     #[test]
     fn request_identity_rejects_another_incarnation_of_the_same_pid() {
@@ -561,7 +606,7 @@ mod tests {
                 },
                 peer,
                 caller: peer,
-                deadline: Instant::now() + request_lifetime(program),
+                deadline: request_time().unwrap() + request_lifetime(program),
                 prompt_digest: [0; 32],
             });
         }

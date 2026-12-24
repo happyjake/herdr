@@ -1101,8 +1101,16 @@ fn classify_ws_error(err: tungstenite::Error) -> WsErrorClass {
         tungstenite::Error::Capacity(_) => WsErrorClass::Failed(io::Error::other(
             "websocket message exceeds transport limit",
         )),
+        tungstenite::Error::Utf8(_) => WsErrorClass::Failed(invalid_websocket_text()),
         err => WsErrorClass::Failed(io::Error::other(err)),
     }
+}
+
+fn invalid_websocket_text() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "websocket message contains invalid UTF-8",
+    )
 }
 
 fn first_request_timeout_error() -> io::Error {
@@ -1242,9 +1250,7 @@ impl WsTransport {
     fn read_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
         // Tungstenite's frame trace formats the payload before method
         // dispatch. Suppress it even when the server log is set to trace.
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-            self.websocket.read()
-        })
+        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || self.websocket.read())
     }
 
     fn parse_text(
@@ -1255,15 +1261,16 @@ impl WsTransport {
         let bytes: bytes::Bytes = text.into();
         match bytes.try_into_mut() {
             Ok(mut bytes) => {
-                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-                let result = parse_websocket_request(self, text, credentials);
+                let result = std::str::from_utf8(&bytes)
+                    .map_err(|_| invalid_websocket_text())
+                    .and_then(|text| parse_websocket_request(self, text, credentials));
                 crate::password_request::wipe(&mut bytes);
                 result
             }
             // The frame can share a framing allocation with unread data.
             // Borrow the text directly so parsing creates no extra raw copy.
             Err(bytes) => {
-                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| invalid_websocket_text())?;
                 parse_websocket_request(self, text, credentials)
             }
         }
@@ -3146,5 +3153,48 @@ mod tests {
     fn interrupted_io_error_is_classified_as_retryable() {
         let err = tungstenite::Error::Io(io::Error::from(io::ErrorKind::Interrupted));
         assert!(matches!(classify_ws_error(err), WsErrorClass::WouldBlock));
+    }
+
+    #[test]
+    fn idle_websocket_reads_do_not_register_a_dispatcher() {
+        use std::sync::atomic::AtomicUsize;
+        use tracing::subscriber::Interest;
+        use tracing_subscriber::layer::{Layer, SubscriberExt as _};
+
+        struct CountCallsites(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for CountCallsites {
+            fn register_callsite(&self, meta: &'static tracing::Metadata<'static>) -> Interest {
+                if meta.target() == "frame_registration_probe" {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+                Interest::always()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountCallsites(Arc::clone(&calls)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!(target: "frame_registration_probe", "registered");
+        let before = calls.load(Ordering::Relaxed);
+        assert!(before > 0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, peer) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let socket = WebSocket::from_raw_socket(
+            WsTcpStream::new(stream),
+            tungstenite::protocol::Role::Server,
+            None,
+        );
+        let (dispatch, _api_rx) = test_dispatch();
+        let mut transport = WsTransport::new(socket, Some(peer), dispatch);
+        for _ in 0..3 {
+            assert!(matches!(
+                classify_ws_error(transport.read_unlogged().unwrap_err()),
+                WsErrorClass::WouldBlock
+            ));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), before);
     }
 }

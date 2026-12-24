@@ -562,7 +562,7 @@ fn parse_api_request<T: ApiTransport>(
 
     match serde_json::from_str::<Request>(text) {
         Ok(request) => Ok(Some(request)),
-        Err(_) => {
+        Err(request_error) => {
             // Recover correlation without relaxing typed request validation or accepting
             // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
             #[derive(serde::Deserialize)]
@@ -571,17 +571,19 @@ fn parse_api_request<T: ApiTransport>(
             }
             let id = if text.starts_with('{') {
                 serde_json::from_str::<RequestId>(text)
+                    .ok()
                     .map(|request| request.id)
-                    .unwrap_or_default()
             } else {
-                String::new()
+                None
             };
-            let response =
-                retired_pane_graphics_method_error(text, &id).unwrap_or_else(|| ErrorResponse {
-                    id,
+            let response = id
+                .as_deref()
+                .and_then(|id| retired_pane_graphics_method_error(text, id))
+                .unwrap_or_else(|| ErrorResponse {
+                    id: id.unwrap_or_default(),
                     error: ErrorBody {
                         code: "invalid_request".into(),
-                        message: "invalid request: invalid method or parameters".into(),
+                        message: format!("invalid request: {request_error}"),
                     },
                 });
             write_json_message_allow_disconnect(transport, &response)?;

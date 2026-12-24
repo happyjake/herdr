@@ -384,6 +384,24 @@ fn generated_protocol_schema_artifact_is_current() {
 }
 
 #[test]
+fn ended_password_request_schema_has_an_optional_string_without_a_default() {
+    let schema = serde_json::to_value(schemars::schema_for!(ResponseResult)).unwrap();
+    let branch = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["properties"]["type"]["const"] == "password_request_ended")
+        .unwrap();
+    let password = &branch["properties"]["password"];
+    assert_eq!(password["type"], "string");
+    assert!(!branch["required"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("password")));
+    assert!(password.get("default").is_none(), "{password}");
+}
+
+#[test]
 fn pane_file_typed_client_accepts_an_unfamiliar_kind() {
     let reply = serde_json::json!({
         "id": "preview",

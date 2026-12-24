@@ -64,7 +64,7 @@ impl App {
         let Some(index) = self.password_request_index(&request_id) else {
             return closed(id);
         };
-        if let Some(outcome) = self.password_request_ended(index, Instant::now()) {
+        if let Some(outcome) = self.password_request_ended(index) {
             self.finish_password_request(index, outcome, None, None);
             return closed(id);
         }
@@ -83,7 +83,7 @@ impl App {
         let Some(index) = self.password_request_index(request_id) else {
             return closed(id);
         };
-        if let Some(outcome) = self.password_request_ended(index, Instant::now()) {
+        if let Some(outcome) = self.password_request_ended(index) {
             self.finish_password_request(index, outcome, None, None);
             return closed(id);
         }
@@ -103,7 +103,7 @@ impl App {
             return;
         }
         for index in (0..self.password_requests.open.len()).rev() {
-            if let Some(outcome) = self.password_request_ended(index, now) {
+            if let Some(outcome) = self.password_request_ended(index) {
                 self.finish_password_request(index, outcome, None, None);
             }
         }
@@ -122,7 +122,7 @@ impl App {
             .position(|request| request.info.id == request_id)
     }
 
-    fn password_request_ended(&mut self, index: usize, now: Instant) -> Option<Outcome> {
+    fn password_request_ended(&mut self, index: usize) -> Option<Outcome> {
         let request = &self.password_requests.open[index];
         let terminal_live = self.password_request_pane(&request.terminal).is_some()
             && self
@@ -130,7 +130,7 @@ impl App {
                 .get(&request.terminal)
                 .and_then(|runtime| runtime.child_pid())
                 == Some(request.shell_pid);
-        self.password_requests.open[index].ended(terminal_live, now)
+        self.password_requests.open[index].ended(terminal_live)
     }
 
     fn finish_password_request(
@@ -178,4 +178,95 @@ impl App {
 
 fn closed(id: String) -> String {
     responses::encode_error(id, "password_request_closed", "password request is closed")
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::app::AppPolicy;
+    use crate::ipc::LocalStream;
+    use crate::password_request::ProcessIdentity;
+    use crate::terminal::TerminalRuntime;
+    use crate::workspace::Workspace;
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn answer_checks_a_dead_caller_while_the_stream_and_request_are_still_open() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("request")];
+        app.state.ensure_test_terminals();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+        let runtime = TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        let shell_pid = std::process::id();
+        runtime
+            .child_pid_handle()
+            .store(shell_pid, Ordering::Relaxed);
+        app.terminal_runtimes.insert(terminal, runtime);
+
+        let (held, helper) = UnixStream::pair().unwrap();
+        held.set_nonblocking(true).unwrap();
+        helper
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut caller = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let identity = ProcessIdentity::read(caller.id()).unwrap();
+        let request = app.open_password_request(
+            "ask".into(),
+            Transfer::new(Ask {
+                stream: LocalStream::UdSocket(held.into()),
+                peer: identity,
+                ancestry: vec![identity.pid, shell_pid],
+                prompt: "Fixture".into(),
+            }),
+        );
+        drop(caller.stdin.take());
+        caller.wait().unwrap();
+        assert!(ProcessIdentity::read(identity.pid).is_none());
+
+        let reply: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(reply["result"]["type"], "ok");
+        let mut helper = BufReader::new(helper);
+        let mut line = String::new();
+        helper.read_line(&mut line).unwrap();
+        let opened: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let id = opened["result"]["request_id"].as_str().unwrap();
+        let pane_info = app.pane_info(0, pane).unwrap();
+        assert_eq!(pane_info.password_requests[0].id, id);
+
+        let marker = format!("fixture-{}", std::process::id());
+        let raw: Box<serde_json::value::RawValue> =
+            serde_json::from_str(&serde_json::to_string(&marker).unwrap()).unwrap();
+        let reply = app.resolve_password_request(
+            "answer".into(),
+            Transfer::new(Resolution {
+                request_id: id.into(),
+                password: Some(Password::from_json(&raw).unwrap()),
+                by: EndedBy::Managing,
+            }),
+        );
+        let refused: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(refused["error"]["code"], "password_request_closed");
+        assert!(app.pane_info(0, pane).unwrap().password_requests.is_empty());
+        let mut remaining = String::new();
+        helper.read_to_string(&mut remaining).unwrap();
+        let ended: serde_json::Value = serde_json::from_str(&remaining).unwrap();
+        assert_eq!(ended["result"]["outcome"], "command_ended");
+        assert!(ended["result"].get("password").is_none());
+    }
 }

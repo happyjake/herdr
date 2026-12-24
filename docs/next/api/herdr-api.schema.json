@@ -18862,7 +18862,6 @@
                   "$ref": "#/schemas/success_response/$defs/Outcome"
                 },
                 "password": {
-                  "default": null,
                   "description": "Set only on the dedicated helper reply when the outcome is answered.",
                   "type": "string"
                 },

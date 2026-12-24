@@ -823,7 +823,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
             event: EventEnvelope {
                 event: EventKind::PaneAgentStatusChanged,
                 data: EventData::PaneAgentStatusChanged {
-                    password_requests: Vec::new(),
+                    password_requests: data.password_requests,
                     pane_id: data.pane_id,
                     workspace_id: data.workspace_id,
                     agent_status: data.agent_status,
@@ -849,6 +849,34 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_wait_preserves_password_requests() {
+        let requests = serde_json::json!([{
+            "id": "pr_fixture",
+            "asks": "other",
+            "checked": false,
+            "requester": {"program": "fixture", "system": false},
+            "prompt": "Fixture",
+            "asked_at": 1,
+            "ends_at": 601,
+        }]);
+        let event = serde_json::json!({
+            "event": "pane.agent_status_changed",
+            "data": {
+                "pane_id": "pane_1",
+                "workspace_id": "workspace_1",
+                "agent_status": "idle",
+                "password_requests": requests,
+            },
+        });
+        let reply: serde_json::Value =
+            serde_json::from_str(&wait_matched_response("wait", event)).unwrap();
+        assert_eq!(
+            reply["result"]["event"]["data"]["password_requests"],
+            requests
+        );
+    }
 
     #[test]
     fn matched_wait_preserves_completion_seq() {
