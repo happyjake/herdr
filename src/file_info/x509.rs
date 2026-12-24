@@ -20,6 +20,8 @@ const OBJECT_ID: u8 = 0x06;
 /// A field of its own number inside a certificate or a name, `[n]`.
 const FIELD: u8 = 0xa0;
 
+/// The largest file of certificates, which is read whole.
+pub(super) const MAX_BYTES: u64 = super::MAX_READ_BYTES;
 /// How many certificates of one file are described in full.
 const MAX_GROUPS: u64 = 10;
 /// How many other kinds of block are named.
@@ -65,9 +67,12 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut notes = Vec::new();
     if is_der(&bytes) {
         let whole = certificates.push(&bytes)?;
-        let after = bytes.len() - whole;
-        if after > 0 {
-            let value = format!("{after} bytes after the certificate");
+        let after = &bytes[whole..];
+        for block in pem::blocks(after) {
+            refuse_key(block.map_err(|_| Malformed)?.label)?;
+        }
+        if !after.is_empty() {
+            let value = format!("{} bytes after the certificate", after.len());
             notes.push(InfoRow::new("Other data", value));
         }
     } else {
@@ -78,11 +83,8 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
                 certificates.push(&decode(block.body)?)?;
                 continue;
             }
+            refuse_key(block.label)?;
             let label = display(block.label);
-            // A file that holds a key as well says nothing about either.
-            if label.contains("PRIVATE KEY") {
-                return Err(Malformed);
-            }
             if others.len() <= MAX_LABELS && !others.contains(&label) {
                 others.push(label);
             }
@@ -113,6 +115,14 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         parts,
         pages,
     })
+}
+
+/// A file that holds a key as well says nothing about either.
+fn refuse_key(label: &[u8]) -> Result<(), Malformed> {
+    if display(label).contains("PRIVATE KEY") {
+        return Err(Malformed);
+    }
+    Ok(())
 }
 
 fn decode(body: &[u8]) -> Result<Vec<u8>, Malformed> {
@@ -542,6 +552,14 @@ mod tests {
         let mut file = fixture("server.der");
         file.extend(b"more");
         assert_eq!(last(&info(file).unwrap()), "4 bytes after the certificate");
+        // A key there is refused as it is beside a PEM certificate.
+        for (ending, read) in [("", false), ("\nand more", false), ("", true)] {
+            let label = if read { "X509 CRL" } else { "EC PRIVATE KEY" };
+            let block = format!("\n-----BEGIN {label}-----\nAAAA\n-----END {label}-----{ending}");
+            let mut file = fixture("server.der");
+            file.extend(block.as_bytes());
+            assert_eq!(info(file).is_ok(), read, "{block}");
+        }
         let mut file = fixture("ed25519.crt");
         for label in ["X509 CRL", "DH PARAMETERS", "X509 CRL"] {
             let block = format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");

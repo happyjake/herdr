@@ -192,6 +192,15 @@ impl Format {
     pub(crate) fn is_text(&self) -> bool {
         PARSED.iter().any(|parsed| parsed.name == self.name)
     }
+
+    /// The largest file that has this format. A larger one could not be read.
+    fn max_bytes(&self) -> u64 {
+        match self.name {
+            "x509" => x509::MAX_BYTES,
+            _ if self.is_text() => MAX_PARSED_BYTES,
+            _ => u64::MAX,
+        }
+    }
 }
 
 fn formats() -> impl Iterator<Item = &'static Format> {
@@ -204,7 +213,7 @@ fn formats() -> impl Iterator<Item = &'static Format> {
 /// The format a file of `size` bytes has, by its name's ending and then its
 /// first bytes. The whole file can still turn out not to read as it.
 pub(crate) fn recognize(name: &str, head: &[u8], size: u64) -> Option<&'static Format> {
-    let formats = formats().filter(|format| size <= MAX_PARSED_BYTES || !format.is_text());
+    let formats = formats().filter(|format| size <= format.max_bytes());
     recognize_among(formats, name, head)
 }
 
