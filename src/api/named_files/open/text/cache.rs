@@ -4,25 +4,24 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use crate::platform::named_file::Facts;
-
+use super::super::Revision;
 use super::{read_at, MAX_BYTES, SCAN_BLOCK};
 
 const CACHED_VERSIONS: usize = 16;
 
 #[derive(Default)]
-pub(in super::super) struct Cache(Mutex<VecDeque<(Facts, Arc<Pages>)>>);
+pub(in super::super) struct Cache(Mutex<VecDeque<(Revision, Arc<Pages>)>>);
 
 impl Cache {
-    pub(super) fn pages(&self, facts: Facts) -> Arc<Pages> {
+    pub(super) fn pages(&self, revision: &Revision) -> Arc<Pages> {
         let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Identity, size, and change time define the revisions a file version
         // can distinguish. Each version starts with fresh checkpoints.
         let entry = entries
             .iter()
-            .position(|(cached, _)| *cached == facts)
+            .position(|(cached, _)| cached == revision)
             .and_then(|index| entries.remove(index))
-            .unwrap_or_else(|| (facts, Arc::new(Pages::default())));
+            .unwrap_or_else(|| (revision.clone(), Arc::new(Pages::default())));
         if entries.len() == CACHED_VERSIONS {
             entries.pop_front();
         }

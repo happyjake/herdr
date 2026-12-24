@@ -7,6 +7,9 @@ mod names_only;
 #[path = "entries/disk_images.rs"]
 mod disk_images;
 
+#[path = "entries/opened.rs"]
+mod opened;
+
 /// A file's bytes, or `None` for a folder the archive lists itself.
 type Content<'a> = (&'a str, Option<&'a [u8]>);
 
@@ -176,13 +179,17 @@ fn without_ids(mut listing: Value) -> Value {
 }
 
 fn events(fixture: &NamedFileServer) -> Vec<Value> {
+    trace(fixture, "entries")
+}
+
+fn trace(fixture: &NamedFileServer, kind: &str) -> Vec<Value> {
     let path = server_log_path(&fixture.server.as_ref().unwrap().config_home)
         .with_file_name("named-files.log");
     fs::read_to_string(path)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|event| event["event"] == "entries")
+        .filter(|event| event["event"] == kind)
         .collect()
 }
 
@@ -606,7 +613,7 @@ fn named_file_entry_ids_have_a_table_of_their_own() {
 }
 
 #[test]
-fn named_file_reads_take_no_entry_id_yet() {
+fn named_file_surroundings_take_no_entry_id() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let archive = Archive::new(&fixture, "bundle.zip", &zip(&[("a.txt", Some(b"abc"))]));
@@ -621,16 +628,6 @@ fn named_file_reads_take_no_entry_id_yet() {
         params
     };
     for (method, params) in [
-        (
-            "pane.file.open",
-            json!({"pane_id":pane,"file_id":id,"preview":2}),
-        ),
-        ("pane.file.stat", json!({"pane_id":pane,"file_id":id})),
-        ("pane.file.chunk", with(json!({"offset":0}))),
-        ("pane.file.bytes", with(json!({"offset":0}))),
-        ("pane.file.info", read.clone()),
-        ("pane.file.entries", read.clone()),
-        ("pane.file.ticket", read.clone()),
         (
             "pane.file.links",
             with(json!({"start_byte":0,"end_byte":1})),

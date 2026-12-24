@@ -7,8 +7,8 @@ use crate::api::schema::{PaneFileArchiveFormat, PaneFileKind};
 use super::{accepts_text, archive, image, raster, text_media_type, OpenedFile, Sniffed};
 
 pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
-    sniff_source(bytes, path, opened.facts.size, |buf, at| {
-        crate::platform::named_file::read_exact_at(&opened.file, buf, at).ok()
+    sniff_source(bytes, path, opened.size, |buf, at| {
+        opened.content.read_exact_at(buf, at).ok()
     })
 }
 
@@ -79,7 +79,7 @@ pub(super) fn listed(
 ) -> Option<(&'static str, &'static str)> {
     use crate::file_info::listing::{deb, pkg, rar, seven};
 
-    if seven::matches(bytes, opened.facts.size) {
+    if seven::matches(bytes, opened.size) {
         Some(("7z", "application/x-7z-compressed"))
     } else if rar::matches(bytes) {
         Some(("rar", "application/vnd.rar"))

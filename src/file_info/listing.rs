@@ -33,7 +33,7 @@ pub(super) const NAME_BYTES: usize = MAX_PATH_BYTES + 1;
 /// How many folders deep an entry may sit.
 pub(crate) const MAX_FOLDERS: usize = 128;
 /// How much of a zip is read for its index.
-const INDEX_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// How much memory the paths of an archive may take, counted roughly.
 const TREE_BYTES: usize = 64 * 1024 * 1024;
 /// What an entry takes beside its path.
@@ -49,7 +49,7 @@ pub(crate) struct Container {
 }
 
 /// Every container this server lists.
-const CONTAINERS: &[Container] = &[
+pub(super) const CONTAINERS: &[Container] = &[
     Container {
         name: "zip",
         walk: |file, tree| zip::walk(within(file, INDEX_BYTES), tree),

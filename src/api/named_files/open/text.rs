@@ -3,9 +3,8 @@ mod cache;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{PaneFileEdge, PaneFilePlace, PaneFileText};
-use crate::platform::named_file::Facts;
 
-use super::MAX_BYTES;
+use super::{Revision, MAX_BYTES};
 pub(super) use cache::Cache;
 use cache::Pages;
 
@@ -24,12 +23,13 @@ impl Line {
 
 pub(super) fn window(
     file: &mut (impl Read + Seek),
-    facts: Facts,
+    revision: &Revision,
+    size: u64,
     budget: usize,
     place: Option<PaneFilePlace>,
     cache: &Cache,
 ) -> io::Result<Option<PaneFileText>> {
-    page(file, facts.size, budget, place, &cache.pages(facts))
+    page(file, size, budget, place, &cache.pages(revision))
 }
 
 pub(super) fn commit_window(

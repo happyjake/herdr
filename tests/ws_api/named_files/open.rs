@@ -8,7 +8,7 @@ mod bytes;
 #[path = "certificates.rs"]
 mod certificates;
 #[path = "chunks.rs"]
-mod chunks;
+pub(super) mod chunks;
 #[path = "entries.rs"]
 mod entries;
 #[path = "images.rs"]

@@ -22,8 +22,9 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::schema::{
-    Method, NamedFileLocation, NamedFileMark, NamedFilePart, NamedFilesCapability, PaneReadParams,
-    ReadFormat, ReadSource, Request, ResponseResult, SuccessResponse,
+    ArchiveEntriesCapability, Method, NamedFileLocation, NamedFileMark, NamedFilePart,
+    NamedFilesCapability, PaneReadParams, ReadFormat, ReadSource, Request, ResponseResult,
+    SuccessResponse,
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
 
@@ -83,6 +84,13 @@ pub(crate) fn capability() -> NamedFilesCapability {
         bytes: Some(open::READ_BYTES),
         // A helper starts only where the server can tell its own program apart.
         info: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+        entries: cfg!(any(target_os = "linux", target_os = "macos", windows)).then_some(
+            ArchiveEntriesCapability {
+                folder: crate::file_info::listing::MAX_ENTRIES as u64,
+                max_bytes: open::MAX_ENTRY_BYTES,
+                depth: open::MAX_DEPTH as u64,
+            },
+        ),
     }
 }
 
@@ -890,6 +898,8 @@ pub(crate) struct FileLookup {
     pane: Weak<PaneFiles>,
     scope: FileScope,
     context: Option<changes::Context>,
+    /// The entry the id names inside this file, which is then an archive.
+    entry: Option<open::FoundEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1012,6 +1022,17 @@ impl PaneFiles {
     }
 
     pub(crate) fn lookup_for_open(self: &Arc<Self>, file_id: &str) -> Option<FileLookup> {
+        if open::is_entry(file_id) {
+            let entry = self
+                .entry_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .find(file_id)?;
+            // The archive is found, and later judged, as when it is read itself.
+            let mut archive = self.lookup_for_open(entry.key.file_id())?;
+            archive.entry = Some(entry);
+            return Some(archive);
+        }
         let (file, scope) = if file_id.starts_with("g_") {
             (
                 self.changed_ids
@@ -1041,6 +1062,7 @@ impl PaneFiles {
             pane: Arc::downgrade(self),
             scope,
             context: None,
+            entry: None,
         })
     }
 

@@ -16,7 +16,7 @@ use crate::platform::named_file::{self, Facts};
 
 use super::entries::is_secret;
 use super::{
-    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, OpenedFile,
+    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, OpenedFile, Revision,
     SharedNamedFiles, Sniffed, Trace,
 };
 
@@ -26,14 +26,14 @@ const CACHED_INFOS: usize = 8;
 /// The infos read last, the oldest first, each with the entries it came from:
 /// the rules that lock an entry can change while its info is kept.
 #[derive(Default)]
-pub(super) struct Cache(Mutex<VecDeque<(Facts, FormatInfo, Vec<EntryPath>)>>);
+pub(super) struct Cache(Mutex<VecDeque<(Revision, FormatInfo, Vec<EntryPath>)>>);
 
 impl Cache {
-    fn get(&self, facts: Facts, format: &Format) -> Option<Told> {
+    fn get(&self, revision: &Revision, format: &Format) -> Option<Told> {
         let mut infos = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let at = infos
             .iter()
-            .position(|(cached, info, _)| *cached == facts && info.format == format.name)?;
+            .position(|(cached, info, _)| cached == revision && info.format == format.name)?;
         let entry = infos.remove(at)?;
         let told = Told {
             info: Ok(entry.1.clone()),
@@ -43,14 +43,14 @@ impl Cache {
         Some(told)
     }
 
-    fn keep(&self, facts: Facts, info: FormatInfo, origins: Vec<EntryPath>) {
+    fn keep(&self, revision: Revision, info: FormatInfo, origins: Vec<EntryPath>) {
         let mut infos = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Two requests may have read the same file at once.
-        infos.retain(|(cached, kept, _)| *cached != facts || kept.format != info.format);
+        infos.retain(|(cached, kept, _)| *cached != revision || kept.format != info.format);
         if infos.len() == CACHED_INFOS {
             infos.pop_front();
         }
-        infos.push_back((facts, info, origins));
+        infos.push_back((revision, info, origins));
     }
 }
 
@@ -78,6 +78,7 @@ pub(in crate::api) fn handle_info(
                 outcome,
             ))
         });
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     facts.ms = Some(started.elapsed().as_millis() as u64);
     let outcome = match &response {
         Ok((_, outcome)) => outcome,
@@ -109,7 +110,7 @@ impl OpenState {
         // The file-read slot is given back here, before the helper's own wait.
         let (opened, format, policy) =
             self.with_file(shared, lookup, trace, |path, _, mut opened, trace, _| {
-                if self.version(opened.facts)? != params.version {
+                if self.version(opened.disk.facts)? != params.version {
                     return Err(Failure::Changed);
                 }
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
@@ -118,7 +119,7 @@ impl OpenState {
                 let format = kind
                     .format(path, &prefix, &opened)
                     .filter(|format| {
-                        has_manifest(format, &opened.file, opened.facts.size) != Some(false)
+                        has_manifest(format, &mut opened.content, opened.size) != Some(false)
                     })
                     .ok_or(Failure::InfoUnavailable)?;
                 trace.kind = Some(match kind {
@@ -129,14 +130,12 @@ impl OpenState {
                 trace.format = Some(format.name);
                 Ok((opened, format, policy))
             })?;
-        let answer = match self.infos.get(opened.facts, format) {
+        let answer = match self.infos.get(&opened.revision(), format) {
             Some(told) => Ok((told, "cached")),
             None => {
                 let answer = self.read_info(&opened, format, deadline);
                 // A write during the read explains any failure of it.
-                if self.version(descriptor_facts(&opened.file)?)? != params.version {
-                    return Err(Failure::Changed);
-                }
+                self.check_version(&opened.disk, &params.version)?;
                 answer
             }
         };
@@ -160,15 +159,16 @@ impl OpenState {
     ) -> Result<(Told, &'static str), Failure> {
         // Held until the info is kept, so the next in line finds it.
         let turn = helper::turn(deadline).map_err(Failure::Helper)?;
-        if let Some(told) = self.infos.get(opened.facts, format) {
+        let revision = opened.revision();
+        if let Some(told) = self.infos.get(&revision, format) {
             return Ok((told, "cached"));
         }
-        let file = opened.file.try_clone().map_err(|_| Failure::Refused)?;
-        let told = helper::info(&turn, format, file, deadline).map_err(Failure::Helper)?;
+        let input = opened.input()?;
+        let told = helper::info(&turn, format, input, deadline).map_err(Failure::Helper)?;
         if let Ok(info) = &told.info {
-            if descriptor_facts(&opened.file)? == opened.facts {
+            if descriptor_facts(&opened.disk.file)? == opened.disk.facts {
                 self.infos
-                    .keep(opened.facts, info.clone(), told.origins.clone());
+                    .keep(revision, info.clone(), told.origins.clone());
             }
         }
         Ok((told, "ok"))
@@ -186,7 +186,11 @@ mod tests {
     #[test]
     fn an_info_kept_twice_takes_one_place() {
         let file = File::open(std::env::current_exe().unwrap()).unwrap();
-        let mut facts = descriptor_facts(&file).unwrap();
+        let disk = descriptor_facts(&file).unwrap();
+        let at = |size: u64| Revision {
+            disk: Facts { size, ..disk },
+            steps: Vec::new(),
+        };
         let info = |title: &str| FormatInfo {
             format: "macho".into(),
             title: title.into(),
@@ -196,14 +200,12 @@ mod tests {
         let format = crate::file_info::recognize("", &[0xcf, 0xfa, 0xed, 0xfe], 4).unwrap();
         let cache = Cache::default();
         for size in 0..CACHED_INFOS as u64 {
-            facts.size = size;
-            cache.keep(facts, info("first"), Vec::new());
+            cache.keep(at(size), info("first"), Vec::new());
         }
-        cache.keep(facts, info("second"), Vec::new());
+        cache.keep(at(CACHED_INFOS as u64 - 1), info("second"), Vec::new());
         for size in 0..CACHED_INFOS as u64 {
-            facts.size = size;
             let kept = cache
-                .get(facts, format)
+                .get(&at(size), format)
                 .map(|told| told.info.unwrap().title);
             let last = size + 1 == CACHED_INFOS as u64;
             assert_eq!(kept.as_deref(), Some(if last { "second" } else { "first" }));

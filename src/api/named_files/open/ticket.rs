@@ -17,8 +17,8 @@ use crate::platform::named_file;
 
 use super::super::{FileLookup, PaneFiles};
 use super::{
-    encode_result, lookup, media, Failure, OpenFacts, OpenState, OpenedFile, SharedNamedFiles,
-    TextPreview,
+    encode_result, lookup, media, Failure, OnDisk, OpenFacts, OpenState, OpenedFile,
+    SharedNamedFiles, TextPreview,
 };
 
 pub(in crate::api) const TICKET_TTL_MS: u64 = 600_000;
@@ -244,18 +244,28 @@ pub(in crate::api) fn handle_ticket(
     let generation = state.tickets.generation();
     let result = match (shared.ticket_ttl_ms(), &params.version, &params.ticket) {
         (None, _, _) => Err(Failure::TicketRefused),
+        // An entry has no tickets. Its archive is judged all the same.
+        (Some(_), _, _) if super::is_entry(&params.file_id) => state
+            .admit_file(
+                shared,
+                || lookup(api_tx, &params.pane_id, &params.file_id),
+                || state.admit(),
+                super::Content::Read,
+                &mut trace,
+            )
+            .and(Err(Failure::TicketRefused)),
         (Some(_), Some(version), None) => state.with_file(
             shared,
             || lookup(api_tx, &params.pane_id, &params.file_id),
             &mut trace,
             |path, policy, mut opened, trace, listed| {
-                if state.version(opened.facts)? != *version {
+                if state.version(opened.disk.facts)? != *version {
                     return Err(Failure::Changed);
                 }
                 let prefix = opened.sniff_prefix()?;
                 let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
                 trace.kind = Some(if kind == PaneFileKind::Text {
-                    let file = state.file_info(path, policy, opened.facts)?;
+                    let file = state.file_info(path, policy, &opened)?;
                     TextPreview::read(
                         &id,
                         path,
@@ -269,7 +279,7 @@ pub(in crate::api) fn handle_ticket(
                 } else {
                     kind
                 });
-                state.check_version(&opened, version)?;
+                state.check_version(&opened.disk, version)?;
                 if !matches!(
                     kind,
                     PaneFileKind::Audio | PaneFileKind::Video | PaneFileKind::Image
@@ -356,13 +366,13 @@ impl OpenState {
             shared,
             || binding.lookup(),
             trace,
-            |_, _, opened, _, _| self.check_version(&opened, &binding.version),
+            |_, _, opened, _, _| self.check_version(&opened.disk, &binding.version),
         )?;
         self.tickets.renew(id, ticket, &binding)
     }
 
-    pub(super) fn check_version(&self, opened: &OpenedFile, version: &str) -> Result<(), Failure> {
-        let facts = named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
+    pub(super) fn check_version(&self, disk: &OnDisk, version: &str) -> Result<(), Failure> {
+        let facts = named_file::descriptor_facts(&disk.file).map_err(|_| Failure::Refused)?;
         (self.version(facts)? == version)
             .then_some(())
             .ok_or(Failure::Changed)
@@ -430,16 +440,16 @@ fn open_ticket_with_admission<'a>(
         ..OpenFacts::default()
     };
     let file = (|| {
-        let slot = wait_for_reader()?;
+        let mut slot = Some(wait_for_reader()?);
         state.tickets.check_live(ticket, &binding)?;
         state.with_admitted_file(
             shared,
             || binding.lookup(),
-            || Ok(slot),
+            || slot.take().map_or_else(|| state.wait_for_reader(), Ok),
             super::Content::Read,
             &mut trace,
             |_, _, opened, _, _| {
-                if state.version(opened.facts)? != binding.version {
+                if state.version(opened.disk.facts)? != binding.version {
                     return Err(Failure::Changed);
                 }
                 Ok(opened)
@@ -477,7 +487,7 @@ impl OpenState {
 
 impl TicketRead<'_> {
     pub(in crate::api) fn size(&self) -> u64 {
-        self.opened.facts.size
+        self.opened.size
     }
 
     pub(in crate::api) fn media_type(&self) -> &str {
@@ -488,9 +498,9 @@ impl TicketRead<'_> {
         let result = (|| {
             let _slot = self.state.wait_for_reader()?;
             self.state.tickets.check_live(self.ticket, &self.binding)?;
-            let read = named_file::read_exact_at(&self.opened.file, bytes, offset);
+            let read = self.opened.content.read_exact_at(bytes, offset);
             self.state
-                .check_version(&self.opened, &self.binding.version)?;
+                .check_version(&self.opened.disk, &self.binding.version)?;
             read.map_err(|_| Failure::Refused)
         })();
         result.map_err(|failure| {

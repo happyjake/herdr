@@ -3,6 +3,8 @@
 pub(crate) mod archive;
 mod bytes;
 mod chunk;
+mod content;
+mod copies;
 mod entries;
 mod head;
 mod image;
@@ -18,18 +20,18 @@ mod trace;
 pub(in crate::api) use bytes::handle_bytes;
 pub(super) use bytes::READ_BYTES;
 pub(in crate::api) use chunk::handle_chunk;
-pub(super) use entries::EntryIds;
+pub(super) use copies::MAX_ENTRY_BYTES;
 pub(in crate::api) use entries::{handle_entries, is_entry, unsupported_entry};
+pub(super) use entries::{EntryIds, FoundEntry, MAX_DEPTH};
 pub(in crate::api) use info::handle_info;
 pub(in crate::api) use ticket::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,
 };
 
-use std::fs::File;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest as _, Sha256};
@@ -45,11 +47,13 @@ use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
 };
 use crate::api::ApiRequestSender;
-use crate::file_info::package::has_manifest;
+use crate::file_info::{helper, package::has_manifest};
 use crate::platform::named_file::{self, Facts};
 
 use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
+use super::policy_cache::PolicySnapshot;
 use super::{FileLookup, SharedNamedFiles};
+use content::{Body, OnDisk, OpenedFile, Revision};
 use trace::{OpenFacts, Trace};
 
 pub(super) const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
@@ -65,6 +69,7 @@ pub(super) struct OpenState {
     trace: OnceLock<Trace>,
     tickets: ticket::Tickets,
     infos: info::Cache,
+    copies: copies::Copies,
 }
 
 impl Default for OpenState {
@@ -85,6 +90,7 @@ impl Default for OpenState {
             trace: OnceLock::new(),
             tickets: ticket::Tickets::default(),
             infos: info::Cache::default(),
+            copies: copies::Copies::default(),
         }
     }
 }
@@ -115,13 +121,28 @@ pub(super) enum Failure {
     EntryRead,
     EntryUnknown,
     EntryRefused,
+    EntryTooLarge,
+    EntryTooDeep,
+    IsAFolder,
     NotAFolder,
     ArchiveTooLarge,
     ArchiveMalformed,
-    Helper(crate::file_info::helper::Refusal),
+    Helper(helper::Refusal),
 }
 
 impl Failure {
+    /// What a helper's refusal says when it was reading an archive.
+    fn reading_archive(refusal: helper::Refusal) -> Self {
+        use helper::Refusal::*;
+
+        match refusal {
+            Timeout | TooLarge => Self::ArchiveTooLarge,
+            Malformed | Crashed => Self::ArchiveMalformed,
+            EntryTooLarge => Self::EntryTooLarge,
+            Busy | Encrypted | Unavailable => Self::Helper(refusal),
+        }
+    }
+
     pub(super) fn code(self) -> &'static str {
         match self {
             Self::Off => "named_files_off",
@@ -137,9 +158,11 @@ impl Failure {
             Self::TicketRefused => "ticket_refused",
             Self::TicketUnknown => "ticket_unknown",
             Self::InfoUnavailable => "info_unavailable",
-            Self::EntryRead | Self::NotAFolder => "invalid_params",
+            Self::EntryRead | Self::IsAFolder | Self::NotAFolder => "invalid_params",
             Self::EntryUnknown => "entry_unknown",
             Self::EntryRefused => "entry_refused",
+            Self::EntryTooLarge => helper::Refusal::EntryTooLarge.code(),
+            Self::EntryTooDeep => "entry_too_deep",
             Self::ArchiveTooLarge => "archive_too_large",
             Self::ArchiveMalformed => "archive_malformed",
             Self::Helper(refusal) => refusal.code(),
@@ -164,6 +187,9 @@ impl Failure {
             Self::EntryRead => "this method does not read an archive entry",
             Self::EntryUnknown => "the entry id is unknown for this archive",
             Self::EntryRefused => "the server does not hand over that entry",
+            Self::EntryTooLarge => helper::Refusal::EntryTooLarge.message(),
+            Self::EntryTooDeep => "the archive sits inside too many others",
+            Self::IsAFolder => "a folder's id is good as dir alone",
             Self::NotAFolder => "dir must be the id of a folder",
             Self::ArchiveTooLarge => "the archive could not be read within the server's limits",
             Self::ArchiveMalformed => "the file does not read as an archive",
@@ -199,6 +225,7 @@ pub(in crate::api) fn handle_open(
         || lookup(api_tx, &params.pane_id, &params.file_id),
         &mut facts,
     );
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     let outcome = response
         .as_ref()
         .err()
@@ -242,8 +269,24 @@ fn lookup(
         Ok(SuccessResponse {
             result: ResponseResult::Ok {},
             ..
-        }) => Ok(found.get().cloned()),
-        _ => Err(Failure::Busy),
+        }) => {}
+        _ => return Err(Failure::Busy),
+    }
+    let found = found.get().cloned();
+    if !is_entry(file_id) {
+        return Ok(found);
+    }
+    let found = found.ok_or(Failure::EntryUnknown)?;
+    let archive = found.entry.as_ref().map(|entry| entry.key.file_id());
+    match archive.filter(|id| super::links::is_link(id)) {
+        // An archive a file link led to is judged by where the pane is now.
+        Some(link) => Ok(
+            super::changes::lookup_link_source(pane_id, link, api_tx)?.map(|link| FileLookup {
+                entry: found.entry.clone(),
+                ..link
+            }),
+        ),
+        None => Ok(Some(found)),
     }
 }
 
@@ -256,23 +299,33 @@ pub(in crate::api) fn handle_stat(
 ) -> String {
     let state = &shared.access;
     let mut trace = OpenFacts::default();
-    match state.with_admitted_file(
+    let admitted = state.admit_file(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
         || state.admit(),
         Content::Unread,
         &mut trace,
-        |_, _, opened, _, _| {
-            encode_result(
-                &id,
-                ResponseResult::PaneFileStat {
-                    version: state.version(opened.facts)?,
-                    size: opened.facts.size,
-                    modified_ms: opened.facts.modified_ms,
-                },
-            )
-        },
-    ) {
+    );
+    let reply = admitted.and_then(|file| {
+        let facts = file.disk.facts;
+        let (size, modified_ms) = match &file.listed.entry {
+            // What the archive says. Its copy is neither made nor kept for this.
+            Some(entry) => (
+                entry.size.ok_or(Failure::EntryTooLarge)?,
+                entry.modified_ms.unwrap_or(facts.modified_ms),
+            ),
+            None => (facts.size, facts.modified_ms),
+        };
+        encode_result(
+            &id,
+            ResponseResult::PaneFileStat {
+                version: state.version(facts)?,
+                size,
+                modified_ms,
+            },
+        )
+    });
+    match reply {
         Ok(response) => response,
         Err(failure) => {
             state.trace.get_or_init(Trace::for_server).open(
@@ -304,22 +357,18 @@ impl OpenState {
                 if policy != &snapshot.policy {
                     return Err(Failure::Refused);
                 }
-                if self.version(opened.facts)? != params.version {
+                if self.version(opened.disk.facts)? != params.version {
                     return Err(Failure::Changed);
                 }
-                if params.end_byte > opened.facts.size {
+                if params.end_byte > opened.size {
                     return Err(Failure::BadLinkWindow);
                 }
                 let prefix = opened.sniff_prefix()?;
-                if !matches!(sniff(&prefix, opened.facts.size), Sniffed::Text) {
+                if !matches!(sniff(&prefix, opened.size), Sniffed::Text) {
                     return Err(Failure::BadLinkWindow);
                 }
-                let bytes = text::read_at(&mut opened.file, params.start_byte, len);
-                let after =
-                    named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
-                if self.version(after)? != params.version {
-                    return Err(Failure::Changed);
-                }
+                let bytes = text::read_at(&mut opened.content, params.start_byte, len);
+                self.check_version(&opened.disk, &params.version)?;
                 let bytes = bytes.map_err(|_| Failure::Refused)?;
                 if bytes.contains(&0) {
                     return Err(Failure::BadLinkWindow);
@@ -357,7 +406,8 @@ impl OpenState {
             trace,
             |path, policy, opened, trace, listed| {
                 let listing = shared.current();
-                let mut file = self.file_info(path, policy, opened.facts)?;
+                let mut file = self.file_info(path, policy, &opened)?;
+                let disk = &opened.disk.path;
                 file.checkout = listing
                     .policy
                     .get()
@@ -366,11 +416,16 @@ impl OpenState {
                             .pane
                             .upgrade()?
                             .tree
-                            .file_checkout(snapshot.generation, path)
+                            .file_checkout(snapshot.generation, disk)
                     })
-                    .map(Box::new);
+                    .map(|mut checkout| {
+                        if let Some(entry) = &opened.entry {
+                            checkout.path = checkout.path.map(|path| entry.behind(path));
+                        }
+                        Box::new(checkout)
+                    });
+                let folder = disk.parent().map(Path::to_path_buf);
                 let response = self.preview(id, params, path, opened, trace, file)?;
-                let folder = path.parent().map(Path::to_path_buf);
                 Ok((response, folder, listing, listed.pane))
             },
         )?;
@@ -395,20 +450,88 @@ impl OpenState {
         self.with_admitted_file(shared, lookup, || self.admit(), Content::Read, trace, read)
     }
 
+    /// Hand a judged file to `read`, with an entry's bytes in memory when the
+    /// id names one. `admit` is asked again after those were made, as making
+    /// them holds none of the file reads.
     fn with_admitted_file<'a, T>(
+        &'a self,
+        shared: &SharedNamedFiles,
+        lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
+        mut admit: impl FnMut() -> Result<SemaphorePermit<'a>, Failure>,
+        content: Content,
+        trace: &mut OpenFacts,
+        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        // The methods that run a helper of their own count from here too.
+        let deadline = Instant::now() + helper::TIME_LIMIT;
+        let AdmittedFile {
+            mut permit,
+            snapshot,
+            disk,
+            listed,
+        } = self.admit_file(shared, lookup, &mut admit, content, trace)?;
+        let Some(found) = &listed.entry else {
+            let path = disk.path.clone();
+            let opened = OpenedFile {
+                entry: None,
+                content: Body::File(disk.file.clone()),
+                size: disk.facts.size,
+                modified_ms: disk.facts.modified_ms,
+                disk,
+            };
+            return read(&path, &snapshot.policy, opened, trace, listed);
+        };
+        drop(permit);
+        let copy = self.copy_of(&disk, found, deadline, trace)?;
+        permit = admit()?;
+        let size = copy.as_ref().len() as u64;
+        trace.size = Some(size);
+        if found.size != Some(size) {
+            if let Some(pane) = listed.pane.upgrade() {
+                let mut ids = pane
+                    .entry_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                ids.resize(&found.key, size);
+            }
+        }
+        let opened = OpenedFile {
+            entry: Some(found.key.clone()),
+            content: Body::Entry(Cursor::new(copy)),
+            size,
+            modified_ms: found.modified_ms.unwrap_or(disk.facts.modified_ms),
+            disk,
+        };
+        let result = read(
+            &found.key.path(),
+            &snapshot.policy,
+            opened,
+            trace,
+            listed.clone(),
+        );
+        drop(permit);
+        result
+    }
+
+    /// Judge the file an id names and open it. For an archive's entry that is
+    /// the file on disk, and the entry is judged in it.
+    fn admit_file<'a>(
         &'a self,
         shared: &SharedNamedFiles,
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         admit: impl FnOnce() -> Result<SemaphorePermit<'a>, Failure>,
         content: Content,
         trace: &mut OpenFacts,
-        read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
-    ) -> Result<T, Failure> {
+    ) -> Result<AdmittedFile<'a>, Failure> {
         if !shared.enabled() {
             return Err(Failure::Off);
         }
         let listed = lookup()?.ok_or(Failure::Unknown)?;
-        let _permit = admit()?;
+        trace.archive_id = listed
+            .entry
+            .as_ref()
+            .map(|entry| entry.key.file_id().to_owned());
+        let permit = admit()?;
         let current = shared.current();
         if !current.config.enabled {
             return Err(Failure::Off);
@@ -430,15 +553,24 @@ impl OpenState {
         };
         trace.path = Some(judged.canonical.clone());
         trace.size = Some(judged.facts.size);
-        let opened = open_judged(&judged)?;
-        trace.size = Some(opened.facts.size);
+        let disk = open_judged(&judged)?;
+        trace.size = Some(disk.facts.size);
         if content == Content::Read
             && judged_by_content(&listed.file.spelling, &judged.canonical)
-            && !holds_only_certificates(&opened.file).map_err(|_| Failure::Refused)?
+            && !holds_only_certificates(&disk.file).map_err(|_| Failure::Refused)?
         {
             return Err(Failure::Refused);
         }
-        read(&judged.canonical, policy, opened, trace, listed)
+        if let Some(entry) = &listed.entry {
+            trace.size = entry.size;
+            entry.key.judge(&self.version(disk.facts)?, policy)?;
+        }
+        Ok(AdmittedFile {
+            permit,
+            snapshot,
+            disk,
+            listed,
+        })
     }
 
     fn judge_file(
@@ -499,7 +631,7 @@ impl OpenState {
         };
         let accepts_model = params.accepts("model");
         let binary_model = accepts_model
-            .then(|| model::binary(path, &prefix, file.size, &opened.file))
+            .then(|| model::binary(path, &prefix, file.size, &mut opened.content))
             .flatten();
         let kind = match (kind, binary_model) {
             (Sniffed::Text, _) => Sniffed::Text,
@@ -515,20 +647,23 @@ impl OpenState {
         if params.accepts("info") {
             // A package is one only with the entry its info is read from.
             let format = kind.format(path, &prefix, &opened).filter(|format| {
-                has_manifest(format, &opened.file, opened.facts.size) == Some(true)
+                has_manifest(format, &mut opened.content, opened.size) == Some(true)
             });
             if let Some(format) = format {
                 file.format = Some(format.name.into());
                 file.info_first = format.info_first && matches!(kind, Sniffed::Text);
             }
         }
+        // No listing is promised for an archive that has none this deep.
+        let entry = opened.entry.as_ref();
+        let too_deep = entry.is_some_and(|entry| entry.as_archive().too_deep());
         match kind {
             Sniffed::Image(format) => {
                 trace.kind = Some(PaneFileKind::Image);
                 return image::preview(
                     id,
                     file,
-                    opened.file,
+                    opened.content,
                     &prefix,
                     format,
                     params.width_px,
@@ -537,14 +672,20 @@ impl OpenState {
             }
             Sniffed::Archive(format) => {
                 let (reply, kind) =
-                    archive::preview(id, file, opened.file, &prefix, format, listing)?;
+                    archive::preview(id, file, opened.content, &prefix, format, listing)?;
                 trace.kind = Some(kind);
+                if kind == PaneFileKind::Archive && listing.is_some() && too_deep {
+                    return Err(Failure::EntryTooDeep);
+                }
                 return Ok(reply);
             }
             Sniffed::Listed(_, media_type) => {
                 file.kind = PaneFileKind::Archive;
                 file.media_type = media_type.into();
                 trace.kind = Some(file.kind);
+                if too_deep {
+                    return Err(Failure::EntryTooDeep);
+                }
                 let details = Details {
                     listing: Some(PaneFileListing::Names),
                     ..Details::default()
@@ -555,7 +696,7 @@ impl OpenState {
                 file.media_type = format.media_type().into();
                 if let Some(budget) = picture_budget(id, &file, None) {
                     if let Some(image) = raster::preview(
-                        opened.file,
+                        opened.content,
                         file.size,
                         self.max_bytes,
                         format,
@@ -617,22 +758,26 @@ impl OpenState {
         &self,
         path: &Path,
         policy: &Policy,
-        facts: Facts,
+        opened: &OpenedFile,
     ) -> Result<PaneFileInfo, Failure> {
+        let disk = policy.display_path(&opened.disk.path);
+        let (name, path) = match &opened.entry {
+            Some(entry) => (entry.name(), entry.behind(disk)),
+            None => {
+                let name = path.file_name().ok_or(Failure::Refused)?;
+                (name.to_string_lossy().into_owned(), disk)
+            }
+        };
         Ok(PaneFileInfo {
             checkout: None,
-            name: path
-                .file_name()
-                .ok_or(Failure::Refused)?
-                .to_string_lossy()
-                .into_owned(),
-            path: policy.display_path(path),
-            size: facts.size,
-            modified_ms: facts.modified_ms,
-            version: self.version(facts)?,
+            name,
+            path,
+            size: opened.size,
+            modified_ms: opened.modified_ms,
+            version: self.version(opened.disk.facts)?,
             kind: PaneFileKind::Other,
             media_type: "application/octet-stream".into(),
-            exportable: facts.size <= self.max_bytes,
+            exportable: opened.size <= self.max_bytes,
             format: None,
             info_first: false,
             model: None,
@@ -667,14 +812,22 @@ impl TextPreview {
         place: Option<PaneFilePlace>,
         cache: &text::Cache,
     ) -> Result<Self, Failure> {
-        if let Some(reply) = whole_svg(id, &file, &mut opened.file, prefix)? {
+        if let Some(reply) = whole_svg(id, &file, &mut opened.content, prefix)? {
             return Ok(Self::Svg(reply));
         }
         file.kind = PaneFileKind::Text;
         file.media_type = text_media_type(path).into();
         let budget = content_budget(id, &file)?;
-        let window = text::window(&mut opened.file, opened.facts, budget, place, cache)
-            .map_err(|_| Failure::Refused)?;
+        let revision = opened.revision();
+        let window = text::window(
+            &mut opened.content,
+            &revision,
+            opened.size,
+            budget,
+            place,
+            cache,
+        )
+        .map_err(|_| Failure::Refused)?;
         if window.is_none() {
             file.format = None;
             file.info_first = false;
@@ -723,39 +876,25 @@ fn version_for(key: &[u8; 32], facts: Facts) -> String {
     format!("v_{}", URL_SAFE_NO_PAD.encode(&hash.finalize()[..16]))
 }
 
-#[derive(Debug)]
-struct OpenedFile {
-    file: File,
-    facts: Facts,
+/// A file on disk that may be read, and its turn among the file reads.
+struct AdmittedFile<'a> {
+    permit: SemaphorePermit<'a>,
+    snapshot: Arc<PolicySnapshot>,
+    disk: OnDisk,
+    listed: FileLookup,
 }
 
-impl OpenedFile {
-    fn sniff_prefix(&mut self) -> Result<Vec<u8>, Failure> {
-        text::read_at(
-            &mut self.file,
-            0,
-            self.facts.size.min(SNIFF_BYTES as u64) as usize,
-        )
-        .map_err(|_| Failure::Refused)
-    }
-
-    /// The disk image format when this is one. It reads the file's end, and
-    /// that only for a name that ends as an image's.
-    fn disk_image(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
-        let name = path.file_name()?.to_string_lossy();
-        crate::file_info::recognize_disk_image(&name, prefix, self.facts.size, |bytes, at| {
-            named_file::read_exact_at(&self.file, bytes, at)
-        })
-    }
-}
-
-fn open_judged(judged: &JudgedFile) -> Result<OpenedFile, Failure> {
+fn open_judged(judged: &JudgedFile) -> Result<OnDisk, Failure> {
     let file = named_file::open_read(&judged.canonical).map_err(|_| Failure::Refused)?;
     let facts = named_file::descriptor_facts(&file).map_err(|_| Failure::Refused)?;
     if facts.identity != judged.facts.identity {
         return Err(Failure::Refused);
     }
-    Ok(OpenedFile { file, facts })
+    Ok(OnDisk {
+        path: judged.canonical.clone(),
+        file: Arc::new(file),
+        facts,
+    })
 }
 
 enum Sniffed {
@@ -793,7 +932,7 @@ impl Sniffed {
         opened: &OpenedFile,
     ) -> Option<&'static crate::file_info::Format> {
         let name = path.file_name()?.to_string_lossy();
-        let size = opened.facts.size;
+        let size = opened.size;
         match self {
             Self::Text => crate::file_info::recognize(&name, prefix, size),
             Self::Other(_) => opened.disk_image(path, prefix).or_else(|| {
@@ -1294,6 +1433,7 @@ mod tests {
                         pane: std::sync::Weak::new(),
                         scope: super::super::FileScope::Named,
                         context: None,
+                        entry: None,
                     })),
                     &mut OpenFacts::default(),
                     |_, _, _, _, _| panic!("a fifth reader reached the file"),
@@ -1321,6 +1461,7 @@ mod tests {
                 pane: std::sync::Weak::new(),
                 scope: super::super::FileScope::Named,
                 context: None,
+                entry: None,
             }))
         };
         let mut trace = OpenFacts::default();

@@ -74,7 +74,7 @@ fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
         .filter(|format| file_info::package::has_manifest(format, &file, size) != Some(false))
         .ok_or(("info_unavailable", "no format reader takes this file"))?;
     helper::turn(deadline)
-        .and_then(|turn| helper::info(&turn, format, file, deadline)?.info)
+        .and_then(|turn| helper::info(&turn, format, helper::Input::File(file), deadline)?.info)
         .map_err(|refusal| (refusal.code(), refusal.message()))
 }
 

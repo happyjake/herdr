@@ -5,7 +5,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{PaneFileBytesParams, ResponseResult};
 use crate::api::ApiRequestSender;
-use crate::platform::named_file;
 
 use super::{
     encode_result, lookup, Failure, OpenFacts, OpenState, OpenedFile, SharedNamedFiles, Trace,
@@ -23,12 +22,14 @@ pub(in crate::api) fn handle_bytes(
 ) -> String {
     let state = &shared.access;
     let mut facts = OpenFacts::default();
-    match state.with_file(
+    let response = state.with_file(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
         &mut facts,
         |_, _, opened, _, _| state.bytes(&id, &params, &opened),
-    ) {
+    );
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
+    match response {
         Ok(response) => response,
         Err(failure) => {
             state.trace.get_or_init(Trace::for_server).open(
@@ -50,13 +51,13 @@ impl OpenState {
         params: &PaneFileBytesParams,
         opened: &OpenedFile,
     ) -> Result<String, Failure> {
-        if self.version(opened.facts)? != params.version {
+        if self.version(opened.disk.facts)? != params.version {
             return Err(Failure::Changed);
         }
         let length = params.length.unwrap_or(READ_BYTES).min(READ_BYTES);
         let range = read_range(opened, params.offset, length);
         // Report a write racing this read as a change, not as a failed read.
-        self.check_version(opened, &params.version)?;
+        self.check_version(&opened.disk, &params.version)?;
         let Range { size, bytes } = range?;
         encode_result(
             id,
@@ -78,10 +79,12 @@ struct Range {
 /// The one place that knows where the bytes come from. A range past the end
 /// is empty, and one that crosses it is short.
 fn read_range(opened: &OpenedFile, offset: u64, length: u64) -> Result<Range, Failure> {
-    let size = opened.facts.size;
+    let size = opened.size;
     let mut bytes = vec![0; size.saturating_sub(offset).min(length) as usize];
     if !bytes.is_empty() {
-        named_file::read_exact_at(&opened.file, &mut bytes, offset)
+        opened
+            .content
+            .read_exact_at(&mut bytes, offset)
             .map_err(|_| Failure::Refused)?;
     }
     Ok(Range { size, bytes })
@@ -92,6 +95,7 @@ mod tests {
     use super::*;
     use crate::api::named_files::{FileLookup, FileScope, ListedFile};
     use crate::api::schema::Method;
+    use crate::platform::named_file;
 
     #[test]
     fn named_file_bytes_take_a_file_read_slot() {
@@ -129,6 +133,7 @@ mod tests {
                     pane: std::sync::Weak::new(),
                     scope: FileScope::Named,
                     context: None,
+                    entry: None,
                 };
                 assert!(found.set(listed).is_ok());
                 received

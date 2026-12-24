@@ -4,7 +4,6 @@ use crate::api::credentials::CredentialContext;
 use crate::api::schema::{PaneFileChunkParams, ResponseResult};
 use crate::api::server::error_response_json;
 use crate::api::ApiRequestSender;
-use crate::platform::named_file;
 
 use super::{
     encode_result, lookup, Failure, OpenFacts, OpenState, OpenedFile, SharedNamedFiles, Trace,
@@ -26,6 +25,7 @@ pub(in crate::api) fn handle_chunk(
         &mut facts,
         |_, _, opened, _, _| state.chunk(&id, &params, opened),
     );
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     if params.offset == 0 || response.is_err() {
         let outcome = response
             .as_ref()
@@ -53,10 +53,10 @@ impl OpenState {
         params: &PaneFileChunkParams,
         opened: OpenedFile,
     ) -> Result<String, Failure> {
-        if self.version(opened.facts)? != params.version {
+        if self.version(opened.disk.facts)? != params.version {
             return Err(Failure::Changed);
         }
-        let size = opened.facts.size;
+        let size = opened.size;
         if size > self.max_bytes {
             return Err(Failure::TooLarge);
         }
@@ -68,14 +68,11 @@ impl OpenState {
         let read = if bytes.is_empty() {
             Ok(())
         } else {
-            named_file::read_exact_at(&opened.file, &mut bytes, offset)
+            opened.content.read_exact_at(&mut bytes, offset)
         };
         // Catch writes racing this positioned read as well as writes between
         // requests. Only report a read failure after checking for a change.
-        let after = named_file::descriptor_facts(&opened.file).map_err(|_| Failure::Refused)?;
-        if self.version(after)? != params.version {
-            return Err(Failure::Changed);
-        }
+        self.check_version(&opened.disk, &params.version)?;
         read.map_err(|_| Failure::Refused)?;
         encode_result(
             id,

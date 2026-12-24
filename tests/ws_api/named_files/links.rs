@@ -105,6 +105,58 @@ fn file_links_reuse_a_named_id_without_reordering_files() {
 }
 
 #[test]
+fn an_archive_opens_its_entries_by_any_id_it_has() {
+    let _lock = test_lock();
+    let mut reader = Reader::new();
+    let source = reader.root.join("source.txt");
+    fs::write(&source, "bundle.tar\n").unwrap();
+    let mut tar = Vec::new();
+    open::preview_kinds::fixtures::tar_entry(&mut tar, b"a.txt", b'0', b"abc");
+    tar.extend([0; 1024]);
+    fs::write(reader.root.join("bundle.tar"), tar).unwrap();
+    let source = reader.named(&source);
+    let link = reader.links_for(&source)["result"]["links"][0]["id"].clone();
+    let changed = changes::until(|| {
+        let reply = reader.call("pane.changes", json!({"pane_id":reader.pane}));
+        let files = reply["result"]["files"].as_array()?.clone();
+        files
+            .iter()
+            .find(|row| row["path"] == "bundle.tar")
+            .map(|row| row["id"].clone())
+    });
+    // Both ids lead to one file, so the second finds the copy the first made.
+    let kinds: [&[&str]; 2] = [
+        &["open", "entries", "entry", "open"],
+        &["open", "entries", "open"],
+    ];
+    for ((id, prefix, hidden), kinds) in [(changed, "g_", true), (link, "fl_", false)]
+        .into_iter()
+        .zip(kinds)
+    {
+        let id = id.as_str().unwrap();
+        assert!(id.starts_with(prefix), "{id}");
+        let before = open::chunks::server_trace(&reader.fixture).len();
+        let opened = reader.open(id);
+        let version = &opened["result"]["file"]["version"];
+        let listing = reader.call(
+            "pane.file.entries",
+            json!({"pane_id":reader.pane,"file_id":id,"version":version}),
+        );
+        let entry = listing["result"]["entries"][0]["id"].clone();
+        let opened = reader.open(entry.as_str().unwrap_or_else(|| panic!("{listing}")));
+        assert_eq!(opened["result"]["text"]["content"], "abc", "{opened}");
+        // The trace says no more about an entry than about its archive.
+        let events = open::chunks::server_trace(&reader.fixture);
+        let seen: Vec<_> = events[before..]
+            .iter()
+            .map(|event| (event["event"].as_str().unwrap(), event["path"].is_null()))
+            .collect();
+        let expected: Vec<_> = kinds.iter().map(|kind| (*kind, hidden)).collect();
+        assert_eq!(seen, expected);
+    }
+}
+
+#[test]
 fn file_links_keep_a_destination_bound_when_a_named_alias_changes() {
     let _lock = test_lock();
     let mut reader = Reader::new();

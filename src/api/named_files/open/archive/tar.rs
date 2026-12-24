@@ -189,6 +189,7 @@ pub(crate) fn walk<S: Sink>(mut stream: impl Stream, sink: &mut S) -> Parsed<boo
             (_, Some(_)) => return Ok(true),
             (_, None) => stored_size,
         };
+        let sparse = kind == b'S' || attrs.sparse.is_some();
         let padding = padded(stored_size)? - stored_size;
         let short_name;
         let name = if let Some(name) = name {
@@ -218,13 +219,29 @@ pub(crate) fn walk<S: Sink>(mut stream: impl Stream, sink: &mut S) -> Parsed<boo
         if !sink.push(entry)? {
             return Ok(true);
         }
-        match stream.skip(stored_size) {
+        let read = match sink.content((!sparse).then_some(stored_size)) {
+            Some(content) => copy(&mut stream, stored_size, content),
+            None => stream.skip(stored_size),
+        };
+        match read {
             Err(Stop::Eof) => return Ok(true),
             result => result?,
         }
         stream.skip(padding)?;
         pending = false;
     }
+}
+
+/// Read a piece at a time, whatever size the header claims.
+fn copy(stream: &mut impl Stream, mut len: u64, content: &mut Vec<u8>) -> Parsed<()> {
+    let mut buf = [0; 8192];
+    while len != 0 {
+        let piece = &mut buf[..len.min(8192) as usize];
+        stream.read(piece)?;
+        content.extend_from_slice(piece);
+        len -= piece.len() as u64;
+    }
+    Ok(())
 }
 
 fn old_gnu_sparse_size(

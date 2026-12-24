@@ -9590,6 +9590,34 @@
           ],
           "type": "object"
         },
+        "ArchiveEntriesCapability": {
+          "properties": {
+            "depth": {
+              "description": "How many archives deep an entry may sit. The file on disk is the first.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "folder": {
+              "description": "The most entries one reply lists.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_bytes": {
+              "description": "The size in bytes of the largest entry that opens.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "folder",
+            "max_bytes",
+            "depth"
+          ],
+          "type": "object"
+        },
         "Candidate": {
           "properties": {
             "action": {
@@ -12096,6 +12124,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "entries": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ArchiveEntriesCapability"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The server supports `pane.file.entries`, and the methods that read a\nfile take the id of an archive's entry."
             },
             "file_links": {
               "description": "The server supports `pane.file.links` for text previews.",

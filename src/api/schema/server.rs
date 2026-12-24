@@ -436,4 +436,18 @@ pub struct NamedFilesCapability {
     /// file's format when its `accept` holds `info`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub info: bool,
+    /// The server supports `pane.file.entries`, and the methods that read a
+    /// file take the id of an archive's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<ArchiveEntriesCapability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArchiveEntriesCapability {
+    /// The most entries one reply lists.
+    pub folder: u64,
+    /// The size in bytes of the largest entry that opens.
+    pub max_bytes: u64,
+    /// How many archives deep an entry may sit. The file on disk is the first.
+    pub depth: u64,
 }

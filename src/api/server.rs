@@ -993,14 +993,16 @@ fn handle_request(
         Method::PaneNameFind(params) => Some((&params.pane_id, &params.file_id)),
         _ => None,
     };
-    let file_id = match &request.method {
-        Method::PaneFileOpen(params) => Some(&params.file_id),
+    let never_an_entry = match &request.method {
         Method::PaneFileLinks(params) => Some(&params.file_id),
-        Method::PaneFileChunk(params) => Some(&params.file_id),
+        Method::PaneFileRelated(params) => Some(&params.file_id),
+        Method::PaneFileHistory(params) => Some(&params.file_id),
+        Method::PaneLineChange(params) => Some(&params.file_id),
         Method::PaneCommitChange(params) => Some(&params.file_id),
-        _ => unsupported.map(|(_, file)| file),
+        Method::PaneNameFind(params) => Some(&params.file_id),
+        _ => None,
     };
-    if file_id.is_some_and(|id| super::named_files::is_entry(id)) {
+    if never_an_entry.is_some_and(|id| super::named_files::is_entry(id)) {
         return super::named_files::unsupported_entry(request.id, &live.named_files);
     }
     if let Some((pane, file)) =

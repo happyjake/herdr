@@ -1,6 +1,6 @@
 //! 3D models, named by a file's ending and confirmed by its bytes.
 
-use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::archive;
@@ -54,7 +54,12 @@ const OBJ_KEYWORDS: &[&str] = &[
 ];
 
 /// The media type of a model whose bytes are not text.
-pub(super) fn binary(path: &Path, prefix: &[u8], size: u64, file: &File) -> Option<&'static str> {
+pub(super) fn binary(
+    path: &Path,
+    prefix: &[u8],
+    size: u64,
+    file: impl Read + Seek,
+) -> Option<&'static str> {
     match ending(path)?.as_str() {
         "stl" => {
             let count = u32::from_le_bytes(prefix.get(80..84)?.try_into().ok()?);

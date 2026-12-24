@@ -10,6 +10,7 @@ mod class;
 mod dex;
 mod dmg;
 mod elf;
+pub(crate) mod entry;
 mod font;
 pub(crate) mod helper;
 mod links;

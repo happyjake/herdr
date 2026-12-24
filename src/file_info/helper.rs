@@ -1,17 +1,20 @@
 //! The helper process: this program run once more, for one request about one file.
 //!
-//! The child gets the open file as its standard input and never a path. It
-//! answers on its standard output: a line naming its protocol, then the answer.
+//! The child gets the open file as its standard input and never a path, or the
+//! bytes of a file that is only in memory. It answers on its standard output: a
+//! line naming its protocol, then the answer.
 //! The parent bounds how long it waits and how much it reads, and kills a
 //! child that overruns either.
 
-use std::io::{self, Read as _, Write as _};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read as _, Write as _};
 use std::process::{Child, Stdio};
 use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::entry::{self, Step, Unread};
 use super::listing::{self, Container, EntryPath, Listing, Question};
 use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES, MAX_ORIGINS};
 use crate::api::named_files::archive::Stop;
@@ -33,9 +36,27 @@ const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_B
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 6;
+const PROTOCOL: u32 = 7;
 
-/// What a child is asked, passed as one JSON argument.
+/// The longest line before an entry's bytes.
+const MAX_ENTRY_LINE: u64 = 64;
+
+/// The file a child reads.
+pub(crate) enum Input {
+    File(File),
+    /// The bytes of one that is not on disk.
+    Bytes(Box<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+/// The one argument of a child, as JSON.
+#[derive(Debug, Serialize, Deserialize)]
+struct Call {
+    /// How many bytes the file has that comes through a pipe. Absent when
+    /// standard input is the file itself.
+    piped: Option<u64>,
+    request: Request,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
@@ -46,6 +67,8 @@ enum Request {
         container: String,
         question: Question,
     },
+    /// Hand over the entry the last of these steps leads to.
+    Entry { steps: Vec<Step>, most: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,16 +94,30 @@ enum ListAnswer {
     Encrypted,
 }
 
+/// What comes before an entry's bytes, on a line of its own.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryAnswer {
+    /// This many bytes follow.
+    Bytes(u64),
+    EntryTooLarge,
+    Encrypted,
+    TooLarge,
+    Malformed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
     Busy,
     Timeout,
     TooLarge,
+    /// The entry itself is over the limit, not the reading of its archive.
+    EntryTooLarge,
+    /// An archive's names, or one of its entries, are behind a password.
+    Encrypted,
     Malformed,
     Crashed,
     Unavailable,
-    /// An archive hides its names behind a password.
-    Encrypted,
 }
 
 impl Refusal {
@@ -89,6 +126,7 @@ impl Refusal {
             Self::Busy => "file_busy",
             Self::Timeout => "info_timeout",
             Self::TooLarge => "info_too_large",
+            Self::EntryTooLarge => "entry_too_large",
             Self::Malformed => "info_malformed",
             Self::Crashed => "info_crashed",
             Self::Unavailable => "helper_unavailable",
@@ -101,10 +139,11 @@ impl Refusal {
             Self::Busy => "the server is at its limit of format readers",
             Self::Timeout => "the file took too long to read",
             Self::TooLarge => "the file takes too much reading, or its info is too large",
+            Self::EntryTooLarge => "the entry is too large to open inside its archive",
             Self::Malformed => "the file does not read as its format",
             Self::Crashed => "the format reader stopped",
             Self::Unavailable => "the file helper is missing or is another program",
-            Self::Encrypted => "the archive hides its names behind a password",
+            Self::Encrypted => "the archive's names or the entry are behind a password",
         }
     }
 }
@@ -131,13 +170,13 @@ pub(crate) struct Told {
 pub(crate) fn info(
     _turn: &Turn,
     format: &Format,
-    file: std::fs::File,
+    input: Input,
     deadline: Instant,
 ) -> Result<Told, Refusal> {
     let request = Request::Info {
         format: format.name.into(),
     };
-    let body = run(&request, file, deadline, MAX_ANSWER_BYTES)?;
+    let body = run(request, input, deadline, answer(MAX_ANSWER_BYTES))?;
     let answer: InfoAnswer = serde_json::from_slice(&body).map_err(|_| Refusal::Crashed)?;
     Ok(Told {
         info: match answer.outcome {
@@ -154,14 +193,14 @@ pub(crate) fn list(
     _turn: &Turn,
     container: &Container,
     question: Question,
-    file: std::fs::File,
+    input: Input,
     deadline: Instant,
 ) -> Result<Listing, Refusal> {
     let request = Request::List {
         container: container.name.into(),
         question,
     };
-    let body = run(&request, file, deadline, MAX_LISTING_BYTES)?;
+    let body = run(request, input, deadline, answer(MAX_LISTING_BYTES))?;
     match serde_json::from_slice(&body) {
         Ok(ListAnswer::Listing(listing)) => Ok(listing),
         Ok(ListAnswer::TooLarge) => Err(Refusal::TooLarge),
@@ -171,20 +210,85 @@ pub(crate) fn list(
     }
 }
 
-/// Run one child to its end. Gives everything it wrote after its protocol line,
-/// at most `max_bytes`; an answer cut short by a crash comes back as it is.
-fn run(
-    request: &Request,
-    file: std::fs::File,
+/// Take the entry the steps lead to out of the archive in `input`, in a child
+/// process. `room` is asked for room for its exact size, at most `most` bytes,
+/// before any of it is kept here. Without room the server is busy.
+pub(crate) fn entry<R: Send + 'static>(
+    _turn: &Turn,
+    steps: Vec<Step>,
+    most: u64,
+    input: Input,
     deadline: Instant,
+    room: impl FnOnce(u64) -> Option<R> + Send + 'static,
+) -> Result<(Vec<u8>, R), Refusal> {
+    run(
+        Request::Entry { steps, most },
+        input,
+        deadline,
+        move |output| {
+            let mut line = Vec::new();
+            output
+                .take(MAX_ENTRY_LINE)
+                .read_until(b'\n', &mut line)
+                .map_err(|_| Refusal::Crashed)?;
+            let size = match serde_json::from_slice(&line) {
+                Ok(EntryAnswer::Bytes(size)) if size <= most => size,
+                Ok(EntryAnswer::Bytes(_)) | Err(_) => return Err(Refusal::Crashed),
+                Ok(EntryAnswer::EntryTooLarge) => return Err(Refusal::EntryTooLarge),
+                Ok(EntryAnswer::Encrypted) => return Err(Refusal::Encrypted),
+                Ok(EntryAnswer::TooLarge) => return Err(Refusal::TooLarge),
+                Ok(EntryAnswer::Malformed) => return Err(Refusal::Malformed),
+            };
+            let room = room(size).ok_or(Refusal::Busy)?;
+            let mut bytes = vec![0; size as usize];
+            output
+                .read_exact(&mut bytes)
+                .map_err(|_| Refusal::Crashed)?;
+            Ok((bytes, room))
+        },
+    )
+}
+
+/// Everything a child writes, at most `max_bytes`. An answer cut short by a
+/// crash comes back as it is.
+fn answer(
     max_bytes: usize,
-) -> Result<Vec<u8>, Refusal> {
+) -> impl FnOnce(&mut dyn BufRead) -> Result<Vec<u8>, Refusal> + Send + 'static {
+    move |output| {
+        let mut body = Vec::new();
+        output
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| Refusal::Crashed)?;
+        if body.len() > max_bytes {
+            return Err(Refusal::TooLarge);
+        }
+        Ok(body)
+    }
+}
+
+/// Run one child. `read` gets what it writes after its protocol line, on a
+/// thread of its own, and the child ends no later than this function returns.
+fn run<T: Send + 'static>(
+    request: Request,
+    input: Input,
+    deadline: Instant,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
     let executable = crate::api::server_executable_path().ok_or(Refusal::Unavailable)?;
-    let request = serde_json::to_string(request).map_err(|_| Refusal::Unavailable)?;
+    let (stdin, bytes) = match input {
+        Input::File(file) => (Stdio::from(file), None),
+        Input::Bytes(bytes) => (Stdio::piped(), Some(bytes)),
+    };
+    let call = Call {
+        piped: bytes.as_ref().map(|bytes| (**bytes).as_ref().len() as u64),
+        request,
+    };
+    let call = serde_json::to_string(&call).map_err(|_| Refusal::Unavailable)?;
     let mut command = crate::noninteractive_process::command(executable);
     command
-        .args([COMMAND, &request])
-        .stdin(Stdio::from(file))
+        .args([COMMAND, &call])
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::platform::git_job::configure(&mut command);
@@ -194,28 +298,35 @@ fn run(
     }
     let mut child = KillOnDrop(command.spawn().map_err(|_| Refusal::Unavailable)?);
     let stdout = child.0.stdout.take().ok_or(Refusal::Unavailable)?;
-
-    let protocol_line = protocol_line(PROTOCOL);
-    let limit = protocol_line.len() + max_bytes;
+    // Both threads end when the child does.
+    if let Some(bytes) = bytes {
+        let mut stdin = child.0.stdin.take().ok_or(Refusal::Unavailable)?;
+        crate::thread_spawn::spawn_named("herdr-file-helper-input", move || {
+            // A child that stopped reading says why itself.
+            let _ = stdin.write_all((*bytes).as_ref());
+        })
+        .map_err(|_| Refusal::Unavailable)?;
+    }
     let (send, answer) = mpsc::channel();
-    // Ends when the child does, which is no later than this function's return.
     crate::thread_spawn::spawn_named("herdr-file-helper", move || {
-        let mut bytes = Vec::new();
-        let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
-        let _ = send.send(read.map(|_| bytes));
+        let mut output = BufReader::new(stdout);
+        let expected = protocol_line(PROTOCOL);
+        let mut line = Vec::new();
+        let spoken = (&mut output)
+            .take(expected.len() as u64)
+            .read_to_end(&mut line);
+        let _ = send.send(match spoken {
+            Err(_) => Err(Refusal::Crashed),
+            Ok(_) if line != expected.as_bytes() => Err(Refusal::Unavailable),
+            Ok(_) => read(&mut output),
+        });
     })
     .map_err(|_| Refusal::Unavailable)?;
-    let bytes = answer
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| Refusal::Timeout)?
-        .map_err(|_| Refusal::Crashed)?;
-    let body = bytes
-        .strip_prefix(protocol_line.as_bytes())
-        .ok_or(Refusal::Unavailable)?;
-    if body.len() > max_bytes {
-        return Err(Refusal::TooLarge);
+    match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(answer) => answer,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(Refusal::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Refusal::Crashed),
     }
-    Ok(body.to_vec())
 }
 
 fn protocol_line(protocol: u32) -> String {
@@ -285,16 +396,16 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(protocol_line(spoken_protocol()).as_bytes())?;
     stdout.flush()?;
-    let [request] = args else {
+    let [call] = args else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    match serde_json::from_str(request)? {
+    let Call { piped, request } = serde_json::from_str(call)?;
+    let mut source = source(piped)?;
+    match request {
         Request::Info { format } => {
             let format = formats()
                 .find(|known| known.name == format)
                 .ok_or(io::ErrorKind::InvalidInput)?;
-            let file = crate::platform::named_file::standard_input()?;
-            let mut source = Source::new(file)?;
             let outcome = match (format.read)(&mut source) {
                 _ if source.overdrawn => InfoOutcome::TooLarge,
                 Ok(mut info) => {
@@ -319,8 +430,7 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
             question,
         } => {
             let container = listing::container(&container).ok_or(io::ErrorKind::InvalidInput)?;
-            let file = crate::platform::named_file::standard_input()?;
-            let answer = match container.list(Source::new(file)?, &question) {
+            let answer = match container.list(source, &question) {
                 Ok(listing) => ListAnswer::Listing(listing),
                 Err(Stop::Limit) => ListAnswer::TooLarge,
                 Err(Stop::Invalid | Stop::Eof) => ListAnswer::Malformed,
@@ -328,8 +438,39 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
             };
             serde_json::to_writer(&mut stdout, &answer)?;
         }
+        Request::Entry { steps, most } => {
+            let (answer, bytes) = match entry::read(source, &steps, most) {
+                Ok(bytes) => (EntryAnswer::Bytes(bytes.len() as u64), bytes),
+                Err(unread) => {
+                    let answer = match unread {
+                        Unread::TooLarge => EntryAnswer::EntryTooLarge,
+                        Unread::Archive(Stop::Encrypted) => EntryAnswer::Encrypted,
+                        Unread::Archive(Stop::Limit) => EntryAnswer::TooLarge,
+                        Unread::Archive(Stop::Invalid | Stop::Eof) => EntryAnswer::Malformed,
+                    };
+                    (answer, Vec::new())
+                }
+            };
+            serde_json::to_writer(&mut stdout, &answer)?;
+            stdout.write_all(b"\n")?;
+            stdout.write_all(&bytes)?;
+        }
     }
     stdout.flush()
+}
+
+/// The file on standard input, read into memory first when it is a pipe.
+fn source(piped: Option<u64>) -> io::Result<Source> {
+    let mut input = crate::platform::named_file::standard_input()?;
+    let Some(size) = piped else {
+        return Source::new(input);
+    };
+    let mut bytes = Vec::new();
+    input.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Source::new(Cursor::new(bytes))
 }
 
 #[cfg(test)]

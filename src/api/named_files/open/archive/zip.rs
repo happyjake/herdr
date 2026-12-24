@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use super::{Entry, Parsed, Sink, Source, Stop};
 
@@ -25,10 +25,24 @@ const CP437_HIGH: [char; 128] = [
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
     local: u64,
-    packed: u64,
+    pub(crate) packed: u64,
     size: u64,
-    method: u16,
-    encrypted: bool,
+    pub(crate) method: u16,
+    pub(crate) encrypted: bool,
+}
+
+/// The packed bytes of an entry [`walk`] found in the same file.
+pub(crate) fn packed<'a, R: Read + Seek>(
+    reader: &'a mut R,
+    place: &Place,
+) -> io::Result<io::Take<&'a mut R>> {
+    let mut header = [0; LOCAL as usize];
+    reader.seek(SeekFrom::Start(place.local))?;
+    reader.read_exact(&mut header)?;
+    // The walk checked that all of this lies before the index.
+    let names = u64::from(le16(&header, 26)) + u64::from(le16(&header, 28));
+    reader.seek(SeekFrom::Start(place.local + LOCAL + names))?;
+    Ok(reader.take(place.packed))
 }
 
 struct Directory {

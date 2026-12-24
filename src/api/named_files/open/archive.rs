@@ -215,6 +215,13 @@ pub(crate) trait Sink {
 
     /// Whether the entry was taken. The walk ends with one that was not.
     fn push(&mut self, entry: Entry<'_>) -> Parsed<bool>;
+
+    /// Where to put the content of the entry just taken from a tar, which has
+    /// this size there. No size says that it is stored in pieces, which are
+    /// not put together.
+    fn content(&mut self, _stored: Option<u64>) -> Option<&mut Vec<u8>> {
+        None
+    }
 }
 
 /// A file read within a limit.

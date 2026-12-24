@@ -44,6 +44,19 @@ pub(super) struct OpenFacts {
     pub(super) container: Option<&'static str>,
     pub(super) count: Option<u64>,
     pub(super) ms: Option<u64>,
+    /// The id of the archive on disk, when the file is an entry of one. It
+    /// decides whether the path is written, as it does for the archive.
+    pub(super) archive_id: Option<String>,
+    /// The copy of an entry this request made, or failed to make.
+    pub(super) made: Option<MadeCopy>,
+}
+
+pub(super) struct MadeCopy {
+    pub(super) container: &'static str,
+    /// The entry's size, as its archive tells it when no copy came of it.
+    pub(super) size: Option<u64>,
+    pub(super) ms: u64,
+    pub(super) outcome: &'static str,
 }
 
 #[derive(Serialize)]
@@ -137,8 +150,9 @@ impl Trace {
         ids: Option<(&str, &str)>,
         facts: OpenFacts,
     ) {
-        let hide_path_and_id =
-            ids.is_some_and(|(_, file_id)| file_id.starts_with("g_") || file_id.starts_with("ff_"));
+        let hidden = |file_id: &str| file_id.starts_with("g_") || file_id.starts_with("ff_");
+        let hide_path_and_id = ids.is_some_and(|(_, file_id)| hidden(file_id))
+            || facts.archive_id.as_deref().is_some_and(hidden);
         let line = Line {
             ts: OffsetDateTime::now_utc()
                 .format(&Rfc3339)

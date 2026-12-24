@@ -1,6 +1,7 @@
 //! An archive's folders and entries, listed by a helper process.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -10,15 +11,19 @@ use crate::api::credentials::CredentialContext;
 use crate::api::schema::{PaneFileEntriesParams, PaneFileEntry, PaneFileKind, ResponseResult};
 use crate::api::server::MAX_INITIAL_REQUEST_BYTES;
 use crate::api::ApiRequestSender;
-use crate::file_info::listing::{self, Container, EntryPath, Listing, Question};
+use crate::file_info::entry::Step;
+use crate::file_info::listing::{self, EntryPath, Listing, Question};
 use crate::file_info::{display, helper};
 
 use super::super::policy::Policy;
 use super::super::MAX_PANE_FILES;
 use super::{
-    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, OpenedFile,
-    SharedNamedFiles, Sniffed, Trace,
+    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, SharedNamedFiles,
+    Sniffed, Trace,
 };
+
+/// How many archives deep an entry may sit. The file on disk is the first.
+pub(in crate::api::named_files) const MAX_DEPTH: usize = 3;
 
 const ID_PREFIX: &str = "fe_";
 const ID_BYTES: usize = ID_PREFIX.len() + 22;
@@ -32,7 +37,7 @@ pub(in crate::api) fn is_entry(id: &str) -> bool {
     id.starts_with(ID_PREFIX)
 }
 
-/// The answer of a method that takes a file's id and not yet an entry's.
+/// The answer of a method that takes a file's id and never an entry's.
 pub(in crate::api) fn unsupported_entry(id: String, shared: &SharedNamedFiles) -> String {
     let failure = if shared.enabled() {
         Failure::EntryRead
@@ -42,31 +47,134 @@ pub(in crate::api) fn unsupported_entry(id: String, shared: &SharedNamedFiles) -
     failure.response(id)
 }
 
-/// One entry of one archive at one version.
+/// An archive at one version: a named file, or an entry of one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct EntryKey {
-    /// The archive, by the id it was listed with.
+pub(super) struct ArchiveKey {
+    /// The file on disk, by the id it was listed with.
     file_id: String,
     version: String,
-    /// The entry's path inside the archive.
+    /// The way from that file to this archive, empty when it is that file.
+    inside: Vec<Place>,
+}
+
+/// An entry's place in the archive before it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Place {
+    /// The archive's container.
+    container: &'static str,
     path: EntryPath,
+}
+
+/// One entry of one archive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::api::named_files) struct EntryKey {
+    archive: Arc<ArchiveKey>,
+    place: Place,
     dir: bool,
+}
+
+impl ArchiveKey {
+    /// Whether this archive sits deeper than one may be opened.
+    pub(super) fn too_deep(&self) -> bool {
+        // The file on disk is the first.
+        self.inside.len() + 1 > MAX_DEPTH
+    }
+}
+
+impl EntryKey {
+    /// The id of the file on disk.
+    pub(in crate::api::named_files) fn file_id(&self) -> &str {
+        &self.archive.file_id
+    }
+
+    /// The container of the archive that holds the entry.
+    pub(super) fn container(&self) -> &'static str {
+        self.place.container
+    }
+
+    /// The entries on the way to this one, itself the last.
+    fn places(&self) -> impl Iterator<Item = &Place> {
+        self.archive.inside.iter().chain([&self.place])
+    }
+
+    pub(super) fn steps(&self) -> Vec<Step> {
+        self.places()
+            .map(|place| Step {
+                container: place.container.into(),
+                path: place.path.bytes().to_owned(),
+            })
+            .collect()
+    }
+
+    /// The entry as an archive of its own.
+    pub(super) fn as_archive(&self) -> ArchiveKey {
+        ArchiveKey {
+            inside: self.places().cloned().collect(),
+            ..(*self.archive).clone()
+        }
+    }
+
+    /// The path whose name and ending tell the entry's kind.
+    pub(super) fn path(&self) -> PathBuf {
+        PathBuf::from(&self.place.path.text)
+    }
+
+    /// The entry's own name, cleaned for display.
+    pub(super) fn name(&self) -> String {
+        display(listing::split(&self.place.path.text).1.as_bytes())
+    }
+
+    /// The path of the file on disk with the way to the entry behind it.
+    pub(super) fn behind(&self, path: String) -> String {
+        self.places().fold(path, |path, place| {
+            path + " \u{203a} " + &display(place.path.text.as_bytes())
+        })
+    }
+
+    /// Judge the entry again, in its archive as that is now. Every read does.
+    pub(super) fn judge(&self, version: &str, policy: &Policy) -> Result<(), Failure> {
+        if self.archive.version != version {
+            return Err(Failure::Changed);
+        }
+        let secret = is_secret(policy, &self.place.path, self.dir)
+            || self
+                .archive
+                .inside
+                .iter()
+                .any(|place| is_secret(policy, &place.path, false));
+        if secret {
+            return Err(Failure::EntryRefused);
+        }
+        if self.dir {
+            return Err(Failure::IsAFolder);
+        }
+        Ok(())
+    }
+}
+
+/// An entry an id names, with what its archive says about it.
+#[derive(Debug, Clone)]
+pub(in crate::api::named_files) struct FoundEntry {
+    pub(in crate::api::named_files) key: Arc<EntryKey>,
+    /// The size once inflated, when the archive tells it.
+    pub(super) size: Option<u64>,
+    pub(super) modified_ms: Option<i64>,
 }
 
 /// The entry ids a pane was given. The one listed or read longest ago goes
 /// first.
 #[derive(Debug, Default)]
 pub(in crate::api::named_files) struct EntryIds {
-    by_id: HashMap<String, (Arc<EntryKey>, u64)>,
+    by_id: HashMap<String, (FoundEntry, u64)>,
     by_entry: HashMap<Arc<EntryKey>, String>,
     oldest: BTreeMap<u64, String>,
     sequence: u64,
 }
 
 impl EntryIds {
-    fn remember(&mut self, entry: EntryKey) -> Option<String> {
+    fn remember(&mut self, entry: EntryKey, facts: &listing::Facts) -> Option<String> {
         if let Some(id) = self.by_entry.get(&entry).cloned() {
-            self.touch(&id);
+            self.find(&id);
             return Some(id);
         }
         let id = loop {
@@ -77,9 +185,13 @@ impl EntryIds {
                 break id;
             }
         };
-        let entry = Arc::new(entry);
+        let entry = FoundEntry {
+            key: Arc::new(entry),
+            size: facts.size,
+            modified_ms: facts.modified_ms,
+        };
         self.sequence += 1;
-        self.by_entry.insert(entry.clone(), id.clone());
+        self.by_entry.insert(entry.key.clone(), id.clone());
         self.by_id.insert(id.clone(), (entry, self.sequence));
         self.oldest.insert(self.sequence, id.clone());
         if self.by_id.len() > MAX_PANE_FILES {
@@ -88,13 +200,14 @@ impl EntryIds {
                 .pop_first()
                 .and_then(|(_, id)| self.by_id.remove(&id))
             {
-                self.by_entry.remove(&entry);
+                self.by_entry.remove(&entry.key);
             }
         }
         Some(id)
     }
 
-    fn touch(&mut self, id: &str) -> Option<Arc<EntryKey>> {
+    /// The entry an id names. Asking for it is a use of the id.
+    pub(in crate::api::named_files) fn find(&mut self, id: &str) -> Option<FoundEntry> {
         let (entry, used) = self.by_id.get_mut(id)?;
         self.oldest.remove(used);
         self.sequence += 1;
@@ -103,19 +216,31 @@ impl EntryIds {
         Some(entry.clone())
     }
 
+    /// Correct the size of an entry whose bytes are not as many as its
+    /// archive says, so that a stat gives what an open gave.
+    pub(super) fn resize(&mut self, key: &EntryKey, size: u64) {
+        let id = self.by_entry.get(key);
+        if let Some((entry, _)) = id.and_then(|id| self.by_id.get_mut(id)) {
+            entry.size = Some(size);
+        }
+    }
+
     /// The path of the folder `id` names in this archive.
-    fn folder(&mut self, id: &str, file_id: &str, version: &str) -> Result<EntryPath, Failure> {
+    fn folder(&mut self, id: &str, archive: &ArchiveKey) -> Result<EntryPath, Failure> {
         let entry = self
-            .touch(id)
-            .filter(|entry| entry.file_id == file_id)
+            .find(id)
+            .map(|entry| entry.key)
+            .filter(|entry| {
+                entry.archive.file_id == archive.file_id && entry.archive.inside == archive.inside
+            })
             .ok_or(Failure::EntryUnknown)?;
-        if entry.version != version {
+        if entry.archive.version != archive.version {
             return Err(Failure::Changed);
         }
         if !entry.dir {
             return Err(Failure::NotAFolder);
         }
-        Ok(entry.path.clone())
+        Ok(entry.place.path.clone())
     }
 }
 
@@ -137,6 +262,7 @@ pub(in crate::api) fn handle_entries(
         started + helper::TIME_LIMIT,
         &mut facts,
     );
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     facts.ms = Some(started.elapsed().as_millis() as u64);
     state.trace.get_or_init(Trace::for_server).record(
         "entries",
@@ -163,17 +289,25 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         // The file-read slot is given back here, before the helper's own wait.
-        let (opened, container, opens, question, pane, policy) = self.with_file(
+        let (opened, archive, container, opens, question, pane, policy) = self.with_file(
             shared,
             lookup,
             trace,
             |path, _, mut opened, trace, listed| {
-                if self.version(opened.facts)? != params.version {
+                if self.version(opened.disk.facts)? != params.version {
                     return Err(Failure::Changed);
                 }
+                let archive = match &opened.entry {
+                    Some(entry) => entry.as_archive(),
+                    None => ArchiveKey {
+                        file_id: params.file_id.clone(),
+                        version: params.version.clone(),
+                        inside: Vec::new(),
+                    },
+                };
                 let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
-                let question = question(params, &pane.entry_ids, &policy.policy);
+                let question = question(params, &archive, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
                 let kind = kind.with_packages(path, &prefix, &opened);
@@ -191,13 +325,19 @@ impl OpenState {
                 // the file may be no archive any more.
                 let question = question?;
                 let container = container.ok_or(Failure::ArchiveMalformed)?;
-                Ok((opened, container, opens, question, pane, policy))
+                if archive.too_deep() {
+                    return Err(Failure::EntryTooDeep);
+                }
+                Ok((opened, archive, container, opens, question, pane, policy))
             },
         )?;
         let searched = matches!(question, Question::Search(_));
-        let listing = self.list(&opened, container, question, deadline);
+        let input = opened.input()?;
+        let listing = helper::turn(deadline)
+            .and_then(|turn| helper::list(&turn, container, question, input, deadline))
+            .map_err(Failure::reading_archive);
         // A write during the read explains any failure of it.
-        self.check_version(&opened, &params.version)?;
+        self.check_version(&opened.disk, &params.version)?;
         let Listing {
             total,
             entries,
@@ -230,24 +370,30 @@ impl OpenState {
                 break;
             };
             room = left;
-            shown.push((entry, listed.path));
+            shown.push((entry, listed));
         }
         trace.count = Some(shown.len() as u64);
         let mut ids = pane
             .entry_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let archive = Arc::new(archive);
         let entries = shown
             .into_iter()
-            .map(|(mut entry, path)| {
+            .map(|(mut entry, listed)| {
                 if !entry.secret && (entry.dir || opens) {
                     entry.id = Some(
-                        ids.remember(EntryKey {
-                            file_id: params.file_id.clone(),
-                            version: params.version.clone(),
-                            path,
-                            dir: entry.dir,
-                        })
+                        ids.remember(
+                            EntryKey {
+                                archive: archive.clone(),
+                                place: Place {
+                                    container: container.name,
+                                    path: listed.path,
+                                },
+                                dir: entry.dir,
+                            },
+                            &listed.facts,
+                        )
                         .ok_or(Failure::Refused)?,
                     );
                 }
@@ -257,30 +403,12 @@ impl OpenState {
         drop(ids);
         encode_result(id, answer(entries, more))
     }
-
-    fn list(
-        &self,
-        opened: &OpenedFile,
-        container: &Container,
-        question: Question,
-        deadline: Instant,
-    ) -> Result<Listing, Failure> {
-        let file = opened.file.try_clone().map_err(|_| Failure::Refused)?;
-        let listing = helper::turn(deadline)
-            .and_then(|turn| helper::list(&turn, container, question, file, deadline));
-        listing.map_err(|refusal| match refusal {
-            helper::Refusal::Timeout | helper::Refusal::TooLarge => Failure::ArchiveTooLarge,
-            helper::Refusal::Malformed | helper::Refusal::Crashed => Failure::ArchiveMalformed,
-            helper::Refusal::Busy | helper::Refusal::Unavailable | helper::Refusal::Encrypted => {
-                Failure::Helper(refusal)
-            }
-        })
-    }
 }
 
 /// What the request asks of the archive.
 fn question(
     params: &PaneFileEntriesParams,
+    archive: &ArchiveKey,
     ids: &Mutex<EntryIds>,
     policy: &Policy,
 ) -> Result<Question, Failure> {
@@ -291,11 +419,10 @@ fn question(
     let Some(dir) = &params.dir else {
         return Ok(Question::Folder(Vec::new()));
     };
-    let folder = ids.lock().unwrap_or_else(PoisonError::into_inner).folder(
-        dir,
-        &params.file_id,
-        &params.version,
-    )?;
+    let folder = ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .folder(dir, archive)?;
     if is_secret(policy, &folder, true) {
         return Err(Failure::EntryRefused);
     }
@@ -363,27 +490,41 @@ mod tests {
         }
     }
 
-    fn entry(path: String) -> EntryKey {
-        EntryKey {
+    fn archive() -> ArchiveKey {
+        ArchiveKey {
             file_id: "f_archive".into(),
             version: "v_1".into(),
-            path: at(path),
+            inside: Vec::new(),
+        }
+    }
+
+    fn entry(path: String) -> EntryKey {
+        EntryKey {
+            archive: Arc::new(archive()),
+            place: Place {
+                container: "zip",
+                path: at(path),
+            },
             dir: true,
         }
+    }
+
+    fn remember(ids: &mut EntryIds, path: String) -> Option<String> {
+        ids.remember(entry(path), &listing::Facts::default())
     }
 
     #[test]
     fn the_entry_id_used_longest_ago_goes_first() {
         let mut ids = EntryIds::default();
         let given: Vec<_> = (0..MAX_PANE_FILES)
-            .map(|n| ids.remember(entry(n.to_string())).unwrap())
+            .map(|n| remember(&mut ids, n.to_string()).unwrap())
             .collect();
         assert!(given.iter().all(|id| id.len() == ID_BYTES));
-        let folder = |ids: &mut EntryIds, id: &str| ids.folder(id, "f_archive", "v_1");
+        let folder = |ids: &mut EntryIds, id: &str| ids.folder(id, &archive());
         assert_eq!(folder(&mut ids, &given[0]), Ok(at("0".into())));
-        assert_eq!(ids.remember(entry("1".into())).as_ref(), Some(&given[1]));
+        assert_eq!(remember(&mut ids, "1".into()).as_ref(), Some(&given[1]));
 
-        ids.remember(entry("new".into())).unwrap();
+        remember(&mut ids, "new".into()).unwrap();
         assert_eq!(folder(&mut ids, &given[2]), Err(Failure::EntryUnknown));
         for kept in [0, 1, 3] {
             assert_eq!(folder(&mut ids, &given[kept]), Ok(at(kept.to_string())));
@@ -391,6 +532,6 @@ mod tests {
         assert_eq!(ids.by_id.len(), MAX_PANE_FILES);
         assert_eq!(ids.by_entry.len(), MAX_PANE_FILES);
         assert_eq!(ids.oldest.len(), MAX_PANE_FILES);
-        assert_ne!(ids.remember(entry("2".into())).as_ref(), Some(&given[2]));
+        assert_ne!(remember(&mut ids, "2".into()).as_ref(), Some(&given[2]));
     }
 }
