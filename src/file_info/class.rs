@@ -36,6 +36,10 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let fields = members(&mut rest)?;
     let methods = members(&mut rest)?;
     attributes(&mut rest)?;
+    // Counts that lie would end the walk early and leave some of these out.
+    if !rest.0.is_empty() {
+        return Err(Malformed);
+    }
     Ok(FormatInfo {
         format: String::new(),
         title: "Java class".into(),
@@ -180,6 +184,20 @@ mod tests {
         ] {
             assert_eq!(java_version(major, minor), version);
         }
+    }
+
+    #[test]
+    fn a_class_that_goes_on_after_its_end_is_malformed() {
+        let mut file =
+            include_bytes!("../../tests/fixtures/file-info/class/Counter.class").to_vec();
+        let mut read = |methods: u8| {
+            // The low byte of the count of methods.
+            file[0x474] = methods;
+            read(&mut Source::new(std::io::Cursor::new(file.clone())).unwrap())
+        };
+        assert!(read(9).is_ok());
+        // The eighth method then passes for the class's own attributes.
+        assert_eq!(read(7), Err(Malformed));
     }
 
     #[test]
