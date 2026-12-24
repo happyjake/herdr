@@ -14,6 +14,7 @@ pub(crate) mod helper;
 mod links;
 pub(crate) mod listing;
 mod macho;
+mod mobileprovision;
 mod pe;
 pub(crate) mod pem;
 mod plist;
@@ -146,6 +147,14 @@ const FORMATS: &[Format] = &[
         info_first: true,
         container: false,
         read: x509::read,
+    },
+    Format {
+        name: "mobileprovision",
+        endings: &[".mobileprovision", ".provisionprofile"],
+        matches: mobileprovision::matches,
+        info_first: false,
+        container: false,
+        read: mobileprovision::read,
     },
 ];
 

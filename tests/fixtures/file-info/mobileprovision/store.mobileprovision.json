@@ -1,0 +1,96 @@
+{
+  "format": "mobileprovision",
+  "title": "Provisioning profile",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Name",
+          "value": "Example App Store"
+        },
+        {
+          "label": "App ID",
+          "value": "TEAM123456.com.example.app"
+        },
+        {
+          "label": "Team",
+          "value": "Example Team (TEAM123456)"
+        },
+        {
+          "label": "Expires",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Devices",
+          "value": "none listed"
+        },
+        {
+          "label": "Certificates",
+          "value": "1 certificate",
+          "to": "certificates"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Signature",
+      "rows": [
+        {
+          "label": "Signed by",
+          "value": "Example Profile Signing"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "certificates": {
+      "title": "Certificates",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Subject",
+              "value": "UID=PERSON0001, CN=Example Development: Person 1 (ABCDE12341), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Issuer",
+              "value": "UID=PERSON0001, CN=Example Development: Person 1 (ABCDE12341), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Verified",
+              "value": "not checked"
+            },
+            {
+              "label": "Valid from",
+              "value": "2026-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Valid until",
+              "value": "2027-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Key",
+              "value": "EC, P-256"
+            },
+            {
+              "label": "SHA-256",
+              "value": "75:37:F5:F1:B2:7F:4E:B9:0E:78:F9:05:73:9F:97:24:EE:94:8A:67:C6:97:D8:CF:6A:5D:78:26:42:74:BA:6E",
+              "mono": true
+            },
+            {
+              "label": "SHA-1",
+              "value": "7F:02:17:BE:52:B7:33:6A:F0:C8:83:71:81:E9:11:AB:A0:17:6C:C3",
+              "mono": true
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

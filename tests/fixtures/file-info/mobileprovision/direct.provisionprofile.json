@@ -1,0 +1,49 @@
+{
+  "format": "mobileprovision",
+  "title": "Provisioning profile",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Name",
+          "value": "Example Tool Direct"
+        },
+        {
+          "label": "App ID",
+          "value": "TEAM123456.com.example.tool"
+        },
+        {
+          "label": "Team",
+          "value": "Example Team (TEAM123456)"
+        },
+        {
+          "label": "Expires",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Devices",
+          "value": "all devices"
+        },
+        {
+          "label": "Certificates",
+          "value": "none"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Signature",
+      "rows": [
+        {
+          "label": "Signed by",
+          "value": "Example Profile Signing"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        }
+      ]
+    }
+  ]
+}

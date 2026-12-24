@@ -1,0 +1,147 @@
+{
+  "format": "mobileprovision",
+  "title": "Provisioning profile",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Name",
+          "value": "Example App Development"
+        },
+        {
+          "label": "App ID",
+          "value": "TEAM123456.com.example.app"
+        },
+        {
+          "label": "Team",
+          "value": "Example Team (TEAM123456)"
+        },
+        {
+          "label": "Expires",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Devices",
+          "value": "3 devices",
+          "to": "devices"
+        },
+        {
+          "label": "Certificates",
+          "value": "2 certificates",
+          "to": "certificates"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Signature",
+      "rows": [
+        {
+          "label": "Signed by",
+          "value": "Example Profile Signing"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "certificates": {
+      "title": "Certificates",
+      "parts": [
+        {
+          "type": "rows",
+          "title": "Certificate 1",
+          "rows": [
+            {
+              "label": "Subject",
+              "value": "UID=PERSON0001, CN=Example Development: Person 1 (ABCDE12341), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Issuer",
+              "value": "UID=PERSON0001, CN=Example Development: Person 1 (ABCDE12341), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Verified",
+              "value": "not checked"
+            },
+            {
+              "label": "Valid from",
+              "value": "2026-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Valid until",
+              "value": "2027-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Key",
+              "value": "EC, P-256"
+            },
+            {
+              "label": "SHA-256",
+              "value": "75:37:F5:F1:B2:7F:4E:B9:0E:78:F9:05:73:9F:97:24:EE:94:8A:67:C6:97:D8:CF:6A:5D:78:26:42:74:BA:6E",
+              "mono": true
+            },
+            {
+              "label": "SHA-1",
+              "value": "7F:02:17:BE:52:B7:33:6A:F0:C8:83:71:81:E9:11:AB:A0:17:6C:C3",
+              "mono": true
+            }
+          ]
+        },
+        {
+          "type": "rows",
+          "title": "Certificate 2",
+          "rows": [
+            {
+              "label": "Subject",
+              "value": "UID=PERSON0002, CN=Example Development: Person 2 (ABCDE12342), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Issuer",
+              "value": "UID=PERSON0002, CN=Example Development: Person 2 (ABCDE12342), OU=TEAM123456, O=Example Team, C=US"
+            },
+            {
+              "label": "Valid from",
+              "value": "2026-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Valid until",
+              "value": "2027-03-01 08:00:00 UTC"
+            },
+            {
+              "label": "Key",
+              "value": "EC, P-256"
+            },
+            {
+              "label": "SHA-256",
+              "value": "B0:79:ED:FF:DA:3B:09:1E:6E:DF:66:12:65:BF:B1:0E:5C:06:70:E6:AC:86:41:77:37:95:A5:7A:68:92:7A:E8",
+              "mono": true
+            },
+            {
+              "label": "SHA-1",
+              "value": "9F:87:36:B0:9E:DB:F9:EB:FC:A2:80:D8:B2:F0:83:90:35:F5:87:3D",
+              "mono": true
+            }
+          ]
+        }
+      ]
+    },
+    "devices": {
+      "title": "Devices",
+      "parts": [
+        {
+          "type": "list",
+          "items": [
+            "00008110-000000000000001E",
+            "00008110-000000000000002E",
+            "00008120-000000000000003E"
+          ]
+        }
+      ]
+    }
+  }
+}

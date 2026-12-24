@@ -1,0 +1,80 @@
+0‚³	*†H†÷ ‚¤0‚ 10	`†He0‚ò	*†H†÷ ‚ã‚ß<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AppIDName</key>
+	<string>Example App</string>
+	<key>ApplicationIdentifierPrefix</key>
+	<array>
+		<string>TEAM123456</string>
+	</array>
+	<key>CreationDate</key>
+	<date>2026-03-01T08:00:00Z</date>
+	<key>DeveloperCertificates</key>
+	<array>
+		<data>
+		MIICSjCCAfCgAwIBAgIUPvzeilEtRdozxiZdL1glKdIxW7MwCgYIKoZIzj0E
+		AwIwgYoxGjAYBgoJkiaJk/IsZAEBDApQRVJTT04wMDAxMTMwMQYDVQQDDCpF
+		eGFtcGxlIERldmVsb3BtZW50OiBQZXJzb24gMSAoQUJDREUxMjM0MSkxEzAR
+		BgNVBAsMClRFQU0xMjM0NTYxFTATBgNVBAoMDEV4YW1wbGUgVGVhbTELMAkG
+		A1UEBhMCVVMwHhcNMjYwMzAxMDgwMDAwWhcNMjcwMzAxMDgwMDAwWjCBijEa
+		MBgGCgmSJomT8ixkAQEMClBFUlNPTjAwMDExMzAxBgNVBAMMKkV4YW1wbGUg
+		RGV2ZWxvcG1lbnQ6IFBlcnNvbiAxIChBQkNERTEyMzQxKTETMBEGA1UECwwK
+		VEVBTTEyMzQ1NjEVMBMGA1UECgwMRXhhbXBsZSBUZWFtMQswCQYDVQQGEwJV
+		UzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMF4PfyfjERiRnpH6FhpMdDo
+		e5oARC3RWGcMMk+hYbyXSe2g5vrVI52cruNHgAWv/CrZlMb4PhTYSHRCnxJm
+		YRqjMjAwMB0GA1UdDgQWBBQJj9ZenXX4znNvaIkRhjc1W6ayRjAPBgNVHRMB
+		Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIB7nK7yX9v/l96K//39VOSeC
+		CV4fUYxJWdORIihvVt56AiEAnmJLVQaai1YnAjODS00dJOwALO6ByTHXMzsH
+		a1wnIrU=
+		</data>
+		<data>
+		MIICSjCCAfCgAwIBAgIUS5hNasYXbINk5V0xx7Rl+vrEAVwwCgYIKoZIzj0E
+		AwIwgYoxGjAYBgoJkiaJk/IsZAEBDApQRVJTT04wMDAyMTMwMQYDVQQDDCpF
+		eGFtcGxlIERldmVsb3BtZW50OiBQZXJzb24gMiAoQUJDREUxMjM0MikxEzAR
+		BgNVBAsMClRFQU0xMjM0NTYxFTATBgNVBAoMDEV4YW1wbGUgVGVhbTELMAkG
+		A1UEBhMCVVMwHhcNMjYwMzAxMDgwMDAwWhcNMjcwMzAxMDgwMDAwWjCBijEa
+		MBgGCgmSJomT8ixkAQEMClBFUlNPTjAwMDIxMzAxBgNVBAMMKkV4YW1wbGUg
+		RGV2ZWxvcG1lbnQ6IFBlcnNvbiAyIChBQkNERTEyMzQyKTETMBEGA1UECwwK
+		VEVBTTEyMzQ1NjEVMBMGA1UECgwMRXhhbXBsZSBUZWFtMQswCQYDVQQGEwJV
+		UzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIB29cO2nPJ/hmj7yS/1D21w
+		oGlq8rjcUnSM/0wEzKFWRq4cUZQSVKjtEn0Vsm/B56Y383toKZXT3pzhRoHY
+		lo6jMjAwMB0GA1UdDgQWBBSbh+qlnhN0fWBUy6XSAVXQDF08ZTAPBgNVHRMB
+		Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIHk8uwOgbTQBrmV8K769wumh
+		7YP+oMx529IJaBa1sYk6AiEAqNYtxc8tnRpxdXjvbMWaTxcSfmlk+A4hM9yO
+		gdGEdLo=
+		</data>
+	</array>
+	<key>Entitlements</key>
+	<dict>
+		<key>application-identifier</key>
+		<string>TEAM123456.com.example.app</string>
+		<key>com.apple.developer.team-identifier</key>
+		<string>TEAM123456</string>
+		<key>get-task-allow</key>
+		<true/>
+	</dict>
+	<key>ExpirationDate</key>
+	<date>2027-03-01T08:00:00Z</date>
+	<key>Name</key>
+	<string>Example App Development</string>
+	<key>Platform</key>
+	<array>
+		<string>iOS</string>
+	</array>
+	<key>ProvisionedDevices</key>
+	<array>
+		<string>00008110-000000000000001E</string>
+		<string>00008110-000000000000002E</string>
+		<string>00008120-000000000000003E</string>
+	</array>
+	<key>TeamIdentifier</key>
+	<array>
+		<string>TEAM123456</string>
+	</array>
+	<key>TeamName</key>
+	<string>Example Team</string>
+	<key>TimeToLive</key>
+	<integer>365</integer>
+	<key>UUID</key>
+	<string>00
