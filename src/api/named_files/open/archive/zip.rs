@@ -23,6 +23,49 @@ struct Directory {
     count: u64,
 }
 
+/// Whether the index of a zip names an entry, wherever in the index it is.
+/// An index past the read limit answers no, as a damaged one does.
+pub(in super::super) fn holds(
+    reader: impl Read + Seek,
+    prefix: &[u8],
+    size: u64,
+    entry: &[u8],
+) -> bool {
+    let mut source = Source {
+        reader,
+        prefix,
+        size,
+        left: super::READ_BYTES,
+        position: 0,
+    };
+    find(&mut source, entry).unwrap_or(false)
+}
+
+fn find(source: &mut Source<'_, impl Read + Seek>, entry: &[u8]) -> Parsed<bool> {
+    let directory = directory(source)?;
+    let len = directory.end - directory.start;
+    if len > source.available(directory.start) {
+        return Err(Stop::Limit);
+    }
+    // The limit just checked bounds this allocation.
+    let mut index = vec![0; len as usize];
+    source.read_at(directory.start, &mut index)?;
+    let mut rest = index.as_slice();
+    for _ in 0..directory.count {
+        let header = rest.get(..CENTRAL as usize).ok_or(Stop::Invalid)?;
+        if header[..4] != *b"PK\x01\x02" {
+            return Err(Stop::Invalid);
+        }
+        let name_end = CENTRAL as usize + usize::from(le16(header, 28));
+        let end = name_end + usize::from(le16(header, 30)) + usize::from(le16(header, 32));
+        if rest.get(CENTRAL as usize..name_end) == Some(entry) {
+            return Ok(true);
+        }
+        rest = rest.get(end..).ok_or(Stop::Invalid)?;
+    }
+    Ok(false)
+}
+
 pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) -> Parsed<bool> {
     let directory = directory(&mut source)?;
     let mut at = directory.start;

@@ -411,6 +411,7 @@ pub(super) fn preview(
         exportable: bytes.size <= shared.access.max_bytes,
         format: None,
         info_first: false,
+        model: None,
     };
     open::commit_preview(
         &id,

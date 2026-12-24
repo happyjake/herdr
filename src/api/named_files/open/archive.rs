@@ -3,6 +3,8 @@ mod zip;
 
 pub(super) use tar::valid_header_prefix as valid_tar_header;
 
+pub(super) use zip::holds as zip_holds;
+
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{

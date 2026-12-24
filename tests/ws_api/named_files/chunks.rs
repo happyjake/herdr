@@ -66,7 +66,7 @@ fn open_socket(fixture: &NamedFileServer, message: &str) -> BufReader<UnixStream
     BufReader::new(stream)
 }
 
-fn server_trace(fixture: &NamedFileServer) -> Vec<Value> {
+pub(super) fn server_trace(fixture: &NamedFileServer) -> Vec<Value> {
     let file = server_log_path(&fixture.server.as_ref().unwrap().config_home)
         .with_file_name("named-files.log");
     fs::read_to_string(file)

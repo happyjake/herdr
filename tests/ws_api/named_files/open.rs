@@ -13,6 +13,8 @@ mod images;
 mod info;
 #[path = "jpeg_orientation.rs"]
 mod jpeg_orientation;
+#[path = "models.rs"]
+mod models;
 #[path = "preview_kinds.rs"]
 mod preview_kinds;
 #[path = "stat.rs"]

@@ -1017,3 +1017,42 @@ fn named_commits_keep_a_group_reached_through_an_opened_named_folder() {
             .then_some(())
     });
 }
+
+#[test]
+fn named_commits_files_ignore_the_parts_a_client_accepts() {
+    let _lock = test_lock();
+    let stand = stand_in(&[]);
+    let fixture = &stand.fixture;
+    let root = checkout(fixture, "models");
+    fs::write(root.join("shape.obj"), "v 0 0 0\n").unwrap();
+    let mut part = vec![b' '; 80];
+    part.extend(1_u32.to_le_bytes());
+    part.resize(84 + 50, 0);
+    fs::write(root.join("part.stl"), part).unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let id = show(fixture, &pane, &tip(&root));
+    let list = files(fixture, &pane, &id);
+    for (name, kind) in [("shape.obj", "text"), ("part.stl", "other")] {
+        let mut params = json!({"pane_id":pane,"file_id":file(&list, name)["id"],"preview":2});
+        let today = file_read(fixture, "pane.file.open", params.clone());
+        assert_eq!(today["result"]["file"]["kind"], kind, "{today}");
+        params["accept"] = json!(["info", "entries", "model"]);
+        assert_eq!(file_read(fixture, "pane.file.open", params), today);
+    }
+
+    // The same bytes in the checkout do answer to it.
+    name_file(fixture, &pane, &root.join("shape.obj"));
+    let reply = read(fixture, &pane, true, 24);
+    let mark = reply["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mark| mark_text(mark).ends_with("shape.obj"))
+        .unwrap();
+    let opened = fixture.request(
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":mark["id"],"preview":2,"accept":["model"]}),
+    );
+    assert_eq!(opened["result"]["file"]["model"], "model/obj", "{opened}");
+}

@@ -2318,6 +2318,9 @@ pub struct PaneFileInfo {
     /// Open this text file on its info, with the source second.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub info_first: bool,
+    /// The media type of the 3D model a text file holds, for a client that accepts models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2331,6 +2334,7 @@ pub enum PaneFileKind {
     Video,
     Pdf,
     Archive,
+    Model,
     /// A future kind received by a client.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -2345,7 +2349,7 @@ impl schemars::JsonSchema for PaneFileKind {
         schemars::json_schema!({
             "type": "string",
             "description": "The file kind. Clients accept future kind strings.",
-            "examples": ["text", "image", "svg", "other", "audio", "video", "pdf", "archive"]
+            "examples": ["text", "image", "svg", "other", "audio", "video", "pdf", "archive", "model"]
         })
     }
 }

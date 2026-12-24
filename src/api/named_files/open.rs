@@ -7,6 +7,7 @@ mod head;
 mod image;
 mod info;
 mod media;
+mod model;
 mod raster;
 mod svg;
 mod text;
@@ -459,6 +460,15 @@ impl OpenState {
         } else {
             sniff(&prefix, file.size)
         };
+        let accepts_model = params.accepts("model");
+        let binary_model = accepts_model
+            .then(|| model::binary(path, &prefix, file.size, &opened.file))
+            .flatten();
+        let kind = match (kind, binary_model) {
+            (Sniffed::Text, _) => Sniffed::Text,
+            (_, Some(media_type)) => Sniffed::Container(PaneFileKind::Model, media_type),
+            (kind, None) => kind,
+        };
         if params.accepts("info") {
             if let Some(format) = kind.format(path, &prefix) {
                 file.format = Some(format.name.into());
@@ -507,7 +517,10 @@ impl OpenState {
             }
             Sniffed::Text => {
                 let head_b64 = level_two.then(|| head::encode(&prefix));
-                let preview = TextPreview::read(
+                if accepts_model {
+                    file.model = model::text(path, &prefix, file.size).map(str::to_owned);
+                }
+                let mut preview = TextPreview::read(
                     id,
                     path,
                     file,
@@ -516,6 +529,13 @@ impl OpenState {
                     params.place,
                     &self.text_windows,
                 )?;
+                // Bytes past the sniffed ones can still turn out not to be text.
+                if let (TextPreview::Window(file, None), Some(media_type)) =
+                    (&mut preview, binary_model)
+                {
+                    file.kind = PaneFileKind::Model;
+                    file.media_type = media_type.into();
+                }
                 trace.kind = Some(preview.kind());
                 return preview.encode(id, head_b64);
             }
@@ -557,6 +577,7 @@ impl OpenState {
             exportable: facts.size <= self.max_bytes,
             format: None,
             info_first: false,
+            model: None,
         })
     }
 
@@ -599,6 +620,7 @@ impl TextPreview {
         if window.is_none() {
             file.format = None;
             file.info_first = false;
+            file.model = None;
             file.kind = PaneFileKind::Other;
             file.media_type = "application/octet-stream".into();
         }

@@ -12919,6 +12919,13 @@
             "media_type": {
               "type": "string"
             },
+            "model": {
+              "description": "The media type of the 3D model a text file holds, for a client that accepts models.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "modified_ms": {
               "format": "int64",
               "type": "integer"
@@ -12960,7 +12967,8 @@
             "audio",
             "video",
             "pdf",
-            "archive"
+            "archive",
+            "model"
           ],
           "type": "string"
         },
