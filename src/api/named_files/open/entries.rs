@@ -112,7 +112,7 @@ pub(super) fn single(
     archive: ArchiveKey,
     compressed: &Compressed,
 ) -> Result<PaneFileSingle, Failure> {
-    if archive.singles() == MAX_SINGLES {
+    if archive.singles() >= MAX_SINGLES {
         return Err(Failure::EntryTooDeep);
     }
     let entry = EntryKey {
@@ -387,7 +387,7 @@ impl OpenState {
                 let question = question?;
                 let too_deep = match (container, &single) {
                     (Some(_), _) => archive.too_deep(),
-                    (None, Some(_)) => archive.singles() == MAX_SINGLES,
+                    (None, Some(_)) => archive.singles() >= MAX_SINGLES,
                     (None, None) => return Err(Failure::ArchiveMalformed),
                 };
                 if too_deep {
@@ -412,6 +412,10 @@ impl OpenState {
         // The one entry of a file that holds no tar needs no helper.
         let (container, listing) = match (listing, single) {
             (Some(listing), _) => listing,
+            // One named as a tar is known for a single file only now.
+            (None, Some(_)) if archive.singles() >= MAX_SINGLES => {
+                return Err(Failure::EntryTooDeep)
+            }
             (None, Some(file)) => (
                 file.packing.single,
                 listing::single(&file.inside, &file.facts(), &question)

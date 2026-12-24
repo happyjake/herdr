@@ -726,3 +726,24 @@ fn named_file_in_a_gzip_has_its_time_whatever_else_the_header_says() {
     assert_eq!(reply["result"]["file"]["size"], 11_890, "{reply}");
     assert_eq!(reply["result"]["file"]["modified_ms"], TIME, "{reply}");
 }
+
+#[test]
+fn named_file_found_to_be_a_single_one_counts_like_any_other() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let wrapped = |layers: usize| {
+        let (mut name, mut bytes) = ("a.tzst".to_owned(), zstd(b"words"));
+        for _ in 0..layers {
+            name += ".gz";
+            bytes = fixtures::gzip(&bytes);
+        }
+        let mut at = Archive::new(&fixture, &name, &bytes);
+        for _ in 0..layers {
+            at = at.single().archive();
+        }
+        at
+    };
+    let last = wrapped(7).at("a").open();
+    assert_eq!(last["result"]["text"]["content"], "words", "{last}");
+    assert_eq!(wrapped(8).refusal(json!({})), "entry_too_deep");
+}
