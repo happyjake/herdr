@@ -116,9 +116,9 @@ impl OpenState {
             |path, _, mut opened, trace, _| {
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
                 let prefix = opened.sniff_prefix()?;
-                let kind = media::sniff_level_two(&prefix, path, &opened);
+                let kind = media::sniff_accepted(&prefix, path, &opened);
                 let format = kind
-                    .format(path, &prefix, &opened)
+                    .format(path, &prefix, opened.size)
                     .filter(|format| {
                         has_manifest(format, &mut opened.content, opened.size) != Some(false)
                     })

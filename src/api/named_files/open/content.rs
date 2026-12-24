@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::file_info::entry::Step;
 use crate::file_info::helper::Input;
-use crate::file_info::{recognize_disk_image, Format};
+use crate::file_info::recognize_disk_image;
 use crate::platform::named_file::{self, Facts};
 
 use super::copies::EntryCopy;
@@ -53,13 +53,14 @@ impl OpenedFile {
         text::read_at(&mut self.content, 0, len).map_err(|_| Failure::Refused)
     }
 
-    /// The disk image format when this is one. It reads the file's end, and
-    /// that only for a name that ends as an image's.
-    pub(super) fn disk_image(&self, path: &Path, prefix: &[u8]) -> Option<&'static Format> {
-        let name = path.file_name()?.to_string_lossy();
+    /// Whether this is a disk image. It reads the file's end, and that only
+    /// for a name that ends as an image's, so a request asks once.
+    pub(super) fn is_disk_image(&self, path: &Path, prefix: &[u8]) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         recognize_disk_image(&name, prefix, self.size, |bytes, at| {
             self.content.read_exact_at(bytes, at)
         })
+        .is_some()
     }
 
     pub(super) fn revision(&self) -> Revision {
@@ -78,8 +79,18 @@ impl OpenedFile {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The place and length of the reads this thread made at a place.
+    pub(super) static READS: std::cell::RefCell<Vec<(u64, usize)>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 impl Body {
     pub(super) fn read_exact_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        READS.with_borrow_mut(|reads| reads.push((offset, bytes.len())));
         match self {
             Self::File(file) => named_file::read_exact_at(file, bytes, offset),
             Self::Entry(copy) => {

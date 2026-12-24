@@ -77,6 +77,67 @@ fn named_file_open_offers_a_disk_images_names_only_when_asked() {
 }
 
 #[test]
+fn named_file_open_tells_a_disk_image_whatever_it_starts_with() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let volume = dmg_fixture::hfs(&[
+        (
+            2,
+            vec![
+                dmg_fixture::folder(1, "Disk", 2),
+                dmg_fixture::folder(2, "docs", 20),
+            ],
+        ),
+        (0, Vec::new()),
+    ]);
+    let starting = |start: &[u8]| {
+        let mut prefix = start.to_vec();
+        prefix.resize(8192, b'x');
+        let image = dmg_fixture::Image::raw_first();
+        image.raw("prefix", &prefix).raw("disk", &volume).finish()
+    };
+    // They start as a bzip2 and an xz file, a text, a tar, and pictures do.
+    let packed = tar(&[("a.txt", Some(b"words"))]);
+    let files = [
+        ("hfs-bzip2.dmg", real("hfs-bzip2.dmg"), b"BZh".as_slice()),
+        ("hfs-lzma.dmg", real("hfs-lzma.dmg"), b"\xfd7zXZ\0"),
+        ("text.dmg", starting(b""), b"xxx"),
+        ("tar.dmg", starting(&packed), b"a.txt\0"),
+        ("gif.dmg", starting(b"GIF89a"), b"GIF89a"),
+        ("pdf.dmg", starting(b"%PDF-1.7"), b"%PDF-"),
+    ];
+    for (name, bytes, start) in &files {
+        assert!(bytes.starts_with(start), "{name}");
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let archives = Archive::all(&fixture, &files.each_ref().map(|file| file.0));
+    for (archive, (name, ..)) in archives.iter().zip(&files) {
+        let ask = |method: &str, more: Value| {
+            let mut params = json!({"pane_id":archive.pane,"file_id":archive.id});
+            let more = more.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(more);
+            fixture.request(method, params)["result"].clone()
+        };
+        for accept in [json!(["info", "entries"]), json!(["entries"])] {
+            let reply = ask("pane.file.open", json!({"preview":2,"accept":accept}));
+            assert_eq!(reply["file"]["kind"], "archive", "{name}: {reply}");
+            let media_type = &reply["file"]["media_type"];
+            assert_eq!(media_type, "application/x-apple-diskimage", "{name}");
+            assert_eq!(reply["listing"], "names", "{name}");
+            assert_eq!(reply.get("single"), None, "{name}");
+            let format = accept.as_array().unwrap().len() == 2;
+            let format = if format { json!("dmg") } else { Value::Null };
+            assert_eq!(reply["file"]["format"], format, "{name}");
+        }
+        let listing = archive.list(json!({}));
+        assert_eq!(listing["container"], "dmg", "{name}");
+        assert!(!names(&listing).is_empty(), "{name}");
+        let info = ask("pane.file.info", json!({"version":archive.version}));
+        assert_eq!(info["format"], "dmg", "{name}: {info}");
+    }
+}
+
+#[test]
 fn named_file_entries_list_and_search_a_disk_image() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

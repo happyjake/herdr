@@ -12,6 +12,15 @@ pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) ->
     })
 }
 
+/// The kind of a file for a client that draws infos or lists entries. Whether
+/// it is a disk image comes first, as one can start with the bytes of any kind.
+pub(super) fn sniff_accepted(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
+    if opened.is_disk_image(path, bytes) {
+        return Sniffed::Listed("dmg", "application/x-apple-diskimage");
+    }
+    sniff_level_two(bytes, path, opened)
+}
+
 pub(super) fn sniff_source(
     bytes: &[u8],
     path: &Path,
@@ -71,7 +80,7 @@ pub(super) fn starts_zip(bytes: &[u8]) -> bool {
 }
 
 /// The container and media type of an archive that is listed and whose entries
-/// do not open.
+/// do not open. A disk image is told before, by [`sniff_accepted`].
 pub(super) fn listed(
     bytes: &[u8],
     path: &Path,
@@ -87,8 +96,6 @@ pub(super) fn listed(
         Some(("deb", "application/vnd.debian.binary-package"))
     } else if pkg::matches(bytes) && has_extension(path, &["pkg", "mpkg"]) {
         Some(("pkg", "application/x-xar"))
-    } else if opened.disk_image(path, bytes).is_some() {
-        Some(("dmg", "application/x-apple-diskimage"))
     } else {
         None
     }

@@ -309,7 +309,7 @@ impl OpenState {
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
                 let question = question(params, &archive, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
-                let kind = media::sniff_level_two(&prefix, path, &opened);
+                let kind = media::sniff_accepted(&prefix, path, &opened);
                 let kind = kind.with_packages(path, &prefix, &opened);
                 let container = match kind {
                     Sniffed::Archive(format) => listing::container(format.name()),

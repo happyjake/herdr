@@ -654,7 +654,9 @@ impl OpenState {
         let prefix = opened.sniff_prefix()?;
 
         let level_two = params.preview == Some(2);
-        let kind = if level_two {
+        let kind = if params.accepts("info") || params.accepts("entries") {
+            media::sniff_accepted(&prefix, path, &opened)
+        } else if level_two {
             media::sniff_level_two(&prefix, path, &opened)
         } else {
             sniff(&prefix, file.size)
@@ -676,7 +678,7 @@ impl OpenState {
         };
         if params.accepts("info") {
             // A package is one only with the entry its info is read from.
-            let format = kind.format(path, &prefix, &opened).filter(|format| {
+            let format = kind.format(path, &prefix, opened.size).filter(|format| {
                 has_manifest(format, &mut opened.content, opened.size) == Some(true)
             });
             if let Some(format) = format {
@@ -684,6 +686,11 @@ impl OpenState {
                 file.info_first = format.info_first && matches!(kind, Sniffed::Text);
             }
         }
+        let kind = match kind {
+            // Listed only for a client that lists.
+            Sniffed::Listed(..) if listing.is_none() => Sniffed::Other("application/octet-stream"),
+            kind => kind,
+        };
         // No listing is promised for an archive that has none this deep.
         let entry = opened.entry.as_ref();
         let too_deep = entry.is_some_and(|entry| entry.as_archive().too_deep());
@@ -959,15 +966,14 @@ impl Sniffed {
         &self,
         path: &Path,
         prefix: &[u8],
-        opened: &OpenedFile,
+        size: u64,
     ) -> Option<&'static crate::file_info::Format> {
         let name = path.file_name()?.to_string_lossy();
-        let size = opened.size;
         match self {
             Self::Text => crate::file_info::recognize(&name, prefix, size),
-            Self::Other(_) => opened.disk_image(path, prefix).or_else(|| {
+            Self::Other(_) => {
                 crate::file_info::recognize(&name, prefix, size).filter(|format| !format.is_text())
-            }),
+            }
             Self::Listed("dmg", _) => crate::file_info::disk_image(),
             Self::Archive(_) | Self::Listed(..) => {
                 crate::file_info::recognize_archive(&name, prefix)
@@ -1474,6 +1480,59 @@ mod tests {
         );
         drop(claimed);
         assert!(state.admit().is_ok());
+    }
+
+    #[test]
+    fn named_file_open_reads_the_end_of_a_file_once_and_only_to_tell_an_image() {
+        let (dir, path) = fixture();
+        let shared = SharedNamedFiles::default();
+        shared.start_policy_worker();
+        shared.wait_for_reloaded_policy();
+        // An image starts as it likes, and this download stopped before its
+        // end.
+        let bytes = [&[0x79, 0, 0xff, 0xfe][..], &[7; 20_000]].concat();
+        let reads = |name: &str, accept: &[&str]| {
+            let path = path.with_file_name(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let params = PaneFileOpenParams {
+                pane_id: "w1:p1".into(),
+                file_id: "f_image".into(),
+                place: None,
+                width_px: None,
+                preview: Some(2),
+                accept: accept.iter().map(|&word| word.into()).collect(),
+            };
+            let lookup = || {
+                Ok(Some(FileLookup {
+                    file: super::super::ListedFile {
+                        canonical: path.clone(),
+                        spelling: path.clone(),
+                    },
+                    pane: std::sync::Weak::new(),
+                    scope: super::super::FileScope::Named,
+                    context: None,
+                    entry: None,
+                }))
+            };
+            content::READS.take();
+            let mut trace = OpenFacts::default();
+            let reply = shared
+                .access
+                .open("open", &params, &shared, lookup, &mut trace)
+                .unwrap();
+            assert!(reply.contains(r#""kind":"other""#), "{reply}");
+            let mut reads = content::READS.take();
+            reads.retain(|&(at, _)| at != 0);
+            reads
+        };
+        let end = (bytes.len() as u64 - 512, 512);
+        for accept in [&["info", "entries"][..], &["info"], &["entries"]] {
+            assert_eq!(reads("stopped.dmg", accept), [end], "{accept:?}");
+        }
+        assert_eq!(reads("stopped.dmg", &[]), []);
+        assert_eq!(reads("stopped.dmg", &["model"]), []);
+        assert_eq!(reads("stopped.bin", &["info", "entries"]), []);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
