@@ -179,11 +179,11 @@ fn named_file_open_names_a_format_only_when_asked() {
         ),
         ("clip.mp4", b"\0\0\0\x10ftypisom\0\0\0\0", "video"),
         ("data.bin", b"\0\x01\x02\x03", "other"),
-        ("source.herdr-test-text", b"words\n", "text"),
     ];
     for (name, bytes, _) in files {
         fs::write(fixture.home.join(name), bytes).unwrap();
     }
+    fs::write(fixture.home.join("source.herdr-test-text"), "words\n").unwrap();
     fs::write(fixture.home.join("still.png"), images::png(8, 4, [0; 3])).unwrap();
     fs::write(
         fixture.home.join("bundle.zip"),
@@ -191,10 +191,13 @@ fn named_file_open_names_a_format_only_when_asked() {
     )
     .unwrap();
     let mut kinds: Vec<_> = files.iter().map(|(name, _, kind)| (*name, *kind)).collect();
+    // The files with a format come last, so a server without this part can
+    // still be compared on every other kind.
     kinds.extend([
         ("still.png", "image"),
         ("bundle.zip", "archive"),
         ("tool", "other"),
+        ("source.herdr-test-text", "text"),
     ]);
     let names: Vec<_> = kinds.iter().map(|(name, _)| *name).collect();
     let marks = listed_here(&fixture, &pane, &names);
