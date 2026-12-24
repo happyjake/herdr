@@ -1,0 +1,650 @@
+//! Files packed whole: a single one, which opens as what is inside, and tars.
+//!
+//! The files in `fixtures/compressed` were made by `gzip`, `zstd`, `xz`, and
+//! `bzip2`. Those named after zeros hold 33 MiB of them, and those named after
+//! the dictionary ask for one of 512 MiB.
+
+use super::super::super::info::helpers;
+use super::*;
+
+/// 2023-11-14 22:13:20, as the gzip and the tars have it.
+const TIME: i64 = 1_700_000_000_000;
+
+fn packed(name: &str) -> Vec<u8> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compressed");
+    fs::read(folder.join(name)).unwrap()
+}
+
+fn bzip2(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), Default::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn zstd(bytes: &[u8]) -> Vec<u8> {
+    use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+    compress_to_vec(bytes, CompressionLevel::Fastest)
+}
+
+/// A frame a decoder has to skip.
+fn skipped(len: usize) -> Vec<u8> {
+    let mut frame = b"\x5a\x2a\x4d\x18".to_vec();
+    frame.extend((len as u32).to_le_bytes());
+    frame.resize(8 + len, b'(');
+    frame
+}
+
+/// A zstd frame of the byte `a`, whose window has this logarithm.
+fn windowed(log: u8) -> Vec<u8> {
+    let start = [0x28, 0xb5, 0x2f, 0xfd, 0, (log - 10) << 3];
+    [&start[..], &[1 | 1 << 3, 0, 0, b'a']].concat()
+}
+
+/// The files of the fixtures, as they were packed.
+fn contents() -> [(&'static str, &'static str, Vec<u8>); 4] {
+    let lines = |line: &dyn Fn(usize) -> String, count| (0..count).map(line).collect::<String>();
+    let log = lines(
+        &|n| format!("12:00:{:02} request {n} answered\n", n % 60),
+        400,
+    );
+    let items: Vec<_> = (0..200).map(|n| n.to_string()).collect();
+    let table = lines(&|n| format!("row {n},{n}\n"), 100);
+    [
+        ("app.log.gz", "app.log", log.into_bytes()),
+        (
+            "data.json.zst",
+            "data.json",
+            format!("{{\"items\": [{}]}}\n", items.join(", ")).into_bytes(),
+        ),
+        ("words.txt.xz", "words.txt", b"some words\n".repeat(50)),
+        (
+            "table.csv.bz2",
+            "table.csv",
+            format!("name,count\n{table}").into_bytes(),
+        ),
+    ]
+}
+
+impl<'a> Archive<'a> {
+    fn whole(&self) -> Opened<'a> {
+        self.by_id(self.id.clone().into())
+    }
+
+    /// The file in this single one.
+    fn single(&self) -> Opened<'a> {
+        let reply = self.whole().open();
+        let id = reply["result"]["single"]["id"].clone();
+        assert!(id.is_string(), "{reply}");
+        self.by_id(id)
+    }
+}
+
+/// Plant files, and name them all in one pane.
+fn planted<'a>(fixture: &'a NamedFileServer, files: &[(&str, Vec<u8>)]) -> Vec<Archive<'a>> {
+    for (name, bytes) in files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    Archive::all(
+        fixture,
+        &files.iter().map(|file| file.0).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let files = contents().map(|(name, inside, _)| (name, inside, packed(name)));
+    let gzip = &files[0].2;
+    // Said of themselves, damaged ones look like the others. Nothing is
+    // unpacked to find out.
+    let damaged = [&packed("words.txt.xz")[..12], b"noise"].concat();
+    let skipping = [skipped(9), packed("data.json.zst")].concat();
+    let singles: &[(&str, &str, &str, Option<u64>, &[u8])] = &[
+        ("app.log.gz", "app.log", "gzip", Some(11_890), gzip),
+        ("data.json.zst", "data.json", "zstd", None, &files[1].2),
+        ("words.txt.xz", "words.txt", "x-xz", None, &files[2].2),
+        ("table.csv.bz2", "table.csv", "x-bzip2", None, &files[3].2),
+        ("LOUD.LOG.GZ", "LOUD.LOG", "gzip", Some(11_890), gzip),
+        ("damaged.xz", "damaged", "x-xz", None, &damaged),
+        ("skipping.zst", "skipping", "zstd", None, &skipping),
+        // Not one of a tar, though the first bytes may say so.
+        ("plain.tar.gz", "plain.tar", "gzip", Some(11_890), gzip),
+        ("plain.tgz", "plain", "gzip", Some(11_890), gzip),
+    ];
+    // Neither the name nor the bytes decide alone.
+    let others: &[(&str, &[u8])] = &[
+        ("app.bin", gzip),
+        ("app.log.zst", gzip),
+        ("noise.gz", b"\x79\0\xff\xfe noise"),
+        ("letters.bz2", b"BZh9\0\xff\xfe"),
+    ];
+    let all: Vec<_> = singles
+        .iter()
+        .map(|case| (case.0, case.4.to_vec()))
+        .chain(others.iter().map(|case| (case.0, case.1.to_vec())))
+        .collect();
+    let archives = planted(&fixture, &all);
+    let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
+    let mut open = |archive: &Archive<'_>, accept: Value| {
+        let mut params = json!({"pane_id":archive.pane,"file_id":archive.id,"preview":2});
+        if !accept.is_null() {
+            params["accept"] = accept;
+        }
+        raw_reply(&mut ws, "pane.file.open", params)
+    };
+    for (n, archive) in archives.iter().enumerate() {
+        let name = all[n].0;
+        let plain = open(archive, Value::Null);
+        for accept in [json!([]), json!(["info", "model", "later"])] {
+            assert_eq!(open(archive, accept), plain, "{name}");
+        }
+        let asked = open(archive, json!(["info", "entries"]));
+        let Some((_, inside, media_type, size, _)) = singles.get(n) else {
+            assert_eq!(asked, plain, "{name}");
+            continue;
+        };
+        let plain: Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(plain["result"]["file"]["kind"], "other", "{name}");
+        assert!(plain["result"]["head_b64"].is_string(), "{name}");
+        let mut asked: Value = serde_json::from_str(&asked).unwrap();
+        let single = asked["result"]["single"].as_object_mut().unwrap();
+        let id = single.remove("id").unwrap();
+        assert!(id.as_str().unwrap().starts_with("fe_"), "{id}");
+        let mut expected = json!({"name":inside});
+        if let Some(size) = size {
+            expected["size"] = (*size).into();
+        }
+        let mut file = plain["result"]["file"].clone();
+        file["kind"] = "archive".into();
+        file["media_type"] = format!("application/{media_type}").into();
+        assert_eq!(
+            asked["result"],
+            json!({"type":"pane_file","file":file,"single":expected}),
+            "{name}"
+        );
+        let info = archive.whole().call("pane.file.info", json!({}));
+        assert_eq!(code(&info), "info_unavailable", "{name}");
+    }
+    assert_eq!(made(&fixture), []);
+}
+
+#[test]
+fn named_file_in_a_compressed_one_opens_like_the_same_file_on_disk() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let picture = png(192, 96, [220, 40, 50]);
+    let list = info_fixture("plist/Info.plist");
+    let mut files: Vec<_> = contents()
+        .into_iter()
+        .map(|(name, inside, bytes)| (name, packed(name), inside, bytes))
+        .collect();
+    files.extend([
+        ("wide.png.bz2", bzip2(&picture), "wide.png", picture),
+        ("a.plist.zst", zstd(&list), "a.plist", list),
+        ("empty.md.gz", fixtures::gzip(b""), "empty.md", Vec::new()),
+    ]);
+    for (name, archive, inside, content) in files {
+        fs::write(fixture.home.join(name), archive).unwrap();
+        fs::write(fixture.home.join(inside), &content).unwrap();
+        let [archive, disk] = Archive::all(&fixture, &[name, &format!("./{inside}")])
+            .try_into()
+            .ok()
+            .unwrap();
+        let (file, disk) = (archive.single(), disk.whole());
+        let stat = file.call("pane.file.stat", json!({}))["result"].clone();
+        assert_eq!(stat["version"], archive.version, "{name}: {stat}");
+        // The formats that do not tell the size let nobody guess it.
+        assert_eq!(stat.get("size").is_some(), name.ends_with(".gz"), "{stat}");
+
+        let open = |target: &Opened<'_>| {
+            let mut reply = target.open();
+            assert_eq!(reply["result"]["type"], "pane_file", "{name}: {reply}");
+            let facts = reply["result"]["file"].as_object_mut().unwrap();
+            let place = ["path", "version", "modified_ms"].map(|key| facts.remove(key));
+            facts.remove("checkout");
+            (reply["result"].clone(), place)
+        };
+        let (reply, [path, version, modified_ms]) = open(&file);
+        assert_eq!(reply, open(&disk).0, "{name}");
+        assert_eq!(path.unwrap(), format!("~/{name} \u{203a} {inside}"));
+        assert_eq!(version.as_ref(), Some(&archive.version));
+        let own = archive.whole().call("pane.file.stat", json!({}))["result"].clone();
+        let expected = if name == "app.log.gz" {
+            &json!(TIME)
+        } else {
+            &own["modified_ms"]
+        };
+        assert_eq!(modified_ms.as_ref(), Some(expected), "{name}");
+        for method in ["pane.file.chunk", "pane.file.bytes"] {
+            assert_eq!(file.whole(method), content, "{name} {method}");
+        }
+        let info = |target: &Opened<'_>| target.call("pane.file.info", json!({}));
+        assert_eq!(info(&file)["result"], info(&disk)["result"], "{name}");
+        // By now the size is known.
+        let stat = file.call("pane.file.stat", json!({}));
+        assert_eq!(stat["result"]["size"], content.len(), "{name}");
+    }
+    let made = trace(&fixture, "entry");
+    let containers: Vec<_> = made
+        .iter()
+        .map(|event| event["container"].clone())
+        .collect();
+    assert_eq!(containers, ["gz", "zst", "xz", "bz2", "bz2", "zst", "gz"]);
+}
+
+/// Every name of a tar under a packing, with the word for its container.
+fn tars() -> Vec<(String, &'static str, Vec<u8>)> {
+    let tar = tar(&[
+        ("docs/guide.md", Some(b"# Guide\n")),
+        ("docs/deep/b.txt", Some(b"below\n")),
+        ("top.txt", Some(b"above\n")),
+    ]);
+    [
+        ("tar.gz", "tgz", fixtures::gzip(&tar)),
+        ("tar.zst", "tzst", packed("bundle.tar.zst")),
+        ("tar.xz", "txz", packed("bundle.tar.xz")),
+        ("tar.bz2", "tbz2", packed("bundle.tar.bz2")),
+    ]
+    .into_iter()
+    .flat_map(|(long, short, bytes)| {
+        [long, short].map(|ending| (format!("bundle.{ending}"), long, bytes.clone()))
+    })
+    .collect()
+}
+
+#[test]
+fn named_file_entries_list_and_open_a_tar_under_every_packing() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let files = tars();
+    let planted = planted(
+        &fixture,
+        &files
+            .iter()
+            .map(|(name, _, bytes)| (name.as_str(), bytes.clone()))
+            .collect::<Vec<_>>(),
+    );
+    for (archive, (name, container, _)) in planted.iter().zip(&files) {
+        let reply = archive.whole().open()["result"].clone();
+        assert_eq!(reply["file"]["kind"], "archive", "{name}");
+        assert_eq!(reply["listing"], "open", "{name}");
+        assert_eq!(reply.get("single"), None, "{name}");
+        let file = |name: &str, size: u64| json!({"name":name,"size":size,"modified_ms":TIME});
+        assert_eq!(
+            without_ids(archive.list(json!({}))),
+            json!({"type":"pane_file_entries","container":container,"entries":[
+                {"name":"docs","dir":true,"count":2}, file("top.txt", 6)
+            ],"more":false}),
+            "{name}"
+        );
+        let docs = archive.folder("docs");
+        assert_eq!(names(&docs), ["deep", "guide.md"], "{name}");
+        let deep = archive.at("docs/deep/b.txt");
+        assert_eq!(deep.whole("pane.file.bytes"), b"below\n", "{name}");
+        let guide = archive.at("docs/guide.md").open()["result"].clone();
+        assert_eq!(guide["file"]["media_type"], "text/markdown", "{name}");
+        assert_eq!(guide["text"]["content"], "# Guide\n", "{name}");
+    }
+}
+
+#[test]
+fn named_file_entries_of_a_file_named_as_a_tar_give_the_single_one_it_is() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let [log, data, words, table] = contents().map(|(name, _, bytes)| (packed(name), bytes));
+    let cases = [
+        ("a.tar.gz", "a.tar", "gz", &log),
+        ("a.tgz", "a", "gz", &log),
+        ("a.tar.zst", "a.tar", "zst", &data),
+        ("a.tzst", "a", "zst", &data),
+        ("a.tar.xz", "a.tar", "xz", &words),
+        ("a.txz", "a", "xz", &words),
+        ("a.tar.bz2", "a.tar", "bz2", &table),
+        ("a.tbz2", "a", "bz2", &table),
+        // The same answer where the open told it already.
+        ("app.log.gz", "app.log", "gz", &log),
+        ("words.txt.xz", "words.txt", "xz", &words),
+    ];
+    let archives = planted(
+        &fixture,
+        &cases.map(|(name, _, _, (bytes, _))| (name, bytes.clone())),
+    );
+    for (archive, (name, inside, container, (_, content))) in archives.iter().zip(cases) {
+        let mut expected = json!({"name":inside});
+        if container == "gz" {
+            expected["size"] = content.len().into();
+            expected["modified_ms"] = TIME.into();
+        }
+        let reply = |entries: Value| {
+            json!({
+                "type":"pane_file_entries","container":container,"entries":entries,"more":false
+            })
+        };
+        let top = archive.list(json!({}));
+        assert_eq!(without_ids(top.clone()), reply(json!([expected])), "{name}");
+        let file = archive.at(inside);
+        assert_eq!(file.open()["result"]["file"]["kind"], "text", "{name}");
+        assert_eq!(file.whole("pane.file.bytes"), *content, "{name}");
+        let found = archive.list(json!({"query":inside}));
+        assert_eq!(found["entries"][0]["id"], file.id, "{name}");
+        assert_eq!(found["entries"][0]["path"], "", "{name}");
+        let missed = archive.list(json!({"query":"elsewhere"}));
+        assert_eq!(missed, reply(json!([])), "{name}");
+        // No folder, so nothing to list below.
+        assert_eq!(archive.refusal(json!({"dir":file.id})), "invalid_params");
+    }
+    let seen: Vec<_> = events(&fixture)
+        .iter()
+        .map(|event| event["container"].clone())
+        .collect();
+    assert_eq!(seen[0], "gz");
+    assert_eq!(seen[seen.len() - 1], "xz");
+}
+
+#[test]
+fn named_file_open_of_a_compressed_file_starts_no_helper() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let files = [
+        ("zeros.zst", packed("zeros.zst")),
+        ("zeros.xz", packed("zeros.xz")),
+        ("zeros.tar.xz", packed("zeros.xz")),
+        ("zeros.gz", fixtures::gzip(&vec![0; 33 * MIB])),
+    ];
+    for (archive, (name, _)) in planted(&fixture, &files).iter().zip(&files) {
+        let ws_addr = fixture.server.as_ref().unwrap().ws_addr;
+        let ask = |method: &str, more: Value| {
+            let mut params = json!({"pane_id":archive.pane,"file_id":archive.id});
+            let more = more.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(more);
+            let mut seen = 0;
+            thread::scope(|scope| {
+                let request = scope.spawn(|| {
+                    let mut ws = WsClient::connect(ws_addr, TEST_TOKEN);
+                    let reply = raw_reply(&mut ws, method, params);
+                    // Time for one that the request would leave behind.
+                    thread::sleep(Duration::from_millis(200));
+                    reply
+                });
+                while !request.is_finished() {
+                    seen += helpers(&fixture).len();
+                }
+                let reply = request.join().unwrap();
+                assert!(reply.contains("\"result\""), "{name}: {reply}");
+            });
+            seen
+        };
+        let open = json!({"preview":2,"accept":["entries"]});
+        assert_eq!(ask("pane.file.open", open), 0, "{name}");
+        // A single file's own listing needs none either.
+        if !name.contains("tar") {
+            let list = json!({"version":archive.version});
+            assert_eq!(ask("pane.file.entries", list), 0, "{name}");
+        }
+    }
+    assert_eq!(made(&fixture), []);
+}
+
+#[test]
+fn named_file_in_a_compressed_one_uses_no_level_of_depth() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let log = packed("app.log.gz");
+    let fourth = zip(&[("d.txt", Some(b"four"))]);
+    let third = zip(&[
+        ("c.txt", Some(b"three")),
+        ("app.log.gz", Some(&log)),
+        ("fourth.zip", Some(&fourth)),
+        ("fourth.zip.gz", Some(&fixtures::gzip(&fourth))),
+        ("fourth.tar.xz", Some(&packed("bundle.tar.xz"))),
+    ]);
+    let second = bzip2(&zip(&[("third.zip.zst", Some(&zstd(&third)))]));
+    let first = zip(&[("second.zip.bz2", Some(&second))]);
+    let archive = Archive::new(&fixture, "x.zip.gz", &fixtures::gzip(&first));
+    let read = |file: &Opened<'_>| file.open()["result"]["text"]["content"].clone();
+
+    let first = archive.single();
+    assert_eq!(first.open()["result"]["listing"], "open");
+    let second = first.archive().at("second.zip.bz2").archive().single();
+    let third = second.archive().at("third.zip.zst").archive().single();
+    let third = third.archive();
+    let text = third.at("c.txt");
+    assert_eq!(read(&text), "three");
+    assert_eq!(
+        text.open()["result"]["file"]["path"],
+        "~/x.zip.gz \u{203a} x.zip \u{203a} second.zip.bz2 \u{203a} second.zip \u{203a} \
+         third.zip.zst \u{203a} third.zip \u{203a} c.txt"
+    );
+    // An entry's own bytes tell the size of the file in it.
+    let inside = third.at("app.log.gz").archive().single();
+    assert_eq!(inside.whole("pane.file.bytes").len(), 11_890);
+    let deep = third.at("fourth.zip.gz").archive().single();
+    for deep in [&third.at("fourth.zip"), &deep, &third.at("fourth.tar.xz")] {
+        assert_eq!(code(&deep.open()), "entry_too_deep");
+        assert_eq!(deep.archive().refusal(json!({})), "entry_too_deep");
+        let plain = deep.call("pane.file.open", json!({"preview":2}));
+        assert_eq!(plain["result"]["type"], "pane_file", "{plain}");
+    }
+
+    // No level, but not without an end.
+    let (mut name, mut bytes) = ("a.txt".to_owned(), b"abc".to_vec());
+    for _ in 0..9 {
+        name += ".gz";
+        bytes = fixtures::gzip(&bytes);
+    }
+    let mut at = Archive::new(&fixture, &name, &bytes);
+    for _ in 0..8 {
+        at = at.single().archive();
+    }
+    assert_eq!(code(&at.whole().open()), "entry_too_deep");
+    assert_eq!(at.refusal(json!({})), "entry_too_deep");
+}
+
+#[test]
+fn named_file_that_inflates_past_the_limit_is_stopped_there() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let zeros = vec![0; 33 * MIB];
+    let honest = fixtures::gzip(&zeros);
+    let mut lying = honest.clone();
+    let end = lying.len() - 4;
+    lying[end..].copy_from_slice(&100_u32.to_le_bytes());
+    let most = fixtures::gzip(&zeros[..32 * MIB]);
+    let one_more = bzip2(&zeros[..32 * MIB + 1]);
+    let files = [
+        ("honest.gz", honest, Some(33 * MIB)),
+        ("lying.gz", lying, None),
+        ("zeros.zst", packed("zeros.zst"), None),
+        ("zeros.xz", packed("zeros.xz"), None),
+        ("zeros.bz2", packed("zeros.bz2"), None),
+        ("more.bz2", one_more, None),
+        ("most.gz", most, Some(32 * MIB)),
+    ];
+    let archives = planted(
+        &fixture,
+        &files
+            .each_ref()
+            .map(|(name, bytes, _)| (*name, bytes.clone())),
+    );
+    for (archive, (name, _, told)) in archives.iter().zip(&files) {
+        let reply = archive.whole().open()["result"]["single"].clone();
+        assert_eq!(reply.get("size"), told.map(Value::from).as_ref(), "{name}");
+        let (file, before) = (archive.single(), made(&fixture).len());
+        let reply = file.bytes(32 * MIB - 1);
+        if *name == "most.gz" {
+            assert_eq!(reply["result"]["size"], 32 * MIB, "{name}: {reply}");
+            continue;
+        }
+        assert_eq!(code(&reply), "entry_too_large", "{name}");
+        // The one that tells its size is refused by it, before it is read.
+        let expected: &[_] = if told.is_some() {
+            &[]
+        } else {
+            &[(Value::Null, json!("entry_too_large"))]
+        };
+        assert_eq!(made(&fixture)[before..], *expected, "{name}");
+        let stat = file.call("pane.file.stat", json!({}))["result"].clone();
+        assert_eq!(stat.get("size"), told.map(Value::from).as_ref(), "{name}");
+    }
+}
+
+#[test]
+fn named_file_of_several_streams_is_one_content() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let [log, data, words, table] = contents().map(|(name, _, bytes)| (packed(name), bytes));
+    let twice = |(packed, content): &(Vec<u8>, Vec<u8>), between: &[u8], behind: &[u8]| {
+        let bytes = [packed, between, packed, behind].concat();
+        (bytes, content.repeat(2))
+    };
+    let whole = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    // The first stream ends inside the first file.
+    let (start, end) = whole.split_at(514);
+    let files = [
+        ("a.gz", twice(&log, b"", b"")),
+        ("b.gz", twice(&log, b"", b"behind the last")),
+        ("c.gz", twice(&log, b"", &[0; 9000])),
+        ("d.zst", twice(&data, b"", b"")),
+        ("e.zst", twice(&data, &skipped(20_000), &skipped(3))),
+        ("f.zst", (skipped(3), Vec::new())),
+        ("g.xz", twice(&words, b"", b"")),
+        ("h.xz", twice(&words, &[0; 8], &[0; 4])),
+        ("i.bz2", twice(&table, b"", b"")),
+        ("j.bz2", twice(&table, b"", &[0; 512])),
+    ];
+    let archives = planted(
+        &fixture,
+        &files
+            .each_ref()
+            .map(|(name, (bytes, _))| (*name, bytes.clone())),
+    );
+    for (archive, (name, (_, content))) in archives.iter().zip(&files) {
+        let file = archive.single();
+        file.open();
+        assert_eq!(file.whole("pane.file.bytes"), *content, "{name}");
+    }
+    let tars = [
+        ("tar.zst", [zstd(start), skipped(5), zstd(end)].concat()),
+        ("tar.bz2", [bzip2(start), bzip2(end)].concat()),
+    ];
+    for (ending, bytes) in tars {
+        let archive = Archive::new(&fixture, &format!("two.{ending}"), &bytes);
+        let listing = archive.list(json!({}));
+        assert_eq!(names(&listing), ["a.txt", "b.txt"], "{ending}");
+        assert_eq!(listing.get("cut"), None, "{ending}");
+        assert_eq!(archive.at("b.txt").whole("pane.file.bytes"), b"two");
+    }
+}
+
+#[test]
+fn named_file_that_asks_for_too_much_memory_to_unpack_is_too_large() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // The first frame of a file is checked like any other.
+    let window = windowed(27);
+    let second = [windowed(20), window.clone()].concat();
+    let tar = tar(&[("a.txt", Some(b"one"))]);
+    let files = [
+        ("a.txt.xz", packed("dictionary.txt.xz")),
+        ("b.txt.zst", window.clone()),
+        ("c.txt.zst", second),
+        ("a.tar.xz", packed("dictionary.tar.xz")),
+        ("b.tar.zst", window.clone()),
+        ("c.tar.zst", [zstd(&tar[..1024]), window].concat()),
+    ];
+    let archives = planted(&fixture, &files);
+    for (archive, (name, _)) in archives.iter().zip(&files) {
+        if name.contains("tar") {
+            assert_eq!(archive.refusal(json!({})), "archive_too_large", "{name}");
+        } else {
+            let reply = archive.single().open();
+            assert_eq!(code(&reply), "archive_too_large", "{name}");
+        }
+    }
+    let archive = Archive::new(&fixture, "fits.zst", &windowed(26));
+    let reply = archive.single().open();
+    assert_eq!(reply["result"]["text"]["content"], "a", "{reply}");
+}
+
+#[test]
+fn named_file_that_was_cut_or_damaged_is_never_passed_off_as_whole() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let mut state = 1_u32;
+    let noise: Vec<u8> = (0..200_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut files = Vec::new();
+    for (name, _, _) in contents() {
+        let bytes = packed(name);
+        files.push((format!("cut-{name}"), bytes[..bytes.len() - 10].to_vec()));
+        let mut damaged = bytes;
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0xff;
+        damaged[middle + 1] ^= 0xff;
+        // The decoder in use checks no sum, so this one breaks its block.
+        if name == "data.json.zst" {
+            damaged[6..9].fill(0xff);
+        }
+        files.push((format!("damaged-{name}"), damaged));
+    }
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect();
+    for (archive, (name, _)) in planted(&fixture, &files).iter().zip(&files) {
+        let file = archive.single();
+        assert_eq!(code(&file.open()), "archive_malformed", "{name}");
+        assert_eq!(code(&file.bytes(0)), "archive_malformed", "{name}");
+    }
+
+    // A tar gives the entries that were unpacked until the end.
+    let whole = tar(&[("first.txt", Some(b"abc")), ("last.bin", Some(&noise))]);
+    let zst = zstd(&whole);
+    let cut = Archive::new(&fixture, "cut.tar.zst", &zst[..zst.len() - 10_000]);
+    let listing = cut.list(json!({}));
+    assert_eq!(names(&listing), ["first.txt", "last.bin"]);
+    assert_eq!(listing["cut"], true, "{listing}");
+    assert_eq!(cut.at("first.txt").whole("pane.file.bytes"), b"abc");
+    assert_eq!(code(&cut.at("last.bin").open()), "archive_malformed");
+    // One that ended before its first block says nothing, not even that it is
+    // no tar.
+    for name in ["bundle.tar.zst", "bundle.tar.xz", "bundle.tar.bz2"] {
+        let archive = Archive::new(&fixture, name, &packed(name)[..20]);
+        assert_eq!(archive.refusal(json!({})), "archive_malformed", "{name}");
+    }
+}
+
+#[test]
+fn named_file_in_a_compressed_one_is_judged_by_its_own_name() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let log = packed("app.log.gz");
+    let files = [("plans.txt.gz", log.clone()), ("free.txt.gz", log)];
+    let [plans, free] = planted(&fixture, &files).try_into().ok().unwrap();
+    let (locked, open) = (plans.single(), free.single());
+    assert_eq!(locked.open()["result"]["type"], "pane_file");
+    // This takes the name inside and leaves the one on disk.
+    fixture.reload("extra_secrets = [\"plans.txt\"]\n");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while code_or_none(&locked.call("pane.file.stat", json!({}))) != Some("entry_refused") {
+        assert!(Instant::now() < deadline, "the entry still answers");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(plans.single().id, locked.id);
+    for (method, more) in reads() {
+        assert_eq!(
+            code(&locked.call(method, more)),
+            "entry_refused",
+            "{method}"
+        );
+    }
+    let listing = plans.list(json!({}));
+    assert_eq!(listing["entries"][0]["secret"], true, "{listing}");
+    assert_eq!(listing["entries"][0].get("id"), None, "{listing}");
+    assert_eq!(open.open()["result"]["type"], "pane_file");
+}

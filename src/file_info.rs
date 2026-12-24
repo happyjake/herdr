@@ -7,6 +7,7 @@
 
 mod ber;
 mod class;
+pub(crate) mod compressed;
 mod dex;
 mod dmg;
 mod elf;

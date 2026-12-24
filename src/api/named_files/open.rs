@@ -40,14 +40,15 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
     Method, PaneFileArchive, PaneFileArchiveFormat, PaneFileImage, PaneFileInfo, PaneFileKind,
-    PaneFileListing, PaneFileOpenParams, PaneFileOriginal, PaneFilePlace, PaneFileStatParams,
-    PaneFileText, PanePictureMediaType, Request, ResponseResult, SuccessResponse,
+    PaneFileListing, PaneFileOpenParams, PaneFileOriginal, PaneFilePlace, PaneFileSingle,
+    PaneFileStatParams, PaneFileText, PanePictureMediaType, Request, ResponseResult,
+    SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
 };
 use crate::api::ApiRequestSender;
-use crate::file_info::{helper, package::has_manifest};
+use crate::file_info::{compressed::Compressed, helper, package::has_manifest};
 use crate::platform::named_file::{self, Facts};
 
 use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
@@ -316,11 +317,8 @@ pub(in crate::api) fn handle_stat(
         let facts = file.disk.facts;
         let (size, modified_ms) = match &file.listed.entry {
             // What the archive says. Its copy is neither made nor kept for this.
-            Some(entry) => (
-                entry.size.ok_or(Failure::EntryTooLarge)?,
-                entry.modified_ms.unwrap_or(facts.modified_ms),
-            ),
-            None => (facts.size, facts.modified_ms),
+            Some(entry) => (entry.size, entry.modified_ms.unwrap_or(facts.modified_ms)),
+            None => (Some(facts.size), facts.modified_ms),
         };
         encode_result(
             &id,
@@ -430,7 +428,7 @@ impl OpenState {
                         Box::new(checkout)
                     });
                 let folder = disk.parent().map(Path::to_path_buf);
-                let response = self.preview(id, params, path, opened, trace, file)?;
+                let response = self.preview(id, params, path, opened, trace, file, &listed)?;
                 Ok((response, folder, listing, listed.pane))
             },
         )?;
@@ -650,6 +648,7 @@ impl OpenState {
         mut opened: OpenedFile,
         trace: &mut OpenFacts,
         mut file: PaneFileInfo,
+        listed: &FileLookup,
     ) -> Result<String, Failure> {
         let prefix = opened.sniff_prefix()?;
 
@@ -726,6 +725,29 @@ impl OpenState {
                 let details = Details {
                     listing: Some(PaneFileListing::Names),
                     ..Details::default()
+                };
+                return encode_with(id, file, None, None, details);
+            }
+            Sniffed::Compressed(compressed) => {
+                file.kind = PaneFileKind::Archive;
+                file.media_type = compressed.packing.media_type.into();
+                trace.kind = Some(file.kind);
+                let details = if compressed.tar {
+                    if too_deep {
+                        return Err(Failure::EntryTooDeep);
+                    }
+                    Details {
+                        listing,
+                        ..Details::default()
+                    }
+                } else {
+                    let archive = entries::ArchiveKey::of(&opened, &params.file_id, &file.version);
+                    let facts = opened.inside(&compressed, &prefix);
+                    let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
+                    Details {
+                        single: Some(entries::single(&pane, archive, &compressed, &facts)?),
+                        ..Details::default()
+                    }
                 };
                 return encode_with(id, file, None, None, details);
             }
@@ -941,16 +963,26 @@ enum Sniffed {
     Archive(PaneFileArchiveFormat),
     /// An archive whose entries do not open, by its container and media type.
     Listed(&'static str, &'static str),
+    /// A tar or a single file under a packing that only a client which lists
+    /// entries is told of. A gzipped tar is an `Archive`.
+    Compressed(Compressed),
     Other(&'static str),
     Container(PaneFileKind, &'static str),
 }
 
 impl Sniffed {
     /// The same kind, with what only a client that lists entries is told is
-    /// an archive: the packages that are zips, and those listed by name alone.
+    /// an archive: the packages that are zips, compressed files, and those
+    /// listed by name alone.
     fn with_packages(self, path: &Path, prefix: &[u8], opened: &OpenedFile) -> Self {
-        if !matches!(self, Self::Other(_)) {
+        let gzipped = matches!(self, Self::Archive(PaneFileArchiveFormat::TarGz));
+        if !gzipped && !matches!(self, Self::Other(_)) {
             return self;
+        }
+        match opened.compressed(path, prefix) {
+            Some(file) if !(gzipped && file.tar) => return Self::Compressed(file),
+            _ if gzipped => return self,
+            _ => {}
         }
         if media::starts_zip(prefix) && media::has_extension(path, &["apk", "jar", "ipa"]) {
             return Self::Archive(PaneFileArchiveFormat::Zip);
@@ -978,7 +1010,7 @@ impl Sniffed {
             Self::Archive(_) | Self::Listed(..) => {
                 crate::file_info::recognize_archive(&name, prefix)
             }
-            Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
+            Self::Compressed(_) | Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
         }
     }
 }
@@ -1099,7 +1131,7 @@ pub(super) fn commit_preview(
                 }
             }
             Sniffed::Image(format) => file.media_type = format.media_type().into(),
-            Sniffed::Archive(_) | Sniffed::Listed(..) => {}
+            Sniffed::Archive(_) | Sniffed::Listed(..) | Sniffed::Compressed(_) => {}
             Sniffed::Other(media_type) => file.media_type = media_type.into(),
             Sniffed::Container(kind, media_type) => {
                 file.kind = kind;
@@ -1240,6 +1272,7 @@ struct Details {
     original: Option<PaneFileOriginal>,
     archive: Option<PaneFileArchive>,
     listing: Option<PaneFileListing>,
+    single: Option<PaneFileSingle>,
     head_b64: Option<String>,
 }
 
@@ -1252,6 +1285,7 @@ fn encode_with(
         original,
         archive,
         listing,
+        single,
         head_b64,
     }: Details,
 ) -> Result<String, Failure> {
@@ -1266,6 +1300,7 @@ fn encode_with(
             original,
             archive,
             listing,
+            single,
             head_b64,
         },
     )

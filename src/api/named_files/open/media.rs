@@ -263,6 +263,7 @@ pub(super) fn ticket_kind(
         Sniffed::Image(format) => (Image, format.media_type()),
         Sniffed::Archive(format) => (PaneFileKind::Archive, format.media_type()),
         Sniffed::Listed(_, media_type) => (PaneFileKind::Archive, media_type),
+        Sniffed::Compressed(file) => (PaneFileKind::Archive, file.packing.media_type),
         Sniffed::Other(media_type) => (Other, media_type),
         Sniffed::Text => (Text, text_media_type(path)),
         Sniffed::Container(kind, media_type) => (kind, media_type),

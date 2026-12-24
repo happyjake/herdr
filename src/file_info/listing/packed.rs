@@ -1,4 +1,4 @@
-//! Compressed parts inside an archive, read forward.
+//! Compressed files, and compressed parts inside an archive, read forward.
 
 use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
@@ -9,7 +9,8 @@ use lzma_rust2::{LzmaReader, XzReader};
 use ruzstd::decoding::errors::{FrameDecoderError, FrameHeaderError, ReadFrameHeaderError};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
-use super::{File, Parsed, Stop};
+use super::{tar, File, Parsed, Stop, Tree};
+use crate::file_info::compressed::starts_tar;
 
 /// The most memory a decoder may take for what it looks back at. The largest
 /// preset of the usual tools takes a quarter of it.
@@ -56,11 +57,38 @@ impl Read for Part<'_> {
 
 /// How the walk of a [`Part`] ended. A decoder can report a file that ends
 /// early as damage, so the part says which it was.
-pub(super) fn ended(walked: Parsed<bool>, short: &Cell<bool>) -> Parsed<bool> {
+pub(in crate::file_info) fn ended(walked: Parsed<bool>, short: &Cell<bool>) -> Parsed<bool> {
     match walked {
         Err(Stop::Invalid) if short.get() => Err(Stop::Eof),
         walked => walked,
     }
+}
+
+/// All of a file packed the way this ending says. `short` is set once its
+/// end was reached, as [`ended`] wants it.
+pub(in crate::file_info) fn whole<'a>(
+    ending: &str,
+    file: &'a mut File,
+    short: &'a Cell<bool>,
+) -> Parsed<Box<dyn Read + 'a>> {
+    by_ending(ending.as_bytes(), Part::new(file, 0, u64::MAX, short)?)
+}
+
+/// List a file named as a packed tar, in one pass. Its first block says
+/// whether it is one or a single file.
+pub(super) fn walk_tar(ending: &str, mut file: File, tree: &mut Tree) -> Parsed<bool> {
+    let short = Cell::new(false);
+    let walked = whole(ending, &mut file, &short).and_then(|mut content| {
+        let mut start = Vec::new();
+        (&mut content).take(tar::BLOCK).read_to_end(&mut start)?;
+        if !starts_tar(&start) {
+            tree.single = true;
+            return Ok(false);
+        }
+        let content = Cursor::new(start).chain(content);
+        tar::walk(tar::Inflated::new(content, u64::MAX), tree)
+    });
+    ended(walked, &short)
 }
 
 /// The content of a part packed the way its name's ending says.

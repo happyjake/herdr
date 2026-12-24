@@ -3,12 +3,13 @@
 //! [`READERS`] names the containers whose entries open. Like the listings,
 //! this runs only in the helper process.
 
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Cursor, Read as _};
 
 use flate2::{Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
 
-use super::listing::{self, INDEX_BYTES};
+use super::listing::{self, packed, within, INDEX_BYTES};
 use super::Source;
 use crate::api::named_files::archive::{self, tar, zip, Entry, Parsed, Sink, Stop};
 
@@ -58,12 +59,27 @@ const READERS: &[(&str, Reader)] = &[
     // Without an index the time limit is the only bound.
     ("tar", |file, path, most| {
         let file = archive::Source::new(file.inner, file.size, u64::MAX);
-        untar(file, path, most)
+        untar(file, path, most, &Cell::new(false))
     }),
     ("tar.gz", |file, path, most| {
         let file = archive::Source::new(file.inner, file.size, u64::MAX);
-        untar(tar::Inflated::gzip(file, u64::MAX), path, most)
+        let stream = tar::Inflated::gzip(file, u64::MAX);
+        untar(stream, path, most, &Cell::new(false))
     }),
+    ("tar.zst", |file, path, most| {
+        untar_packed(".zst", file, path, most)
+    }),
+    ("tar.xz", |file, path, most| {
+        untar_packed(".xz", file, path, most)
+    }),
+    ("tar.bz2", |file, path, most| {
+        untar_packed(".bz2", file, path, most)
+    }),
+    // A single file, the only entry. Its name is not in what is read here.
+    ("gz", |file, _, most| unpack(".gz", file, most)),
+    ("zst", |file, _, most| unpack(".zst", file, most)),
+    ("xz", |file, _, most| unpack(".xz", file, most)),
+    ("bz2", |file, _, most| unpack(".bz2", file, most)),
 ];
 
 /// Follow the steps from the file on, each in what the one before it gave.
@@ -152,9 +168,15 @@ impl Sink for Wanted<'_> {
     }
 }
 
-fn untar(stream: impl tar::Stream, path: &[u8], most: u64) -> Result<Vec<u8>, Unread> {
+/// `short` says that the file ended, for a decoder that calls it damage.
+fn untar(
+    stream: impl tar::Stream,
+    path: &[u8],
+    most: u64,
+    short: &Cell<bool>,
+) -> Result<Vec<u8>, Unread> {
     let mut entry = Wanted::new(path, most);
-    match tar::walk(stream, &mut entry) {
+    match packed::ended(tar::walk(stream, &mut entry), short) {
         // An archive that ends early still holds the entries before that.
         Ok(_) | Err(Stop::Eof) => {}
         Err(stop) => return Err(stop.into()),
@@ -165,6 +187,27 @@ fn untar(stream: impl tar::Stream, path: &[u8], most: u64) -> Result<Vec<u8>, Un
         // Cut inside this entry, or stored in a way that is not read.
         _ => Err(Stop::Invalid.into()),
     }
+}
+
+fn untar_packed(ending: &str, file: Source, path: &[u8], most: u64) -> Result<Vec<u8>, Unread> {
+    let (mut file, short) = (within(file, u64::MAX), Cell::new(false));
+    let content = packed::whole(ending, &mut file, &short)?;
+    let stream = tar::Inflated::new(content, u64::MAX);
+    untar(stream, path, most, &short)
+}
+
+/// All of a single packed file. One that ends early is refused: nothing in a
+/// read of its bytes could say that the rest is missing.
+fn unpack(ending: &str, file: Source, most: u64) -> Result<Vec<u8>, Unread> {
+    let budget = file.left;
+    let (mut file, short) = (within(file, budget), Cell::new(false));
+    let mut content = packed::whole(ending, &mut file, &short)?.take(most + 1);
+    let mut bytes = Vec::new();
+    content.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(Unread::TooLarge);
+    }
+    Ok(bytes)
 }
 
 /// Everything a deflate stream holds. One that stops before its own end does

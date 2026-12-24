@@ -37,7 +37,7 @@ const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_B
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 7;
+const PROTOCOL: u32 = 8;
 
 /// The longest line before an entry's bytes.
 const MAX_ENTRY_LINE: u64 = 64;
@@ -193,13 +193,13 @@ pub(crate) fn info(
 pub(crate) fn list(
     _turn: &Turn,
     container: &Container,
-    question: Question,
+    question: &Question,
     input: Input,
     deadline: Instant,
 ) -> Result<Listing, Refusal> {
     let request = Request::List {
         container: container.name.into(),
-        question,
+        question: question.clone(),
     };
     let body = run(request, input, deadline, answer(MAX_LISTING_BYTES))?;
     match serde_json::from_slice(&body) {

@@ -45,6 +45,18 @@ pub struct PaneFileEntry {
     pub secret: bool,
 }
 
+/// The file inside a single compressed one, which a client opens in its place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneFileSingle {
+    /// Opens the file inside, like the id of an archive's entry.
+    pub id: String,
+    /// The compressed file's name less its ending.
+    pub name: String,
+    /// Its size in bytes once inflated, when the format tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
 /// How a client reads an archive's contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

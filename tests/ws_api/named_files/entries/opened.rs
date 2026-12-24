@@ -8,6 +8,9 @@ use super::*;
 #[path = "tickets.rs"]
 mod tickets;
 
+#[path = "compressed.rs"]
+mod compressed;
+
 const MIB: usize = 1024 * 1024;
 
 /// An archive's entry, by the id its listing gave.

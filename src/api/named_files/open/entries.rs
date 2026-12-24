@@ -8,22 +8,28 @@ use std::time::Instant;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use crate::api::credentials::CredentialContext;
-use crate::api::schema::{PaneFileEntriesParams, PaneFileEntry, PaneFileKind, ResponseResult};
+use crate::api::schema::{
+    PaneFileEntriesParams, PaneFileEntry, PaneFileKind, PaneFileSingle, ResponseResult,
+};
 use crate::api::server::MAX_INITIAL_REQUEST_BYTES;
 use crate::api::ApiRequestSender;
+use crate::file_info::compressed::{self, Compressed};
 use crate::file_info::entry::Step;
 use crate::file_info::listing::{self, EntryPath, Listing, Question};
 use crate::file_info::{display, helper};
 
 use super::super::policy::Policy;
-use super::super::MAX_PANE_FILES;
+use super::super::{PaneFiles, MAX_PANE_FILES};
 use super::{
-    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, SharedNamedFiles,
-    Sniffed, Trace,
+    encode_result, lookup, media, Failure, FileLookup, OpenFacts, OpenState, OpenedFile,
+    SharedNamedFiles, Sniffed, Trace,
 };
 
 /// How many archives deep an entry may sit. The file on disk is the first.
 pub(in crate::api::named_files) const MAX_DEPTH: usize = 3;
+/// How many single compressed files the way to an entry may lead through. They
+/// are no levels of depth, and nobody packs a file this often.
+const MAX_SINGLES: usize = 8;
 
 const ID_PREFIX: &str = "fe_";
 const ID_BYTES: usize = ID_PREFIX.len() + 22;
@@ -74,11 +80,64 @@ pub(in crate::api::named_files) struct EntryKey {
 }
 
 impl ArchiveKey {
-    /// Whether this archive sits deeper than one may be opened.
+    /// An opened file as an archive.
+    pub(super) fn of(opened: &OpenedFile, file_id: &str, version: &str) -> Self {
+        match &opened.entry {
+            Some(entry) => entry.as_archive(),
+            None => Self {
+                file_id: file_id.into(),
+                version: version.into(),
+                inside: Vec::new(),
+            },
+        }
+    }
+
+    /// The single files this archive sits in, which are no levels.
+    fn singles(&self) -> usize {
+        let single = |place: &&Place| compressed::is_single(place.container);
+        self.inside.iter().filter(single).count()
+    }
+
+    /// Whether this archive sits deeper than one may be opened. One that is a
+    /// single file itself has [`MAX_SINGLES`] instead.
     pub(super) fn too_deep(&self) -> bool {
         // The file on disk is the first.
-        self.inside.len() + 1 > MAX_DEPTH
+        self.inside.len() - self.singles() + 1 > MAX_DEPTH
     }
+}
+
+/// The file in a single compressed one, with an id that opens it.
+pub(super) fn single(
+    pane: &PaneFiles,
+    archive: ArchiveKey,
+    compressed: &Compressed,
+    facts: &listing::Facts,
+) -> Result<PaneFileSingle, Failure> {
+    if archive.singles() == MAX_SINGLES {
+        return Err(Failure::EntryTooDeep);
+    }
+    let entry = EntryKey {
+        archive: Arc::new(archive),
+        place: Place {
+            container: compressed.packing.single,
+            path: EntryPath {
+                text: compressed.inside.clone(),
+                stored: None,
+                spelling: None,
+            },
+        },
+        dir: false,
+    };
+    let name = entry.name();
+    let mut ids = pane
+        .entry_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Ok(PaneFileSingle {
+        id: ids.remember(entry, facts).ok_or(Failure::Refused)?,
+        name,
+        size: facts.size,
+    })
 }
 
 impl EntryKey {
@@ -291,62 +350,86 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         // The file-read slot is given back here, before the helper's own wait.
-        let (opened, archive, container, opens, question, pane, policy) = self.with_file(
+        let (opened, archive, contents, opens, question, pane, policy) = self.with_file(
             shared,
             lookup,
             Some(&params.version),
             trace,
             |path, _, mut opened, trace, listed| {
-                let archive = match &opened.entry {
-                    Some(entry) => entry.as_archive(),
-                    None => ArchiveKey {
-                        file_id: params.file_id.clone(),
-                        version: params.version.clone(),
-                        inside: Vec::new(),
-                    },
-                };
+                let archive = ArchiveKey::of(&opened, &params.file_id, &params.version);
                 let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
                 let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
                 let question = question(params, &archive, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_accepted(&prefix, path, &opened);
                 let kind = kind.with_packages(path, &prefix, &opened);
-                let container = match kind {
+                let container = match &kind {
                     Sniffed::Archive(format) => listing::container(format.name()),
                     Sniffed::Listed(container, _) => listing::container(container),
+                    Sniffed::Compressed(file) if file.tar => listing::container(file.packing.tar),
                     _ => None,
                 };
                 let opens = !matches!(kind, Sniffed::Listed(..));
-                if let Some(container) = container {
+                let single = match kind {
+                    Sniffed::Compressed(file) => Some((opened.inside(&file, &prefix), file)),
+                    _ => None,
+                };
+                let name = match (container, &single) {
+                    (Some(container), _) => Some(container.name),
+                    (None, single) => single.as_ref().map(|(_, file)| file.packing.single),
+                };
+                if name.is_some() {
                     trace.kind = Some(PaneFileKind::Archive);
-                    trace.container = Some(container.name);
+                    trace.container = name;
                 }
                 // A folder's id is judged before the bytes: at another version
                 // the file may be no archive any more.
                 let question = question?;
-                let container = container.ok_or(Failure::ArchiveMalformed)?;
-                if archive.too_deep() {
+                let too_deep = match (container, &single) {
+                    (Some(_), _) => archive.too_deep(),
+                    (None, Some(_)) => archive.singles() == MAX_SINGLES,
+                    (None, None) => return Err(Failure::ArchiveMalformed),
+                };
+                if too_deep {
                     return Err(Failure::EntryTooDeep);
                 }
-                Ok((opened, archive, container, opens, question, pane, policy))
+                let contents = (container, single);
+                Ok((opened, archive, contents, opens, question, pane, policy))
             },
         )?;
         let searched = matches!(question, Question::Search(_));
-        let input = opened.input()?;
-        let listing = helper::turn(deadline)
-            .and_then(|turn| helper::list(&turn, container, question, input, deadline))
-            .map_err(Failure::reading_archive);
-        // A write during the read explains any failure of it.
-        self.check_version(&opened.disk, &params.version)?;
+        let (container, single) = contents;
+        let mut listing = None;
+        if let Some(container) = container {
+            let input = opened.input()?;
+            let listed = helper::turn(deadline)
+                .and_then(|turn| helper::list(&turn, container, &question, input, deadline))
+                .map_err(Failure::reading_archive);
+            // A write during the read explains any failure of it.
+            self.check_version(&opened.disk, &params.version)?;
+            listing = Some((container.name, listed?)).filter(|(_, listed)| !listed.single);
+        }
+        // The one entry of a file that holds no tar needs no helper.
+        let (container, listing) = match (listing, single) {
+            (Some(listing), _) => listing,
+            (None, Some((facts, file))) => (
+                file.packing.single,
+                listing::single(&file.inside, &facts, &question)
+                    .map_err(|_| Failure::ArchiveMalformed)?,
+            ),
+            (None, None) => return Err(Failure::ArchiveMalformed),
+        };
+        trace.container = Some(container);
         let Listing {
             total,
             entries,
             mut more,
             cut,
-        } = listing?;
+            single: _,
+        } = listing;
 
         let answer = |entries, more| ResponseResult::PaneFileEntries {
-            container: container.name.into(),
+            container: container.into(),
             total,
             entries,
             more,
@@ -387,7 +470,7 @@ impl OpenState {
                             EntryKey {
                                 archive: archive.clone(),
                                 place: Place {
-                                    container: container.name,
+                                    container,
                                     path: listed.path,
                                 },
                                 dir: entry.dir,

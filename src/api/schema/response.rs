@@ -332,6 +332,9 @@ pub enum ResponseResult {
         /// Sent in place of `archive` when the open accepts `entries`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listing: Option<super::PaneFileListing>,
+        /// Sent in place of `listing` for a single compressed file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        single: Option<super::PaneFileSingle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_b64: Option<String>,
     },
@@ -345,7 +348,10 @@ pub enum ResponseResult {
     },
     PaneFileStat {
         version: String,
-        size: u64,
+        /// Absent for an archive's entry whose size is not known until it is
+        /// read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
         modified_ms: i64,
     },
     PaneFileChunk {

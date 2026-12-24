@@ -7,7 +7,7 @@
 
 pub(crate) mod deb;
 mod fields;
-mod packed;
+pub(super) mod packed;
 pub(crate) mod pkg;
 pub(crate) mod rar;
 pub(crate) mod seven;
@@ -66,6 +66,18 @@ pub(super) const CONTAINERS: &[Container] = &[
             tar::walk(tar::Inflated::gzip(file, u64::MAX), tree)
         },
     },
+    Container {
+        name: "tar.zst",
+        walk: |file, tree| packed::walk_tar(".zst", within(file, u64::MAX), tree),
+    },
+    Container {
+        name: "tar.xz",
+        walk: |file, tree| packed::walk_tar(".xz", within(file, u64::MAX), tree),
+    },
+    Container {
+        name: "tar.bz2",
+        walk: |file, tree| packed::walk_tar(".bz2", within(file, u64::MAX), tree),
+    },
     // From here on the names are listed and no entry opens.
     Container {
         name: "7z",
@@ -90,9 +102,9 @@ pub(super) const CONTAINERS: &[Container] = &[
     },
 ];
 
-type File = archive::Source<'static, Box<dyn super::ReadSeek>>;
+pub(super) type File = archive::Source<'static, Box<dyn super::ReadSeek>>;
 
-fn within(file: Source, limit: u64) -> File {
+pub(super) fn within(file: Source, limit: u64) -> File {
     archive::Source::new(file.inner, file.size, limit)
 }
 
@@ -121,6 +133,9 @@ pub(crate) struct Listing {
     /// The archive ended before its own end, or cannot be read to it. All of
     /// this answer is made from the entries before that point.
     pub(crate) cut: bool,
+    /// The file is named as a packed tar and holds a single file. Nothing is
+    /// listed then, and [`single`] makes the answer.
+    pub(crate) single: bool,
 }
 
 /// Where an entry is in its archive, with `.` and `..` followed.
@@ -172,6 +187,22 @@ impl Container {
     }
 }
 
+/// The listing of a single packed file: the file inside, by its name.
+pub(crate) fn single(name: &str, facts: &Facts, question: &Question) -> Parsed<Listing> {
+    let mut tree = Tree::new(TREE_BYTES);
+    tree.push(Entry {
+        name,
+        stored: name.as_bytes(),
+        backslashes: false,
+        dir: false,
+        // No number JSON readers keep whole, so none is shown.
+        size: facts.size.unwrap_or(u64::MAX),
+        packed: facts.packed,
+        modified_ms: facts.modified_ms.map(i128::from),
+    })?;
+    Ok(tree.answer(question, false))
+}
+
 /// An entry's folder and its own name, as text.
 pub(crate) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -189,6 +220,8 @@ struct Tree {
     nodes: HashMap<Vec<u8>, Node>,
     /// Whether the archive gave any entry, its own top folder included.
     read: bool,
+    /// The file turned out to be a single one, see [`Listing::single`].
+    single: bool,
     total: Option<u64>,
     room: usize,
 }
@@ -380,6 +413,7 @@ impl Tree {
         Self {
             nodes: HashMap::new(),
             read: false,
+            single: false,
             total: None,
             room,
         }
@@ -463,6 +497,7 @@ impl Tree {
                 .collect(),
             more,
             cut,
+            single: self.single,
         }
     }
 }

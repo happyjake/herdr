@@ -664,7 +664,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
         .unwrap();
     let fields = file_reply["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 10);
+    assert_eq!(fields.len(), 11);
     for field in [
         "type",
         "file",
@@ -673,6 +673,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         "original",
         "archive",
         "listing",
+        "single",
         "head_b64",
         "checkout",
         "issue_base",

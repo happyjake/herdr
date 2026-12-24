@@ -4,7 +4,7 @@ use flate2::bufread::MultiGzDecoder;
 
 use super::{Entry, Parsed, Sink, Source, Stop};
 
-const BLOCK: u64 = 512;
+pub(crate) const BLOCK: u64 = 512;
 pub(super) const INFLATED_BYTES: u64 = 16 * 1024 * 1024;
 /// The most extended metadata one entry holds in memory.
 const ATTRIBUTE_BYTES: u64 = 16 * 1024 * 1024;
@@ -277,7 +277,7 @@ fn padded(size: u64) -> Parsed<u64> {
     blocks.checked_mul(BLOCK).ok_or(Stop::Invalid)
 }
 
-pub(in crate::api::named_files::open) fn valid_header_prefix(prefix: &[u8]) -> bool {
+pub(crate) fn valid_header_prefix(prefix: &[u8]) -> bool {
     prefix
         .first_chunk::<{ BLOCK as usize }>()
         .is_some_and(|header| check_header(header).is_ok())

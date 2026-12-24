@@ -96,7 +96,7 @@ fn info_events(fixture: &NamedFileServer) -> Vec<Value> {
 }
 
 /// The helper processes this server is running.
-fn helpers(fixture: &NamedFileServer) -> Vec<u32> {
+pub(super) fn helpers(fixture: &NamedFileServer) -> Vec<u32> {
     let server = fixture.server.as_ref().unwrap();
     let parent = server.child.child.process_id().unwrap().to_string();
     let output = std::process::Command::new("ps")
