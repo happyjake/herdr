@@ -594,10 +594,6 @@ fn named_file_that_was_cut_or_damaged_is_never_passed_off_as_whole() {
         let middle = damaged.len() / 2;
         damaged[middle] ^= 0xff;
         damaged[middle + 1] ^= 0xff;
-        // The decoder in use checks no sum, so this one breaks its block.
-        if name == "data.json.zst" {
-            damaged[6..9].fill(0xff);
-        }
         files.push((format!("damaged-{name}"), damaged));
     }
     let files: Vec<_> = files
@@ -655,4 +651,37 @@ fn named_file_in_a_compressed_one_is_judged_by_its_own_name() {
     assert_eq!(listing["entries"][0]["secret"], true, "{listing}");
     assert_eq!(listing["entries"][0].get("id"), None, "{listing}");
     assert_eq!(open.open()["result"]["type"], "pane_file");
+}
+
+#[test]
+fn named_file_whose_frame_does_not_match_its_checksum_is_damaged() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // As `zstd` packs these few bytes: stored as they are, with their sum.
+    let whole = [
+        &b"\x28\xb5\x2f\xfd\x04\x58\x69\0\0"[..],
+        b"{\"amount\":42}\x41\xe2\xd0\x64",
+    ]
+    .concat();
+    let mut changed = whole.clone();
+    let at = changed.len() - 7;
+    assert_eq!(changed[at], b'4');
+    changed[at] = b'5';
+    // The second frame is checked like the first.
+    let second = [&whole[..], &changed[..]].concat();
+    let mut tar = packed("bundle.tar.zst");
+    *tar.last_mut().unwrap() ^= 1;
+    let files = [
+        ("whole.json.zst", whole),
+        ("changed.json.zst", changed),
+        ("second.json.zst", second),
+        ("bundle.tar.zst", tar),
+    ];
+    let archives = planted(&fixture, &files);
+    let open = |n: usize| archives[n].single().open();
+    assert_eq!(open(0)["result"]["text"]["content"], "{\"amount\":42}");
+    assert_eq!(code(&open(1)), "archive_malformed");
+    assert_eq!(code(&open(2)), "archive_malformed");
+    // Like a tar whose gzip has the wrong sum.
+    assert_eq!(archives[3].refusal(json!({})), "archive_malformed");
 }

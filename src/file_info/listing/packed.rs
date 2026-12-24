@@ -189,14 +189,25 @@ struct Frame<R> {
     broken: Option<io::Error>,
 }
 
+impl<R> Frame<R> {
+    /// Hold all that came out against what the frame says of it.
+    fn check(&self) -> io::Result<usize> {
+        let stated = self.decoder.get_checksum_from_data();
+        if stated.is_some() && stated != self.decoder.get_calculated_checksum() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(0)
+    }
+}
+
 impl<R: Read> Read for Frame<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         // What a frame may still look back at is not handed out before its end.
         while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
             let some = BlockDecodingStrategy::UptoBytes(output.len());
             if let Err(error) = self.decoder.decode_blocks(&mut self.source, some) {
-                // An empty last block and a checksum nobody checks. They make
-                // the decoder give what it still holds.
+                // An empty last block and a checksum that is not looked at.
+                // They make the decoder give what it still holds.
                 const END: &[u8] = &[1, 0, 0, 0, 0, 0, 0];
                 let ended = self.decoder.decode_blocks(END, BlockDecodingStrategy::All);
                 self.broken = Some(io::Error::other(error));
@@ -204,7 +215,7 @@ impl<R: Read> Read for Frame<R> {
             }
         }
         match self.decoder.read(output)? {
-            0 => self.broken.take().map_or(Ok(0), Err),
+            0 => self.broken.take().map_or_else(|| self.check(), Err),
             count => Ok(count),
         }
     }
