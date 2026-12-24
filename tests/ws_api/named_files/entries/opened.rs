@@ -241,6 +241,90 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
     }
 }
 
+/// A whole archive by its folders, without the ids, which only folders have.
+fn shown(archive: &Archive<'_>, dir: Option<&Value>) -> Vec<Value> {
+    let params = dir.map_or(json!({}), |dir| json!({"dir":dir}));
+    let mut found = Vec::new();
+    for mut entry in archive.list(params)["entries"].as_array().unwrap().clone() {
+        let id = entry.as_object_mut().unwrap().remove("id");
+        assert!(id.is_none() || entry["dir"] == true, "{entry}");
+        found.push(entry);
+        if let Some(id) = id {
+            found.push(shown(archive, Some(&id)).into());
+        }
+    }
+    found
+}
+
+#[test]
+fn named_file_entry_that_only_lists_names_does_so_like_on_disk() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let archives = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/archives");
+    let files = [
+        ("plain.7z", fs::read(archives.join("plain.7z")).unwrap()),
+        ("xz.deb", fs::read(archives.join("xz.deb")).unwrap()),
+        (
+            "product.pkg",
+            fs::read(archives.join("product.pkg")).unwrap(),
+        ),
+        ("disk.dmg", info_fixture("dmg/hfs-zlib.dmg")),
+    ];
+    let contents = files
+        .each_ref()
+        .map(|(name, file)| (*name, Some(&file[..])));
+    let two = zip(&contents);
+    let deep = zip(&[("three.zip", Some(&zip(&contents)))]);
+    fs::write(fixture.home.join("two.zip"), two).unwrap();
+    fs::write(fixture.home.join("deep.zip"), deep).unwrap();
+    for (name, bytes) in &files {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let all = ["two.zip", "deep.zip"]
+        .into_iter()
+        .chain(files.each_ref().map(|file| file.0));
+    let mut all = Archive::all(&fixture, &all.collect::<Vec<_>>());
+    let on_disk = all.split_off(2);
+    let deep = all.pop().unwrap().at("three.zip").archive();
+    for ((name, _), disk) in files.iter().zip(&on_disk) {
+        let inside = all[0].at(name);
+        let reply = inside.open();
+        assert_eq!(reply["result"]["listing"], "names", "{reply}");
+        assert_eq!(reply["result"]["file"]["kind"], "archive", "{name}");
+        let expected = shown(disk, None);
+        assert!(expected.iter().any(|entry| entry["dir"] == true), "{name}");
+        assert_eq!(shown(&inside.archive(), None), expected, "{name}");
+        assert_eq!(shown(&deep.at(name).archive(), None), expected, "{name}");
+    }
+    let info = |target: &Opened<'_>| target.call("pane.file.info", json!({}))["result"].clone();
+    let disk = &on_disk[3];
+    let expected = info(&disk.by_id(disk.id.clone().into()));
+    assert_eq!(expected["format"], "dmg");
+    assert_eq!(info(&all[0].at("disk.dmg")), expected);
+}
+
+#[test]
+fn named_file_entry_a_fourth_archive_deep_lists_no_names() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let image = info_fixture("dmg/hfs-zlib.dmg");
+    let mut bytes = zip(&[("disk.dmg", Some(&image))]);
+    for _ in 0..2 {
+        bytes = zip(&[("in.zip", Some(&bytes))]);
+    }
+    let archive = Archive::new(&fixture, "bundle.zip", &bytes);
+    let fourth = archive
+        .at("in.zip")
+        .archive()
+        .at("in.zip")
+        .archive()
+        .at("disk.dmg");
+    assert_eq!(code(&fourth.open()), "entry_too_deep");
+    assert_eq!(fourth.archive().refusal(json!({})), "entry_too_deep");
+    let plain = fourth.call("pane.file.open", json!({"preview":2}));
+    assert_eq!(plain["result"]["file"]["kind"], "other", "{plain}");
+}
+
 #[test]
 fn named_file_entry_reads_on_past_its_first_chunk_and_window() {
     const CHUNK: usize = 783_360;
