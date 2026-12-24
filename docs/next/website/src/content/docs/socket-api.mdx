@@ -2730,11 +2730,15 @@ object, and ZIP packages with `.apk`, `.jar`, or `.ipa` suffixes are
 `listing: "names"` marks an archive whose entries are listed and never open:
 7z, RAR 4 and 5, a Debian package, and a flat installer package of macOS with
 the `.pkg` or `.mpkg` suffix. Without `accept: ["entries"]` these are `other`,
-as before. They list and search as below, but only a folder has an `id`. A
+as before. The open tells them by the signature in their first bytes and reads
+no further, so one that turns out not to read is still an `archive`, and
+`pane.file.entries` answers `archive_malformed`.
+They list and search as below, but only a folder has an `id`. A
 Debian package shows the files it installs, and its control files under
 `DEBIAN`. An installer package shows its parts. Where the files it installs
 can be read, `Payload` is a folder of them, and `Scripts` one of its install
-scripts. Where they cannot, that part is a file with its `size`.
+scripts. Where they cannot, that part is a file with its `size`. One that
+reads and holds nothing is an empty folder.
 
 Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
 the open to list the archive's top folder. Pass a folder's `id` as `dir` to
@@ -2761,7 +2765,8 @@ and `modified_ms` when the archive gives them.
 
 A search matches files and folders whose own name holds the query, not the
 names of the folders above them. It ignores case until the query holds a
-capital. Each match has `path`, the folders above it joined by `/`.
+capital. Each match has `path`, the folders above it joined by `/`. It can
+name an entry in a secret folder, which then has `secret: true` and no `id`.
 
 A reply holds at most 500 entries, and fewer when their names are very long.
 `more` is true when the folder or the search holds more.
