@@ -2806,9 +2806,16 @@ separators, whatever wrote the archive: `app\.ssh\config` is secret.
 
 An entry's `id` stays the same while the server holds it. The server keeps
 4,096 of them for a pane, apart from its file ids, and drops the one used
-longest ago. The pong does not advertise this listing yet: a file entry
-cannot be opened, and the methods that take a `file_id` answer
-`invalid_params` for an entry's id.
+longest ago.
+
+The pong advertises the listing and the entries that open as
+`capabilities.named_files.entries`, with the most entries one reply lists as
+`folder`, the largest entry that opens as `max_bytes`, and how many archives
+deep an entry may sit as `depth`:
+
+```json
+{ "folder": 500, "max_bytes": 33554432, "depth": 3 }
+```
 
 Each listing runs like the read of a file's info: in a separate process,
 within five seconds counted from the request, two at a time. The server
@@ -2838,6 +2845,56 @@ catalog does not tell it. An image with another file system or packing is
 Every request writes one `entries` line to `named-files.log` with the
 `container`, the `count` of entries sent, the time taken in `ms`, and the
 `outcome`: `ok` or the error code.
+
+### Opening an entry
+
+Pass a file entry's `id` as the `file_id` of `pane.file.open`,
+`pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, or
+`pane.file.entries`. The reply is what the same bytes would get as a file on
+disk, with these facts of the entry:
+
+- `size` is its inflated size, and `modified_ms` its own time or else the
+  archive's.
+- `name` is its own name. `path` is the archive's path, ` › `, and the path
+  inside, such as `~/app.zip › docs/guide.md`. A `path` in `checkout` is
+  extended in the same way.
+- `version` is the archive's. Once the archive changes, every method answers
+  `file_changed` for its old entry ids.
+
+`pane.file.ticket` answers `ticket_refused` for an entry. The methods about
+a file's surroundings answer `invalid_params`: `pane.file.links`,
+`pane.file.related`, `pane.file.history`, `pane.line.change`,
+`pane.commit.change`, and `pane.name.find`. So do the reads for a folder's
+id, which is only good as `dir`.
+
+An archive inside an archive lists and opens in the same way, three deep with
+the file on disk as the first. Listing a fourth, or opening it with
+`accept: ["entries"]`, is `entry_too_deep`. Its bytes can still be read.
+
+The server judges the archive and the path of the entry again at every read,
+and the paths of the archives between them. It inflates an entry in a
+separate process, within five seconds counted from the request at any depth,
+and holds the bytes in memory. It never writes them to disk. All held entries
+take at most 64 MiB. The one read longest ago goes first, and one that nobody
+has read for two minutes goes too. The next read makes it again. A stat
+inflates nothing and counts as no read. An entry's `size` in a listing or a
+stat is what the archive claims until the entry was read once.
+
+These refusals come on top of those for a listing and for the method itself:
+
+| Error code | Meaning |
+| --- | --- |
+| `entry_unknown` | The server no longer holds the id. List again from the top. |
+| `entry_refused` | The entry, or an archive around it, now has a secret's shape. |
+| `entry_too_large` | The entry holds more than `max_bytes`. The server stops there when the archive claims less. |
+| `entry_too_deep` | The archive sits inside three others. |
+| `archive_encrypted` | The entry is locked with a password. |
+| `archive_malformed` | The entry's bytes cannot be read: they end early, or are packed or split in a way the server does not read. |
+| `file_busy` | Other reads use the memory or the processes for this. Try again. |
+
+Every entry inflated writes one `entry` line to `named-files.log` with the
+`container`, the entry's `size`, the time taken in `ms`, and the `outcome`:
+`ok` or the error code. A read of an entry in memory writes none.
 
 ## Links in a file preview
 
