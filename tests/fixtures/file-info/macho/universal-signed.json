@@ -14,6 +14,7 @@
     ] },
     { "type": "rows", "title": "Signature", "rows": [
       { "label": "Signed by", "value": "ad hoc (x86_64) · Developer ID Application: Example Corp (ABCDE12345) (arm64)" },
+      { "label": "Verified", "value": "not checked" },
       { "label": "Hardened runtime", "value": "yes" }
     ] }
   ],

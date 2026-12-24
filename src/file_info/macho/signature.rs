@@ -13,6 +13,8 @@ const MAX_BLOBS: u32 = 64;
 
 pub(super) struct Signature {
     pub(super) signer: String,
+    /// `signer` is a name from a certificate.
+    pub(super) named: bool,
     pub(super) hardened: bool,
 }
 
@@ -62,11 +64,18 @@ impl Signature {
                 _ => {}
             }
         }
+        let cms = cms.filter(|cms| !cms.is_empty());
+        let name = cms.as_deref().and_then(signer);
         Ok(Self {
-            signer: match cms.filter(|cms| !cms.is_empty()) {
-                Some(cms) => signer(&cms).unwrap_or_else(|| "unreadable certificate".into()),
-                None => "ad hoc".into(),
-            },
+            named: name.is_some(),
+            signer: name.unwrap_or_else(|| {
+                let unnamed = if cms.is_some() {
+                    "unreadable certificate"
+                } else {
+                    "ad hoc"
+                };
+                unnamed.into()
+            }),
             hardened: hardened.ok_or(Malformed)?,
         })
     }

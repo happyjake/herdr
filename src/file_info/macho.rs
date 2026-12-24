@@ -320,7 +320,16 @@ fn info(format: &str, slices: &[Slice], links: Names) -> FormatInfo {
                 None => "not signed".into(),
             }),
         )];
-        if loaded.iter().any(|(_, loads)| loads.signature.is_some()) {
+        let signatures = || {
+            loaded
+                .iter()
+                .filter_map(|(_, loads)| loads.signature.as_ref())
+        };
+        // A name alone would read as a promise that the signature holds.
+        if signatures().any(|signature| signature.named) {
+            signature.push(InfoRow::new("Verified", "not checked"));
+        }
+        if signatures().next().is_some() {
             signature.push(InfoRow::new(
                 "Hardened runtime",
                 each(&|loads| yes_no(loads.signature.as_ref().is_some_and(|sig| sig.hardened))),
@@ -542,5 +551,24 @@ mod tests {
         assert_eq!(info.title, "Mach-O static library");
         assert_eq!(info.parts.len(), 1);
         assert!(info.pages.is_empty());
+    }
+
+    #[test]
+    fn a_universal_file_counts_its_own_cpus() {
+        // The same static library for every CPU, so that each one reads well.
+        let universal = |count: u32| {
+            let start = 8 + count * 20;
+            let mut file: Vec<u8> = [FAT, count]
+                .into_iter()
+                .chain((0..count).flat_map(|_| [0x0100_000c, 0, start, 8, 0]))
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            file.extend_from_slice(b"!<arch>\n");
+            read(&mut Source::new(std::io::Cursor::new(file)).unwrap())
+        };
+        assert!(universal(1).is_ok());
+        assert!(universal(MAX_SLICES).is_ok());
+        assert_eq!(universal(0), Err(Malformed));
+        assert_eq!(universal(MAX_SLICES + 1), Err(Malformed));
     }
 }
