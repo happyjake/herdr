@@ -32,7 +32,12 @@ pub(super) fn text(source: &mut Source) -> Result<String, Malformed> {
         return Err(source.too_large());
     }
     let bytes = source.bytes(0, source.size)?;
-    String::from_utf8(bytes).map_err(|_| Malformed)
+    // A recognized file was judged by its head alone.
+    let text = String::from_utf8(bytes).map_err(|_| Malformed)?;
+    if text.contains('\0') {
+        return Err(Malformed);
+    }
+    Ok(text)
 }
 
 pub(super) fn without_bom(text: &str) -> &str {

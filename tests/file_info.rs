@@ -474,6 +474,38 @@ fn a_text_has_a_tree_up_to_a_size_and_a_long_tree_is_cut() {
 }
 
 #[test]
+fn a_text_is_judged_past_its_first_8192_bytes() {
+    const HEAD: usize = 8192;
+    let dir = TempDir::new("heads");
+    for (name, before, after) in [
+        ("long.yaml", "a: \"", "\"\n"),
+        ("long.toml", "a = \"", "\"\n"),
+        ("long.xml", "<a>", "</a>\n"),
+    ] {
+        // A character of three bytes, with one or two of them in the head.
+        for inside in [1, 2] {
+            let value = "x".repeat(HEAD - inside - before.len()) + "€ and more";
+            let text = format!("{before}{value}{after}");
+            assert!(!text.is_char_boundary(HEAD));
+            let (status, reply) = info(&dir.file(name, text.as_bytes()));
+            assert_eq!(status, Some(0), "{name} {inside}: {reply}");
+            assert_eq!(reply["parts"][0]["value"]["a"], value, "{name} {inside}");
+        }
+        // Past the head the reader is the only one to see that it is no text.
+        for stray in [&b"\0"[..], b"\xff"] {
+            let mut bytes = format!("{before}{}", "x".repeat(HEAD)).into_bytes();
+            bytes.extend(stray);
+            bytes.extend(after.as_bytes());
+            assert_eq!(
+                refusal(&dir.file(name, &bytes)),
+                "info_malformed",
+                "{name} {stray:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_text_has_a_tree_only_under_its_own_ending_and_root() {
     let dir = TempDir::new("endings");
     let tree = |name: &str, text: &[u8]| info(&dir.file(name, text)).1["format"].clone();
