@@ -1086,6 +1086,197 @@ fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     (ret == size).then_some(info)
 }
 
+#[cfg(test)]
+pub(super) mod password_request {
+    use super::{bsdinfo_start_token, comm_from_bsdinfo, kern_procargs2, process_bsdinfo};
+    use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
+    use std::{
+        ffi::{CStr, OsString},
+        io,
+        mem::{self, MaybeUninit},
+        os::unix::ffi::OsStringExt,
+        path::PathBuf,
+        process::Command,
+        ptr,
+    };
+
+    pub(in crate::platform) fn process(pid: u32) -> Option<Process> {
+        if let Some(info) = process_bsdinfo(pid) {
+            let identity = bsd_identity(pid, &info)?;
+            return Some(Process {
+                identity,
+                parent: info.pbi_ppid,
+                name: comm_from_bsdinfo(&info)?,
+                real_uid: info.pbi_ruid,
+            });
+        }
+        let identity = privileged_identity(pid)?;
+        let info = short_info(pid)?;
+        // SAFETY: The kernel returned a fixed-size command name; bound the
+        // scan to that field, which need not have a final NUL.
+        let name = unsafe {
+            std::slice::from_raw_parts(info.pbsi_comm.as_ptr().cast::<u8>(), info.pbsi_comm.len())
+        };
+        let name = name.split(|byte| *byte == 0).next()?;
+        Some(Process {
+            identity,
+            parent: info.pbsi_ppid,
+            name: String::from_utf8_lossy(name).into_owned(),
+            real_uid: info.pbsi_ruid,
+        })
+    }
+
+    fn short_info(pid: u32) -> Option<libc::proc_bsdshortinfo> {
+        let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+        let size = mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+        // SAFETY: proc_pidinfo receives a writable buffer of the documented size.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid.try_into().ok()?,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if read != size {
+            return None;
+        }
+        // SAFETY: A complete read initialized the buffer.
+        let info = unsafe { info.assume_init() };
+        (info.pbsi_pid == pid && info.pbsi_status != libc::SZOMB).then_some(info)
+    }
+
+    pub(in crate::platform) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
+        match process_bsdinfo(pid) {
+            Some(info) => bsd_identity(pid, &info),
+            None => privileged_identity(pid),
+        }
+    }
+
+    fn bsd_identity(pid: u32, info: &libc::proc_bsdinfo) -> Option<ProcessIdentity> {
+        (info.pbi_pid == pid && info.pbi_status != libc::SZOMB).then(|| ProcessIdentity {
+            pid,
+            start_time: bsdinfo_start_token(info),
+        })
+    }
+
+    // KERN_PROC_PID returns kinfo_proc, which begins with extern_proc
+    // (sys/sysctl.h and sys/proc.h). libc does not define it. Only the prefix
+    // through p_pid is needed. The first union holds p_starttime in this reply.
+    #[repr(C)]
+    struct ExternProcPrefix {
+        start_time: libc::timeval,
+        vmspace: usize,
+        sigacts: usize,
+        flags: libc::c_int,
+        state: libc::c_char,
+        pid: libc::pid_t,
+    }
+
+    fn privileged_identity(pid: u32) -> Option<ProcessIdentity> {
+        let mut key = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid.try_into().ok()?,
+        ];
+        let mut size = 0;
+        // SAFETY: A null output pointer asks sysctl for the buffer size.
+        let status = unsafe {
+            libc::sysctl(
+                key.as_mut_ptr(),
+                4,
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || size < mem::size_of::<ExternProcPrefix>() {
+            return None;
+        }
+        let mut bytes = vec![0u8; size];
+        // SAFETY: bytes is a writable buffer of size bytes for the whole reply.
+        let status = unsafe {
+            libc::sysctl(
+                key.as_mut_ptr(),
+                4,
+                bytes.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || size < mem::size_of::<ExternProcPrefix>() {
+            return None;
+        }
+        // SAFETY: The reply contains the prefix. Its fields are integer types,
+        // and the local byte buffer does not promise native alignment.
+        let info = unsafe { bytes.as_ptr().cast::<ExternProcPrefix>().read_unaligned() };
+        if info.pid != key[3] || info.state as u32 == libc::SZOMB || info.start_time.tv_sec <= 0 {
+            return None;
+        }
+        let start_time = u64::try_from(info.start_time.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(u64::try_from(info.start_time.tv_usec).ok()?)?;
+        Some(ProcessIdentity { pid, start_time })
+    }
+
+    pub(in crate::platform) fn executable(pid: u32) -> io::Result<Executable> {
+        let pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: proc_pidpath receives a writable buffer of the required size.
+        let size = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if size <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let path = CStr::from_bytes_until_nul(&path).map_err(io::Error::other)?;
+        let path = PathBuf::from(OsString::from_vec(path.to_bytes().to_vec()));
+        Ok(Executable::new(path.clone(), path))
+    }
+
+    pub(in crate::platform) fn command(pid: u32, name: &str) -> Option<CommandLine> {
+        if let Some(words) = kern_procargs2(pid).and_then(|bytes| exact_argv(&bytes)) {
+            return Some(CommandLine::Words(words));
+        }
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let text = text.strip_suffix('\n')?;
+        // ps reports a parenthesized command name when it cannot read args.
+        (!text.is_empty() && text != format!("({name})")).then(|| CommandLine::Display(text.into()))
+    }
+
+    fn exact_argv(bytes: &[u8]) -> Option<Vec<OsString>> {
+        let argc = usize::try_from(i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+        let rest = &bytes[4..];
+        let path_end = rest.iter().position(|&byte| byte == 0)? + 1;
+        // The kernel aligns the saved path including "executable_path=",
+        // then strips that prefix from the sysctl result. Skipping all NULs
+        // would also consume an empty argv[0].
+        let prefix = "executable_path=".len();
+        let start = (path_end + prefix).next_multiple_of(8) - prefix;
+        if argc == 0 || argc > rest.len() || rest.get(path_end..start)?.iter().any(|&b| b != 0) {
+            return None;
+        }
+        let mut words = rest.get(start..)?.split_inclusive(|&byte| byte == 0);
+        (0..argc)
+            .map(|_| {
+                Some(OsString::from_vec(
+                    words.next()?.strip_suffix(&[0])?.to_vec(),
+                ))
+            })
+            .collect()
+    }
+}
+
 fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
     let end = info
         .pbi_comm

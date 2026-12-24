@@ -1,0 +1,316 @@
+use super::password_request::*;
+use crate::password_requester::{judge, Unknown};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+
+struct TestChild(Child);
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        // Keep the directory short enough for a Unix socket address.
+        let mut name = *b"/tmp/requester.XXXXXX\0";
+        // SAFETY: mkdtemp replaces six Xs in a writable C string.
+        let path = unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) };
+        assert!(!path.is_null());
+        Self(PathBuf::from(
+            std::str::from_utf8(&name[..name.len() - 1]).unwrap(),
+        ))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn reads_live_process_words_and_excludes_uncollected_exits() {
+    let mut child = TestChild(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'ready\\n'; read -r line",
+                "display",
+                "",
+                "two words",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    let (identity, facts) = read_requester_facts(pid, None, Path::new("")).unwrap();
+    assert_eq!(identity.pid, pid);
+    assert_eq!(live_process_identity(pid), Some(identity));
+    assert_eq!(
+        requester_process_placement(pid).unwrap().ancestry.unwrap()[..2],
+        [pid, std::process::id()]
+    );
+    let Some(CommandLine::Words(words)) = facts.command else {
+        panic!("expected exact arguments");
+    };
+    assert_eq!(words[3..], ["display", "", "two words"]);
+
+    drop(child.0.stdin.take());
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    // SAFETY: Wait only for our child and leave the process for Child::wait.
+    assert_eq!(
+        unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        },
+        0
+    );
+    assert_eq!(live_process_identity(pid), None);
+    assert!(read_requester_facts(pid, None, Path::new("")).is_none());
+}
+
+#[test]
+fn an_empty_first_word_does_not_shift_the_command_line() {
+    use std::os::unix::process::CommandExt as _;
+
+    let child = TestChild(
+        Command::new("/bin/sleep")
+            .arg0("")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    let (_, facts) = read_requester_facts(child.0.id(), None, Path::new("")).unwrap();
+    let Some(CommandLine::Words(words)) = facts.command else {
+        panic!("expected exact arguments");
+    };
+    assert_eq!(words, ["", "30"]);
+}
+
+#[test]
+fn direct_socket_peer_is_the_requester() {
+    use interprocess::local_socket::traits::Listener as _;
+
+    let path = std::env::temp_dir().join(format!("requester-peer-{}.sock", std::process::id()));
+    let listener = crate::ipc::bind_local_listener(&path).unwrap();
+    let _client = crate::ipc::connect_local_stream(&path).unwrap();
+    let server = listener.accept().unwrap();
+    fs::remove_file(path).unwrap();
+    let peer = crate::ipc::local_stream_peer_pid(&server).unwrap();
+    let (caller, facts) = read_requester_facts(peer, None, Path::new("")).unwrap();
+    assert_eq!(caller.pid, std::process::id());
+    let judged = judge(&facts, "Password:");
+    assert_eq!(judged.unknown, [Unknown::Caller]);
+    let test_exe = std::env::current_exe().unwrap();
+    assert_eq!(
+        judged.requester.program,
+        test_exe.file_name().unwrap().to_string_lossy()
+    );
+    assert!(judged.command.is_some());
+}
+
+#[test]
+fn ssh_mark_is_cached_per_executable_file() {
+    let dir = Scratch::new();
+    let path = dir.0.join("ssh");
+    fs::write(&path, b"before\0(%s@%s) %s\0after").unwrap();
+    let old_file = Executable::new(path.clone(), path.clone());
+    assert!(cached_ssh_mark(&old_file));
+    let replacement = dir.0.join("replacement");
+    fs::write(&replacement, b"before\0%s@%s's password: \0after").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    let new_file = Executable::new(path.clone(), path);
+    assert!(!cached_ssh_mark(&new_file));
+    // The old identity's read path now points to the replacement bytes.
+    assert!(cached_ssh_mark(&old_file));
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use crate::password_requester::Asks;
+    use interprocess::local_socket::{traits::Listener as _, ListenerNonblockingMode};
+    use std::{
+        os::unix::fs::{symlink, PermissionsExt},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = read() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for the child");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn ssh_link_is_system_owned_and_a_replaced_helper_is_recognized() {
+        let dir = Scratch::new();
+        let helper = dir.0.join("helper");
+        symlink("/bin/sh", &helper).unwrap();
+        let ssh_link = dir.0.join("client");
+        symlink(SYSTEM_SSH, &ssh_link).unwrap();
+        let socket = dir.0.join("peer");
+        let listener = crate::ipc::bind_local_listener(&socket).unwrap();
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .unwrap();
+
+        let proxy = format!("ProxyCommand=exec /usr/bin/nc -U {}", socket.display());
+        let child = TestChild(
+            Command::new(&ssh_link)
+                .args(["-F", "/dev/null", "-o", &proxy, "localhost"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stream = wait_for(|| match listener.accept() {
+            Ok(stream) => Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(error) => panic!("{error}"),
+        });
+        let peer = crate::ipc::local_stream_peer_pid(&stream).unwrap();
+        let (caller, facts) = read_requester_facts(peer, None, &helper).unwrap();
+        let judged = judge(&facts, "Password:");
+        assert_eq!(caller.pid, peer);
+        assert_eq!(judged.unknown, [Unknown::Caller]);
+        assert_eq!(judged.requester.program, "nc");
+        assert!(judged.command.unwrap().contains("nc -U"));
+
+        let replacement = dir.0.join("new-helper");
+        symlink("/usr/bin/nc", &replacement).unwrap();
+        fs::rename(&replacement, &helper).unwrap();
+        let (caller, facts) = read_requester_facts(peer, None, &helper).unwrap();
+        assert_eq!(caller.pid, child.0.id());
+        let judged = judge(&facts, "operator@localhost's password: ");
+        assert!(judged.requester.system);
+        assert_eq!(judged.unknown, [Unknown::Options]);
+        assert_eq!(judged.requester.path.as_deref(), Some(SYSTEM_SSH));
+        // Closing the connection releases nc, and the guard reaps ssh.
+        drop(stream);
+    }
+
+    struct WaitingSudo {
+        child: Child,
+        release: PathBuf,
+    }
+
+    impl Drop for WaitingSudo {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.release, b"");
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local sudo policy that invokes askpass"]
+    fn waiting_sudo_is_read_without_privilege_or_a_password() {
+        let dir = Scratch::new();
+        let helper = dir.0.join("helper");
+        // A bounded wait in the helper leaves sudo live while it is inspected.
+        fs::write(
+            &helper,
+            br#"#!/bin/bash
+printf '%s' "$1" > "$0.prompt"
+printf '%s %s\n' "$$" "$PPID" > "$0.pid"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    test -f "$0.release" && exit 1
+    /bin/sleep 0.5
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let before_spawn = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let mut sudo = WaitingSudo {
+            child: Command::new(SYSTEM_SUDO)
+                .env("SUDO_ASKPASS", &helper)
+                .args([
+                    "-k",
+                    "-A",
+                    "-p",
+                    "Permit this command? ",
+                    "--",
+                    "/usr/bin/printf",
+                    "%s",
+                    "two words",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+            release: helper.with_extension("release"),
+        };
+        let (peer, parent) = wait_for(|| {
+            let pids = fs::read_to_string(helper.with_extension("pid")).ok()?;
+            let mut words = pids.split_whitespace();
+            Some((
+                words.next()?.parse::<u32>().ok()?,
+                words.next()?.parse::<u32>().ok()?,
+            ))
+        });
+        // The script's executable is the shell. The test uses it in place of
+        // the installed helper binary while sudo performs the real call.
+        let (caller, facts) = read_requester_facts(peer, None, Path::new("/bin/bash")).unwrap();
+        assert!(
+            facts.own_helper,
+            "shell executable for the helper was not recognized"
+        );
+        let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+        let account = std::str::from_utf8(&account.stdout).unwrap().trim_end();
+        assert_ne!(account, "root");
+        assert_eq!(caller.pid, parent);
+        assert!(u128::from(caller.start_time) >= before_spawn);
+        assert_eq!(live_process_identity(caller.pid), Some(caller));
+        let ancestry = requester_process_placement(caller.pid)
+            .unwrap()
+            .ancestry
+            .unwrap();
+        assert!(ancestry.contains(&sudo.child.id()));
+        assert!(ancestry.contains(&std::process::id()));
+        assert!(matches!(facts.command, Some(CommandLine::Display(_))));
+        let prompt = fs::read_to_string(helper.with_extension("prompt")).unwrap();
+        assert_eq!(prompt, "Permit this command? ");
+        let judged = judge(&facts, &prompt);
+        assert!(judged.checked, "{judged:?}");
+        assert_eq!(judged.asks, Asks::Other);
+        assert_eq!(judged.requester.account.as_deref(), Some(account));
+        assert_eq!(judged.requester.path.as_deref(), Some(SYSTEM_SUDO));
+        assert_eq!(
+            judged.command.as_deref(),
+            Some("/usr/bin/sudo -k -A -p Permit this command?  -- /usr/bin/printf %s two words")
+        );
+        fs::write(&sudo.release, b"").unwrap();
+        assert!(!sudo.child.wait().unwrap().success());
+    }
+}

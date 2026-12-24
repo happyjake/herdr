@@ -757,6 +757,70 @@ fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
     })
 }
 
+#[cfg(test)]
+pub(super) mod password_request {
+    use super::{process_job_stat, process_job_stat_from_stat, process_ppid_and_comm_from_stat};
+    use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
+    use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt, path::PathBuf};
+
+    pub(in crate::platform) fn process(pid: u32) -> Option<Process> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let job = process_job_stat_from_stat(&stat)?;
+        let identity = identity(pid, job)?;
+        let (parent, name) = process_ppid_and_comm_from_stat(&stat)?;
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let mut uids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace();
+        Some(Process {
+            identity,
+            parent,
+            name,
+            real_uid: uids.next()?.parse().ok()?,
+            effective_uid: uids.next()?.parse().ok()?,
+        })
+    }
+
+    pub(in crate::platform) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
+        identity(pid, process_job_stat(pid)?)
+    }
+
+    fn identity(pid: u32, job: super::ProcessJobStat) -> Option<ProcessIdentity> {
+        (!matches!(job.state, 'Z' | 'X' | 'x')).then_some(ProcessIdentity {
+            pid,
+            start_time: job.start_time,
+        })
+    }
+
+    pub(in crate::platform) fn executable(pid: u32) -> io::Result<Executable> {
+        let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        let path = fs::read_link(&proc_exe)?;
+        Ok(Executable::new(path, proc_exe))
+    }
+
+    pub(in crate::platform) fn root_sudo_without_path(
+        caller: &Process,
+        exe: &io::Result<Executable>,
+    ) -> bool {
+        exe.as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+            && caller.name == "sudo"
+            && caller.effective_uid == 0
+            && process(caller.parent).is_some_and(|parent| parent.effective_uid != 0)
+    }
+
+    pub(in crate::platform) fn command(pid: u32, _name: &str) -> Option<CommandLine> {
+        let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let words = bytes
+            .strip_suffix(&[0])?
+            .split(|&byte| byte == 0)
+            .map(|word| OsString::from_vec(word.to_vec()))
+            .collect();
+        Some(CommandLine::Words(words))
+    }
+}
+
 pub(super) fn socket_peer_pid(fd: RawFd) -> Option<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;

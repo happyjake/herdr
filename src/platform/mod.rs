@@ -5,6 +5,265 @@
 
 pub(crate) mod named_file;
 
+// The request lifecycle will enable the reader when it is wired in.
+#[cfg(test)]
+pub(crate) mod password_request {
+    use std::{ffi::OsString, path::PathBuf};
+
+    pub(crate) const SYSTEM_SUDO: &str = "/usr/bin/sudo";
+    pub(crate) const SYSTEM_SSH: &str = "/usr/bin/ssh";
+
+    pub(crate) struct RequesterFacts {
+        pub(crate) own_helper: bool,
+        pub(crate) name: String,
+        pub(crate) path: Option<PathBuf>,
+        pub(crate) root_owned: bool,
+        pub(crate) root_sudo_without_path: bool,
+        pub(crate) command: Option<CommandLine>,
+        pub(crate) helper_user: Option<HelperUser>,
+        pub(crate) ssh_mark: bool,
+    }
+
+    pub(crate) enum CommandLine {
+        Words(Vec<OsString>),
+        Display(String),
+    }
+
+    pub(crate) struct HelperUser {
+        pub(crate) name: String,
+        pub(crate) home: PathBuf,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    mod native {
+        use super::{HelperUser, RequesterFacts, SYSTEM_SSH};
+        #[cfg(target_os = "linux")]
+        use crate::platform::linux::password_request as os;
+        #[cfg(target_os = "macos")]
+        use crate::platform::macos::password_request as os;
+        use crate::platform::{ExecutableFileIdentity, ProcessPlacement};
+        use std::{
+            collections::HashMap,
+            ffi::{CStr, OsStr},
+            fs,
+            io::Read,
+            os::unix::{ffi::OsStrExt, fs::MetadataExt},
+            path::{Path, PathBuf},
+            sync::{Arc, LazyLock, Mutex, OnceLock},
+        };
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(crate) struct ProcessIdentity {
+            pub(crate) pid: u32,
+            pub(crate) start_time: u64,
+        }
+
+        pub(in crate::platform) struct Process {
+            pub(in crate::platform) identity: ProcessIdentity,
+            pub(in crate::platform) parent: u32,
+            pub(in crate::platform) name: String,
+            pub(in crate::platform) real_uid: libc::uid_t,
+            #[cfg(target_os = "linux")]
+            pub(in crate::platform) effective_uid: libc::uid_t,
+        }
+
+        pub(in crate::platform) struct Executable {
+            path: PathBuf,
+            read_path: PathBuf,
+            metadata: Option<fs::Metadata>,
+        }
+
+        impl Executable {
+            pub(in crate::platform) fn new(path: PathBuf, read_path: PathBuf) -> Self {
+                let metadata = fs::metadata(&read_path).ok().filter(fs::Metadata::is_file);
+                Self {
+                    path,
+                    read_path,
+                    metadata,
+                }
+            }
+
+            fn identity(&self) -> Option<ExecutableFileIdentity> {
+                let metadata = self.metadata.as_ref()?;
+                Some(ExecutableFileIdentity::new(metadata.dev(), metadata.ino()))
+            }
+
+            fn root_owned(&self) -> bool {
+                self.metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+            }
+        }
+
+        /// Read on the connection worker. Process and account reads can block.
+        /// The peer PID must come from the local socket.
+        pub(crate) fn read_requester_facts(
+            peer_pid: u32,
+            server: Option<ExecutableFileIdentity>,
+            helper_path: &Path,
+        ) -> Option<(ProcessIdentity, RequesterFacts)> {
+            let peer = os::process(peer_pid)?;
+            let peer_exe = os::executable(peer_pid);
+            let own_helper = peer_exe
+                .as_ref()
+                .ok()
+                .and_then(Executable::identity)
+                .is_some_and(|running| {
+                    Some(running) == server
+                        || crate::platform::executable_file_identity(helper_path).ok()
+                            == Some(running)
+                });
+            let peer_identity = peer.identity;
+            let helper_user = own_helper.then(|| lookup_user(peer.real_uid)).flatten();
+            let (caller, executable) = if own_helper {
+                let parent = os::process(peer.parent)?;
+                (parent, os::executable(peer.parent))
+            } else {
+                (peer, peer_exe)
+            };
+            let pid = caller.identity.pid;
+            let command = os::command(pid, &caller.name);
+            #[cfg(target_os = "linux")]
+            let root_sudo_without_path = os::root_sudo_without_path(&caller, &executable);
+            #[cfg(target_os = "macos")]
+            let root_sudo_without_path = false;
+            let executable = executable.ok();
+            let root_owned = executable.as_ref().is_some_and(Executable::root_owned);
+            let ssh_mark = own_helper
+                && root_owned
+                && executable
+                    .as_ref()
+                    .is_some_and(|exe| exe.path == Path::new(SYSTEM_SSH) && cached_ssh_mark(exe));
+            if live_process_identity(pid) != Some(caller.identity)
+                || (own_helper && live_process_identity(peer_pid) != Some(peer_identity))
+            {
+                return None;
+            }
+            let facts = RequesterFacts {
+                own_helper,
+                name: caller.name,
+                path: executable.map(|exe| exe.path),
+                root_owned,
+                root_sudo_without_path,
+                command,
+                helper_user,
+                ssh_mark,
+            };
+            Some((caller.identity, facts))
+        }
+
+        pub(crate) fn live_process_identity(pid: u32) -> Option<ProcessIdentity> {
+            os::live_identity(pid)
+        }
+
+        /// Placement for password requests can follow parent links through a
+        /// privileged process whose terminal information is inaccessible.
+        pub(crate) fn requester_process_placement(pid: u32) -> Option<ProcessPlacement> {
+            crate::platform::process_placement_with(pid, |pid| {
+                crate::platform::process_parent_and_tty(pid)
+                    .or_else(|| Some((os::process(pid)?.parent, None)))
+            })
+        }
+
+        fn lookup_user(uid: libc::uid_t) -> Option<HelperUser> {
+            let mut size = 1024;
+            loop {
+                let mut buf = vec![0; size];
+                let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
+                let mut result = std::ptr::null_mut();
+                // SAFETY: All pointers refer to writable storage. Successful
+                // lookups return strings backed by buf, copied before it drops.
+                let error = unsafe {
+                    libc::getpwuid_r(
+                        uid,
+                        user.as_mut_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut result,
+                    )
+                };
+                if error == libc::ERANGE && size < 1024 * 1024 {
+                    size *= 2;
+                    continue;
+                }
+                if error != 0 || result.is_null() {
+                    return None;
+                }
+                // SAFETY: A successful non-null result initializes user.
+                let user = unsafe { user.assume_init() };
+                if user.pw_name.is_null() || user.pw_dir.is_null() {
+                    return None;
+                }
+                // SAFETY: The lookup supplies NUL-terminated name and home strings.
+                let (name, home) =
+                    unsafe { (CStr::from_ptr(user.pw_name), CStr::from_ptr(user.pw_dir)) };
+                return Some(HelperUser {
+                    name: name.to_str().ok()?.to_owned(),
+                    home: OsStr::from_bytes(home.to_bytes()).into(),
+                });
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct FileStamp {
+            dev: u64,
+            ino: u64,
+            ctime: i64,
+            ctime_nsec: i64,
+        }
+
+        impl From<&fs::Metadata> for FileStamp {
+            fn from(meta: &fs::Metadata) -> Self {
+                Self {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                }
+            }
+        }
+
+        type MarkCache = Mutex<HashMap<FileStamp, Arc<OnceLock<bool>>>>;
+        static SSH_MARKS: LazyLock<MarkCache> = LazyLock::new(Mutex::default);
+
+        pub(in crate::platform) fn cached_ssh_mark(exe: &Executable) -> bool {
+            let Some(stamp) = exe.metadata.as_ref().map(FileStamp::from) else {
+                return false;
+            };
+            let mark = SSH_MARKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(stamp)
+                .or_default()
+                .clone();
+            // The map lock is released before file I/O.
+            *mark.get_or_init(|| read_ssh_mark(&exe.read_path, stamp).unwrap_or(false))
+        }
+
+        fn read_ssh_mark(path: &Path, stamp: FileStamp) -> std::io::Result<bool> {
+            let mut file = fs::File::open(path)?;
+            if FileStamp::from(&file.metadata()?) != stamp {
+                return Ok(false);
+            }
+            let mark = b"(%s@%s) %s\0";
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes.windows(mark.len()).any(|candidate| candidate == mark))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::platform) use native::{cached_ssh_mark, Executable, Process};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) use native::{
+        live_process_identity, read_requester_facts, requester_process_placement, ProcessIdentity,
+    };
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "../password_request/process_tests.rs"]
+mod password_request_process_tests;
+
 #[cfg(target_os = "macos")]
 pub(crate) fn lower_background_thread_priority() {
     // SAFETY: This only changes the current thread's QoS.
@@ -1017,8 +1276,16 @@ pub fn is_shared_agent_daemon_argv(argv: &[String]) -> bool {
 /// Placement of a live process, or `None` when it cannot be read.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn process_placement(pid: u32) -> Option<ProcessPlacement> {
-    let (parent, tty) = process_parent_and_tty(pid)?;
-    let ancestry = process_ancestry(pid, parent);
+    process_placement_with(pid, process_parent_and_tty)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_placement_with(
+    pid: u32,
+    parent_and_tty: impl Fn(u32) -> Option<(u32, Option<u64>)>,
+) -> Option<ProcessPlacement> {
+    let (parent, tty) = parent_and_tty(pid)?;
+    let ancestry = process_ancestry(pid, parent, parent_and_tty);
     let shared_daemon = ancestry.as_ref().and_then(|chain| {
         chain.iter().copied().find(|&link| {
             link > 1 && process_argv(link).is_some_and(|argv| is_shared_agent_daemon_argv(&argv))
@@ -1032,7 +1299,11 @@ pub fn process_placement(pid: u32) -> Option<ProcessPlacement> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn process_ancestry(pid: u32, parent: u32) -> Option<Vec<u32>> {
+fn process_ancestry(
+    pid: u32,
+    parent: u32,
+    parent_and_tty: impl Fn(u32) -> Option<(u32, Option<u64>)>,
+) -> Option<Vec<u32>> {
     let mut chain = vec![pid];
     let mut current = parent;
     for _ in 0..MAX_PROCESS_ANCESTRY {
@@ -1040,7 +1311,7 @@ fn process_ancestry(pid: u32, parent: u32) -> Option<Vec<u32>> {
         if current <= 1 {
             return Some(chain);
         }
-        current = process_parent_and_tty(current)?.0;
+        current = parent_and_tty(current)?.0;
     }
     None
 }
