@@ -108,10 +108,14 @@ impl RealPane {
     }
 
     fn launch_password(&self, tcp: &TcpListener) -> PaneCommand {
+        self.launch_ssh_password("/usr/bin/ssh", tcp)
+    }
+
+    fn launch_ssh_password(&self, program: &str, tcp: &TcpListener) -> PaneCommand {
         let mut args = ssh::ssh_options(tcp);
         args.extend(ssh::password_options().map(str::to_owned));
         args.extend(["fixture@127.0.0.1".into(), "true".into()]);
-        self.launch("/usr/bin/ssh", &args)
+        self.launch(program, &args)
     }
 
     fn command_stderr(&self) -> String {
@@ -359,8 +363,20 @@ fn real_pane_ssh_authenticates_and_the_answer_stays_out_of_records() {
 #[test]
 fn real_pane_decline_ends_ssh_without_a_remote_password_attempt() {
     let pane = RealPane::new();
+    assert_decline_ends_ssh(&pane, "/usr/bin/ssh");
+}
+
+#[test]
+fn real_pane_decline_ends_ssh_started_through_an_alias() {
+    let pane = RealPane::new();
+    let alias = pane.fixture.dir.join("fixture-client");
+    symlink("/usr/bin/ssh", &alias).unwrap();
+    assert_decline_ends_ssh(&pane, alias.to_str().unwrap());
+}
+
+fn assert_decline_ends_ssh(pane: &RealPane, program: &str) {
     let tcp = ssh::loopback();
-    let command = pane.launch_password(&tcp);
+    let command = pane.launch_ssh_password(program, &tcp);
     let remote = ssh::password_server(&pane.fixture, &tcp, &ssh::password());
     let request = pane.open();
     assert_system_ssh(&request);

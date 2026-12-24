@@ -132,6 +132,10 @@ pub(crate) mod password_request {
             }
         }
 
+        pub(in crate::platform) fn executable_path(pid: u32) -> Option<PathBuf> {
+            os::executable(pid).ok().map(|exe| exe.path)
+        }
+
         /// Read on the connection worker. Process and account reads can block.
         /// The peer identity must come from the local socket's peer PID.
         pub(crate) fn read_requester_facts(
@@ -293,9 +297,16 @@ pub(crate) mod password_request {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(in crate::platform) use native::cached_ssh_mark;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(in crate::platform) use native::executable_path;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) use native::read_requester_facts;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::platform) use native::{Executable, Process};
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    pub(in crate::platform) fn executable_path(_pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn parent(pid: u32) -> Option<u32> {

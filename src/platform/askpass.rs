@@ -18,6 +18,17 @@ fn parent_pid() -> u32 {
     unsafe { libc::getppid() as u32 }
 }
 
+fn is_ssh(pid: u32, kernel_name_is_ssh: impl FnOnce() -> bool) -> bool {
+    // The kernel's short name can be the symlink used to start SSH.
+    match super::password_request::executable_path(pid)
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+    {
+        Some(name) => name == "ssh",
+        None => kernel_name_is_ssh(),
+    }
+}
+
 pub(crate) struct Caller {
     pid: u32,
     name: Option<String>,
@@ -28,7 +39,7 @@ impl Caller {
     pub(crate) fn capture() -> Self {
         let pid = parent_pid();
         let name = super::process_name_and_parent(pid).map(|(name, _)| name);
-        let ssh_start = (name.as_deref() == Some("ssh"))
+        let ssh_start = is_ssh(pid, || name.as_deref() == Some("ssh"))
             .then(|| super::process_start_token(pid))
             .flatten();
         Self {
@@ -54,7 +65,9 @@ impl Caller {
         if let Some(start) = self.ssh_start {
             if self.is_still_parent()
                 && super::process_start_token(self.pid) == Some(start)
-                && super::process_name_and_parent(self.pid).is_some_and(|(name, _)| name == "ssh")
+                && is_ssh(self.pid, || {
+                    super::process_name_and_parent(self.pid).is_some_and(|(name, _)| name == "ssh")
+                })
                 && self.is_still_parent()
             {
                 super::signal_processes(&[self.pid], super::Signal::Terminate);
