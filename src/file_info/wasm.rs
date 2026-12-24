@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{display, Malformed, Source};
+use super::{display, Malformed, Names, Source, MAX_INFO_BYTES};
 use crate::api::schema::{FormatInfo, InfoCell, InfoPage, InfoPart, InfoRow};
 
 const MAGIC: &[u8] = b"\0asm";
@@ -19,12 +19,45 @@ pub(super) fn matches(head: &[u8]) -> bool {
 
 type Row = Vec<Option<InfoCell>>;
 
+/// Rows on their way into a table, kept only as far as one info can carry
+/// them and counted to the end, as [`Names`] does for a list.
+#[derive(Default)]
+struct Rows {
+    kept: Vec<Row>,
+    kept_bytes: usize,
+    total: u64,
+}
+
+impl Rows {
+    fn push(&mut self, row: Row) {
+        // The least JSON the row takes, with its brackets, quotes and commas.
+        let cells = row.iter().map(|cell| match cell {
+            Some(InfoCell::Text(text)) => text.len() + 3,
+            Some(InfoCell::Number(_)) | None => 2,
+        });
+        self.kept_bytes = self.kept_bytes.saturating_add(cells.sum::<usize>() + 2);
+        if self.kept_bytes <= MAX_INFO_BYTES {
+            self.kept.push(row);
+        }
+        self.total += 1;
+    }
+
+    fn into_table(self, columns: &[&str]) -> InfoPart {
+        InfoPart::Table {
+            title: None,
+            columns: columns.iter().map(|&column| column.into()).collect(),
+            total: (self.total > self.kept.len() as u64).then_some(self.total),
+            rows: self.kept,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Found {
-    imports: Vec<Row>,
-    exports: Vec<Row>,
-    memories: Vec<String>,
-    custom: Vec<Row>,
+    imports: Rows,
+    exports: Rows,
+    memories: Names,
+    custom: Rows,
     /// The modules a component holds.
     modules: u64,
 }
@@ -52,8 +85,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             (_, 0) => found.custom.push(custom(source, start, len)?),
             (false, 2) => section(source, start, len, |rest| found.import(rest))?,
             (false, 5) => section(source, start, len, |rest| {
-                let memory = memory(rest)?;
-                found.memories.push(memory);
+                found.memories.push(memory(rest)?.as_bytes());
                 Ok(())
             })?,
             (false, 7) => section(source, start, len, |rest| {
@@ -104,7 +136,10 @@ impl Found {
                 value_type(rest)?;
                 limits(rest)?;
             }
-            2 => self.memories.push(memory(rest)? + ", imported"),
+            2 => {
+                let memory = memory(rest)? + ", imported";
+                self.memories.push(memory.as_bytes());
+            }
             3 => {
                 value_type(rest)?;
                 rest.byte()?;
@@ -237,8 +272,16 @@ fn component_kind(kind: u8) -> Result<&'static str, Malformed> {
 fn extern_type(rest: &mut Bytes) -> Result<&'static str, Malformed> {
     let kind = component_kind(rest.byte()?)?;
     match kind {
-        "module" | "value" => {
+        "module" => {
             rest.byte()?;
+            rest.number()?;
+        }
+        "value" => {
+            // The format's text puts a byte here that says whether an index
+            // or a type follows. Encoders write the type alone.
+            if matches!(rest.0, [0 | 1, ..]) {
+                rest.byte()?;
+            }
             rest.number()?;
         }
         "type" => {
@@ -260,7 +303,7 @@ fn text(text: impl Into<String>) -> Option<InfoCell> {
 
 fn info(component: bool, version: u8, found: Found) -> FormatInfo {
     let mut pages = BTreeMap::new();
-    let mut page = |key: &str, title: &str, count: usize, part: InfoPart| {
+    let mut page = |key: &str, title: &str, count: u64, part: InfoPart| {
         if count == 0 {
             return InfoRow::new(title, "none");
         }
@@ -272,12 +315,6 @@ fn info(component: bool, version: u8, found: Found) -> FormatInfo {
             },
         );
         InfoRow::new(title, count.to_string()).to(key)
-    };
-    let table = |columns: &[&str], rows: Vec<Row>| InfoPart::Table {
-        title: None,
-        columns: columns.iter().map(|&column| column.into()).collect(),
-        rows,
-        total: None,
     };
 
     let mut rows = vec![InfoRow::new("Version", version.to_string())];
@@ -292,35 +329,31 @@ fn info(component: bool, version: u8, found: Found) -> FormatInfo {
     rows.push(page(
         "imports",
         "Imports",
-        found.imports.len(),
-        table(columns, found.imports),
+        found.imports.total,
+        found.imports.into_table(columns),
     ));
     rows.push(page(
         "exports",
         "Exports",
-        found.exports.len(),
-        table(&["Name", "Kind"], found.exports),
+        found.exports.total,
+        found.exports.into_table(&["Name", "Kind"]),
     ));
     if !component {
-        rows.push(match <[String; 1]>::try_from(found.memories) {
-            Ok([memory]) => InfoRow::new("Memory", memory),
-            Err(memories) => page(
+        rows.push(match found.memories.kept.as_slice() {
+            [memory] => InfoRow::new("Memory", memory),
+            _ => page(
                 "memories",
                 "Memories",
-                memories.len(),
-                InfoPart::List {
-                    title: None,
-                    items: memories,
-                    total: None,
-                },
+                found.memories.total,
+                found.memories.into_list(None),
             ),
         });
     }
     rows.push(page(
         "custom",
         "Custom sections",
-        found.custom.len(),
-        table(&["Name", "Bytes"], found.custom),
+        found.custom.total,
+        found.custom.into_table(&["Name", "Bytes"]),
     ));
     let kind = if component { "component" } else { "module" };
     FormatInfo {
@@ -462,6 +495,82 @@ mod tests {
                 ],
                 total: None,
             }]
+        );
+    }
+
+    #[test]
+    fn long_sections_are_counted_whole_and_kept_only_in_part() {
+        const COUNT: u32 = 200_000;
+        let number = |mut number: u32| {
+            let mut bytes = Vec::new();
+            while number > 0x7f {
+                bytes.push(number as u8 | 0x80);
+                number >>= 7;
+            }
+            bytes.push(number as u8);
+            bytes
+        };
+        let mut file = [MAGIC, &MODULE].concat();
+        // Functions with no name, and memories of one page.
+        for (id, item) in [(2, &[0; 4][..]), (5, &[0, 1]), (7, &[0; 3])] {
+            let body = [number(COUNT), item.repeat(COUNT as usize)].concat();
+            file.push(id);
+            file.extend(number(body.len() as u32));
+            file.extend(body);
+        }
+        // Custom sections, which hold only an empty name.
+        file.extend([0, 1, 0].repeat(COUNT as usize));
+        let info = read(&file).unwrap();
+        for (row, page) in [
+            (1, "imports"),
+            (2, "exports"),
+            (3, "memories"),
+            (4, "custom"),
+        ] {
+            assert_eq!(rows(&info)[row].1, "200000", "{page}");
+            let part = &info.pages[page].parts[0];
+            let (kept, total) = match part {
+                InfoPart::Table { rows, total, .. } => (rows.len(), *total),
+                InfoPart::List { items, total, .. } => (items.len(), *total),
+                _ => unreachable!(),
+            };
+            assert_eq!(total, Some(COUNT.into()), "{page}");
+            assert!(kept < COUNT as usize, "{page}: {kept}");
+            // As much as an info can carry is there for the cut to choose from.
+            assert!(
+                serde_json::to_vec(part).unwrap().len() > super::super::MAX_INFO_BYTES,
+                "{page}: {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_components_value_imports_are_read_to_their_end() {
+        let imports = |body: &[u8]| -> Result<Vec<Row>, Malformed> {
+            let mut file = [MAGIC, &COMPONENT, &[10, body.len() as u8]].concat();
+            file.extend(body);
+            let info = read(&file)?;
+            let InfoPart::Table { rows, .. } = &info.pages["imports"].parts[0] else {
+                panic!("{info:?}");
+            };
+            Ok(rows.clone())
+        };
+        let value = vec![text("x"), text("value")];
+        // A 32-bit integer as encoders write it, and as the format's text does.
+        assert_eq!(imports(b"\x01\x00\x01x\x02\x79"), Ok(vec![value.clone()]));
+        assert_eq!(
+            imports(b"\x01\x00\x01x\x02\x01\x79"),
+            Ok(vec![value.clone()])
+        );
+        // The import after one is whole.
+        let function = vec![text("f"), text("function")];
+        assert_eq!(
+            imports(b"\x02\x00\x01x\x02\x79\x00\x01f\x01\x00"),
+            Ok(vec![value.clone(), function.clone()])
+        );
+        assert_eq!(
+            imports(b"\x02\x00\x01x\x02\x00\x05\x00\x01f\x01\x00"),
+            Ok(vec![value, function])
         );
     }
 
