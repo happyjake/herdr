@@ -32,7 +32,8 @@ pub(crate) struct Container {
     /// The word clients see.
     pub(crate) name: &'static str,
     /// Hand every entry to the tree, or say why the archive does not read.
-    /// `Ok(true)` is a walk that ended early.
+    /// `Ok(true)` and [`Stop::Eof`] are a walk that ended early: what it gave
+    /// until then is listed as cut.
     walk: fn(Source, &mut Tree) -> Parsed<bool>,
 }
 
@@ -82,6 +83,9 @@ pub(crate) struct Listing {
     /// Folders first, then files, each by name in byte order.
     pub(crate) entries: Vec<Listed>,
     pub(crate) more: bool,
+    /// The archive ended before its own end, or cannot be read to it. All of
+    /// this answer is made from the entries before that point.
+    pub(crate) cut: bool,
 }
 
 /// Where an entry is in its archive, with `.` and `..` followed.
@@ -121,11 +125,15 @@ pub(crate) struct Facts {
 impl Container {
     pub(super) fn list(&self, file: Source, question: &Question) -> Parsed<Listing> {
         let mut tree = Tree::new(TREE_BYTES);
-        if (self.walk)(file, &mut tree)? {
-            // A part of the list is never given as if it were the whole.
+        let cut = match (self.walk)(file, &mut tree) {
+            Ok(cut) => cut,
+            Err(Stop::Eof) => true,
+            Err(stop) => return Err(stop),
+        };
+        if cut && !tree.read {
             return Err(Stop::Invalid);
         }
-        Ok(tree.answer(question))
+        Ok(tree.answer(question, cut))
     }
 }
 
@@ -144,6 +152,8 @@ fn folder(path: &[u8]) -> &[u8] {
 /// included.
 struct Tree {
     nodes: HashMap<Vec<u8>, Node>,
+    /// Whether the archive gave any entry, its own top folder included.
+    read: bool,
     total: Option<u64>,
     room: usize,
 }
@@ -199,6 +209,7 @@ impl Sink for Tree {
             text,
             spelling,
         } = resolve(&stored, &name)?;
+        self.read = true;
         if path.is_empty() {
             // The archive's own top folder.
             return Ok(true);
@@ -264,6 +275,7 @@ impl Tree {
     fn new(room: usize) -> Self {
         Self {
             nodes: HashMap::new(),
+            read: false,
             total: None,
             room,
         }
@@ -296,7 +308,7 @@ impl Tree {
         Ok(())
     }
 
-    fn answer(self, question: &Question) -> Listing {
+    fn answer(self, question: &Question, cut: bool) -> Listing {
         let nodes = self
             .nodes
             .iter()
@@ -325,8 +337,8 @@ impl Tree {
         found.truncate(MAX_ENTRIES);
         Listing {
             total: match question {
-                Question::Folder(_) => self.total,
-                Question::Search(_) => None,
+                Question::Folder(_) if !cut => self.total,
+                _ => None,
             },
             entries: found
                 .into_iter()
@@ -345,6 +357,7 @@ impl Tree {
                 })
                 .collect(),
             more,
+            cut,
         }
     }
 }

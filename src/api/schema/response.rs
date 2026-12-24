@@ -370,6 +370,10 @@ pub enum ResponseResult {
         entries: Vec<super::PaneFileEntry>,
         /// The folder, or the search, holds more than was sent.
         more: bool,
+        /// The archive ended before its own end. Only the entries read until
+        /// then are listed, counted and searched.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     PaneFileTicket {
         ticket: String,

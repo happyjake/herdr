@@ -37,7 +37,14 @@ fn read_index(bytes: &[u8], format: Format) -> (Option<PaneFileArchive>, u64) {
         bytes: Cursor::new(bytes),
         read: &mut read,
     };
-    let archive = index(source, prefix, bytes.len() as u64, format, ENTRY_JSON_BYTES);
+    let archive = index(
+        source,
+        prefix,
+        bytes.len() as u64,
+        format,
+        ENTRY_JSON_BYTES,
+        false,
+    );
     (archive, read)
 }
 

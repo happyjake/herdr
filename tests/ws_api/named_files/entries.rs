@@ -545,6 +545,12 @@ fn named_file_entry_ids_have_a_table_of_their_own() {
     large.version = fixture.request("pane.file.stat", stat)["result"]["version"].clone();
     assert_eq!(large.refusal(json!({"dir":first})), "file_changed");
     let current = large.list(json!({}));
+    // Also when the file is no archive any more.
+    fs::write(fixture.home.join("large.zip"), "words\n").unwrap();
+    let stat = json!({"pane_id":large.pane,"file_id":large.id});
+    large.version = fixture.request("pane.file.stat", stat)["result"]["version"].clone();
+    assert_eq!(large.refusal(json!({"dir":first})), "file_changed");
+    assert_eq!(large.refusal(json!({})), "archive_malformed");
     assert_ne!(entry(&current, "d00")["id"], *first);
 }
 
@@ -580,6 +586,11 @@ fn named_file_reads_take_no_entry_id_yet() {
         ),
         ("pane.file.related", json!({"pane_id":pane,"file_id":id})),
         ("pane.file.history", json!({"pane_id":pane,"file_id":id})),
+        ("pane.line.change", with(json!({"line":1}))),
+        (
+            "pane.commit.change",
+            json!({"pane_id":pane,"file_id":id,"id":"c_unknown"}),
+        ),
         (
             "pane.name.find",
             json!({"pane_id":pane,"file_id":id,"name":"words"}),
@@ -658,18 +669,23 @@ fn named_file_entries_refuse_what_does_not_read_whole() {
         .rposition(|at| at == b"PK\x01\x02")
         .unwrap();
     broken[second] = b'X';
-    let mut cut = Vec::new();
-    fixtures::tar_entry(&mut cut, b"first", b'0', b"abc");
-    cut.extend(fixtures::tar_header(b"last", 4096, b'0'));
-    cut.extend(b"partial payload");
+    // The second header is damaged: this one does not merely end early.
+    let mut damaged = tar(&[("first", Some(b"abc")), ("last", Some(b"abc"))]);
+    damaged[1024] ^= 1;
+    let headless = &fixtures::gzip(&tar(&[("first", Some(b"abc"))]))[..20];
     // Every entry brings 128 folders of its own, each with a long path.
     let deep: Vec<_> = (0..400)
         .map(|n| format!("{n:030}/").repeat(128) + "end")
         .collect();
     let files: &[(&str, &[u8], &str)] = &[
         ("broken.zip", &broken, "archive_malformed"),
-        ("cut.tar", &cut, "archive_malformed"),
-        ("cut.tgz", &fixtures::gzip(&cut), "archive_malformed"),
+        ("damaged.tar", &damaged, "archive_malformed"),
+        (
+            "damaged.tgz",
+            &fixtures::gzip(&damaged),
+            "archive_malformed",
+        ),
+        ("headless.tgz", headless, "archive_malformed"),
         ("notes.txt", b"words\n", "archive_malformed"),
         ("deep.zip", &zip(&named(&deep)), "archive_too_large"),
         (
@@ -689,6 +705,195 @@ fn named_file_entries_refuse_what_does_not_read_whole() {
     }
     let archive = Archive::new(&fixture, "good.zip", &good);
     assert_eq!(archive.list(json!({}))["total"], 2);
+}
+
+#[test]
+fn named_file_entries_list_what_an_interrupted_archive_holds() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // Content that does not pack, so that half of a gzip holds an entry.
+    let mut state = 1_u32;
+    let noise: Vec<u8> = (0..4096)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let mut whole = tar(&[
+        ("docs/first.txt", Some(b"abc")),
+        ("docs/last.bin", Some(&noise)),
+    ]);
+    let end = whole.len();
+    let gzip = fixtures::gzip(&whole);
+    whole.truncate(end - 1024);
+    let both = ["first.txt", "last.bin"];
+    let cases: &[(&str, &[u8], &[&str])] = &[
+        ("payload.tar", &whole[..3000], &both),
+        ("padding.tar", &whole[..600], &both[..1]),
+        ("header.tar", &whole[..1100], &both[..1]),
+        ("boundary.tar", &whole[..1024], &both[..1]),
+        ("no-end.tar", &whole, &both),
+        ("payload.tgz", &gzip[..gzip.len() / 2], &both),
+        ("header.tgz", &fixtures::gzip(&whole[..1100]), &both[..1]),
+        ("trailer.tgz", &gzip[..gzip.len() - 4], &both),
+    ];
+    for (name, bytes, _) in cases {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let archives = Archive::all(
+        &fixture,
+        &cases.iter().map(|case| case.0).collect::<Vec<_>>(),
+    );
+    for (archive, (name, _, held)) in archives.iter().zip(cases) {
+        let open = |accept: Value| {
+            fixture.request(
+                "pane.file.open",
+                json!({"pane_id":archive.pane,"file_id":archive.id,"preview":2,"accept":accept}),
+            )["result"]
+                .clone()
+        };
+        let opened = open(json!(["entries"]));
+        assert_eq!(opened["listing"], "open", "{name}");
+        assert_eq!(opened["file"]["kind"], "archive", "{name}");
+        // Without the listing the reply is what it always was.
+        let flat = name.starts_with("payload");
+        let kind = if flat { "archive" } else { "other" };
+        assert_eq!(open(json!([]))["file"]["kind"], kind, "{name}");
+
+        let top = archive.list(json!({}));
+        assert_eq!(names(&top), ["docs"], "{name}");
+        assert_eq!((&top["cut"], &top["more"]), (&json!(true), &json!(false)));
+        assert!(top.get("total").is_none());
+        let docs = archive.folder("docs");
+        assert_eq!((names(&docs), &docs["cut"]), (held.to_vec(), &json!(true)));
+        assert_eq!(archive.folder("docs"), docs, "{name}");
+        let found = archive.list(json!({"query":"first"}));
+        assert_eq!(
+            (names(&found), &found["cut"]),
+            (vec!["first.txt"], &json!(true))
+        );
+        assert_eq!(found["entries"][0]["id"], docs["entries"][0]["id"]);
+    }
+    let whole = Archive::new(&fixture, "whole.tgz", &gzip);
+    assert!(whole.list(json!({})).get("cut").is_none());
+}
+
+/// A tar of files with these names, each as long as its place in the list.
+fn tar_of_bytes(names: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        fixtures::tar_entry(&mut bytes, name, b'0', &b"abcdef"[..n + 1]);
+    }
+    bytes.extend([0; 1024]);
+    bytes
+}
+
+#[test]
+fn named_file_entries_keep_names_apart_that_show_the_same() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let stored: [&[u8]; 5] = [b"d/\x80", b"d/\x81", b"\xfe/in", b"\xff/other", b"d/\x80"];
+    let tar = tar_of_bytes(&stored);
+    let entries: Vec<_> = stored
+        .iter()
+        .map(|&name| (name, 1 << 11, &[][..]))
+        .collect();
+    let zip = fixtures::zip_with_metadata(&entries, 0);
+    for (name, bytes) in [("odd.tar", tar), ("odd.zip", zip)] {
+        let archive = Archive::new(&fixture, name, &bytes);
+        let top = archive.list(json!({}));
+        assert_eq!(names(&top), ["d", "\u{fffd}", "\u{fffd}"], "{name}");
+        assert_eq!(entry(&top, "d")["count"], 2, "{name}");
+        assert_eq!(archive.list(json!({})), top, "{name}");
+        // Each folder lists its own content.
+        let held: Vec<_> = top["entries"].as_array().unwrap()[1..]
+            .iter()
+            .map(|folder| {
+                let listing = archive.list(json!({"dir":folder["id"]}));
+                assert_eq!(folder["count"], 1);
+                names(&listing).join(",")
+            })
+            .collect();
+        assert_eq!(held, ["in", "other"], "{name}");
+
+        let folder = archive.folder("d");
+        assert_eq!(names(&folder), ["\u{fffd}", "\u{fffd}"], "{name}");
+        let rows = &folder["entries"];
+        assert_ne!(rows[0]["id"], rows[1]["id"], "{name}");
+        if name == "odd.tar" {
+            // The one stored twice is still one entry, and the later.
+            assert_eq!((&rows[0]["size"], &rows[1]["size"]), (&json!(5), &json!(2)));
+        }
+        let found = archive.list(json!({"query":"\u{fffd}"}));
+        let mut ids: Vec<_> = found["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "{name}");
+        assert!(ids.contains(&rows[0]["id"].as_str().unwrap()));
+    }
+
+    // Names in the Windows code page for Chinese, not marked as UTF-8.
+    let bytes = fixtures::zip(&[b"\xd6\xd0/\xce\xc4", b"\xd6\xd0/\xce\xc5"], 0);
+    let archive = Archive::new(&fixture, "chinese.zip", &bytes);
+    let top = archive.list(json!({}));
+    assert_eq!(top["entries"][0]["count"], 2);
+    let folder = archive.list(json!({"dir":top["entries"][0]["id"]}));
+    assert_eq!(names(&folder).len(), 2);
+}
+
+#[test]
+fn named_file_entries_judge_a_path_as_stored_and_as_resolved() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let contents: &[Content<'_>] = &[
+        (".ssh/../known.txt", Some(b"abc")),
+        ("ssh/../free.txt", Some(b"abc")),
+        ("/Library/Containers/../moved.txt", Some(b"abc")),
+        ("a/../.ssh/config", Some(b"abc")),
+        ("plans/../notes.txt", Some(b"abc")),
+        ("plans/../open/", None),
+        ("open/inside.txt", Some(b"abc")),
+        ("plans/../twice.txt", Some(b"abc")),
+        ("twice.txt", Some(b"abc")),
+    ];
+    let secret = |archive: &Archive<'_>, rows: usize, locked: &[&str]| {
+        let top = archive.list(json!({}));
+        for entry in top["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            assert_eq!(entry["secret"] == true, locked.contains(&name), "{entry}");
+            assert_eq!(entry.get("id").is_none(), locked.contains(&name), "{entry}");
+        }
+        assert_eq!(names(&top).len(), rows);
+        top
+    };
+    let zipped = Archive::new(&fixture, "spelled.zip", &zip(contents));
+    let tarred = Archive::new(&fixture, "spelled.tar", &tar(contents));
+    let windows = fixtures::zip(&[b"plans\\..\\notes.txt", b"free.txt"], 0);
+    let windows = Archive::new(&fixture, "windows.zip", &windows);
+    let always = [".ssh", "known.txt"];
+    let before = secret(&zipped, 7, &always);
+    secret(&tarred, 7, &always);
+    secret(&windows, 2, &[]);
+    // Shapes of the home folder hold at the top of the stored path too.
+    let moved = zipped.folder("Library");
+    assert_eq!(entry(&moved, "moved.txt")["secret"], true);
+    let open = &entry(&before, "open")["id"];
+    assert_eq!(names(&zipped.list(json!({"dir":open}))), ["inside.txt"]);
+
+    fixture.reload("extra_secrets = [\"plans\"]\n");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while zipped.ask(json!({"dir":open}))["error"]["code"] != "entry_refused" {
+        assert!(Instant::now() < deadline, "the folder is still listed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let locked = [".ssh", "known.txt", "notes.txt", "open"];
+    secret(&zipped, 7, &locked);
+    secret(&tarred, 7, &locked);
+    secret(&windows, 2, &["notes.txt"]);
 }
 
 /// A zip whose index is mostly comments, written as holes.

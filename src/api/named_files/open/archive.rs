@@ -73,7 +73,7 @@ pub(super) fn preview(
     )?
     .len();
     let budget = ENTRY_JSON_BYTES.min(MAX_INITIAL_REQUEST_BYTES.saturating_sub(overhead + 2));
-    if let Some(archive) = index(source, prefix, file.size, format, budget) {
+    if let Some(archive) = index(source, prefix, file.size, format, budget, listing.is_some()) {
         let reply = encode_with(
             id,
             archive_file,
@@ -112,6 +112,8 @@ fn index(
     size: u64,
     format: Format,
     budget: usize,
+    // Whether an archive that ends early is one all the same.
+    cut: bool,
 ) -> Option<PaneFileArchive> {
     let source = Source {
         reader,
@@ -132,6 +134,7 @@ fn index(
     } {
         Ok(more) => more,
         Err(Stop::Limit) => true,
+        Err(Stop::Eof) if cut && !index.entries.is_empty() => true,
         Err(Stop::Invalid | Stop::Eof) => return None,
     };
     Some(PaneFileArchive {

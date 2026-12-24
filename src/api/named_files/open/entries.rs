@@ -199,6 +199,7 @@ impl OpenState {
             total,
             entries,
             mut more,
+            cut,
         } = listing?;
 
         let answer = |entries, more| ResponseResult::PaneFileEntries {
@@ -206,6 +207,7 @@ impl OpenState {
             total,
             entries,
             more,
+            cut,
         };
         // The line feed of the local socket and the last brace need room too.
         let envelope = encode_result(id, answer(Vec::new(), false))?.len() + 2;

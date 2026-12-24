@@ -17546,6 +17546,10 @@
                   "description": "The kind of archive, an open set of words such as `zip`.",
                   "type": "string"
                 },
+                "cut": {
+                  "description": "The archive ended before its own end. Only the entries read until\nthen are listed, counted and searched.",
+                  "type": "boolean"
+                },
                 "entries": {
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/PaneFileEntry"

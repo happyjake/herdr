@@ -2667,16 +2667,26 @@ names of the folders above them. It ignores case until the query holds a
 capital. Each match has `path`, the folders above it joined by `/`.
 
 A reply holds at most 500 entries, and fewer when their names are very long.
-`more` is true when the folder or the search holds more. `name` and `path`
-are display text, cleaned as the archive index above is, and never name a
-file on disk. `.` and `..` in a stored path are followed inside the archive
+`more` is true when the folder or the search holds more.
+
+`cut: true` says that a tar ended before its own end, such as an interrupted
+download, or that its rest cannot be read. The reply then lists, counts, and
+searches the entries read until there, and their ids work like any others. It
+has no `total`. The field is absent for a whole archive. With
+`accept: ["entries"]`, an open names such a file an `archive` when at least
+one entry can be read.
+
+`name` and `path` are display text, cleaned as the archive index above is,
+and never name a file on disk. `.` and `..` in a stored path are followed inside the archive
 and never lead above its top. When two entries have one path, the later one
-is listed.
+is listed. Paths are compared by the bytes the archive stores, so two entries
+whose names are not valid text can show the same `name` with an `id` each.
 
 An entry whose path inside the archive has a secret's shape has `secret:
 true` and no `id`, and so has everything in a secret folder. Shapes that
 belong to the home folder are tried at the archive's top, and
-`extra_secrets` applies too. Every `.pem` entry is secret.
+`extra_secrets` applies too. Every `.pem` entry is secret. A stored path with `..` is judged as stored,
+too: `.ssh/../notes.txt` is secret.
 
 An entry's `id` stays the same while the server holds it. The server keeps
 4,096 of them for a pane, apart from its file ids, and drops the one used
@@ -2694,7 +2704,7 @@ every listing. An open's refusals also apply.
 | `entry_unknown` | The server no longer holds the `dir` id. List again from the top. |
 | `entry_refused` | The folder now has a secret's shape. |
 | `archive_too_large` | The archive could not be read within the limits. The server never sends a part of the list instead. |
-| `archive_malformed` | The file does not read as an archive to its end. |
+| `archive_malformed` | The file does not read as an archive, or it ended before its first entry. |
 | `helper_unavailable` | The server could not start its own program, as for a file's info. |
 | `file_changed` | The version is stale, or `dir` belongs to another version. Open the file again. |
 

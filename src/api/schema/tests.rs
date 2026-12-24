@@ -557,7 +557,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
                     {"id":"fe_app","name":"app","path":"lib","size":9,"packed":4,"modified_ms":5},
                     {"name":".env","size":412,"secret":true}
                 ],
-                "more":false
+                "more":false,"cut":true
             }),
         ),
         (
