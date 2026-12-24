@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{cut_to_fit, formats, Format, Source, MAX_INFO_BYTES};
+use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES};
 use crate::api::schema::FormatInfo;
 
 /// The hidden subcommand a child runs.
@@ -230,6 +230,7 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                 _ if source.overdrawn => InfoAnswer::TooLarge,
                 Ok(mut info) => {
                     info.format = format.name.into();
+                    drop_bad_pictures(&mut info);
                     if cut_to_fit(&mut info, MAX_INFO_BYTES)? {
                         InfoAnswer::Info(info)
                     } else {

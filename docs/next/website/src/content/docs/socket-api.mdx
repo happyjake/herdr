@@ -2577,15 +2577,17 @@ Ignore part types you do not know.
 | `list` | `title?`, `items` of text, and `total` when the list was cut. |
 | `tree` | `title?` and `value`, any JSON nested at most 64 deep. `cut: true` when the reader stopped early. |
 | `table` | `title?`, `columns`, `rows` of text, number, or null, and `total` when rows were cut. |
-| `picture` | `media_type`, `b64`, `px` as `[width, height]`, and `alt`. |
+| `picture` | `media_type`, always `image/png`, `b64`, `px` as `[width, height]`, and `alt`. At most 262,144 bytes and 4,194,304 pixels. |
 
-The result is at most 1,000,000 bytes. Longer lists and tables are cut to
+A key of `pages` is at most 64 characters of `[a-z0-9_-]` and never holds
+text from the file. The result is at most 1,000,000 bytes. Longer lists and tables are cut to
 fit and give their full length as `total`.
 
 The server reads Mach-O executables and libraries: the format, type, CPUs,
 minimum OS, linked libraries, build id, whether symbols were stripped, and
 the signer and hardened runtime its code signature states. It does not
-verify the signature.
+verify the signature. When it names a signer, the row `Verified` beside the
+name says `not checked`.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most

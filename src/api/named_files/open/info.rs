@@ -38,6 +38,8 @@ impl Cache {
 
     fn keep(&self, facts: Facts, info: FormatInfo) {
         let mut infos = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Two requests may have read the same file at once.
+        infos.retain(|(cached, kept)| *cached != facts || kept.format != info.format);
         if infos.len() == CACHED_INFOS {
             infos.pop_front();
         }
@@ -147,4 +149,34 @@ impl OpenState {
 
 fn descriptor_facts(file: &File) -> Result<Facts, Failure> {
     named_file::descriptor_facts(file).map_err(|_| Failure::Refused)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_info_kept_twice_takes_one_place() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut facts = descriptor_facts(&file).unwrap();
+        let info = |title: &str| FormatInfo {
+            format: "macho".into(),
+            title: title.into(),
+            parts: Vec::new(),
+            pages: Default::default(),
+        };
+        let format = crate::file_info::recognize("", &[0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        let cache = Cache::default();
+        for size in 0..CACHED_INFOS as u64 {
+            facts.size = size;
+            cache.keep(facts, info("first"));
+        }
+        cache.keep(facts, info("second"));
+        for size in 0..CACHED_INFOS as u64 {
+            facts.size = size;
+            let kept = cache.get(facts, format).map(|info| info.title);
+            let last = size + 1 == CACHED_INFOS as u64;
+            assert_eq!(kept.as_deref(), Some(if last { "second" } else { "first" }));
+        }
+    }
 }

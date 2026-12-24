@@ -3,6 +3,8 @@
 use std::io::Write as _;
 use std::time::Duration;
 
+use base64::Engine as _;
+
 use super::{Format, Malformed, Source};
 use crate::api::schema::{FormatInfo, InfoPart, InfoRow};
 
@@ -42,6 +44,14 @@ pub(super) const FORMATS: &[Format] = &[
         info_first: false,
         read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 40))),
     },
+    // Pictures inside the rules and outside them, told apart by their `alt`.
+    Format {
+        name: "test-pictures",
+        endings: &[],
+        matches: |head| head.starts_with(b"\0herdr-test:pictures\n"),
+        info_first: false,
+        read: |_| Ok(pictures()),
+    },
     // Shows the file's bytes as they are a second after the reader started.
     Format {
         name: "test-late",
@@ -65,6 +75,58 @@ pub(super) const FORMATS: &[Format] = &[
 fn text(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let bytes = source.bytes(0, source.size)?;
     Ok(one_row(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn pictures() -> FormatInfo {
+    let png = |width: u32, height: u32, len: usize| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.resize(len, 0);
+        bytes
+    };
+    let picture = |alt: &str, media_type: &str, px: [u32; 2], bytes: &[u8]| InfoPart::Picture {
+        media_type: media_type.into(),
+        b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        px,
+        alt: alt.into(),
+    };
+    const PNG: &str = "image/png";
+    let mut info = one_row("kept".into());
+    info.parts.extend([
+        picture("good", PNG, [8, 4], &png(8, 4, 64)),
+        picture("largest", PNG, [2048, 2048], &png(2048, 2048, 262_144)),
+        picture("bytes", PNG, [8, 4], &png(8, 4, 262_145)),
+        picture("pixels", PNG, [2048, 2049], &png(2048, 2049, 64)),
+        picture("overflow", PNG, [1 << 31, 2], &png(1 << 31, 2, 64)),
+        picture("empty", PNG, [0, 4], &png(0, 4, 64)),
+        picture("size", PNG, [4, 8], &png(8, 4, 64)),
+        picture("type", "image/jpeg", [8, 4], &png(8, 4, 64)),
+        picture(
+            "other bytes",
+            PNG,
+            [8, 4],
+            b"GIF89a, and enough more to hold a header",
+        ),
+        picture("short", PNG, [8, 4], &png(8, 4, 64)[..20]),
+        InfoPart::Picture {
+            media_type: PNG.into(),
+            b64: "not base64!".into(),
+            px: [8, 4],
+            alt: "text".into(),
+        },
+    ]);
+    info.pages.insert(
+        "more".into(),
+        crate::api::schema::InfoPage {
+            title: "More".into(),
+            parts: vec![
+                picture("size", PNG, [4, 8], &png(8, 4, 64)),
+                picture("good", PNG, [8, 4], &png(8, 4, 64)),
+            ],
+        },
+    );
+    info
 }
 
 fn one_row(value: String) -> FormatInfo {

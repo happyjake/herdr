@@ -56,6 +56,21 @@ fn formats() -> Vec<PathBuf> {
     formats
 }
 
+/// A page's key is the reader's own word and never text from the file.
+fn assert_page_keys(reply: &Value) {
+    for key in reply["pages"]
+        .as_object()
+        .into_iter()
+        .flat_map(|pages| pages.keys())
+    {
+        let word = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || "_-".contains(ch);
+        assert!(
+            (1..=64).contains(&key.len()) && key.chars().all(word),
+            "page key {key:?}"
+        );
+    }
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -90,6 +105,7 @@ fn every_fixture_gives_the_info_beside_it() {
             let expected: Value =
                 serde_json::from_slice(&fs::read(PathBuf::from(beside)).unwrap()).unwrap();
             let (status, reply) = info(&fixture);
+            assert_page_keys(&reply);
             assert_eq!(
                 reply,
                 expected,
@@ -331,6 +347,34 @@ fn a_reader_that_fails_ends_in_its_own_refusal() {
         }
         assert!(elapsed < 60.0, "{what}: {elapsed}");
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_picture_that_breaks_the_rules_is_left_out() {
+    let dir = TempDir::new("pictures");
+    let (status, reply) = info(&dir.file("pictures", b"\0herdr-test:pictures\n"));
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["parts"][0]["rows"][0]["value"], "kept");
+    let pictures = |parts: &Value| {
+        let parts = parts.as_array().unwrap().iter();
+        parts
+            .filter(|part| part["type"] == "picture")
+            .map(|part| part["alt"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pictures(&reply["parts"]), ["good", "largest"]);
+    assert_eq!(pictures(&reply["pages"]["more"]["parts"]), ["good"]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn one_read_past_the_limit_is_too_large() {
+    let dir = TempDir::new("one-read");
+    let path = dir.file("long.herdr-test-text", b"words\n");
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(20 * 1024 * 1024).unwrap();
+    assert_eq!(refusal(&path), "info_too_large");
 }
 
 #[cfg(debug_assertions)]

@@ -12,6 +12,7 @@ mod test_formats;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+use base64::Engine as _;
 use serde::Serialize;
 
 use crate::api::schema::{FormatInfo, InfoPart};
@@ -25,6 +26,8 @@ const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes [`Source::bytes`] hands out in one run, all reads together.
 /// This bounds what a reader can hold, whatever counts and offsets a file claims.
 const READ_BUDGET: u64 = 64 * 1024 * 1024;
+const MAX_PICTURE_BYTES: usize = 262_144;
+const MAX_PICTURE_PIXELS: u64 = 4_194_304;
 
 pub(crate) struct Format {
     /// The word clients see.
@@ -82,8 +85,8 @@ struct Source {
     size: u64,
     /// What is left of [`READ_BUDGET`].
     left: u64,
-    /// The reader asked for more than was left. The run then ends as too
-    /// large, whatever the reader made of the refused read.
+    /// The reader asked for more than one read or the whole run may take. The
+    /// run then ends as too large, whatever the reader made of the refusal.
     overdrawn: bool,
 }
 
@@ -99,18 +102,21 @@ impl Source {
         })
     }
 
-    /// Exactly `len` bytes at `offset`. A range outside the file, or one too
-    /// long to hold, is malformed: such a length comes from the file itself.
-    /// Every read counts against [`READ_BUDGET`], a repeated one too.
+    /// Exactly `len` bytes at `offset`. A range outside the file is malformed.
+    /// One longer than [`MAX_READ_BYTES`] ends the run as too large, and so do
+    /// reads that pass [`READ_BUDGET`] together, repeated ones counted again.
     fn bytes(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Malformed> {
         let end = offset.checked_add(len).ok_or(Malformed)?;
-        if end > self.size || len > MAX_READ_BYTES {
+        if end > self.size {
             return Err(Malformed);
         }
-        self.left = self.left.checked_sub(len).ok_or_else(|| {
-            self.overdrawn = true;
-            Malformed
-        })?;
+        match self.left.checked_sub(len) {
+            Some(left) if len <= MAX_READ_BYTES => self.left = left,
+            _ => {
+                self.overdrawn = true;
+                return Err(Malformed);
+            }
+        }
         self.inner.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; len as usize];
         self.inner.read_exact(&mut bytes)?;
@@ -160,6 +166,41 @@ impl Names {
             items: self.kept,
         }
     }
+}
+
+/// Leave out the pictures a client would refuse to draw.
+fn drop_bad_pictures(info: &mut FormatInfo) {
+    let pages = info.pages.values_mut().map(|page| &mut page.parts);
+    for parts in std::iter::once(&mut info.parts).chain(pages) {
+        parts.retain(|part| match part {
+            InfoPart::Picture {
+                media_type,
+                b64,
+                px,
+                ..
+            } => media_type == "image/png" && is_small_png(b64, *px),
+            _ => true,
+        });
+    }
+}
+
+/// Whether `b64` is a PNG within the limits whose own header says `px`.
+fn is_small_png(b64: &str, px: [u32; 2]) -> bool {
+    // The signature, then the length and name of the header chunk.
+    const START: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+    if b64.len() > MAX_PICTURE_BYTES.div_ceil(3) * 4 {
+        return false;
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return false;
+    };
+    let [width, height] = px;
+    let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    bytes.len() <= MAX_PICTURE_BYTES
+        && bytes
+            .strip_prefix(START)
+            .is_some_and(|rest| rest.starts_with(&size))
+        && (1..=MAX_PICTURE_PIXELS).contains(&(u64::from(width) * u64::from(height)))
 }
 
 /// An info as a reply carries it, with the reply's `type` beside its fields.
