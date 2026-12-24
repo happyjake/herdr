@@ -16,9 +16,10 @@ use crate::api::ApiRequestSender;
 use crate::platform::named_file;
 
 use super::super::{FileLookup, PaneFiles};
+use super::content::Body;
 use super::{
-    encode_result, lookup, media, Failure, OnDisk, OpenFacts, OpenState, OpenedFile,
-    SharedNamedFiles, TextPreview,
+    encode_result, helper, is_entry, lookup, media, Content, Failure, FoundEntry, OnDisk,
+    OpenFacts, OpenState, SharedNamedFiles, TextPreview,
 };
 
 pub(in crate::api) const TICKET_TTL_MS: u64 = 600_000;
@@ -76,7 +77,10 @@ impl Binding {
             return Ok(lookup(api_tx, &self.pane_id, &self.file_id)?
                 .filter(|found| found.pane.ptr_eq(&self.pane)));
         }
-        Ok(pane.lookup_for_open(&self.file_id))
+        match pane.lookup_for_open(&self.file_id) {
+            None if is_entry(&self.file_id) => Err(Failure::EntryUnknown),
+            found => Ok(found),
+        }
     }
 }
 
@@ -244,16 +248,6 @@ pub(in crate::api) fn handle_ticket(
     let generation = state.tickets.generation();
     let result = match (shared.ticket_ttl_ms(), &params.version, &params.ticket) {
         (None, _, _) => Err(Failure::TicketRefused),
-        // An entry has no tickets. Its archive is judged all the same.
-        (Some(_), _, _) if super::is_entry(&params.file_id) => state
-            .admit_file(
-                shared,
-                || lookup(api_tx, &params.pane_id, &params.file_id),
-                || state.admit(),
-                super::Content::Read(params.version.as_deref()),
-                &mut trace,
-            )
-            .and(Err(Failure::TicketRefused)),
         (Some(_), Some(version), None) => state.with_file(
             shared,
             || lookup(api_tx, &params.pane_id, &params.file_id),
@@ -306,6 +300,7 @@ pub(in crate::api) fn handle_ticket(
         }
         _ => Err(Failure::BadTicketParams),
     };
+    state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut trace);
     if !matches!((&params.version, &params.ticket), (None, Some(_)))
         || result.is_err() && super::super::links::is_link(&params.file_id)
     {
@@ -360,13 +355,15 @@ impl OpenState {
             })
             .ok_or(Failure::TicketUnknown)?;
         trace.kind = Some(binding.kind);
-        self.with_file(
+        // It hands over no content, so it makes no copy of an entry.
+        let admitted = self.admit_file(
             shared,
             || binding.lookup(),
-            Some(&binding.version),
+            || self.admit(),
+            Content::Read(Some(&binding.version)),
             trace,
-            |_, _, opened, _, _| self.check_version(&opened.disk, &binding.version),
         )?;
+        self.check_version(&admitted.disk, &binding.version)?;
         self.tickets.renew(id, ticket, &binding)
     }
 
@@ -391,14 +388,30 @@ impl OpenState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(in crate::api) enum TicketReadError {
     NotFound,
     Busy,
 }
 
+impl From<Failure> for TicketReadError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            // An entry had to wait too long for a helper or for memory. Its
+            // ticket still holds.
+            Failure::Helper(helper::Refusal::Busy) => Self::Busy,
+            _ => Self::NotFound,
+        }
+    }
+}
+
 pub(in crate::api) struct TicketRead<'a> {
     state: &'a OpenState,
-    opened: OpenedFile,
+    disk: OnDisk,
+    /// The entry to read. No copy of it is held here, or a peer that takes its
+    /// bytes slowly would keep the memory from every other entry.
+    entry: Option<FoundEntry>,
+    size: u64,
     binding: Arc<Binding>,
     ticket: &'a str,
     trace: OpenFacts,
@@ -445,15 +458,27 @@ fn open_ticket_with_admission<'a>(
             shared,
             || binding.lookup(),
             || slot.take().map_or_else(|| state.wait_for_reader(), Ok),
-            super::Content::Read(Some(&binding.version)),
+            Content::Read(Some(&binding.version)),
             &mut trace,
-            |_, _, opened, _, _| Ok(opened),
+            |_, _, opened, _, listed| {
+                // Making a copy takes a while, and the ticket may be gone.
+                state.tickets.check_live(ticket, &binding)?;
+                Ok((opened.disk, listed.entry, opened.size))
+            },
         )
     })();
+    state.trace_made_copy(
+        &binding.pane_id,
+        &binding.file_id,
+        &binding.credential,
+        &mut trace,
+    );
     match file {
-        Ok(opened) => Ok(TicketRead {
+        Ok((disk, entry, size)) => Ok(TicketRead {
             state,
-            opened,
+            disk,
+            entry,
+            size,
             binding,
             ticket,
             trace,
@@ -461,7 +486,7 @@ fn open_ticket_with_admission<'a>(
         }),
         Err(failure) => {
             state.trace_read_failure(&binding, failure, trace);
-            Err(TicketReadError::NotFound)
+            Err(failure.into())
         }
     }
 }
@@ -481,7 +506,7 @@ impl OpenState {
 
 impl TicketRead<'_> {
     pub(in crate::api) fn size(&self) -> u64 {
-        self.opened.size
+        self.size
     }
 
     pub(in crate::api) fn media_type(&self) -> &str {
@@ -490,11 +515,13 @@ impl TicketRead<'_> {
 
     pub(in crate::api) fn read_slice(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         let result = (|| {
+            self.state.tickets.check_live(self.ticket, &self.binding)?;
+            let content = self.content()?;
             let _slot = self.state.wait_for_reader()?;
             self.state.tickets.check_live(self.ticket, &self.binding)?;
-            let read = self.opened.content.read_exact_at(bytes, offset);
+            let read = content.read_exact_at(bytes, offset);
             self.state
-                .check_version(&self.opened.disk, &self.binding.version)?;
+                .check_version(&self.disk, &self.binding.version)?;
             read.map_err(|_| Failure::Refused)
         })();
         result.map_err(|failure| {
@@ -502,6 +529,25 @@ impl TicketRead<'_> {
                 .trace_read_failure(&self.binding, failure, std::mem::take(&mut self.trace));
             io::Error::other(failure.message())
         })
+    }
+
+    /// What the next slice is read from. For an entry that is the copy all
+    /// reads share, which this keeps from being dropped as unread.
+    fn content(&mut self) -> Result<Body, Failure> {
+        let Some(entry) = &self.entry else {
+            return Ok(Body::File(self.disk.file.clone()));
+        };
+        let deadline = Instant::now() + helper::TIME_LIMIT;
+        let copy = self
+            .state
+            .copy_of(&self.disk, entry, deadline, &mut self.trace);
+        self.state.trace_made_copy(
+            &self.binding.pane_id,
+            &self.binding.file_id,
+            &self.binding.credential,
+            &mut self.trace,
+        );
+        Ok(Body::Entry(io::Cursor::new(copy?)))
     }
 }
 
@@ -603,6 +649,18 @@ mod tests {
         assert_eq!(renewal, Err(Failure::TicketUnknown));
         assert_eq!(issue, Err(Failure::Unknown));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ticket_that_waited_too_long_for_its_entry_still_holds() {
+        for (refusal, answer) in [
+            (helper::Refusal::Busy, TicketReadError::Busy),
+            (helper::Refusal::Timeout, TicketReadError::NotFound),
+            (helper::Refusal::Unavailable, TicketReadError::NotFound),
+        ] {
+            let failure = Failure::reading_archive(refusal);
+            assert_eq!(TicketReadError::from(failure), answer);
+        }
     }
 
     #[test]

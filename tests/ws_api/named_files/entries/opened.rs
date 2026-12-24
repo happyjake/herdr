@@ -5,6 +5,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use super::super::images::{check_image, png};
 use super::*;
 
+#[path = "tickets.rs"]
+mod tickets;
+
 const MIB: usize = 1024 * 1024;
 
 /// An archive's entry, by the id its listing gave.
@@ -398,7 +401,6 @@ fn named_file_entry_larger_than_the_limit_is_refused() {
             let reply = over.call(method, more);
             match method {
                 "pane.file.stat" => assert_eq!(reply["result"]["size"], zeros.len()),
-                "pane.file.ticket" => assert_eq!(code(&reply), "ticket_refused"),
                 _ => assert_eq!(code(&reply), "entry_too_large", "{method}"),
             }
         }
@@ -866,11 +868,7 @@ fn named_file_entry_ids_name_files_of_their_pane_alone() {
         let made_up = archive.by_id("fe_unknown".into());
         assert_eq!(code(&made_up.call(method, more.clone())), "entry_unknown");
         let reply = folder.call(method, more);
-        if method == "pane.file.ticket" {
-            assert!(["invalid_params", "ticket_refused"].contains(&code(&reply)));
-        } else {
-            assert_eq!(code(&reply), "invalid_params", "{method}");
-        }
+        assert_eq!(code(&reply), "invalid_params", "{method}");
     }
     file.pane = fixture.pane();
     assert_eq!(code(&file.open()), "entry_unknown");

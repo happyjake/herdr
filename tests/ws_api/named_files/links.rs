@@ -112,6 +112,8 @@ fn an_archive_opens_its_entries_by_any_id_it_has() {
     fs::write(&source, "bundle.tar\n").unwrap();
     let mut tar = Vec::new();
     open::preview_kinds::fixtures::tar_entry(&mut tar, b"a.txt", b'0', b"abc");
+    let sound = include_bytes!("fixtures/audio.ogg");
+    open::preview_kinds::fixtures::tar_entry(&mut tar, b"sound.ogg", b'0', sound);
     tar.extend([0; 1024]);
     fs::write(reader.root.join("bundle.tar"), tar).unwrap();
     let source = reader.named(&source);
@@ -126,8 +128,8 @@ fn an_archive_opens_its_entries_by_any_id_it_has() {
     });
     // Both ids lead to one file, so the second finds the copy the first made.
     let kinds: [&[&str]; 2] = [
-        &["open", "entries", "entry", "open"],
-        &["open", "entries", "open"],
+        &["open", "entries", "entry", "open", "entry", "ticket"],
+        &["open", "entries", "open", "ticket"],
     ];
     for ((id, prefix, hidden), kinds) in [(changed, "g_", true), (link, "fl_", false)]
         .into_iter()
@@ -145,6 +147,11 @@ fn an_archive_opens_its_entries_by_any_id_it_has() {
         let entry = listing["result"]["entries"][0]["id"].clone();
         let opened = reader.open(entry.as_str().unwrap_or_else(|| panic!("{listing}")));
         assert_eq!(opened["result"]["text"]["content"], "abc", "{opened}");
+        let sound_id = &listing["result"]["entries"][1]["id"];
+        let params = json!({"pane_id":reader.pane,"file_id":sound_id,"version":version});
+        let issued = reader.call("pane.file.ticket", params);
+        let path = open::tickets::path(open::tickets::ticket(&issued));
+        open::tickets::answers_ranges(&reader.fixture, path, sound, "audio/ogg");
         // The trace says no more about an entry than about its archive.
         let events = open::chunks::server_trace(&reader.fixture);
         let seen: Vec<_> = events[before..]
