@@ -2749,6 +2749,27 @@ reads and holds nothing is an empty folder.
 A disk image is a `.dmg` file that ends in an image's trailer, its last 512
 bytes, or starts as an encrypted one.
 
+A tar packed by gzip, zstd, xz, or bzip2 is an archive with
+`listing: "open"` as well: `.tar.gz`, `.tgz`, `.tar.zst`, `.tzst`, `.tar.xz`,
+`.txz`, `.tar.bz2`, and `.tbz2`. The open tells one packed by zstd, xz, or
+bzip2 by its name and first bytes and unpacks nothing.
+
+Any other `.gz`, `.zst`, `.xz`, or `.bz2` file is an archive with a single
+file inside. Its reply has `single` in place of `listing`:
+
+```json
+{ "type": "pane_file",
+  "file": { "name": "app.log.gz", "kind": "archive", "media_type": "application/gzip" },
+  "single": { "id": "fe_x81…", "name": "app.log", "size": 1048576 } }
+```
+
+`name` is the file's name less its ending, and `id` opens the file inside as
+an entry's `id` does. `size` is what the end of a gzip claims. It is absent
+for the other packings, and for a gzip whose claim cannot be true of the
+whole file, such as one of several members. A single file in a file named as
+a tar gives the same reply when the first bytes of a gzip show it. With the
+other packings the open cannot tell, and `pane.file.entries` does.
+
 Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
 the open to list the archive's top folder. Pass a folder's `id` as `dir` to
 list that folder, or text as `query` to search the whole archive. `dir` is
@@ -2763,7 +2784,9 @@ ignored beside a `query`, and an empty `query` is no query:
   "more": false }
 ```
 
-`container` is `zip`, `tar`, `tar.gz`, `7z`, `rar`, `pkg`, `deb`, or `dmg`. `total`
+`container` is `zip`, `tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`, `7z`,
+`rar`, `pkg`, `deb`, or `dmg`. For a single file it is `gz`, `zst`, `xz`, or
+`bz2`, and the listing holds that one entry. `total`
 is the entry count the index of a ZIP, a 7z or a disk image gives. The others have no such
 index, and a search reply has no `total`. Folders
 come first, then files, each by name in byte order. Folders are made from
@@ -2878,7 +2901,16 @@ and holds the bytes in memory. It never writes them to disk. All held entries
 take at most 64 MiB. The one read longest ago goes first, and one that nobody
 has read for two minutes goes too. The next read makes it again. A stat
 inflates nothing and keeps no entry in memory. An entry's `size` in a listing
-or a stat is what the archive claims until the entry was read once.
+or a stat is what the archive claims until the entry was read once. A stat has
+no `size` while nothing tells it, as in a `.zst`, `.xz`, or `.bz2` file.
+
+A file in a single compressed one takes no level of depth: a ZIP in `x.zip.gz`
+opens three deep. The way to an entry leads through at most eight of these.
+Members, frames, and streams that follow each other in one file are one
+content. A file that ends early or is damaged is `archive_malformed`, as no
+read of its bytes could say that the rest is missing. One whose unpacking
+would take too much memory is `archive_too_large`: a zstd window above
+100 MiB, or an xz dictionary above 256 MiB.
 
 These refusals come on top of those for a listing and for the method itself:
 
@@ -2887,7 +2919,7 @@ These refusals come on top of those for a listing and for the method itself:
 | `entry_unknown` | The server no longer holds the id. List again from the top. |
 | `entry_refused` | The entry, or an archive around it, now has a secret's shape. |
 | `entry_too_large` | The entry holds more than `max_bytes`. The server stops there when the archive claims less. |
-| `entry_too_deep` | The archive sits inside three others, and was to be listed or opened with `accept: ["entries"]`. |
+| `entry_too_deep` | The archive sits inside three others, or a compressed file inside eight, and was to be listed or opened with `accept: ["entries"]`. |
 | `archive_encrypted` | The entry is locked with a password. |
 | `archive_malformed` | The entry's bytes cannot be read: they end early, or are packed or split in a way the server does not read. |
 | `file_busy` | Other reads use the memory or the processes for this, or still take out the same entry. Try again. |
