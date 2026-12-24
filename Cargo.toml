@@ -77,7 +77,7 @@ ab_glyph_rasterizer = "0.1.10"
 brotli-decompressor = "6.4.2"
 # YAML files as trees, read only in the file helper process. It gives events,
 # so the reader can stop an alias that repeats itself before it is copied.
-saphyr-parser = { version = "0.4.1", default-features = false }
+granit-parser = { version = "3.1.1", default-features = false }
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
+use granit_parser::{ErrorKind, Event, Parser, ScalarStyle, Tag};
 use serde_json::{Map, Number, Value};
 
 use super::tree::{self, Room};
@@ -30,13 +30,13 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     while let Some(event) = parser.next_event() {
         let (event, _) = event.map_err(|error| {
             // The parser reads ahead, and stops at a depth past the tree's.
-            if error.info().contains("recursion limit") {
+            if matches!(error.kind(), ErrorKind::RecursionLimitExceeded) {
                 source.too_large()
             } else {
                 Malformed
             }
         })?;
-        documents += usize::from(matches!(event, Event::DocumentStart(_)));
+        documents += usize::from(matches!(event, Event::DocumentStart { .. }));
         tree.event(event, text.len()).map_err(|stop| match stop {
             Stop::Malformed => Malformed,
             Stop::TooLarge => source.too_large(),
@@ -97,22 +97,17 @@ enum Key {
 impl Tree {
     fn event(&mut self, event: Event, file_len: usize) -> Result<(), Stop> {
         match event {
-            Event::Nothing
-            | Event::StreamStart
-            | Event::StreamEnd
-            | Event::DocumentStart(_)
-            | Event::DocumentEnd => {}
-            Event::SequenceStart(anchor, tag) => {
-                self.start(Container::Sequence(Vec::new()), anchor, tag)?;
+            Event::SequenceStart { anchor_id, tag, .. } => {
+                self.start(Container::Sequence(Vec::new()), anchor_id, tag)?;
             }
-            Event::MappingStart(anchor, tag) => {
+            Event::MappingStart { anchor_id, tag, .. } => {
                 let container = Container::Mapping {
                     entries: Map::new(),
                     key: Key::Next,
                 };
-                self.start(container, anchor, tag)?;
+                self.start(container, anchor_id, tag)?;
             }
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 let open = self.open.pop().ok_or(Stop::Malformed)?;
                 let value = match open.container {
                     Container::Sequence(items) => items.into(),
@@ -121,7 +116,13 @@ impl Tree {
                 let value = open.kept.then_some(value);
                 self.finish(value, open.anchor, open.tag)?;
             }
-            Event::Scalar(text, style, anchor, tag) => {
+            Event::Scalar {
+                value: text,
+                style,
+                anchor_id,
+                tag,
+                ..
+            } => {
                 let own_tag = own_tag(tag.as_deref());
                 let value = if self.at_key() && own_tag.is_none() {
                     // A key stays as it is written: `1.10` is no number here.
@@ -134,12 +135,14 @@ impl Tree {
                 } else {
                     self.room.value(value)
                 };
-                self.finish(value, anchor, own_tag)?;
+                self.finish(value, anchor_id, own_tag)?;
             }
-            Event::Alias(anchor) => {
-                let value = self.copy(anchor, file_len)?;
+            Event::Alias { anchor_id, .. } => {
+                let value = self.copy(anchor_id, file_len)?;
                 self.finish(value, 0, None)?;
             }
+            // Where the stream and its documents start and end.
+            _ => {}
         }
         Ok(())
     }
@@ -249,18 +252,16 @@ impl Tree {
 /// A tag that is not one of YAML's own.
 fn own_tag(tag: Option<&Tag>) -> Option<String> {
     let tag = tag.filter(|tag| !tag.is_yaml_core_schema())?;
-    let name = format!("{}{}", tag.handle, tag.suffix);
+    let name = format!("{}{}", tag.handle(), tag.suffix());
     // A bare `!` only says that a scalar is text.
     (name != "!").then_some(name)
 }
 
 fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>) -> Value {
-    let core = tag
-        .filter(|tag| tag.is_yaml_core_schema())
-        .map(|tag| tag.suffix.as_str());
+    let core = tag.filter(|tag| tag.is_yaml_core_schema()).map(Tag::suffix);
     let value = match (core, tag, style) {
         (Some("binary"), ..) => data(&text),
-        (Some("null" | "bool" | "int" | "float"), ..) | (None, None, ScalarStyle::Plain) => {
+        (Some("null" | "bool" | "int" | "float"), ..) | (None, None, ScalarStyle::Plain { .. }) => {
             plain(&text)
         }
         _ => None,
