@@ -537,6 +537,14 @@ impl TicketRead<'_> {
         let Some(entry) = &self.entry else {
             return Ok(Body::File(self.disk.file.clone()));
         };
+        // Each slice is a use of the id, so the pane keeps it while it plays.
+        if let Some(pane) = self.binding.live_pane() {
+            let mut ids = pane
+                .entry_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            ids.find(&self.binding.file_id);
+        }
         let deadline = Instant::now() + helper::TIME_LIMIT;
         let copy = self
             .state

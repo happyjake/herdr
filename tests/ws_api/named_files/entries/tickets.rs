@@ -369,18 +369,37 @@ fn named_file_entry_ticket_ends_with_what_it_was_made_for() {
 fn named_file_entry_ticket_lives_with_its_id() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
-    let contents: &[Content<'_>] = &[("kept.bin", Some(MP3)), ("lost.bin", Some(MP3))];
+    let track = track(STALL_BYTES as usize);
+    let contents: &[Content<'_>] = &[
+        ("kept.bin", Some(MP3)),
+        ("lost.bin", Some(MP3)),
+        ("long.bin", Some(&track)),
+    ];
     let many: Vec<_> = (0..9 * 499).map(|n| format!("{}/{n}", n / 499)).collect();
     fs::write(fixture.home.join("many.zip"), zip(&named(&many))).unwrap();
     fs::write(fixture.home.join("bundle.zip"), zip(contents)).unwrap();
     let archives = Archive::all(&fixture, &["bundle.zip", "many.zip"]);
-    let [kept, lost] = ["kept.bin", "lost.bin"].map(|name| archives[0].at(name));
-    let [of_kept, of_lost] = [kept.ticket(), lost.ticket()];
-    // More ids than the pane keeps. A read through a ticket is a use of one.
-    for folder in 0..9 {
+    let [kept, lost, long] = ["kept.bin", "lost.bin", "long.bin"].map(|name| archives[0].at(name));
+    let [of_kept, of_lost, of_long] = [kept.ticket(), lost.ticket(), long.ticket()];
+    let addr = fixture.server.as_ref().unwrap().ws_addr;
+    let mut peer = send_http_request(
+        connect_with_receive_buffer(addr, 65_536),
+        &format!("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path(&of_long)),
+    );
+    assert_eq!(response_head(&mut peer).0, 200);
+    let mut peer = PeerReader::new(&mut peer, Instant::now() + Duration::from_secs(30));
+    let mut body = vec![0; 9 * 3 * MIB / 2];
+    // More ids than the pane keeps. A read through a ticket is a use of one,
+    // and so is each part of one long response.
+    for (folder, part) in body.chunks_mut(3 * MIB / 2).enumerate() {
         plays(&fixture, &of_kept);
+        peer.read_exact(part).unwrap();
         archives[1].folder(&folder.to_string());
     }
+    plays(&fixture, &of_long);
+    ticket(&long.renew(&of_long));
+    peer.drain(&mut body).ended("the long response");
+    assert!(body == track);
     plays(&fixture, &of_kept);
     ticket(&kept.renew(&of_kept));
     not_found(&fixture, &of_lost);
