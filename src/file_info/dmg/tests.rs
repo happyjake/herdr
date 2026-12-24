@@ -28,6 +28,10 @@ fn source(bytes: &[u8]) -> Source {
     Source::new(Cursor::new(bytes.to_vec())).unwrap()
 }
 
+fn base64(text: &str) -> Vec<u8> {
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text).unwrap()
+}
+
 fn list(image: &[u8]) -> Parsed<Vec<(String, Option<u64>)>> {
     let mut paths = Paths(Vec::new());
     walk(source(image), &mut paths)?;
@@ -77,8 +81,7 @@ fn row(image: &[u8], label: &str) -> Option<String> {
 fn a_block_of_byte_codes_unpacks() {
     // Made by the system's own encoder, which takes this form for short texts.
     let packed = "YnZ4bjACAABQAAAA6jAgd29yZHMsIDEoCW40aBs58WgKNmgTMvFuM24z8WgKOPEwJzATaAk2+Tgu+ThCOFUwCjgmMEMwoWgcNPEoCTjX8P/wL+EgBgAAAAAAAABidngk";
-    let packed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, packed);
-    let packed = packed.unwrap();
+    let packed = base64(packed);
     assert!(packed.starts_with(b"bvxn"));
     let words: String = (0..60).map(|n| format!("{} words, ", n * n % 23)).collect();
     assert_eq!(
@@ -151,6 +154,19 @@ fn a_chunk_unpacks_to_a_bounded_size() {
     // Read whole, and then no volume is found in it.
     assert_eq!(names(&image(MOST)), Err(Stop::Invalid));
     assert_eq!(names(&image(MOST + 1)), Err(Stop::Limit));
+}
+
+#[test]
+fn a_chunk_that_needs_too_much_memory_is_a_limit() {
+    // 4,096 zeros, packed with a dictionary of 64 MiB.
+    let packed = base64("/Td6WFoAAAFpIt42AgAhARwAAAAQz1jM4A//ABldAABv/f//o7f/Rz5IFXI5YVG4kijmo4SeKUYAAAAAEQAcxwABMYAgAAAAeR+nHT4wDYsCAAAAAAFZWg==");
+    let image = |packed: &[u8]| {
+        let mut image = fixture::Image::new();
+        image.table("disk", 8, &[(0x8000_0008, 8, packed)]);
+        image.finish()
+    };
+    assert_eq!(names(&image(&packed)), Err(Stop::Limit));
+    assert_eq!(names(&image(&packed[1..])), Err(Stop::Invalid));
 }
 
 #[test]

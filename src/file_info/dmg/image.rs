@@ -3,7 +3,7 @@
 //! disk lies in the file and how it is packed.
 
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{self, Read};
 
 use base64::Engine as _;
 use quick_xml::escape::resolve_xml_entity;
@@ -170,9 +170,13 @@ fn read(source: &mut Source, offset: u64, len: u64) -> Parsed<Vec<u8>> {
 /// Exactly `len` bytes out of a packed chunk.
 fn unpack(packing: Packing, packed: &[u8], len: usize) -> Parsed<Vec<u8>> {
     let mut bytes = Vec::with_capacity(len);
+    // A decoder that may not take the memory it needs says so by its error.
     let mut fill = |reader: &mut dyn Read| {
         let filled = reader.take(len as u64).read_to_end(&mut bytes);
-        filled.map_err(|_| Stop::Invalid)
+        filled.map_err(|error| match error.kind() {
+            io::ErrorKind::OutOfMemory => Stop::Limit,
+            _ => Stop::Invalid,
+        })
     };
     match packing {
         Packing::Zlib => fill(&mut flate2::read::ZlibDecoder::new(packed))?,
