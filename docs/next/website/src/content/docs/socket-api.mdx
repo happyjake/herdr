@@ -1186,6 +1186,44 @@ Framing differences from the Unix socket:
 
 Clients can detect this without probing: the `ping` response advertises `capabilities.stream_multiplex`. It describes the server, not one connection — the pong payload is identical on every transport — so read it together with the transport you are on: WebSocket honors it, the Unix socket cannot multiplex.
 
+### Password requests
+
+Servers advertise this API with `pong.capabilities.password_requests: true`.
+
+- `password_request.ask` takes `{"prompt":"Password:"}` on a dedicated local
+  socket. The server places the caller by process ancestry. It returns
+  `password_request_unplaced` if it cannot place the caller and
+  `password_request_busy` if the terminal already has 16 open requests.
+- The local socket first receives a `password_request_opened` result with
+  `request_id` and `seconds`. It stays open for a `password_request_ended`
+  result with the same `request_id` and an `outcome` of `answered`,
+  `declined`, `expired`, `command_ended`, or `server_ended`. Only the
+  `answered` result carries `password`. The request expires after 100
+  seconds for an ssh caller and 600 seconds otherwise. A disconnect, caller
+  exit, pane close, server stop, or handoff also ends the request.
+- `password_request.answer` takes `request_id` and `password`.
+  `password_request.decline` takes `request_id`. Both require an authenticated
+  WebSocket connection and accept managing and limited credentials. The first
+  successful call returns `{"type":"ok"}`. A missing or ended request returns
+  `password_request_closed`. A password must be 1 to 1,000 UTF-8 bytes without
+  NUL, CR, or LF. An invalid password returns `invalid_params` and leaves the
+  request open. Using either call on the local socket, or using `ask` over
+  WebSocket, returns `unsupported_transport`.
+- `password_request.mark_read` takes `request_id` and returns
+  `{"type":"ok"}` for an open request. It sets `read` for every client, and
+  only the first call publishes the change.
+
+`PaneInfo.password_requests` and both forms of `pane.agent_status_changed`
+carry open requests by earliest expiry, oldest first on a tie. The field is
+omitted when no requests are open. Each entry has an `id`, `asks`, `checked`,
+`requester`, `prompt`, and Unix-second `asked_at` and `ends_at` fields.
+Entries can also carry `unknown`, `command`, `command_cut`, `far`, `again`,
+and `read`. Opening, reading, or ending a request publishes `pane.updated`
+and `pane.agent_status_changed` with the existing status, status date,
+completion sequence, and state labels. Requests follow the terminal when its
+pane moves. Saved sessions, handoff manifests, and plugin hooks carry no
+requests. Passwords travel only in the answer call and its reply to the helper.
+
 The server gives each WebSocket message up to five seconds to write. For a
 message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded
 up. A 1 MiB message has a 21-second budget. A write that runs out of time
