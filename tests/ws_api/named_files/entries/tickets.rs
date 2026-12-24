@@ -168,7 +168,7 @@ fn named_file_entry_ticket_reads_one_copy_with_the_other_reads() {
     let long = track(2 * MIB);
     let archive = Archive::new(&fixture, "bundle.zip", &zip(&[("a.bin", Some(&long))]));
     let file = archive.at("a.bin");
-    file.open();
+    assert_eq!(file.open()["result"]["file"]["kind"], "audio");
     let issued = file.ticket();
     for at in (0..2 * MIB).step_by(100_000) {
         let reply = get(&fixture, &issued, &format!("{at}-{}", at + 9));
@@ -176,6 +176,7 @@ fn named_file_entry_ticket_reads_one_copy_with_the_other_reads() {
     }
     assert!(get(&fixture, &issued, "0-").body == long);
     assert_eq!(file.bytes(0)["result"]["size"], long.len());
+    assert!(file.whole("pane.file.chunk") == long);
     assert_eq!(made(&fixture), [(json!(long.len()), json!("ok"))]);
 }
 
