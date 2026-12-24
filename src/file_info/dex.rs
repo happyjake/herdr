@@ -10,6 +10,8 @@ const HEADER: u64 = 0x70;
 /// and each header says how long the whole file is.
 const CONTAINER: &[u8] = b"041";
 const CONTAINER_HEADER: u64 = 0x78;
+/// The most dex files in one file. Builds write a few dozen.
+const MAX_FILES: u64 = 4096;
 const LITTLE_ENDIAN: u32 = 0x1234_5678;
 /// Where a header keeps the length and offset of each of its tables, with the
 /// size of one item: strings, types, prototypes, fields, methods and classes.
@@ -55,6 +57,9 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             }
         }
         files += 1;
+        if files > MAX_FILES {
+            return Err(Malformed);
+        }
         if string_tables.insert(word(60)?) {
             strings += u64::from(word(56)?);
         }
@@ -139,5 +144,28 @@ mod tests {
         );
         file.pop();
         assert_eq!(read(&file), Err(Malformed));
+    }
+
+    #[test]
+    fn more_dex_files_than_a_build_holds_are_malformed() {
+        let read = |count: u32| {
+            let mut file = Vec::new();
+            for index in 0..count {
+                let mut header = vec![0; CONTAINER_HEADER as usize];
+                header[..8].copy_from_slice(b"dex\n041\0");
+                for (at, word) in [
+                    (32, CONTAINER_HEADER as u32),
+                    (40, LITTLE_ENDIAN),
+                    (60, index),
+                    (112, count * CONTAINER_HEADER as u32),
+                ] {
+                    header[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                file.extend(header);
+            }
+            read(&file)
+        };
+        assert!(read(4096).is_ok());
+        assert_eq!(read(4097), Err(Malformed));
     }
 }
