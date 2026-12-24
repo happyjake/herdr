@@ -279,6 +279,9 @@ mod tests {
             [b"?\0\0\x80\x00\xd8", b"?\0\0\x80\x01\xd8"].map(|name| shown(name, true));
         assert_eq!((one.0.as_str(), other.0.as_str()), ("\u{fffd}", "\u{fffd}"));
         assert_ne!(one.1, other.1);
+        // So does the character that stands for them, which is stored too.
+        let shown_as = shown(b"?\0\0\x80\xfd\xff", true);
+        assert_eq!(shown_as, ("\u{fffd}".into(), "\u{fffd}".into()));
         // One that ends inside a step keeps what was read.
         assert_eq!(shown(b"ab\0\x04\x00\x61", true).0, "a");
         assert_eq!(shown(b"ab\0", true).0, "");

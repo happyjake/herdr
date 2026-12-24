@@ -353,6 +353,47 @@ fn named_file_entries_list_the_names_of_a_7z_and_a_rar() {
 }
 
 #[test]
+fn named_file_entries_tell_apart_names_that_show_the_same_in_a_names_only_archive() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let names = [&b"a\xfe/one.txt"[..], b"a\xff/two.txt"];
+    // The packed writing of a version 4 name can hold half of a pair.
+    let halves = [
+        &b"??one.txt\0\0\xac\x00\xd8\x5c\x00\x05"[..],
+        b"??two.txt\0\0\xac\x01\xd8\x5c\x00\x05",
+    ];
+    let tar: Vec<_> = names
+        .iter()
+        .flat_map(|name| {
+            let mut entry = Vec::new();
+            fixtures::tar_entry(&mut entry, name, b'0', b"abc");
+            entry
+        })
+        .collect();
+    let start = ("debian-binary", &b"2.0\n"[..]);
+    let cases = [
+        (
+            "five.rar",
+            rar5(&names.map(|name| file5(name, Some(b"abc")))),
+        ),
+        (
+            "four.rar",
+            rar4(&halves.map(|name| file4(name, 0x200, Some(b"abc")))),
+        ),
+        ("a.deb", ar(&[start, ("data.tar", &tar)])),
+    ];
+    for (name, bytes) in cases {
+        let archive = Archive::new(&fixture, name, &bytes);
+        let top = archive.list(json!({}));
+        let folders = top["entries"].as_array().unwrap();
+        assert_eq!(folders.len(), 2, "{name}: {top}");
+        assert_eq!(folders[0]["name"], folders[1]["name"], "{name}");
+        let held = [0, 1].map(|at| rows(&archive.list(json!({"dir":folders[at]["id"]}))));
+        assert_eq!(held, [["one.txt"], ["two.txt"]], "{name}");
+    }
+}
+
+#[test]
 fn named_file_entries_list_what_a_package_installs() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

@@ -50,18 +50,20 @@ pub(super) fn windows_time(time: u64) -> i128 {
 pub(super) fn utf16(units: impl IntoIterator<Item = u16>) -> (String, Vec<u8>) {
     let (mut text, mut stored) = (String::new(), Vec::new());
     for ch in char::decode_utf16(units) {
-        let ch = ch.unwrap_or_else(|half| {
-            let half = half.unpaired_surrogate();
-            stored.extend([
-                0xe0 | (half >> 12) as u8,
-                0x80 | (half >> 6 & 0x3f) as u8,
-                0x80 | (half & 0x3f) as u8,
-            ]);
-            char::REPLACEMENT_CHARACTER
-        });
-        text.push(ch);
-        if ch != char::REPLACEMENT_CHARACTER {
-            stored.extend(ch.encode_utf8(&mut [0; 4]).bytes());
+        match ch {
+            Ok(ch) => {
+                text.push(ch);
+                stored.extend(ch.encode_utf8(&mut [0; 4]).bytes());
+            }
+            Err(half) => {
+                let half = half.unpaired_surrogate();
+                text.push(char::REPLACEMENT_CHARACTER);
+                stored.extend([
+                    0xe0 | (half >> 12) as u8,
+                    0x80 | (half >> 6 & 0x3f) as u8,
+                    0x80 | (half & 0x3f) as u8,
+                ]);
+            }
         }
     }
     (text, stored)
