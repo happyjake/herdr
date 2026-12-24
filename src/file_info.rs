@@ -5,6 +5,7 @@
 //! Readers run only in the helper process (see [`helper`]), so a parser that
 //! crashes, loops or runs out of memory takes nothing else down.
 
+mod ber;
 mod class;
 mod dex;
 mod elf;
@@ -14,6 +15,7 @@ mod links;
 pub(crate) mod listing;
 mod macho;
 mod pe;
+pub(crate) mod pem;
 mod plist;
 mod region;
 mod sqlite;
@@ -22,6 +24,7 @@ mod test_formats;
 mod toml;
 mod tree;
 mod wasm;
+mod x509;
 mod xml;
 mod yaml;
 
@@ -135,6 +138,14 @@ const FORMATS: &[Format] = &[
         info_first: false,
         container: false,
         read: sqlite::read,
+    },
+    Format {
+        name: "x509",
+        endings: &[".cer", ".crt", ".der", ".pem"],
+        matches: x509::matches,
+        info_first: true,
+        container: false,
+        read: x509::read,
     },
 ];
 

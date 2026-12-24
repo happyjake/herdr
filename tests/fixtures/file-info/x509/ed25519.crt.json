@@ -1,0 +1,45 @@
+{
+  "format": "x509",
+  "title": "X.509 certificate",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Subject",
+          "value": "CN=Prüfstelle, O=Beispiel GmbH"
+        },
+        {
+          "label": "Issuer",
+          "value": "CN=Prüfstelle, O=Beispiel GmbH"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Valid from",
+          "value": "2026-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Valid until",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Key",
+          "value": "Ed25519"
+        },
+        {
+          "label": "SHA-256",
+          "value": "5C:CC:33:84:F9:1C:AF:DC:3E:30:F7:72:86:F5:C7:88:0D:1A:66:30:E5:E4:A8:1F:C9:05:4F:74:8D:57:EE:D9",
+          "mono": true
+        },
+        {
+          "label": "SHA-1",
+          "value": "AD:A1:95:A1:0B:A1:9B:B9:17:1B:27:3A:FD:7B:C1:44:00:77:70:3D",
+          "mono": true
+        }
+      ]
+    }
+  ]
+}

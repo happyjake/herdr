@@ -1,0 +1,45 @@
+{
+  "format": "x509",
+  "title": "X.509 certificate",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Subject",
+          "value": "CN=Old Style"
+        },
+        {
+          "label": "Issuer",
+          "value": "CN=Old Style"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Valid from",
+          "value": "2026-12-24 07:26:27 UTC"
+        },
+        {
+          "label": "Valid until",
+          "value": "2027-12-24 07:26:27 UTC"
+        },
+        {
+          "label": "Key",
+          "value": "EC, P-256"
+        },
+        {
+          "label": "SHA-256",
+          "value": "0A:13:38:3E:C8:5E:55:68:04:8A:A3:47:C2:E5:88:4F:52:23:61:43:55:30:C9:E7:C1:9F:71:5C:CA:0A:06:18",
+          "mono": true
+        },
+        {
+          "label": "SHA-1",
+          "value": "48:F7:1E:85:F1:97:B2:30:7C:6B:16:CA:E4:CC:2D:C6:AE:52:69:06",
+          "mono": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 //! Who a code signature says signed a slice. Nothing here checks the signature.
 
-use super::super::display;
+use super::super::ber::Element;
 use super::{Fields, Malformed};
 
 const SUPER_BLOB: u32 = 0xfade_0cc0;
@@ -120,80 +120,6 @@ pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
     })
 }
 
-/// One BER element. Signatures come in both the definite and the indefinite
-/// form of BER, which DER parsers refuse.
-#[derive(Clone, Copy)]
-struct Element<'a> {
-    tag: u8,
-    body: &'a [u8],
-}
-
-impl<'a> Element<'a> {
-    const MAX_DEPTH: usize = 32;
-    /// A real message has a handful: its certificates, a name's parts.
-    const MAX_CHILDREN: usize = 1024;
-
-    fn first(bytes: &'a [u8]) -> Option<Self> {
-        Some(Self::next(bytes, Self::MAX_DEPTH)?.0)
-    }
-
-    fn next(bytes: &'a [u8], depth: usize) -> Option<(Self, &'a [u8])> {
-        let [tag, length, rest @ ..] = bytes else {
-            return None;
-        };
-        // No element here needs a tag number past 30.
-        if tag & 0x1f == 0x1f {
-            return None;
-        }
-        let (body, rest) = match length {
-            0..=0x7f => rest.split_at_checked(usize::from(*length))?,
-            0x80 => {
-                let depth = depth.checked_sub(1)?;
-                let mut left = rest;
-                while !left.starts_with(&[0, 0]) {
-                    left = Self::next(left, depth)?.1;
-                }
-                (&rest[..rest.len() - left.len()], &left[2..])
-            }
-            _ => {
-                let (length, rest) = rest.split_at_checked(usize::from(length & 0x7f))?;
-                let length = length.iter().try_fold(0_usize, |length, &byte| {
-                    Some(length.checked_mul(256)? + usize::from(byte))
-                })?;
-                rest.split_at_checked(length)?
-            }
-        };
-        Some((Self { tag: *tag, body }, rest))
-    }
-
-    fn children(self) -> Option<Vec<Self>> {
-        let mut children = Vec::new();
-        let mut rest = self.body;
-        while !rest.is_empty() {
-            if children.len() == Self::MAX_CHILDREN {
-                return None;
-            }
-            let (child, after) = Self::next(rest, Self::MAX_DEPTH)?;
-            children.push(child);
-            rest = after;
-        }
-        Some(children)
-    }
-
-    fn text(self) -> String {
-        const BMP_STRING: u8 = 0x1e;
-        if self.tag == BMP_STRING {
-            let units: Vec<u16> = self
-                .body
-                .chunks_exact(2)
-                .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
-                .collect();
-            return display(String::from_utf16_lossy(&units).as_bytes());
-        }
-        display(self.body)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,16 +192,6 @@ mod tests {
                 Some("Example Signer")
             );
         }
-    }
-
-    #[test]
-    fn an_element_has_a_bounded_number_of_children() {
-        let children = |count: usize| {
-            let bytes = element(0x30, &[&[5, 0].repeat(count)], false);
-            Some(Element::first(&bytes)?.children()?.len())
-        };
-        assert_eq!(children(1024), Some(1024));
-        assert_eq!(children(1025), None);
     }
 
     #[test]

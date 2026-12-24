@@ -1,0 +1,70 @@
+{
+  "format": "x509",
+  "title": "X.509 certificate",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Subject",
+          "value": "CN=example.com, O=Example\\, Inc., C=US"
+        },
+        {
+          "label": "Issuer",
+          "value": "CN=Example Intermediate, O=Example Trust, C=US"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Valid from",
+          "value": "2026-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Valid until",
+          "value": "2027-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Key",
+          "value": "EC, P-256"
+        },
+        {
+          "label": "Names",
+          "value": "8 names",
+          "to": "names-1"
+        },
+        {
+          "label": "SHA-256",
+          "value": "42:93:16:28:DC:06:DC:EF:79:85:A0:B1:F5:77:DC:6C:81:40:BD:35:DE:2C:41:B2:4E:F2:53:63:91:10:8A:BE",
+          "mono": true
+        },
+        {
+          "label": "SHA-1",
+          "value": "75:68:38:8D:9C:CB:4D:F7:9A:80:81:A8:72:95:C1:D1:AA:2D:D1:E7",
+          "mono": true
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "names-1": {
+      "title": "Names",
+      "parts": [
+        {
+          "type": "list",
+          "items": [
+            "example.com",
+            "*.example.com",
+            "192.0.2.7",
+            "2001:db8::7",
+            "admin@example.com",
+            "https://example.com/id",
+            "CN=Example Directory",
+            "a name of another kind"
+          ]
+        }
+      ]
+    }
+  }
+}
