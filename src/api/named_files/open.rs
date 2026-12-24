@@ -127,6 +127,8 @@ pub(super) enum Failure {
     IsAFolder,
     NotAFolder,
     ArchiveTooLarge,
+    /// As too large to a client, but it may be read in time at the next try.
+    ArchiveTimeout,
     ArchiveMalformed,
     Helper(helper::Refusal),
 }
@@ -137,7 +139,8 @@ impl Failure {
         use helper::Refusal::*;
 
         match refusal {
-            Timeout | TooLarge => Self::ArchiveTooLarge,
+            Timeout => Self::ArchiveTimeout,
+            TooLarge => Self::ArchiveTooLarge,
             Malformed | Crashed => Self::ArchiveMalformed,
             EntryTooLarge => Self::EntryTooLarge,
             Busy | Encrypted | Unavailable => Self::Helper(refusal),
@@ -164,7 +167,7 @@ impl Failure {
             Self::EntryRefused => "entry_refused",
             Self::EntryTooLarge => helper::Refusal::EntryTooLarge.code(),
             Self::EntryTooDeep => "entry_too_deep",
-            Self::ArchiveTooLarge => "archive_too_large",
+            Self::ArchiveTooLarge | Self::ArchiveTimeout => "archive_too_large",
             Self::ArchiveMalformed => "archive_malformed",
             Self::Helper(refusal) => refusal.code(),
         }
@@ -192,7 +195,9 @@ impl Failure {
             Self::EntryTooDeep => "the archive sits inside too many others",
             Self::IsAFolder => "a folder's id is good as dir alone",
             Self::NotAFolder => "dir must be the id of a folder",
-            Self::ArchiveTooLarge => "the archive could not be read within the server's limits",
+            Self::ArchiveTooLarge | Self::ArchiveTimeout => {
+                "the archive could not be read within the server's limits"
+            }
             Self::ArchiveMalformed => "the file does not read as an archive",
             Self::Helper(refusal) => refusal.message(),
         }

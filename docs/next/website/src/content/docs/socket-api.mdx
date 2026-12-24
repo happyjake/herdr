@@ -3034,10 +3034,10 @@ no longer holds returns an empty 404. Open the file again over the socket
 to learn why. The export ceiling does not apply to streaming. The server
 allows eight concurrent reads and returns 503 with `Retry-After: 1` when
 they are occupied. A read of an archive entry also returns that 503 when the
-server had no turn or no memory to inflate the entry in time; the ticket still
-holds. It inflates an entry again when the held one is gone, also in the middle
-of a response, and a peer that takes its bytes slowly keeps no memory from
-other entries. Body slices are no larger than `chunk_bytes`. A peer
+server could not inflate the entry in time; the ticket still holds. It inflates
+an entry again when the held one is gone, also in the middle of a response, and
+a peer that takes its bytes slowly keeps no memory from other entries. Body
+slices are no larger than `chunk_bytes`. A peer
 that stops taking bytes for 30 seconds is disconnected and can resume
 with a new range.
 

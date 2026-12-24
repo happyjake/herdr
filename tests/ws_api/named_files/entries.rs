@@ -1054,15 +1054,21 @@ fn write_large_index(path: &Path, entries: u16) {
 
 /// 80 MB that inflate to 80 GB, which no listing reads in its time.
 fn write_slow_tar_gz(path: &Path) {
+    write_long_tar_gz(path, ("first", b"abc"), 7 << 30, 80 << 30);
+}
+
+/// A tar of one file and then a file of zeros, with as many zeros behind the
+/// headers as `inflated` says.
+fn write_long_tar_gz(path: &Path, first: (&str, &[u8]), size: u64, inflated: u64) {
     let mut head = Vec::new();
-    fixtures::tar_entry(&mut head, b"first", b'0', b"abc");
+    fixtures::tar_entry(&mut head, first.0.as_bytes(), b'0', first.1);
+    head.extend(fixtures::tar_header(b"zeros", size, b'0'));
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(&fixtures::gzip(&head)).unwrap();
     let zeros = 16 * 1024 * 1024;
-    head.extend(fixtures::tar_header(b"zeros", 7 << 30, b'0'));
-    let mut slow = fs::File::create(path).unwrap();
-    slow.write_all(&fixtures::gzip(&head)).unwrap();
     let member = fixtures::gzip(&vec![0; zeros]);
-    for _ in 0..(80_u64 << 30) / zeros as u64 {
-        slow.write_all(&member).unwrap();
+    for _ in 0..inflated / zeros as u64 {
+        file.write_all(&member).unwrap();
     }
 }
 

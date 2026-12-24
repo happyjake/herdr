@@ -397,9 +397,9 @@ pub(in crate::api) enum TicketReadError {
 impl From<Failure> for TicketReadError {
     fn from(failure: Failure) -> Self {
         match failure {
-            // An entry had to wait too long for a helper or for memory. Its
-            // ticket still holds.
-            Failure::Helper(helper::Refusal::Busy) => Self::Busy,
+            // The entry could not be made in time: no helper, no memory, or the
+            // making itself took too long. Its ticket still holds.
+            Failure::Helper(helper::Refusal::Busy) | Failure::ArchiveTimeout => Self::Busy,
             _ => Self::NotFound,
         }
     }
@@ -655,7 +655,8 @@ mod tests {
     fn a_ticket_that_waited_too_long_for_its_entry_still_holds() {
         for (refusal, answer) in [
             (helper::Refusal::Busy, TicketReadError::Busy),
-            (helper::Refusal::Timeout, TicketReadError::NotFound),
+            (helper::Refusal::Timeout, TicketReadError::Busy),
+            (helper::Refusal::TooLarge, TicketReadError::NotFound),
             (helper::Refusal::Unavailable, TicketReadError::NotFound),
         ] {
             let failure = Failure::reading_archive(refusal);
