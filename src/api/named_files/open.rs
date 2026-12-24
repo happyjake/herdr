@@ -428,7 +428,8 @@ impl OpenState {
                         Box::new(checkout)
                     });
                 let folder = disk.parent().map(Path::to_path_buf);
-                let response = self.preview(id, params, path, opened, trace, file, &listed)?;
+                let response =
+                    self.preview(id, params, path, policy, opened, trace, file, &listed)?;
                 Ok((response, folder, listing, listed.pane))
             },
         )?;
@@ -645,6 +646,7 @@ impl OpenState {
         id: &str,
         params: &PaneFileOpenParams,
         path: &Path,
+        policy: &Policy,
         mut opened: OpenedFile,
         trace: &mut OpenFacts,
         mut file: PaneFileInfo,
@@ -743,8 +745,10 @@ impl OpenState {
                 } else {
                     let archive = entries::ArchiveKey::of(&opened, &params.file_id, &file.version);
                     let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
+                    let single = entries::single(&pane, policy, archive, &compressed)?;
                     Details {
-                        single: Some(entries::single(&pane, archive, &compressed)?),
+                        listing: listing.filter(|_| single.is_none()),
+                        single,
                         ..Details::default()
                     }
                 };

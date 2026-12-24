@@ -626,7 +626,6 @@ fn named_file_in_a_compressed_one_is_judged_by_its_own_name() {
         assert!(Instant::now() < deadline, "the entry still answers");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(plans.single().id, locked.id);
     for (method, more) in reads() {
         assert_eq!(
             code(&locked.call(method, more)),
@@ -634,10 +633,28 @@ fn named_file_in_a_compressed_one_is_judged_by_its_own_name() {
             "{method}"
         );
     }
-    let listing = plans.list(json!({}));
-    assert_eq!(listing["entries"][0]["secret"], true, "{listing}");
-    assert_eq!(listing["entries"][0].get("id"), None, "{listing}");
     assert_eq!(open.open()["result"]["type"], "pane_file");
+    let log = packed("app.log.gz");
+    let files = [
+        ("cert.pem.gz", log.clone()),
+        // As the listing has it, a path that was packed with backslashes.
+        ("app\\.ssh\\config.gz", log),
+    ];
+    let mut all = planted(&fixture, &files);
+    all.push(plans);
+    for (archive, inside) in all.iter().zip(["cert.pem", "", "plans.txt"]) {
+        let reply = archive.whole().open()["result"].clone();
+        assert_eq!(reply["file"]["kind"], "archive", "{reply}");
+        assert_eq!(reply.get("single"), None, "{reply}");
+        assert_eq!(reply["listing"], "open", "{reply}");
+        let listing = archive.list(json!({}));
+        let [entry] = &listing["entries"].as_array().unwrap()[..] else {
+            panic!("{listing}");
+        };
+        assert_eq!(entry["secret"], true, "{listing}");
+        assert_eq!(entry.get("id"), None, "{listing}");
+        assert!(inside.is_empty() || entry["name"] == inside, "{listing}");
+    }
 }
 
 #[test]

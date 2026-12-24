@@ -106,38 +106,43 @@ impl ArchiveKey {
     }
 }
 
-/// The file in a single compressed one, with an id that opens it.
+/// The file in a single compressed one, with an id that opens it. None when
+/// its listing has it locked, which is then all there is to show.
 pub(super) fn single(
     pane: &PaneFiles,
+    policy: &Policy,
     archive: ArchiveKey,
     compressed: &Compressed,
-) -> Result<PaneFileSingle, Failure> {
+) -> Result<Option<PaneFileSingle>, Failure> {
     if archive.singles() >= MAX_SINGLES {
         return Err(Failure::EntryTooDeep);
+    }
+    let top = Question::Folder(Vec::new());
+    let listed = listing::single(&compressed.inside, &compressed.facts(), &top)
+        .map_err(|_| Failure::ArchiveMalformed)?
+        .entries
+        .pop()
+        .ok_or(Failure::ArchiveMalformed)?;
+    let PaneFileEntry { name, secret, .. } = describe(&listed, policy, false);
+    if secret {
+        return Ok(None);
     }
     let entry = EntryKey {
         archive: Arc::new(archive),
         place: Place {
             container: compressed.packing.single,
-            path: EntryPath {
-                text: compressed.inside.clone(),
-                stored: None,
-                spelling: None,
-            },
+            path: listed.path,
         },
         dir: false,
     };
-    let name = entry.name();
     let mut ids = pane
         .entry_ids
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let id = ids
-        .remember(entry, &compressed.facts())
-        .ok_or(Failure::Refused)?;
+    let id = ids.remember(entry, &listed.facts).ok_or(Failure::Refused)?;
     // Known once the entry was read.
     let size = ids.find(&id).and_then(|entry| entry.size);
-    Ok(PaneFileSingle { id, name, size })
+    Ok(Some(PaneFileSingle { id, name, size }))
 }
 
 impl EntryKey {

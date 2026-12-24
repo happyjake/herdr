@@ -2766,7 +2766,9 @@ file inside. Its reply has `single` in place of `listing`:
 `name` is the file's name less its ending, and `id` opens the file inside as
 an entry's `id` does. `size` joins them once the file inside was read, as a
 packed file does not tell it: a gzip states that of its last member only. A
-gzip's own time is the `modified_ms` of the file inside. A single file in a file named as
+gzip's own time is the `modified_ms` of the file inside. A name with a
+secret's shape gets no `single`: the reply has `listing: "open"`, and the
+listing holds the one locked entry. A single file in a file named as
 a tar gives the same reply when the first bytes of a gzip show it. With the
 other packings the open cannot tell, and `pane.file.entries` does.
 
