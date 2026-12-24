@@ -20,35 +20,103 @@ const TEXT: &str = "#text";
 const VERSION: XmlVersion = XmlVersion::Implicit1_0;
 const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
 
-/// Property lists and SVG pictures are XML that has a reading of its own.
-const OTHER_ROOTS: [&str; 2] = ["plist", "svg"];
-
+/// The parser runs in the helper alone, so this looks at the bytes by itself.
+/// Property lists come first in the table, and an SVG is a picture.
 pub(super) fn matches(head: &[u8]) -> bool {
-    if !tree::matches(head) {
+    let document = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    tree::matches(head) && !declares_other_encoding(document) && !has_root(document, b"svg")
+}
+
+/// Whether a document's declaration names an encoding other than Unicode's own
+/// two. Text in one of those is not told right, so no reader takes it.
+pub(super) fn declares_other_encoding(document: &[u8]) -> bool {
+    let Some(declaration) = document
+        .trim_ascii_start()
+        .strip_prefix(b"<?xml")
+        .filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
+    else {
         return false;
-    }
-    let head = String::from_utf8_lossy(head);
-    let mut reader = Reader::from_str(tree::without_bom(&head));
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(root) | Event::Empty(root)) => {
-                return !OTHER_ROOTS.contains(&root.name().as_ref());
-            }
-            // A root past the head is any other root.
-            Ok(Event::Eof) | Err(_) => return true,
-            Ok(_) => {}
+    };
+    let mut parts = declaration.split(|byte| matches!(byte, b'"' | b'\''));
+    // A name with its equals sign, then a value, up to the end of the declaration.
+    while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+        if name.contains(&b'>') {
+            break;
+        }
+        let name = name.trim_ascii().strip_suffix(b"=").unwrap_or(name);
+        if name.trim_ascii() == b"encoding" {
+            return !(value.eq_ignore_ascii_case(b"utf-8")
+                || value.eq_ignore_ascii_case(b"utf-16"));
         }
     }
+    false
+}
+
+/// Whether the document's type or its first element has this name. A document
+/// whose start is cut off before either has none.
+pub(super) fn has_root(document: &[u8], name: &[u8]) -> bool {
+    let is_named = |rest: &[u8]| {
+        rest.strip_prefix(name)
+            .and_then(<[u8]>::first)
+            .is_some_and(|after| after.is_ascii_whitespace() || matches!(after, b'>' | b'/' | b'['))
+    };
+    let mut rest = document;
+    loop {
+        rest = rest.trim_ascii_start();
+        let next = if let Some(instruction) = rest.strip_prefix(b"<?") {
+            after(instruction, b"?>")
+        } else if let Some(comment) = rest.strip_prefix(b"<!--") {
+            after(comment, b"-->")
+        } else if let Some(doctype) = rest.strip_prefix(b"<!DOCTYPE") {
+            if is_named(doctype.trim_ascii_start()) {
+                return true;
+            }
+            after_doctype(doctype)
+        } else {
+            return rest.strip_prefix(b"<").is_some_and(is_named);
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        rest = next;
+    }
+}
+
+fn after<'a>(text: &'a [u8], end: &[u8]) -> Option<&'a [u8]> {
+    let at = text.windows(end.len()).position(|part| part == end)?;
+    Some(&text[at + end.len()..])
+}
+
+/// What follows a document's type. Its end sign may also stand in a quoted
+/// text, in a comment, and in the declarations between its brackets.
+fn after_doctype(mut text: &[u8]) -> Option<&[u8]> {
+    let mut declarations = false;
+    while let [byte, rest @ ..] = text {
+        text = match byte {
+            b'<' if rest.starts_with(b"!--") => after(&rest[3..], b"-->")?,
+            b'"' | b'\'' => after(rest, &[*byte])?,
+            b'>' if !declarations => return Some(rest),
+            _ => {
+                declarations = (declarations || *byte == b'[') && *byte != b']';
+                rest
+            }
+        };
+    }
+    None
 }
 
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let text = tree::text(source)?;
-    let mut reader = Reader::from_str(tree::without_bom(&text));
+    let text = tree::without_bom(&text);
+    if declares_other_encoding(text.as_bytes()) {
+        return Err(Malformed);
+    }
+    let mut reader = Reader::from_str(text);
     let mut open: Vec<Element> = Vec::new();
     let mut root = None;
     let mut doctype = false;
     loop {
-        match reader.read_event().map_err(|_| Malformed)? {
+        match reader.read_event()? {
             Event::Start(tag) => {
                 if open.is_empty() && root.is_some() {
                     return Err(Malformed);
@@ -87,7 +155,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             }
             Event::GeneralRef(name) => {
                 let text = &mut open.last_mut().ok_or(Malformed)?.text;
-                if let Some(ch) = name.resolve_char_ref().map_err(|_| Malformed)? {
+                if let Some(ch) = name.resolve_char_ref()? {
                     text.push(ch);
                 } else if let Some(entity) = resolve_xml_entity(&name) {
                     text.push_str(entity);

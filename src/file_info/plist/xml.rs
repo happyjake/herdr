@@ -9,6 +9,7 @@ use quick_xml::Reader;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use super::super::xml::{declares_other_encoding, has_root};
 use super::{too_deep, Container, Malformed, Map, Room, Value};
 
 /// How deep elements may nest in a document whose tree was cut at its depth.
@@ -32,30 +33,6 @@ fn utf8(bytes: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Whether the document's declaration names an encoding [`utf8`] does not read.
-fn declares_other_encoding(document: &[u8]) -> bool {
-    let Some(declaration) = document
-        .trim_ascii_start()
-        .strip_prefix(b"<?xml")
-        .filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace))
-    else {
-        return false;
-    };
-    let mut parts = declaration.split(|byte| matches!(byte, b'"' | b'\''));
-    // A name with its equals sign, then a value, up to the end of the declaration.
-    while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-        if name.contains(&b'>') {
-            break;
-        }
-        let name = name.trim_ascii().strip_suffix(b"=").unwrap_or(name);
-        if name.trim_ascii() == b"encoding" {
-            return !(value.eq_ignore_ascii_case(b"utf-8")
-                || value.eq_ignore_ascii_case(b"utf-16"));
-        }
-    }
-    false
-}
-
 impl From<quick_xml::Error> for Malformed {
     fn from(_: quick_xml::Error) -> Self {
         Self
@@ -65,31 +42,7 @@ impl From<quick_xml::Error> for Malformed {
 /// Whether the document's type or its first element is a property list.
 pub(super) fn matches(head: &[u8]) -> bool {
     let head = utf8(head);
-    if declares_other_encoding(&head) {
-        return false;
-    }
-    let mut rest = &*head;
-    loop {
-        rest = rest.trim_ascii_start();
-        let end: &[u8] = if rest.starts_with(b"<?") {
-            b"?>"
-        } else if rest.starts_with(b"<!--") {
-            b"-->"
-        } else {
-            break;
-        };
-        let Some(at) = rest.windows(end.len()).position(|part| part == end) else {
-            return false;
-        };
-        rest = &rest[at + end.len()..];
-    }
-    let name = rest
-        .strip_prefix(b"<!DOCTYPE")
-        .map(<[u8]>::trim_ascii_start)
-        .or_else(|| rest.strip_prefix(b"<"));
-    name.and_then(|name| name.strip_prefix(b"plist"))
-        .and_then(<[u8]>::first)
-        .is_some_and(|after| after.is_ascii_whitespace() || matches!(after, b'>' | b'/' | b'['))
+    !declares_other_encoding(&head) && has_root(&head, b"plist")
 }
 
 pub(super) fn read(bytes: &[u8], room: &mut Room) -> Result<Option<Value>, Malformed> {
