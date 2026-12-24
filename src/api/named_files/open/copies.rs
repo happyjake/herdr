@@ -2,7 +2,7 @@
 //! disk, so a copy that was dropped is made again by the next read.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::api::credentials::CredentialContext;
@@ -28,13 +28,16 @@ pub(super) struct Copies(Arc<Shared>);
 impl Default for Copies {
     fn default() -> Self {
         // Lets a test see a copy go without waiting two minutes.
+        // Or have no room for one without 64 MiB of others.
         #[cfg(debug_assertions)]
-        if let Some(ms) = std::env::var("HERDR_TEST_ENTRY_COPY_MS")
-            .ok()
-            .and_then(|ms| ms.parse().ok())
         {
-            return Self::new(MAX_BYTES, Duration::from_millis(ms));
+            let number = |name| std::env::var(name).ok()?.parse().ok();
+            return Self::new(
+                number("HERDR_TEST_ENTRY_COPY_BYTES").unwrap_or(MAX_BYTES),
+                number("HERDR_TEST_ENTRY_COPY_MS").map_or(UNREAD, Duration::from_millis),
+            );
         }
+        #[cfg(not(debug_assertions))]
         Self::new(MAX_BYTES, UNREAD)
     }
 }
@@ -53,7 +56,7 @@ struct State {
     taken: u64,
     /// The copies kept for the next read, the one read longest ago first.
     kept: VecDeque<Kept>,
-    making: Vec<Revision>,
+    making: Vec<(Revision, Failed)>,
     /// Whether a thread is waiting to drop the copies nobody reads.
     dropping: bool,
 }
@@ -94,6 +97,9 @@ impl Drop for Room {
     }
 }
 
+/// Why an entry could not be made, for the requests that wait for it.
+type Failed = Arc<OnceLock<Failure>>;
+
 /// Says that an entry is being made, until it is dropped.
 struct Making<'a> {
     shared: &'a Shared,
@@ -102,7 +108,10 @@ struct Making<'a> {
 
 impl Drop for Making<'_> {
     fn drop(&mut self) {
-        self.shared.lock().making.retain(|other| other != self.of);
+        self.shared
+            .lock()
+            .making
+            .retain(|(other, _)| other != self.of);
         self.shared.changed.notify_all();
     }
 }
@@ -123,7 +132,9 @@ impl Copies {
     }
 
     /// The copy of this entry, which `make` makes if none is held. Of the
-    /// requests that want one entry at once, one makes it and the rest wait.
+    /// requests that want one entry at once, one makes it and the rest wait
+    /// and share its outcome. One whose time ends in the wait is told that the
+    /// server is busy, since it learned nothing about the archive.
     pub(super) fn get(
         &self,
         of: &Revision,
@@ -131,26 +142,36 @@ impl Copies {
         make: impl FnOnce() -> Result<EntryCopy, Failure>,
     ) -> Result<EntryCopy, Failure> {
         let mut state = self.0.lock();
+        let mut maker: Option<Failed> = None;
         loop {
             if let Some(copy) = state.read(of) {
                 return Ok(copy);
             }
-            if !state.making.contains(of) {
+            if let Some(failure) = maker.as_ref().and_then(|maker| maker.get()) {
+                return Err(*failure);
+            }
+            maker = state
+                .making
+                .iter()
+                .find(|(other, _)| other == of)
+                .map(|(_, failed)| failed.clone());
+            if maker.is_none() {
                 break;
             }
-            let Some(left) = left(deadline) else {
-                return Err(Failure::reading_archive(helper::Refusal::Timeout));
-            };
+            let left = left(deadline).ok_or(Failure::Helper(helper::Refusal::Busy))?;
             state = self.0.wait(state, left);
         }
-        state.making.push(of.clone());
+        let failed = Failed::default();
+        state.making.push((of.clone(), failed.clone()));
         drop(state);
         // Ends after the copy is kept, so that whoever waited finds it.
         let _making = Making {
             shared: &self.0,
             of,
         };
-        let copy = make()?;
+        let copy = make().inspect_err(|failure| {
+            let _ = failed.set(*failure);
+        })?;
         self.keep(of.clone(), copy.clone());
         Ok(copy)
     }
@@ -432,6 +453,37 @@ mod tests {
         // The thread ended, and the next copy starts another.
         get(&copies, "read", 1).unwrap();
         assert!(copies.0.lock().dropping);
+    }
+
+    #[test]
+    fn a_wait_for_another_maker_shares_its_outcome_or_ends_busy() {
+        let copies = Copies::new(10, HANG);
+        let of = entry("a");
+        let (started, wait) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (copies, of) = (&copies, &of);
+            let maker = scope.spawn(move || {
+                copies.get(of, Instant::now() + HANG, || {
+                    started.send(()).unwrap();
+                    finished.recv().unwrap();
+                    Err(Failure::ArchiveMalformed)
+                })
+            });
+            wait.recv().unwrap();
+            let unmade = || -> Result<EntryCopy, Failure> { panic!("made twice") };
+            let late = copies.get(of, Instant::now() + SOON, unmade).err();
+            assert_eq!(late.map(Failure::code), Some("file_busy"));
+            let sharing = scope.spawn(move || copies.get(of, Instant::now() + HANG, unmade).err());
+            // The list, the maker, and then the one that waits hold it.
+            while Arc::strong_count(&copies.0.lock().making[0].1) < 3 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            finish.send(()).unwrap();
+            for outcome in [maker.join().unwrap().err(), sharing.join().unwrap()] {
+                assert_eq!(outcome, Some(Failure::ArchiveMalformed));
+            }
+        });
     }
 
     #[test]

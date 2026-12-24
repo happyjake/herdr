@@ -334,6 +334,46 @@ fn named_file_entry_is_judged_at_the_version_of_the_request() {
 }
 
 #[test]
+fn named_file_entry_without_room_for_its_copy_is_busy() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_ENTRY_COPY_BYTES", "100")],
+    );
+    let contents: &[Content<'_>] = &[
+        ("small.bin", Some(&[1; 100])),
+        ("a.bin", Some(&[1; 101])),
+        ("b.bin", Some(&[1; 101])),
+    ];
+    let archive = Archive::new(&fixture, "bundle.zip", &zip(contents));
+    let small = archive.at("small.bin").bytes(0);
+    assert_eq!(small["result"]["size"], 100, "{small}");
+    // For each entry one request makes the copy, and two wait for that one.
+    let socket = &fixture.server.as_ref().unwrap().socket_path;
+    let files = ["a.bin", "b.bin"].map(|name| archive.at(name));
+    let mut readers = Vec::new();
+    for file in [&files[0], &files[1], &files[0], &files[1]] {
+        let mut reader = JsonLineReader::connect(socket);
+        reader.send_line(&request(
+            "pane.file.bytes",
+            json!({"pane_id":file.pane,"file_id":file.id,"version":file.version,"offset":0}),
+        ));
+        readers.push(reader);
+        thread::sleep(Duration::from_millis(50));
+    }
+    for reader in &mut readers {
+        let reply = reader.read_json_line(Duration::from_secs(20));
+        assert_eq!(code(&reply), "file_busy", "{reply}");
+    }
+    let busy: Vec<_> = made(&fixture)[1..]
+        .iter()
+        .map(|(_, outcome)| outcome.clone())
+        .collect();
+    assert_eq!(busy, ["file_busy", "file_busy"]);
+}
+
+#[test]
 fn named_file_entries_open_three_archives_deep() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

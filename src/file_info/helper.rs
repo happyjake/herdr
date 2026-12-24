@@ -9,7 +9,8 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read as _, Write as _};
 use std::process::{Child, Stdio};
-use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -212,7 +213,8 @@ pub(crate) fn list(
 
 /// Take the entry the steps lead to out of the archive in `input`, in a child
 /// process. `room` is asked for room for its exact size, at most `most` bytes,
-/// before any of it is kept here. Without room the server is busy.
+/// before any of it is kept here. Without room the server is busy, also when
+/// the time ends while it is asked: by then the archive was read.
 pub(crate) fn entry<R: Send + 'static>(
     _turn: &Turn,
     steps: Vec<Step>,
@@ -221,6 +223,8 @@ pub(crate) fn entry<R: Send + 'static>(
     deadline: Instant,
     room: impl FnOnce(u64) -> Option<R> + Send + 'static,
 ) -> Result<(Vec<u8>, R), Refusal> {
+    let was_read = Arc::new(AtomicBool::new(false));
+    let taken = was_read.clone();
     run(
         Request::Entry { steps, most },
         input,
@@ -239,6 +243,7 @@ pub(crate) fn entry<R: Send + 'static>(
                 Ok(EntryAnswer::TooLarge) => return Err(Refusal::TooLarge),
                 Ok(EntryAnswer::Malformed) => return Err(Refusal::Malformed),
             };
+            taken.store(true, Ordering::Release);
             let room = room(size).ok_or(Refusal::Busy)?;
             let mut bytes = vec![0; size as usize];
             output
@@ -247,6 +252,10 @@ pub(crate) fn entry<R: Send + 'static>(
             Ok((bytes, room))
         },
     )
+    .map_err(|refusal| match refusal {
+        Refusal::Timeout if was_read.load(Ordering::Acquire) => Refusal::Busy,
+        refusal => refusal,
+    })
 }
 
 /// Everything a child writes, at most `max_bytes`. An answer cut short by a
