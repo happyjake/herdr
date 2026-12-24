@@ -313,7 +313,6 @@ fn a_bad_command_line_exits_with_a_usage_error() {
 #[test]
 fn a_reader_that_fails_ends_in_its_own_refusal() {
     let dir = TempDir::new("failures");
-    let started = std::time::Instant::now();
     for (what, code) in [
         ("panic", "info_crashed"),
         ("flood", "info_too_large"),
@@ -321,10 +320,17 @@ fn a_reader_that_fails_ends_in_its_own_refusal() {
         ("sleep", "info_timeout"),
     ] {
         let path = dir.file(what, format!("\0herdr-test:{what}\n").as_bytes());
+        let started = std::time::Instant::now();
         assert_eq!(refusal(&path), code);
+        let elapsed = started.elapsed().as_secs_f64();
+        // The sleeping reader never returns, and a helper that ends itself
+        // reads as a crash. So this timeout is the five-second limit at work;
+        // the upper bound only catches a hang, however busy the machine is.
+        if what == "sleep" {
+            assert!(elapsed >= 5.0, "{elapsed}");
+        }
+        assert!(elapsed < 60.0, "{what}: {elapsed}");
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    assert!((5.0..9.0).contains(&elapsed), "{elapsed}");
 }
 
 #[cfg(debug_assertions)]

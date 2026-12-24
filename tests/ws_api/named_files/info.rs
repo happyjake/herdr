@@ -487,11 +487,13 @@ fn named_file_info_that_waited_uses_what_was_read_meanwhile() {
         assert_eq!(second["result"], first["result"]);
         assert_eq!(code(&slow.join().unwrap()), "info_timeout");
     });
-    let outcomes: Vec<_> = info_events(&fixture)
+    let mut outcomes: Vec<_> = info_events(&fixture)
         .iter()
-        .map(|event| event["outcome"].clone())
+        .map(|event| event["outcome"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(json!(outcomes), json!(["ok", "cached", "info_timeout"]));
+    // Requests that end together may write their lines in either order.
+    outcomes.sort();
+    assert_eq!(outcomes, ["cached", "info_timeout", "ok"]);
 }
 
 #[cfg(debug_assertions)]
