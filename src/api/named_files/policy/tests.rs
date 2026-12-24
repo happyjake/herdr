@@ -880,3 +880,61 @@ fn a_pem_is_judged_by_its_content_only_where_a_pane_named_it() {
     };
     assert!(!policy.allows_file_alias(&file));
 }
+
+#[tokio::test]
+async fn a_pem_not_reached_in_time_is_left_out_until_a_later_listing() {
+    use crate::api::{
+        named_files::{Clock, Listing, PaneFiles, ReadContext},
+        schema::ReadFormat,
+    };
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static NOW: Cell<Instant> = Cell::new(Instant::now());
+    }
+    // Each look at the clock finds 25 ms gone. Reading the pane's folders
+    // takes one step, and so does each file: nine fit into 250 ms.
+    fn ticking() -> Instant {
+        NOW.set(NOW.get() + Duration::from_millis(25));
+        NOW.get()
+    }
+
+    let certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    let temp = TestDir::new();
+    let names: Vec<_> = (0..12).map(|index| format!("c{index:02}.pem")).collect();
+    for (index, name) in names.iter().enumerate() {
+        let key = certificate.replace("CERTIFICATE", "PRIVATE KEY");
+        let text = [certificate, &key][..=index % 2].concat();
+        std::fs::write(plant(temp.path(), name), text).unwrap();
+    }
+    let rows = names.join("\n\n");
+    let (pane, _input) = crate::pane::PaneRuntime::test_with_channel(60, 24);
+    let table = Arc::new(PaneFiles::default());
+    let context = ReadContext {
+        full_text: rows.clone(),
+        revision: 0,
+        folders: pane.process_probe(),
+        initial_cwd: Some(temp.path().into()),
+        table: Arc::downgrade(&table),
+    };
+    let listing = Listing {
+        clock: Clock(ticking),
+        ..Listing::default()
+    };
+    listing
+        .policy
+        .publish(Policy::new(Some(temp.path().to_owned()), [], &[], &[], []));
+    let list = || {
+        let (marks, _) = listing.list(&rows, ReadFormat::Text, Some(60), &context, None, false);
+        let names = marks.iter().map(|mark| mark.parts[0].text.clone());
+        names.collect::<Vec<_>>()
+    };
+    // The newest rows come first: c11 to c03 were reached, c02 to c00 were not.
+    assert_eq!(list(), ["c04.pem", "c06.pem", "c08.pem", "c10.pem"]);
+    assert_eq!(
+        list(),
+        ["c00.pem", "c02.pem", "c04.pem", "c06.pem", "c08.pem", "c10.pem"]
+    );
+}

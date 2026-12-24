@@ -46,7 +46,7 @@ impl SnapshotCell {
             .map(|(_, snapshot)| Arc::clone(snapshot))
     }
 
-    fn publish(&self, policy: Policy) {
+    pub(super) fn publish(&self, policy: Policy) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         let generation = match current.as_ref() {
             Some((_, previous)) if previous.policy == policy => previous.generation,

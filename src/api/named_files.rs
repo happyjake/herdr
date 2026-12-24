@@ -280,6 +280,16 @@ pub(super) fn handle_read(
 struct Listing {
     config: NamedFilesConfig,
     policy: SnapshotCell,
+    clock: Clock,
+}
+
+/// What a listing's disk work is timed by.
+struct Clock(fn() -> Instant);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(Instant::now)
+    }
 }
 
 impl Listing {
@@ -307,17 +317,18 @@ impl Listing {
                 .observe(output::Window::new(source, format, context.revision, text))
         });
         let roots = table.tree.relative_roots(policy.generation);
+        let Clock(now) = self.clock;
         let mut answers = None;
         let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
-                let started = Instant::now();
+                let started = now();
                 let (foreground, pane) = context.folders.read_folders();
                 let folders = Arc::new(Folders {
                     foreground,
                     pane: pane.or_else(|| context.initial_cwd.clone()),
                 });
                 let mut read = ReadAnswers::new(&policy.answers, folders);
-                read.budget.spent = started.elapsed();
+                read.budget.spent = now().saturating_duration_since(started);
                 read.include_folders = named_folders;
                 read
             });
@@ -325,9 +336,7 @@ impl Listing {
                 policy
                     .policy
                     .read_candidate(path, folders, named_folders, |spelling, folders| {
-                        budget.probe(Instant::now, || {
-                            policy.policy.check_named(spelling, folders)
-                        })
+                        budget.probe(now, || policy.policy.check_named(spelling, folders))
                     })
             })
         });
@@ -346,8 +355,7 @@ impl Listing {
                     policy
                         .policy
                         .read_fallback(&relative, folders, roots, |spelling| {
-                            budget
-                                .probe(Instant::now, || policy.policy.check_named(spelling, false))
+                            budget.probe(now, || policy.policy.check_named(spelling, false))
                         })
                 })
             });
