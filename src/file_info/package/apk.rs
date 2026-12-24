@@ -78,9 +78,31 @@ pub(in crate::file_info) fn read(source: &mut Source) -> Result<FormatInfo, Malf
     Ok(info)
 }
 
-/// The folder a native library is for, from `lib/<abi>/<file>`.
+/// The folder a native library is for, from `lib/<abi>/<name>.so`.
 fn abi(name: &[u8]) -> Option<&[u8]> {
-    let mut parts = name.strip_prefix(b"lib/")?.split(|&byte| byte == b'/');
+    let mut parts = name
+        .strip_prefix(b"lib/")?
+        .strip_suffix(b".so")?
+        .split(|&byte| byte == b'/');
     let abi = parts.next().filter(|abi| !abi.is_empty())?;
     (parts.next().is_some() && parts.next().is_none()).then_some(abi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_under_lib_is_an_abi_when_it_holds_a_native_library() {
+        for (name, found) in [
+            ("lib/x86_64/libanswer.so", Some("x86_64")),
+            ("lib/licenses/NOTICE.txt", None),
+            ("lib/x86/deeper/libanswer.so", None),
+            ("lib/libanswer.so", None),
+            ("lib//libanswer.so", None),
+            ("assets/lib/x86/libanswer.so", None),
+        ] {
+            assert_eq!(abi(name.as_bytes()), found.map(str::as_bytes), "{name}");
+        }
+    }
 }
