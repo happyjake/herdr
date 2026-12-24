@@ -1,0 +1,179 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "5"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "parens",
+          "value": "1 row",
+          "to": "table-1"
+        },
+        {
+          "label": "collated",
+          "value": "1 row",
+          "to": "table-2"
+        },
+        {
+          "label": "twice",
+          "value": "2 rows",
+          "to": "table-3"
+        },
+        {
+          "label": "number",
+          "value": "1 row",
+          "to": "table-4"
+        },
+        {
+          "label": "known",
+          "value": "1 row",
+          "to": "table-5"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "parens",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE parens (a text, b text, primary key ((b))) without rowid;"
+          ]
+        }
+      ]
+    },
+    "table-2": {
+      "title": "collated",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE collated (a text, b text, primary key ((b) collate nocase)) without rowid;"
+          ]
+        }
+      ]
+    },
+    "table-3": {
+      "title": "twice",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "2 rows"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE twice (a text, b text, primary key (b, b collate nocase)) without rowid;"
+          ]
+        }
+      ]
+    },
+    "table-4": {
+      "title": "number",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE number (a integer, b text, primary key ((a)));"
+          ]
+        }
+      ]
+    },
+    "table-5": {
+      "title": "known",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE known (a text, b text, primary key (\"b\" desc)) without rowid;"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "b"
+          ],
+          "rows": [
+            [
+              "A",
+              "B"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

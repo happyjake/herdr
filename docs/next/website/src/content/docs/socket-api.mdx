@@ -2621,12 +2621,16 @@ glyphs. Names longer than 300 characters are cut and end in `…`.
 
 It reads SQLite databases, whatever the file's name: page size, encoding,
 user version, and each table with its row count. A table's row leads to a page
-with its schema and a `table` of its first rows. A long text is cut, a blob is
-`<blob, N bytes>`, an integer past 2^53 is text, and a computed column that is
-not stored is `<computed>`. When counting would take too long, the count reads
-`at least N rows` and `total` is that N. The server reads only the database
-file, takes no lock, and leaves nothing beside it. For a database in WAL mode
-the info says that recent changes may not be shown.
+with its schema and a `table` of its first rows. That `table` is absent when
+the statement that made the table does not say for certain which stored value
+belongs to which column. A long text is cut, a blob is `<blob, N bytes>`, an
+integer past 2^53 is text, and a computed column that is not stored is
+`<computed>`. A row written before a column was added shows the column's
+default, or `<default>` when that is an expression. When counting would take
+too long, the count reads `at least N rows` and the `table` has `cut: true`.
+The server reads only the database file, takes no lock, and leaves nothing
+beside it. For a database in WAL mode the info says that recent changes may not
+be shown.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most

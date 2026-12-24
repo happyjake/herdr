@@ -1,0 +1,95 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "t",
+          "value": "1 row",
+          "to": "table-1"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "t",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE t (a, \"bytes\" BLOB DEFAULT x'00ab', \"small\" REAL DEFAULT 1e-5, \"digits\" INT DEFAULT '02', \"hex\" INT DEFAULT 0xff, \"yes\" BOOLEAN DEFAULT TRUE, \"no\" TEXT DEFAULT false, \"nothing\" INT DEFAULT NULL, \"words\" TEXT NOT NULL DEFAULT 'it''s', \"less\" INT DEFAULT (-7), \"spelled\" TEXT DEFAULT 1e3, \"cast\" INT DEFAULT (CAST('5' AS INT)));"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "bytes",
+            "small",
+            "digits",
+            "hex",
+            "yes",
+            "no",
+            "nothing",
+            "words",
+            "less",
+            "spelled",
+            "cast"
+          ],
+          "rows": [
+            [
+              "old",
+              "<blob, 2 bytes>",
+              1e-05,
+              2,
+              255,
+              1,
+              "0",
+              null,
+              "it's",
+              -7,
+              "<default>",
+              "<default>"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

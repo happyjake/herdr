@@ -1,0 +1,161 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "3"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "named",
+          "value": "1 row",
+          "to": "table-1"
+        },
+        {
+          "label": "refers",
+          "value": "1 row",
+          "to": "table-2"
+        },
+        {
+          "label": "kept",
+          "value": "1 row",
+          "to": "table-3"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "named",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE named (a, v as (a+1) constraint stored check (v>0), z);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "v",
+            "z"
+          ],
+          "rows": [
+            [
+              5,
+              "<computed>",
+              "last"
+            ]
+          ]
+        }
+      ]
+    },
+    "table-2": {
+      "title": "refers",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE refers (a, v as (a+1) references stored, z);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "v",
+            "z"
+          ],
+          "rows": [
+            [
+              5,
+              "<computed>",
+              "last"
+            ]
+          ]
+        }
+      ]
+    },
+    "table-3": {
+      "title": "kept",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE kept (a, v int generated always as (a+1) stored not null, z);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "a",
+            "v",
+            "z"
+          ],
+          "rows": [
+            [
+              5,
+              6,
+              "last"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

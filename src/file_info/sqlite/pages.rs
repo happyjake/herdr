@@ -1,5 +1,6 @@
 //! The pages of a database file, the trees they form and the cells in them.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use super::{Malformed, Source};
@@ -26,7 +27,7 @@ pub(super) struct Database<'s> {
     usable: usize,
     pages: u64,
     /// When to stop looking for a value behind a long one.
-    chase_until: Instant,
+    pub(super) chase_until: Instant,
 }
 
 impl<'s> Database<'s> {
@@ -105,18 +106,27 @@ impl<'s> Database<'s> {
         })
     }
 
+    /// Whether the read budget still holds a page and `reserve` more.
+    fn affords(&self, reserve: u64) -> bool {
+        self.source.left >= self.page_size.saturating_add(reserve)
+    }
+
     /// Hand the rows of the tree at `root` to `each`, in order, until it
-    /// returns false. Reads no further page that leaves less than `reserve` of
-    /// the read budget.
+    /// returns false. Reads no page that leaves less than `reserve` of the read
+    /// budget. Whether those were all the rows.
     pub(super) fn rows(
         &mut self,
         root: u32,
         reserve: u64,
         mut each: impl FnMut(&mut Self, Cell) -> Result<bool, Malformed>,
-    ) -> Result<(), Malformed> {
+    ) -> Result<bool, Malformed> {
+        if !self.affords(reserve) {
+            return Ok(false);
+        }
+        let mut used = Used::new(self.pages);
+        used.add(root)?;
         let root = self.page(root)?;
         let index = root.head.index;
-        let mut visited = 1;
         let mut path = vec![(root, 0)];
         while let Some((page, step)) = path.last_mut() {
             let at = *step;
@@ -129,13 +139,13 @@ impl<'s> Database<'s> {
             };
             if let Some(child) = child {
                 let number = page.child(child)?;
-                if path.len() == MAX_DEPTH || visited == self.pages {
+                if path.len() == MAX_DEPTH {
                     return Err(Malformed);
                 }
-                if self.source.left < reserve + self.page_size {
-                    return Ok(());
+                used.add(number)?;
+                if !self.affords(reserve) {
+                    return Ok(false);
                 }
-                visited += 1;
                 let page = self.page(number)?;
                 if page.head.index != index {
                     return Err(Malformed);
@@ -146,11 +156,11 @@ impl<'s> Database<'s> {
             } else if let Some(cell) = cell {
                 let cell = page.cell(cell, self)?;
                 if !each(self, cell)? {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// How many rows the tree at `root` holds, and whether all were counted
@@ -158,17 +168,18 @@ impl<'s> Database<'s> {
     /// it is read.
     pub(super) fn count(&mut self, root: u32, until: Instant) -> Result<(u64, bool), Malformed> {
         let mut index = None;
-        let mut visited = 0;
+        let mut used = Used::new(self.pages);
         let mut rows = 0;
-        let mut left = vec![root];
-        while let Some(number) = left.pop() {
-            if visited == self.pages {
+        let mut left = vec![(root, 1)];
+        while let Some((number, depth)) = left.pop() {
+            if depth > MAX_DEPTH {
                 return Err(Malformed);
             }
-            if Instant::now() >= until || self.source.left < 2 * self.page_size {
+            used.add(number)?;
+            // The first bytes of a page, and then maybe all of it.
+            if Instant::now() >= until || !self.affords(self.page_size) {
                 return Ok((rows, false));
             }
-            visited += 1;
             let start = self.offset(number)? + if number == 1 { HEADER } else { 0 };
             let head = Head::parse(&self.source.bytes(start, 8)?)?;
             if *index.get_or_insert(head.index) != head.index {
@@ -180,13 +191,33 @@ impl<'s> Database<'s> {
             if !head.leaf {
                 let page = self.page(number)?;
                 for child in 0..=page.head.cells {
-                    left.push(page.child(child)?);
+                    left.push((page.child(child)?, depth + 1));
                 }
             } else if head.cells * MIN_CELL > self.usable {
                 return Err(Malformed);
             }
         }
         Ok((rows, true))
+    }
+}
+
+/// The pages one walk has read, a bit each. A page has one place in a tree.
+struct Used(Vec<u64>);
+
+impl Used {
+    fn new(pages: u64) -> Self {
+        // A page number has 32 bits, whatever the file's size.
+        Self(vec![0; (pages.min(u32::MAX.into()) / 64 + 1) as usize])
+    }
+
+    fn add(&mut self, page: u32) -> Result<(), Malformed> {
+        let word = self.0.get_mut(page as usize / 64).ok_or(Malformed)?;
+        let bit = 1 << (page % 64);
+        if *word & bit != 0 {
+            return Err(Malformed);
+        }
+        *word |= bit;
+        Ok(())
     }
 }
 
@@ -293,6 +324,7 @@ impl Page {
             local: self.at(at)?.get(start..end).ok_or(Malformed)?,
             next,
             next_at: local as u64,
+            passed: HashSet::new(),
         })
     }
 }
@@ -306,11 +338,14 @@ pub(super) struct Cell<'p> {
     /// The page of the chain reached so far, and where in the row it starts.
     next: u32,
     next_at: u64,
+    /// The pages of the chain before that one.
+    passed: HashSet<u32>,
 }
 
 impl Cell<'_> {
     /// `len` bytes of the row from `at`, which must not go back between calls
-    /// and must end within the row. None when the way there takes too long.
+    /// and must end within the row. None when the way there takes too long or
+    /// too much reading.
     pub(super) fn read(
         &mut self,
         database: &mut Database,
@@ -326,9 +361,15 @@ impl Cell<'_> {
         }
         let room = database.usable as u64 - 4;
         while at < end {
+            if !database.affords(0) {
+                return Ok(None);
+            }
             if at >= self.next_at + room {
                 if Instant::now() >= database.chase_until {
                     return Ok(None);
+                }
+                if !self.passed.insert(self.next) {
+                    return Err(Malformed);
                 }
                 let next = database.offset(self.next)?;
                 self.next = be_u32(&database.source.bytes(next, 4)?, 0)?;

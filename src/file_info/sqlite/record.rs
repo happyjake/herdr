@@ -26,14 +26,23 @@ pub(super) struct Field {
     len: u64,
 }
 
-pub(super) fn fields(database: &mut Database, cell: &mut Cell) -> Result<Vec<Field>, Malformed> {
+/// Where the values of a row stand. None when the list of them, which may be
+/// long itself, was not reached in time.
+pub(super) fn fields(
+    database: &mut Database,
+    cell: &mut Cell,
+) -> Result<Option<Vec<Field>>, Malformed> {
     // The first nine bytes of a row are always on its own page.
-    let start = cell.read(database, 0, cell.size.min(9))?.ok_or(Malformed)?;
+    let Some(start) = cell.read(database, 0, cell.size.min(9))? else {
+        return Ok(None);
+    };
     let (header, first) = varint(&start)?;
     if header > cell.size || header > MAX_TYPES {
         return Err(Malformed);
     }
-    let header_bytes = cell.read(database, 0, header)?.ok_or(Malformed)?;
+    let Some(header_bytes) = cell.read(database, 0, header)? else {
+        return Ok(None);
+    };
     let mut types = header_bytes.get(first..).ok_or(Malformed)?;
     let mut at = header;
     let mut fields = Vec::new();
@@ -54,7 +63,7 @@ pub(super) fn fields(database: &mut Database, cell: &mut Cell) -> Result<Vec<Fie
     if at > cell.size {
         return Err(Malformed);
     }
-    Ok(fields)
+    Ok(Some(fields))
 }
 
 impl Field {
