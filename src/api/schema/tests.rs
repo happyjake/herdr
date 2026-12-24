@@ -1711,6 +1711,7 @@ fn pane_info_always_states_whose_the_label_is_and_when_it_was_written() {
 #[test]
 fn the_status_event_carries_the_labels_provenance_beside_the_label() {
     let event = PaneAgentStatusChangedEvent {
+        password_requests: Vec::new(),
         pane_id: "pane_1".into(),
         workspace_id: "workspace_1".into(),
         agent_status: AgentStatus::Working,
@@ -2392,6 +2393,7 @@ fn success_response_round_trips() {
             protocol: 6,
             build_committed_at: std::num::NonZeroU64::new(1700000000),
             capabilities: Some(ServerCapabilities {
+                password_requests: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,
@@ -2542,6 +2544,7 @@ fn worktree_request_and_response_round_trip() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                password_requests: Vec::new(),
                 ended_agent: None,
                 input_or_command_at: None,
                 started_by: None,
@@ -2985,6 +2988,7 @@ fn create_response_round_trips_with_root_pane() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                password_requests: Vec::new(),
                 ended_agent: None,
                 input_or_command_at: None,
                 started_by: None,

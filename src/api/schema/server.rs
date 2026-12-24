@@ -276,6 +276,9 @@ pub struct FileAttachmentsCapability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerCapabilities {
+    /// Supports connection-scoped password requests and WebSocket answers.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub password_requests: bool,
     /// Pane input timestamps and `preserve_activity` on agent.prompt, pane.send_text
     /// and pane.send_input. Clients must omit the flag without this capability.
     #[serde(default)]

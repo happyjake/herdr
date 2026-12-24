@@ -36,6 +36,7 @@ mod metadata_tokens;
 mod noninteractive_process;
 mod pane;
 use ghostty_vt::pane_graphics_files;
+mod password_request;
 mod persist;
 mod picture_resize;
 mod place_lookup;

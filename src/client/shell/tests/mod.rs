@@ -176,6 +176,7 @@ fn pane_scroll_result(
 ) -> crate::api::schema::ResponseResult {
     crate::api::schema::ResponseResult::PaneInfo {
         pane: crate::api::schema::PaneInfo {
+            password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,

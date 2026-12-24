@@ -1,0 +1,744 @@
+use super::*;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+const ASK_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Fixture {
+    server: Option<WsTestServer>,
+}
+
+impl Fixture {
+    fn start(extra_env: &[(&str, &str)]) -> Self {
+        let base = unique_test_dir();
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let home = home.to_str().unwrap();
+        let mut env = vec![("HOME", home), ("XDG_STATE_HOME", home)];
+        env.extend_from_slice(extra_env);
+        Self {
+            server: Some(start_ws_test_server_at(
+                Path::new(env!("CARGO_BIN_EXE_herdr")),
+                base,
+                &env,
+            )),
+        }
+    }
+
+    fn server(&self) -> &WsTestServer {
+        self.server.as_ref().unwrap()
+    }
+
+    fn local(&self, method: &str, params: Value) -> Value {
+        unix_request(&self.server().socket_path, &call("local", method, params))
+    }
+
+    fn pane(&self) -> String {
+        self.local(
+            "workspace.create",
+            json!({"cwd": self.server().base, "focus": true}),
+        )["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    fn get(&self, pane: &str) -> Value {
+        self.local("pane.get", json!({"pane_id": pane}))["result"]["pane"].clone()
+    }
+
+    fn ws(&self) -> WsClient {
+        WsClient::connect(self.server().ws_addr, TEST_TOKEN)
+    }
+
+    fn launch(&self, pane: &str, mode: &str, count: usize, tag: &str) -> PathBuf {
+        let dir = self.server().base.join(tag);
+        fs::create_dir(&dir).unwrap();
+        let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
+        let exe = quote(&std::env::current_exe().unwrap());
+        let mut command = format!(
+            "set +m; PW_TEST_DIR={} PW_TEST_SOCKET={} PW_TEST_MODE={mode} PW_TEST_COUNT={count} {exe} --ignored --exact password_requests::ask_child &",
+            quote(&dir), quote(&self.server().socket_path),
+        );
+        if mode == "daemon" {
+            command.push_str(" wait");
+            command = format!(
+                "/bin/bash -c 'exec -a codex /bin/bash -c \"$1\" app-server' _ {} &",
+                quote(Path::new(&command)),
+            );
+        }
+        let sent = self.local("pane.send_text", json!({"pane_id": pane, "text": command}));
+        assert_eq!(sent["result"]["type"], "ok");
+        let enter = self.local(
+            "pane.send_keys",
+            json!({"pane_id": pane, "keys": ["Enter"]}),
+        );
+        assert_eq!(enter["result"]["type"], "ok");
+        dir
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            cleanup_spawned_herdr(server.child, server.base);
+        }
+    }
+}
+
+fn call(id: &str, method: &str, params: Value) -> String {
+    json!({"id": id, "method": method, "params": params}).to_string()
+}
+
+fn wait_for<T>(timeout: Duration, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "password request fixture timed out"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn helper_reply(dir: &Path, name: &str, within: Duration) -> Value {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(value) = fs::read(dir.join(name))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for helper {name}, state: {:?}",
+            fs::read_to_string(dir.join("state")).ok()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_one(fixture: &Fixture, pane: &str, mode: &str, tag: &str) -> (PathBuf, String) {
+    let dir = fixture.launch(pane, mode, 1, tag);
+    let opened = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
+    assert_eq!(
+        opened["result"]["type"], "password_request_opened",
+        "{opened}"
+    );
+    assert_eq!(opened["id"], "ask");
+    (dir, opened["result"]["request_id"].as_str().unwrap().into())
+}
+
+#[test]
+#[ignore = "run as a child in a test pane"]
+fn ask_child() {
+    let dir = PathBuf::from(std::env::var_os("PW_TEST_DIR").unwrap());
+    let socket = PathBuf::from(std::env::var_os("PW_TEST_SOCKET").unwrap());
+    let mode = std::env::var("PW_TEST_MODE").unwrap();
+    let count: usize = std::env::var("PW_TEST_COUNT").unwrap().parse().unwrap();
+    if mode == "detached" {
+        assert!(unsafe { libc::setsid() } >= 0);
+    }
+    let mut pending = Vec::new();
+    for index in 0..count {
+        let mut helper = JsonLineReader::connect(&socket);
+        helper.send_line(&call(
+            "ask",
+            "password_request.ask",
+            json!({"prompt": "Fixture\n\u{202e}prompt"}),
+        ));
+        let opened = helper.read_raw_line(ASK_TIMEOUT);
+        fs::write(dir.join(format!("opened-{index}")), &opened).unwrap();
+        if serde_json::from_str::<Value>(&opened)
+            .unwrap()
+            .get("result")
+            .is_some()
+        {
+            pending.push((index, helper));
+        }
+    }
+    if mode == "disconnect" {
+        wait_for(ASK_TIMEOUT, || dir.join("release").exists().then_some(()));
+        return;
+    }
+    if mode == "exit" {
+        use std::os::fd::OwnedFd;
+        use std::process::{Command, Stdio};
+        let (_, helper) = pending.pop().unwrap();
+        assert!(helper.buf.is_empty());
+        let stream = OwnedFd::from(helper.stream);
+        // It must outlive the original peer to prove process liveness is
+        // checked independently of the socket. The system reaps the reader.
+        #[allow(clippy::zombie_processes)]
+        let _reader = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "password_requests::read_after_caller_exit",
+            ])
+            .stdin(Stdio::from(stream))
+            .spawn()
+            .unwrap();
+        wait_for(ASK_TIMEOUT, || dir.join("release").exists().then_some(()));
+        return;
+    }
+    for (index, mut helper) in pending {
+        let ended = helper.read_raw_line(Duration::from_secs(15));
+        fs::write(dir.join("state"), "received end line").unwrap();
+        fs::write(dir.join(format!("ended-{index}")), ended).unwrap();
+        assert!(helper.buf.is_empty(), "helper received another reply");
+        let mut extra = [0];
+        helper.stream.set_nonblocking(true).unwrap();
+        let eof = wait_for(Duration::from_secs(2), || {
+            match helper.stream.read(&mut extra) {
+                Err(err) if retryable_socket_read(&err) => None,
+                result => Some(result),
+            }
+        });
+        fs::write(dir.join("state"), format!("read after end: {eof:?}")).unwrap();
+        assert_eq!(eof.unwrap(), 0);
+        fs::write(dir.join(format!("closed-{index}")), b"").unwrap();
+    }
+}
+
+#[test]
+#[ignore = "run with the held connection after its original caller exits"]
+fn read_after_caller_exit() {
+    use std::io::BufRead as _;
+    let dir = PathBuf::from(std::env::var_os("PW_TEST_DIR").unwrap());
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).unwrap();
+    fs::write(dir.join("ended-0"), line).unwrap();
+}
+
+#[test]
+fn password_request_without_a_pane_is_refused() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let reply = fixture.local("password_request.ask", json!({"prompt": "Test prompt"}));
+    assert_eq!(reply["error"]["code"], "password_request_unplaced");
+}
+
+#[test]
+fn a_caller_under_a_shared_daemon_in_a_pane_is_refused() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let dir = fixture.launch(&pane, "daemon", 1, "daemon");
+    let reply = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
+    assert_eq!(reply["error"]["code"], "password_request_unplaced");
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+}
+
+#[test]
+fn open_read_and_end_publish_without_changing_pane_status() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let before = fixture.get(&pane);
+    assert!(before.get("password_requests").is_none());
+    let mut subscriber = fixture.ws();
+    let sub = call(
+        "sub",
+        "events.subscribe",
+        json!({
+            "live_only": true,
+            "subscriptions": [
+                {"type": "pane.updated"},
+                {"type": "pane.agent_status_changed", "pane_id": pane},
+            ]
+        }),
+    );
+    assert_eq!(
+        subscriber.request(&sub)["result"]["type"],
+        "subscription_started"
+    );
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "asker");
+    let mut ws = fixture.ws();
+    let pong = ws.request(&call("ping", "ping", json!({})));
+    assert_eq!(pong["result"]["capabilities"]["password_requests"], true);
+
+    let current = fixture.get(&pane);
+    let requests = &current["password_requests"];
+    assert_eq!(requests[0]["id"], request_id);
+    assert_eq!(requests[0]["checked"], false);
+    assert_eq!(requests[0]["unknown"], json!(["program"]));
+    assert_eq!(requests[0]["prompt"], "Fixture\\n\\u{202e}prompt");
+    assert_eq!(
+        requests[0]["ends_at"].as_u64().unwrap() - requests[0]["asked_at"].as_u64().unwrap(),
+        600
+    );
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(request_id.strip_prefix("pr_").unwrap())
+            .unwrap()
+            .len(),
+        12
+    );
+    let snapshot = fixture.local("session.snapshot", json!({}));
+    let snapshot_pane = snapshot["result"]["snapshot"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["pane_id"] == pane)
+        .unwrap();
+    assert_eq!(snapshot_pane["password_requests"], *requests);
+
+    let next_update = |subscriber: &mut WsClient, requests: &Value| {
+        wait_for_event_matching(
+            &mut |timeout| subscriber.read_json(timeout),
+            "pane_updated",
+            ASK_TIMEOUT,
+            |event| {
+                event["data"]["pane"]["pane_id"] == pane
+                    && &event["data"]["pane"]["password_requests"] == requests
+            },
+        )["data"]["pane"]
+            .clone()
+    };
+    let next_status = |subscriber: &mut WsClient, requests: &Value| {
+        wait_for_event_matching(
+            &mut |timeout| subscriber.read_json(timeout),
+            "pane.agent_status_changed",
+            ASK_TIMEOUT,
+            |event| {
+                event["data"]["pane_id"] == pane && &event["data"]["password_requests"] == requests
+            },
+        )["data"]
+            .clone()
+    };
+    let unchanged = |projection: &Value| {
+        for field in [
+            "agent_status",
+            "agent_status_changed_at",
+            "completion_seq",
+            "state_labels",
+        ] {
+            assert_eq!(projection[field], before[field], "changed {field}");
+        }
+    };
+    unchanged(&current);
+    unchanged(&next_update(&mut subscriber, requests));
+    unchanged(&next_status(&mut subscriber, requests));
+
+    let mark = call(
+        "read",
+        "password_request.mark_read",
+        json!({"request_id": request_id}),
+    );
+    assert_eq!(ws.request(&mark)["result"]["type"], "ok");
+    let read = fixture.get(&pane)["password_requests"].clone();
+    assert_eq!(read[0]["read"], true);
+    unchanged(&next_update(&mut subscriber, &read));
+    unchanged(&next_status(&mut subscriber, &read));
+    assert_eq!(ws.request(&mark)["result"]["type"], "ok");
+    assert!(subscriber
+        .try_read_json(Duration::from_millis(350))
+        .is_none());
+
+    let declined = ws.request(&call(
+        "decline",
+        "password_request.decline",
+        json!({"request_id": request_id}),
+    ));
+    assert_eq!(declined["result"]["type"], "ok");
+    let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
+    assert_eq!(ended["result"]["outcome"], "declined");
+    assert_eq!(ended["result"]["request_id"], request_id);
+    assert!(ended["result"].get("password").is_none());
+    unchanged(&next_update(&mut subscriber, &Value::Null));
+    unchanged(&next_status(&mut subscriber, &Value::Null));
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+}
+
+#[test]
+fn a_limited_answer_races_a_managing_answer_and_only_one_password_is_delivered() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "race");
+    let mut managing = fixture.ws();
+    let (_, token) = minted_credential(&managing.request(&mint_request("mint", "linked browser")));
+    let mut limited = WsClient::connect(fixture.server().ws_addr, &token);
+    let first = format!("test-{}-first", std::process::id());
+    let second = format!("test-{}-second", std::process::id());
+    let first_call = call(
+        "one",
+        "password_request.answer",
+        json!({"request_id": request_id, "password": first}),
+    );
+    let second_call = call(
+        "two",
+        "password_request.answer",
+        json!({"request_id": request_id, "password": second}),
+    );
+    let barrier = std::sync::Barrier::new(2);
+    let (one, two) = thread::scope(|scope| {
+        let one = scope.spawn(|| {
+            barrier.wait();
+            managing.request(&first_call)
+        });
+        barrier.wait();
+        let two = limited.request(&second_call);
+        (one.join().unwrap(), two)
+    });
+    let winner = if one["result"]["type"] == "ok" {
+        assert_eq!(two["error"]["code"], "password_request_closed");
+        first
+    } else {
+        assert_eq!(one["error"]["code"], "password_request_closed");
+        assert_eq!(two["result"]["type"], "ok");
+        second
+    };
+    let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
+    assert_eq!(ended["result"]["outcome"], "answered");
+    assert!(ended["result"]["password"] == winner);
+    wait_for(Duration::from_secs(2), || {
+        dir.join("closed-0").exists().then_some(())
+    });
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "limited");
+    let reply = limited.request(&call(
+        "limited-answer",
+        "password_request.answer",
+        json!({"request_id": request_id, "password": format!("fixture-{}", std::process::id())}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
+        "answered"
+    );
+
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "decline");
+    let reply = limited.request(&call(
+        "limited",
+        "password_request.decline",
+        json!({"request_id": request_id}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
+        "declined"
+    );
+}
+
+#[test]
+fn password_request_transport_and_invalid_password_refusals_are_safe() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[("HERDR_LOG", "trace")]);
+    let pane = fixture.pane();
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "answer");
+    let mut ws = fixture.ws();
+    let marker = format!("test-marker-{}-🍀\"\\", std::process::id());
+    let mut subscriber = fixture.ws();
+    let sub = call(
+        "sub",
+        "events.subscribe",
+        json!({"live_only": true, "subscriptions": [
+            {"type": "pane.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": pane},
+        ]}),
+    );
+    assert_eq!(
+        subscriber.request(&sub)["result"]["type"],
+        "subscription_started"
+    );
+    assert_eq!(
+        ws.request(&call(
+            "ws-ask",
+            "password_request.ask",
+            json!({"prompt": "fixture"})
+        ))["error"]["code"],
+        "unsupported_transport"
+    );
+    assert_eq!(
+        fixture.local(
+            "password_request.decline",
+            json!({"request_id": request_id})
+        )["error"]["code"],
+        "unsupported_transport"
+    );
+    let assert_no_marker = |value: &Value| {
+        assert!(!value
+            .to_string()
+            .contains(marker.split('🍀').next().unwrap()));
+    };
+    let refused = fixture.local(
+        "password_request.answer",
+        json!({"request_id": request_id, "password": marker}),
+    );
+    assert_eq!(refused["error"]["code"], "unsupported_transport");
+    assert_no_marker(&refused);
+    for invalid in [
+        json!(""),
+        json!(format!("{marker}{}", "x".repeat(1000))),
+        json!(format!("{marker}\0")),
+        json!(format!("{marker}\r")),
+        json!(format!("{marker}\n")),
+        json!({"wrong_type": marker}),
+    ] {
+        let refused = ws.request(&call(
+            "invalid",
+            "password_request.answer",
+            json!({"request_id": request_id, "password": invalid}),
+        ));
+        assert_eq!(refused["error"]["code"], "invalid_params");
+        assert_no_marker(&refused);
+        assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], request_id);
+    }
+    let mut malformed = call(
+        "malformed",
+        "password_request.answer",
+        json!({"request_id": request_id, "password": marker}),
+    );
+    malformed.pop();
+    let refused = ws.request(&malformed);
+    assert_eq!(refused["error"]["code"], "invalid_request");
+    assert_no_marker(&refused);
+
+    // The response is the only helper message containing the password. Use
+    // an explicit Unicode escape here to exercise the password decoder.
+    let escaped = call(
+        "answer",
+        "password_request.answer",
+        json!({"request_id": request_id, "password": marker}),
+    )
+    .replace('🍀', "\\ud83c\\udf40");
+    assert_eq!(ws.request(&escaped)["result"]["type"], "ok");
+    assert!(helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["password"] == marker);
+    for kind in ["pane_updated", "pane.agent_status_changed"] {
+        let event = wait_for_event_matching(
+            &mut |timeout| subscriber.read_json(timeout),
+            kind,
+            ASK_TIMEOUT,
+            |event| {
+                assert_no_marker(event);
+                true
+            },
+        );
+        assert_no_marker(&event);
+    }
+    let refused = ws.request(&escaped);
+    assert_eq!(refused["error"]["code"], "password_request_closed");
+    assert_no_marker(&refused);
+
+    let log = server_log_path(&fixture.server().config_home);
+    let data = log.parent().unwrap();
+    let saved = data.join("session.json");
+    wait_for(ASK_TIMEOUT, || saved.exists().then_some(()));
+    let prefix = marker.split('🍀').next().unwrap();
+    assert!(!files_contain(
+        &fixture.server().config_home,
+        prefix.as_bytes()
+    ));
+    assert!(!files_contain(
+        &fixture.server().base.join("runtime"),
+        prefix.as_bytes()
+    ));
+    assert!(!files_contain(
+        &fixture.server().base.join("home"),
+        prefix.as_bytes()
+    ));
+    // A positive control for exactly the same scan through the server log.
+    assert_eq!(
+        ws.request(&call(prefix, "ping", json!({})))["result"]["type"],
+        "pong"
+    );
+    assert!(wait_for_log_contains(&log, prefix, ASK_TIMEOUT));
+    assert!(files_contain(
+        &fixture.server().config_home,
+        prefix.as_bytes()
+    ));
+}
+
+fn files_contain(dir: &Path, bytes: &[u8]) -> bool {
+    fs::read_dir(dir).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files_contain(&entry.path(), bytes)
+        } else if kind.is_file() {
+            fs::read(entry.path())
+                .is_ok_and(|data| data.windows(bytes.len()).any(|part| part == bytes))
+        } else {
+            false
+        }
+    })
+}
+
+#[test]
+fn requests_end_when_the_connection_or_caller_closes() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, _) = open_one(&fixture, &pane, "disconnect", "disconnect");
+    fs::write(dir.join("release"), b"").unwrap();
+    wait_for(Duration::from_secs(2), || {
+        fixture
+            .get(&pane)
+            .get("password_requests")
+            .is_none()
+            .then_some(())
+    });
+
+    let (dir, request_id) = open_one(&fixture, &pane, "exit", "exit");
+    fs::write(dir.join("release"), b"").unwrap();
+    let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
+    assert_eq!(ended["result"]["outcome"], "command_ended");
+    let answer = fixture.ws().request(&call(
+        "late",
+        "password_request.answer",
+        json!({
+            "request_id": request_id, "password": format!("test-{}", std::process::id()),
+        }),
+    ));
+    assert_eq!(answer["error"]["code"], "password_request_closed");
+    assert!(ended["result"].get("password").is_none());
+}
+
+#[test]
+fn requests_expire_and_the_seventeenth_open_is_refused() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[("HERDR_TEST_PASSWORD_REQUEST_SECS", "2")]);
+    let pane = fixture.pane();
+    let dir = fixture.launch(&pane, "wait", 17, "capacity");
+    let busy = helper_reply(&dir, "opened-16", ASK_TIMEOUT);
+    assert_eq!(busy["error"]["code"], "password_request_busy");
+    let requests = fixture.get(&pane)["password_requests"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(requests.len(), 16);
+    for (index, request) in requests.iter().enumerate() {
+        let opened = helper_reply(&dir, &format!("opened-{index}"), ASK_TIMEOUT);
+        assert_eq!(request["id"], opened["result"]["request_id"]);
+        assert_eq!(opened["result"]["seconds"], 2);
+    }
+    for index in 0..16 {
+        let ended = helper_reply(&dir, &format!("ended-{index}"), Duration::from_secs(4));
+        assert_eq!(ended["result"]["outcome"], "expired");
+    }
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+}
+
+#[test]
+fn requests_follow_the_terminal_through_a_move_and_end_when_it_closes() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, request_id) = open_one(&fixture, &pane, "detached", "move");
+    let moved = fixture.local(
+        "pane.move",
+        json!({
+            "pane_id": pane,
+            "destination": {"type": "new_workspace"},
+        }),
+    );
+    let after = &moved["result"]["move_result"]["pane"];
+    assert_ne!(after["pane_id"], pane);
+    assert_eq!(after["password_requests"][0]["id"], request_id, "{moved}");
+    let closed = fixture.local("pane.close", json!({"pane_id": after["pane_id"]}));
+    assert_eq!(closed["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
+        "command_ended"
+    );
+}
+
+#[test]
+fn server_stop_ends_the_held_request_and_the_saved_session_has_no_request() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let plugin = fixture.server().base.join("plugin");
+    fs::create_dir(&plugin).unwrap();
+    let hooks = plugin.join("hooks.jsonl");
+    let command = format!(
+        r#"printf '%s\n' "$HERDR_PLUGIN_EVENT_JSON" >> '{}'"#,
+        hooks.display()
+    );
+    fs::write(
+        plugin.join("herdr-plugin.toml"),
+        format!(
+            r#"id = "test.request-events"
+name = "Status hook fixture"
+version = "0.1.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["/bin/sh", "-c", {}]
+"#,
+            json!(command)
+        ),
+    )
+    .unwrap();
+    let linked = fixture.local("plugin.link", json!({"path": plugin, "enabled": true}));
+    assert_eq!(linked["result"]["type"], "plugin_linked", "{linked}");
+    let (dir, id) = open_one(&fixture, &pane, "detached", "shutdown");
+    assert!(!hooks.exists());
+    let data = server_log_path(&fixture.server().config_home);
+    let session = data.parent().unwrap().join("session.json");
+    let label = "save with a request open";
+    let renamed = fixture.local("pane.rename", json!({"pane_id": pane, "label": label}));
+    assert_eq!(renamed["result"]["pane"]["label"], label);
+    let first_save = wait_for(ASK_TIMEOUT, || {
+        let bytes = fs::read(&session).ok()?;
+        bytes
+            .windows(label.len())
+            .any(|part| part == label.as_bytes())
+            .then_some(bytes)
+    });
+    let hook = wait_for(ASK_TIMEOUT, || {
+        fs::read_to_string(&hooks)
+            .ok()
+            .filter(|source| !source.is_empty())
+    });
+    assert_eq!(hook.lines().count(), 1);
+    assert!(hook.contains(label));
+    assert!(!hook.contains(&id));
+    assert!(!hook.contains("password_requests"));
+    assert!(!first_save
+        .windows(id.len())
+        .any(|part| part == id.as_bytes()));
+    assert!(!first_save
+        .windows(b"password_requests".len())
+        .any(|part| part == b"password_requests"));
+    let stopped = fixture.local("server.stop", json!({}));
+    assert_eq!(stopped["result"]["type"], "ok");
+    assert_eq!(
+        helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
+        "server_ended"
+    );
+    assert_eq!(fs::read_to_string(hooks).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn handoff_ends_the_held_request_and_the_replacement_has_no_request() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, _) = open_one(&fixture, &pane, "detached", "handoff");
+    let mut handoff = JsonLineReader::connect(&fixture.server().socket_path);
+    handoff.send_line(&call("handoff", "server.live_handoff", json!({})));
+    assert_eq!(
+        helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
+        "server_ended"
+    );
+    let reply = handoff.read_json_line(Duration::from_secs(15));
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    wait_for_socket(&fixture.server().socket_path, ASK_TIMEOUT);
+    let imported = fixture.get(&pane);
+    assert_eq!(imported["pane_id"], pane);
+    assert!(imported.get("password_requests").is_none());
+    assert_eq!(
+        fixture.local("server.stop", json!({}))["result"]["type"],
+        "ok"
+    );
+}

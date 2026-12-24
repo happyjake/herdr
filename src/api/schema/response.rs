@@ -518,6 +518,22 @@ pub enum ResponseResult {
         active: bool,
         projection_revision: u64,
     },
+    PasswordRequestOpened {
+        request_id: String,
+        seconds: u64,
+    },
+    PasswordRequestEnded {
+        request_id: String,
+        outcome: crate::password_request::Outcome,
+        /// Set only on the dedicated helper reply when the outcome is answered.
+        #[serde(
+            default,
+            skip_serializing,
+            deserialize_with = "super::password_requests::discard_value"
+        )]
+        #[schemars(!skip_serializing, with = "String")]
+        password: (),
+    },
     Ok {},
 }
 

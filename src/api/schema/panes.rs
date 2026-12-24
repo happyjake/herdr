@@ -821,6 +821,9 @@ pub struct PaneInfo {
     /// Always serialized: null is unflagged; an absent key means no flag capability.
     #[serde(default)]
     pub flag: Option<PaneFlag>,
+    /// Open password requests, soonest expiry first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_requests: Vec<crate::password_request::PasswordRequestInfo>,
     /// Who wrote the standing `label`, when it was not a person.
     ///
     /// Always serialized, like `pinned` and for the same reason: a client

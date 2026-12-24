@@ -21,8 +21,11 @@ use crate::ipc::{
     poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
     socket_file_identity, LocalStream, LocalStreamRead, SocketFileIdentity,
 };
+use crate::password_request::{wipe, SecretBytes};
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
+mod password_requests;
+pub(super) use password_requests::parse_websocket_request;
 #[cfg(test)]
 mod subscription_socket_tests;
 
@@ -440,7 +443,8 @@ fn handle_connection_with_stop(
         return Ok(());
     };
 
-    let Some(mut request) = parse_api_request(&mut stream, &line)? else {
+    let Some(mut request) = password_requests::parse_local_request(&mut stream, line, api_tx)?
+    else {
         return Ok(());
     };
     attach_request_peer(&mut request.method, &stream);
@@ -547,7 +551,7 @@ fn serve_ssh_agent_registration(
 /// silently; malformed JSON gets an `invalid_request` error message written
 /// to the client. Both yield `Ok(None)` — how the connection continues
 /// afterwards is the transport's call.
-pub(super) fn parse_api_request<T: ApiTransport>(
+fn parse_api_request<T: ApiTransport>(
     transport: &mut T,
     text: &str,
 ) -> std::io::Result<Option<Request>> {
@@ -558,7 +562,7 @@ pub(super) fn parse_api_request<T: ApiTransport>(
 
     match serde_json::from_str::<Request>(text) {
         Ok(request) => Ok(Some(request)),
-        Err(request_error) => {
+        Err(_) => {
             // Recover correlation without relaxing typed request validation or accepting
             // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
             #[derive(serde::Deserialize)]
@@ -577,7 +581,7 @@ pub(super) fn parse_api_request<T: ApiTransport>(
                     id,
                     error: ErrorBody {
                         code: "invalid_request".into(),
-                        message: format!("invalid request: {request_error}"),
+                        message: "invalid request: invalid method or parameters".into(),
                     },
                 });
             write_json_message_allow_disconnect(transport, &response)?;
@@ -799,7 +803,7 @@ fn serve_simple_request<T: ApiTransport>(
 /// idle connection.
 pub(super) fn serve_interleaved_request<T: ApiTransport>(
     transport: &mut T,
-    text: &str,
+    request: Request,
     api_tx: &ApiRequestSender,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
@@ -809,9 +813,6 @@ pub(super) fn serve_interleaved_request<T: ApiTransport>(
     live: &crate::api::ApiLiveState,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<()> {
-    let Some(request) = parse_api_request(transport, text)? else {
-        return Ok(());
-    };
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
     let changes_ui = request_changes_ui(&request);
@@ -1240,14 +1241,14 @@ fn api_response_outcome(response: &str) -> &'static str {
     }
 }
 
-fn read_initial_request_line(stream: &mut LocalStream) -> std::io::Result<Option<String>> {
+fn read_initial_request_line(stream: &mut LocalStream) -> std::io::Result<Option<SecretBytes>> {
     read_initial_request_line_with_timeout(stream, INITIAL_REQUEST_TIMEOUT)
 }
 
 fn read_initial_request_line_with_timeout(
     stream: &mut LocalStream,
     timeout: Duration,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<SecretBytes>> {
     read_initial_request_line_with_limits(stream, timeout, MAX_INITIAL_REQUEST_BYTES)
 }
 
@@ -1255,10 +1256,10 @@ fn read_initial_request_line_with_limits(
     stream: &mut LocalStream,
     timeout: Duration,
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<SecretBytes>> {
     set_local_stream_polling(stream, true)?;
     let deadline = Instant::now() + timeout;
-    let mut bytes = Vec::new();
+    let mut bytes = SecretBytes::default();
     let mut byte = [0u8; 1];
 
     let result = loop {
@@ -1269,13 +1270,23 @@ fn read_initial_request_line_with_limits(
         match read {
             LocalStreamRead::Closed => break Ok(None),
             LocalStreamRead::Data => {
-                bytes.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break String::from_utf8(bytes)
-                        .map(Some)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+                let saved = bytes.write_all(&byte);
+                let newline = byte[0] == b'\n';
+                wipe(&mut byte);
+                if let Err(err) = saved {
+                    break Err(err);
                 }
-                if bytes.len() > max_bytes {
+                if newline {
+                    break if std::str::from_utf8(bytes.bytes()).is_ok() {
+                        Ok(Some(bytes))
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid API text encoding",
+                        ))
+                    };
+                }
+                if bytes.bytes().len() > max_bytes {
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "api request line is too large",
@@ -1834,6 +1845,7 @@ mod tests {
         agent_status: crate::api::schema::AgentStatus,
     ) -> crate::api::schema::PaneInfo {
         crate::api::schema::PaneInfo {
+            password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
@@ -2151,6 +2163,7 @@ mod tests {
             },
             &tx,
             Some(ServerCapabilities {
+                password_requests: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,

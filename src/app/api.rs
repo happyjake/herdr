@@ -6,6 +6,7 @@ mod env;
 mod integrations;
 mod layouts;
 mod panes;
+mod password_requests;
 mod pictures;
 pub(crate) mod plugins;
 mod read_continuity;
@@ -29,10 +30,14 @@ pub(crate) struct KeptPanePresentation {
     name_kept_through: Option<String>,
     pinned: bool,
     flag: Option<crate::api::schema::PaneFlag>,
+    password_requests: Vec<crate::password_request::PasswordRequestInfo>,
 }
 
 impl KeptPanePresentation {
-    fn of(terminal: &crate::terminal::TerminalState) -> Self {
+    fn of(
+        terminal: &crate::terminal::TerminalState,
+        requests: &crate::password_request::Requests,
+    ) -> Self {
         Self {
             label: terminal.manual_label.clone(),
             label_source: terminal.label_source,
@@ -40,6 +45,7 @@ impl KeptPanePresentation {
             name_kept_through: terminal.name_kept_through.clone(),
             pinned: terminal.pinned,
             flag: terminal.flag.clone(),
+            password_requests: requests.for_terminal(terminal.id.as_str()),
         }
     }
 }
@@ -75,6 +81,7 @@ fn pane_agent_status_changed_event(
             name_kept_through: kept.name_kept_through.clone(),
             pinned: kept.pinned,
             flag: kept.flag,
+            password_requests: kept.password_requests,
         },
     }
 }
@@ -972,7 +979,7 @@ impl App {
             terminal.last_agent_completion_seq,
             terminal.effective_agent_label().map(str::to_string),
             terminal.effective_presentation(),
-            KeptPanePresentation::of(terminal),
+            KeptPanePresentation::of(terminal, &self.password_requests),
         ))
     }
 
@@ -988,7 +995,7 @@ impl App {
             .get(ws_idx)
             .and_then(|ws| ws.pane_state(pane_id))
             .and_then(|pane| self.state.terminals.get(&pane.attached_terminal_id))
-            .map(KeptPanePresentation::of)
+            .map(|terminal| KeptPanePresentation::of(terminal, &self.password_requests))
             .unwrap_or_default()
     }
 
@@ -1267,6 +1274,24 @@ impl App {
         };
 
         let response = match request.method {
+            Method::InternalPasswordRequestAsk { ask } => {
+                return self.open_password_request(request.id, ask);
+            }
+            Method::InternalPasswordRequestResolve { resolution } => {
+                return self.resolve_password_request(request.id, resolution);
+            }
+            Method::PasswordRequestMarkRead(target) => {
+                return self.mark_password_request_read(request.id, &target.request_id);
+            }
+            Method::PasswordRequestAsk(_)
+            | Method::PasswordRequestAnswer(_)
+            | Method::PasswordRequestDecline(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "unsupported_transport",
+                    "password request requires its designated transport",
+                );
+            }
             Method::ServerStop(_) => {
                 self.state.should_quit = true;
                 SuccessResponse {

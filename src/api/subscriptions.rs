@@ -81,6 +81,7 @@ struct PanePresentationSnapshot {
     name_kept_through: Option<String>,
     pinned: bool,
     flag: Option<crate::api::schema::PaneFlag>,
+    password_requests: Vec<crate::password_request::PasswordRequestInfo>,
 }
 
 impl PanePresentationSnapshot {
@@ -95,6 +96,7 @@ impl PanePresentationSnapshot {
             name_kept_through: pane.name_kept_through.clone(),
             pinned: pane.pinned,
             flag: pane.flag.clone(),
+            password_requests: pane.password_requests.clone(),
         }
     }
 
@@ -114,6 +116,7 @@ impl PanePresentationSnapshot {
             name_kept_through: kept.name_kept_through.clone(),
             pinned: kept.pinned,
             flag: kept.flag.clone(),
+            password_requests: kept.password_requests.clone(),
         }
     }
 }
@@ -128,6 +131,7 @@ struct KeptPresentation {
     name_kept_through: Option<String>,
     pinned: bool,
     flag: Option<crate::api::schema::PaneFlag>,
+    password_requests: Vec<crate::password_request::PasswordRequestInfo>,
 }
 
 pub(super) struct ActiveEventSubscription {
@@ -276,6 +280,7 @@ impl ActiveSubscription {
                         name_kept_through: probe.name_kept_through.clone(),
                         pinned: probe.pinned,
                         flag: probe.flag.clone(),
+                        password_requests: probe.password_requests.clone(),
                     });
 
                 Ok(Self::AgentStatusChanged(Box::new(
@@ -498,6 +503,7 @@ impl ActiveAgentStatusChangedSubscription {
             name_kept_through,
             pinned,
             flag,
+            password_requests,
         } = event.data
         else {
             return None;
@@ -522,6 +528,7 @@ impl ActiveAgentStatusChangedSubscription {
                 name_kept_through: known.name_kept_through.clone(),
                 pinned: known.pinned,
                 flag: known.flag.clone(),
+                password_requests: known.password_requests.clone(),
             },
             None => KeptPresentation {
                 label,
@@ -530,6 +537,7 @@ impl ActiveAgentStatusChangedSubscription {
                 name_kept_through,
                 pinned,
                 flag,
+                password_requests,
             },
         };
         self.last_status = Some(agent_status);
@@ -567,6 +575,7 @@ impl ActiveAgentStatusChangedSubscription {
                 name_kept_through: kept.name_kept_through.clone(),
                 pinned: kept.pinned,
                 flag: kept.flag.clone(),
+                password_requests: kept.password_requests,
             }),
         })
     }
@@ -644,6 +653,7 @@ impl ActiveAgentStatusChangedSubscription {
                 name_kept_through: pane.name_kept_through.clone(),
                 pinned: pane.pinned,
                 flag: pane.flag.clone(),
+                password_requests: pane.password_requests,
             }),
         })
     }
@@ -809,6 +819,7 @@ mod tests {
         EventEnvelope {
             event: EventKind::PaneAgentStatusChanged,
             data: EventData::PaneAgentStatusChanged {
+                password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,
@@ -853,6 +864,7 @@ mod tests {
 
     fn pane_info_with_scroll(scroll: Option<PaneScrollInfo>) -> PaneInfo {
         PaneInfo {
+            password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
@@ -886,6 +898,39 @@ mod tests {
             name_kept_through: None,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn status_replay_keeps_the_probe_password_requests_until_a_newer_event() {
+        let mut pane = pane_info_with_scroll(None);
+        pane.password_requests = vec![serde_json::from_value(serde_json::json!({
+            "id": "pr_fixture",
+            "asks": "other",
+            "checked": false,
+            "unknown": ["program"],
+            "requester": {"program": "fixture", "system": false},
+            "prompt": "Test prompt",
+            "asked_at": 1,
+            "ends_at": 601,
+        }))
+        .unwrap()];
+        let mut subscriber = ActiveAgentStatusChangedSubscription {
+            pane_id: pane.pane_id.clone(),
+            status_filter: None,
+            last_status: Some(pane.agent_status),
+            last_presentation: Some(PanePresentationSnapshot::from(&pane)),
+            last_sequence: 3,
+            probe_sequence: 4,
+            initial_event: None,
+            request_prefix: "password-request".into(),
+        };
+        let old = presentation_event(None);
+        let replayed = subscriber.event_from_history(4, old.clone()).unwrap();
+        let frame = serde_json::to_value(replayed).unwrap();
+        assert_eq!(frame["data"]["password_requests"][0]["id"], "pr_fixture");
+        let ended = subscriber.event_from_history(5, old).unwrap();
+        let frame = serde_json::to_value(ended).unwrap();
+        assert!(frame["data"].get("password_requests").is_none());
     }
 
     #[test]
@@ -1135,6 +1180,7 @@ mod tests {
                     last_sequence: event_hub.current_sequence(),
                     probe_sequence: event_hub.current_sequence(),
                     initial_event: Some(PaneAgentStatusChangedEvent {
+                        password_requests: Vec::new(),
                         pane_id: "pane_1".into(),
                         workspace_id: "workspace_1".into(),
                         agent_status: AgentStatus::Working,
@@ -1234,6 +1280,7 @@ mod tests {
             status_filter: None,
             last_status: Some(AgentStatus::Working),
             last_presentation: Some(PanePresentationSnapshot {
+                password_requests: Vec::new(),
                 title: None,
                 display_agent: None,
                 state_labels: HashMap::new(),
@@ -1278,6 +1325,7 @@ mod tests {
             status_filter: Some(AgentStatus::Working),
             last_status: Some(AgentStatus::Working),
             last_presentation: Some(PanePresentationSnapshot {
+                password_requests: Vec::new(),
                 title: None,
                 display_agent: None,
                 state_labels: HashMap::new(),
@@ -1291,6 +1339,7 @@ mod tests {
             last_sequence,
             probe_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
+                password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,
@@ -1330,6 +1379,7 @@ mod tests {
     #[test]
     fn agent_status_event_always_carries_the_label_while_pane_info_omits_it() {
         let unset = PaneAgentStatusChangedEvent {
+            password_requests: Vec::new(),
             pane_id: "pane_1".into(),
             workspace_id: "workspace_1".into(),
             agent_status: AgentStatus::Working,
@@ -1522,6 +1572,7 @@ mod tests {
     #[test]
     fn agent_status_event_and_pane_info_always_carry_the_pin() {
         let unpinned = PaneAgentStatusChangedEvent {
+            password_requests: Vec::new(),
             pane_id: "pane_1".into(),
             workspace_id: "workspace_1".into(),
             agent_status: AgentStatus::Working,
@@ -2007,6 +2058,7 @@ mod tests {
             status_filter: Some(AgentStatus::Working),
             last_status: Some(AgentStatus::Working),
             last_presentation: Some(PanePresentationSnapshot {
+                password_requests: Vec::new(),
                 title: Some("short lived".into()),
                 display_agent: None,
                 state_labels: HashMap::new(),
@@ -2020,6 +2072,7 @@ mod tests {
             last_sequence,
             probe_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
+                password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
                 agent_status: AgentStatus::Working,

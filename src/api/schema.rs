@@ -10,6 +10,7 @@ pub mod file_info;
 pub mod integrations;
 pub(crate) mod operations;
 pub mod panes;
+mod password_requests;
 pub mod plugins;
 pub mod response;
 pub mod search_sessions;
@@ -28,6 +29,7 @@ pub use file_entries::*;
 pub use file_info::*;
 pub use integrations::*;
 pub use panes::*;
+pub use password_requests::*;
 pub use plugins::*;
 pub use response::*;
 pub use search_sessions::*;
@@ -37,7 +39,7 @@ pub use tabs::*;
 pub use workspaces::*;
 pub use worktrees::*;
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 
@@ -200,7 +202,17 @@ operations::define_operations! {
     PaneClearFlag(PaneTarget) => "pane.clear_flag", false, false;
     ServerAgentSettings(EmptyParams) => "server.agent_settings", false, false;
     AutoClosePlan(EmptyParams) => "auto_close.plan", false, false;
+    PasswordRequestAsk(PasswordRequestAskParams) => "password_request.ask", false, false;
+    PasswordRequestAnswer(PasswordRequestAnswerParams) => "password_request.answer", false, false;
+    PasswordRequestDecline(PasswordRequestTarget) => "password_request.decline", false, false;
+    PasswordRequestMarkRead(PasswordRequestTarget) => "password_request.mark_read", false, false;
     @internal {
+        InternalPasswordRequestAsk {
+            ask: crate::password_request::Transfer<crate::password_request::Ask>,
+        } => "internal.password_request_ask";
+        InternalPasswordRequestResolve {
+            resolution: crate::password_request::Transfer<crate::password_request::Resolution>,
+        } => "internal.password_request_resolve";
         // In-process only; absent from wire schemas and advertised operations.
         InternalActiveSessions { deadline: std::time::Instant } => "internal.active_sessions";
         InternalPaneFiles {

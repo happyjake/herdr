@@ -4105,3 +4105,5 @@ mod agent_lifecycle;
 
 #[path = "ws_api/named_files.rs"]
 mod named_files;
+#[path = "ws_api/password_requests.rs"]
+mod password_requests;

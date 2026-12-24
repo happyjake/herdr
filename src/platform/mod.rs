@@ -1045,6 +1045,25 @@ fn process_ancestry(pid: u32, parent: u32) -> Option<Vec<u32>> {
     None
 }
 
+/// Request placement requires positive descent and never borrows a tty from
+/// an unrelated process. Keep the legacy placement reader independent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn password_request_ancestry(pid: u32) -> Option<Vec<u32>> {
+    let mut chain = Vec::new();
+    let mut current = pid;
+    for _ in 0..MAX_PROCESS_ANCESTRY {
+        if current <= 1 || current == std::process::id() {
+            return Some(chain);
+        }
+        if process_argv(current).is_some_and(|argv| is_shared_agent_daemon_argv(&argv)) {
+            return None;
+        }
+        chain.push(current);
+        current = password_request_parent(current)?;
+    }
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_placement(_pid: u32) -> Option<ProcessPlacement> {
     None

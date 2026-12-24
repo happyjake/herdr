@@ -785,6 +785,7 @@ mod tests {
 
     fn pane(session: Option<AgentSessionInfo>) -> PaneInfo {
         PaneInfo {
+            password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,

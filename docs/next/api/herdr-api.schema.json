@@ -799,6 +799,12 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "password_requests": {
+                  "items": {
+                    "$ref": "#/schemas/event/$defs/PasswordRequestInfo"
+                  },
+                  "type": "array"
+                },
                 "pinned": {
                   "default": false,
                   "description": "Whether the user has pinned the pane, always serialized for the same\nreason the label is.",
@@ -1066,6 +1072,13 @@
             "pane_id": {
               "type": "string"
             },
+            "password_requests": {
+              "description": "Open password requests, soonest expiry first.",
+              "items": {
+                "$ref": "#/schemas/event/$defs/PasswordRequestInfo"
+              },
+              "type": "array"
+            },
             "pinned": {
               "default": false,
               "description": "Whether the user has pinned this pane, as `pane.set_pinned` and\n`herdr pane pin` set it.\n\nAlways serialized, unlike the optional presentation fields: a client\nreads the absence of this key as a server that predates the pin and\noffers no pinning at all, so `false` has to stay distinguishable from\n\"this server has no such notion\".\n\nThe pin is the user's own mark. It is theirs to set: read it freely,\nand write it only when the user asks for it.",
@@ -1329,6 +1342,108 @@
             }
           ],
           "description": "The public pane that started this terminal, or a retained closed starter."
+        },
+        "PasswordRequestInfo": {
+          "properties": {
+            "again": {
+              "type": "boolean"
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "type": "string"
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ends_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "far": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "read": {
+              "type": "boolean"
+            },
+            "requester": {
+              "$ref": "#/schemas/event/$defs/Requester"
+            },
+            "unknown": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "prompt",
+            "asked_at",
+            "ends_at"
+          ],
+          "type": "object"
+        },
+        "Requester": {
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "type": "string"
+            },
+            "system": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "program",
+            "system"
+          ],
+          "type": "object"
         },
         "SplitDirection": {
           "enum": [
@@ -4746,6 +4861,45 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "PasswordRequestAnswerParams": {
+          "description": "Catalog shape only. The credential-bearing input is decoded separately\nat the WebSocket boundary and never populates a public API envelope.",
+          "properties": {
+            "password": {
+              "type": "string",
+              "writeOnly": true
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "password"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestAskParams": {
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestTarget": {
+          "properties": {
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id"
+          ],
           "type": "object"
         },
         "PingParams": {
@@ -8500,6 +8654,70 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_request.ask",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestAskParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_request.answer",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestAnswerParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_request.decline",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_request.mark_read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -8772,6 +8990,12 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "password_requests": {
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/PasswordRequestInfo"
+              },
+              "type": "array"
             },
             "pinned": {
               "default": false,
@@ -9105,6 +9329,69 @@
           ],
           "type": "object"
         },
+        "PasswordRequestInfo": {
+          "properties": {
+            "again": {
+              "type": "boolean"
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "type": "string"
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ends_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "far": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "read": {
+              "type": "boolean"
+            },
+            "requester": {
+              "$ref": "#/schemas/subscription_event/$defs/Requester"
+            },
+            "unknown": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "prompt",
+            "asked_at",
+            "ends_at"
+          ],
+          "type": "object"
+        },
         "PlacedPicture": {
           "properties": {
             "col": {
@@ -9197,6 +9484,45 @@
             "detection"
           ],
           "type": "string"
+        },
+        "Requester": {
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "type": "string"
+            },
+            "system": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "program",
+            "system"
+          ],
+          "type": "object"
         },
         "SubscriptionEventData": {
           "anyOf": [
@@ -11009,6 +11335,12 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "password_requests": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PasswordRequestInfo"
+                  },
+                  "type": "array"
+                },
                 "pinned": {
                   "default": false,
                   "description": "Whether the user has pinned the pane, always serialized for the same\nreason the label is.",
@@ -12221,6 +12553,16 @@
             "rate_limited",
             "no_foreground_client",
             "busy"
+          ],
+          "type": "string"
+        },
+        "Outcome": {
+          "enum": [
+            "answered",
+            "declined",
+            "expired",
+            "command_ended",
+            "server_ended"
           ],
           "type": "string"
         },
@@ -13715,6 +14057,13 @@
             "pane_id": {
               "type": "string"
             },
+            "password_requests": {
+              "description": "Open password requests, soonest expiry first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PasswordRequestInfo"
+              },
+              "type": "array"
+            },
             "pinned": {
               "default": false,
               "description": "Whether the user has pinned this pane, as `pane.set_pinned` and\n`herdr pane pin` set it.\n\nAlways serialized, unlike the optional presentation fields: a client\nreads the absence of this key as a server that predates the pin and\noffers no pinning at all, so `false` has to stay distinguishable from\n\"this server has no such notion\".\n\nThe pin is the user's own mark. It is theirs to set: read it freely,\nand write it only when the user asks for it.",
@@ -15103,6 +15452,69 @@
           ],
           "type": "object"
         },
+        "PasswordRequestInfo": {
+          "properties": {
+            "again": {
+              "type": "boolean"
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "type": "string"
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ends_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "far": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "read": {
+              "type": "boolean"
+            },
+            "requester": {
+              "$ref": "#/schemas/success_response/$defs/Requester"
+            },
+            "unknown": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "prompt",
+            "asked_at",
+            "ends_at"
+          ],
+          "type": "object"
+        },
         "PiAgentSettings": {
           "description": "Exactly one of `default` and `reason` is non-null.",
           "properties": {
@@ -16137,6 +16549,45 @@
             "path",
             "printed",
             "count"
+          ],
+          "type": "object"
+        },
+        "Requester": {
+          "properties": {
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "type": "string"
+            },
+            "system": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "program",
+            "system"
           ],
           "type": "object"
         },
@@ -18385,6 +18836,53 @@
             },
             {
               "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "seconds": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "password_request_opened",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "request_id",
+                "seconds"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "$ref": "#/schemas/success_response/$defs/Outcome"
+                },
+                "password": {
+                  "default": null,
+                  "description": "Set only on the dedicated helper reply when the outcome is answered.",
+                  "type": "string"
+                },
+                "request_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "password_request_ended",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "request_id",
+                "outcome"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "type": {
                   "const": "ok",
                   "type": "string"
@@ -18503,6 +19001,10 @@
             "pane_pictures": {
               "default": false,
               "description": "ANSI pane reads include Kitty picture placements and support fetching their payloads.",
+              "type": "boolean"
+            },
+            "password_requests": {
+              "description": "Supports connection-scoped password requests and WebSocket answers.",
               "type": "boolean"
             },
             "preface": {

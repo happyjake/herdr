@@ -55,6 +55,7 @@ impl HeadlessServer {
         }
 
         self.handoff_in_progress = true;
+        self.app.end_password_requests_for_shutdown();
         self.disconnect_all_clients_for_handoff();
         let _ = reject_pending_client_connections(&self.client_listener);
 
@@ -461,6 +462,7 @@ impl HeadlessServer {
         self.shutting_down = true;
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
+        self.app.end_password_requests_for_shutdown();
         let shutdown_msg = ServerMessage::ServerShutdown {
             reason: Some("server is shutting down".to_owned()),
         };

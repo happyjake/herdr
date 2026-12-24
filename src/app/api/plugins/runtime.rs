@@ -223,7 +223,20 @@ impl App {
         if plugins.is_empty() {
             return;
         }
-        let event_json = serde_json::to_string(event).ok();
+        // Password requests are exposed to API clients only.
+        use crate::api::schema::EventData;
+        let mut hook_event = event.clone();
+        match &mut hook_event.data {
+            EventData::PaneCreated { pane } | EventData::PaneUpdated { pane } => {
+                pane.password_requests.clear();
+            }
+            EventData::PaneMoved { pane, .. } => pane.password_requests.clear(),
+            EventData::PaneAgentStatusChanged {
+                password_requests, ..
+            } => password_requests.clear(),
+            _ => {}
+        }
+        let event_json = serde_json::to_string(&hook_event).ok();
         let context = self.plugin_context_for_event(event, event_name);
         for plugin in plugins {
             for hook in plugin.events.clone() {

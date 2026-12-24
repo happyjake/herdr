@@ -826,6 +826,24 @@ struct ResolvedActor {
 }
 
 impl CredentialContext {
+    pub(crate) fn password_request_actor(&self) -> Option<crate::password_request::EndedBy> {
+        use crate::password_request::EndedBy;
+        match &self.actor {
+            Actor::Connection {
+                tier: CredentialTier::Managing,
+                ..
+            } => Some(EndedBy::Managing),
+            Actor::Connection {
+                tier: CredentialTier::Limited,
+                label,
+                ..
+            } => Some(EndedBy::Limited {
+                label: label.clone(),
+            }),
+            Actor::LocalSocket | Actor::RevokedConnection { .. } => None,
+        }
+    }
+
     pub(crate) fn local_socket(registry: SharedCredentialRegistry) -> Self {
         Self {
             registry,

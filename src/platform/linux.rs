@@ -706,6 +706,19 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
     process_job_stat(pid).map(|stat| stat.start_time)
 }
 
+pub(crate) fn password_request_start_token(pid: u32) -> Option<u64> {
+    let stat = process_job_stat(pid)?;
+    (!matches!(stat.state, 'Z' | 'X')).then_some(stat.start_time)
+}
+
+pub(crate) fn password_request_parent(pid: u32) -> Option<u32> {
+    process_parent_and_tty(pid).map(|(parent, _)| parent)
+}
+
+pub(crate) fn password_request_executable(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
 /// Process group of `pid` while that same process, matched by its start
 /// token, is alive in the terminal session of the pane shell `shell_pid`.
 /// A stopped or backgrounded job still counts.

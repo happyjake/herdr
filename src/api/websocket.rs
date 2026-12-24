@@ -40,8 +40,8 @@ use tungstenite::{Message, Utf8Bytes, WebSocket};
 
 use crate::api::schema::ServerCapabilities;
 use crate::api::server::{
-    handle_parsed_request, parse_api_request, serve_interleaved_request, ApiTransport, PeerState,
-    CONNECTION_POLL_INTERVAL, INITIAL_REQUEST_TIMEOUT, MAX_INITIAL_REQUEST_BYTES,
+    handle_parsed_request, parse_websocket_request, serve_interleaved_request, ApiTransport,
+    PeerState, CONNECTION_POLL_INTERVAL, INITIAL_REQUEST_TIMEOUT, MAX_INITIAL_REQUEST_BYTES,
 };
 use crate::api::{ApiRequestSender, EventHub};
 use crate::config::WebSocketApiConfig;
@@ -987,13 +987,13 @@ fn ws_request_loop(
             Ok(Message::Text(text)) => {
                 transport.mark_inbound();
                 first_request_deadline = None;
-                let Some(request) = parse_api_request(transport, text.as_str())? else {
-                    continue;
-                };
                 // Read before serving: this is exactly what makes dispatch
                 // answer with the refusal below, and the verdict it writes
                 // is terminal — a revoked connection is served nothing else.
                 let revoked = credentials.is_revoked();
+                let Some(request) = transport.parse_text(text, credentials)? else {
+                    continue;
+                };
                 handle_parsed_request(
                     request,
                     transport,
@@ -1098,6 +1098,9 @@ fn classify_ws_error(err: tungstenite::Error) -> WsErrorClass {
         ) => WsErrorClass::Closed,
         tungstenite::Error::Io(err) if is_connection_closed_error(&err) => WsErrorClass::Closed,
         tungstenite::Error::Io(err) => WsErrorClass::Failed(err),
+        tungstenite::Error::Capacity(_) => WsErrorClass::Failed(io::Error::other(
+            "websocket message exceeds transport limit",
+        )),
         err => WsErrorClass::Failed(io::Error::other(err)),
     }
 }
@@ -1236,6 +1239,36 @@ struct WsTransport {
 }
 
 impl WsTransport {
+    fn read_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
+        // Tungstenite's frame trace formats the payload before method
+        // dispatch. Suppress it even when the server log is set to trace.
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            self.websocket.read()
+        })
+    }
+
+    fn parse_text(
+        &mut self,
+        text: Utf8Bytes,
+        credentials: &crate::api::credentials::CredentialContext,
+    ) -> io::Result<Option<crate::api::schema::Request>> {
+        let bytes: bytes::Bytes = text.into();
+        match bytes.try_into_mut() {
+            Ok(mut bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                let result = parse_websocket_request(self, text, credentials);
+                crate::password_request::wipe(&mut bytes);
+                result
+            }
+            // The frame can share a framing allocation with unread data.
+            // Borrow the text directly so parsing creates no extra raw copy.
+            Err(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+                parse_websocket_request(self, text, credentials)
+            }
+        }
+    }
+
     fn new(
         websocket: WebSocket<WsTcpStream>,
         peer: Option<SocketAddr>,
@@ -1280,7 +1313,7 @@ impl WsTransport {
             .read_budget(first_request_deadline)
             .map_err(tungstenite::Error::Io)?;
         self.websocket.get_mut().begin_read_budget(budget);
-        let result = self.websocket.read();
+        let result = self.read_unlogged();
         let restore = configure_established_ws_stream(self.websocket.get_mut());
         restore_tungstenite_result(result, restore)
     }
@@ -1460,9 +1493,12 @@ impl ApiTransport for WsTransport {
                 // the client waiting on a response that would never come.
                 InboundFrame::Text(text) => {
                     let dispatch = Arc::clone(&self.dispatch);
+                    let Some(request) = self.parse_text(text, &dispatch.credentials)? else {
+                        continue;
+                    };
                     serve_interleaved_request(
                         self,
-                        text.as_str(),
+                        request,
                         &dispatch.api_tx,
                         dispatch.capabilities.clone(),
                         None,
@@ -1536,7 +1572,7 @@ impl WsTransport {
     /// One non-blocking read, with control frames handled in place.
     fn read_nonblocking(&mut self) -> io::Result<InboundFrame> {
         loop {
-            match self.websocket.read() {
+            match self.read_unlogged() {
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
                     self.mark_inbound();
                     self.flush_ignore_would_block()?;
@@ -2481,6 +2517,7 @@ mod tests {
     #[test]
     fn pong_advertises_the_credential_registry_capability() {
         let server = start_test_server_with_capabilities(Some(ServerCapabilities {
+            password_requests: false,
             pane_name_keep_verdicts: false,
             live_handoff: false,
             detached_server_daemon: false,

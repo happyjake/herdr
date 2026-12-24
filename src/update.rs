@@ -3047,6 +3047,7 @@ mod tests {
             version: Some("0.5.5".to_string()),
             protocol: Some(2),
             capabilities: Some(crate::api::schema::ServerCapabilities {
+                password_requests: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,
@@ -3138,6 +3139,7 @@ mod tests {
                 version: Some("0.6.2".to_string()),
                 protocol: Some(76),
                 capabilities: Some(crate::api::schema::ServerCapabilities {
+                    password_requests: false,
                     input_activity: false,
                     live_handoff: true,
                     detached_server_daemon: true,
@@ -3412,6 +3414,7 @@ mod tests {
                 version: Some("9.8.6".to_string()),
                 protocol: Some(76),
                 capabilities: Some(crate::api::schema::ServerCapabilities {
+                    password_requests: false,
                     input_activity: false,
                     live_handoff: true,
                     detached_server_daemon: true,

@@ -453,6 +453,8 @@ pub struct PaneAgentStatusChangedEvent {
     pub pinned: bool,
     #[serde(default)]
     pub flag: Option<super::panes::PaneFlag>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_requests: Vec<crate::password_request::PasswordRequestInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -623,6 +625,8 @@ pub enum EventData {
         pinned: bool,
         #[serde(default)]
         flag: Option<super::panes::PaneFlag>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        password_requests: Vec<crate::password_request::PasswordRequestInfo>,
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,
