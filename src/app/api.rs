@@ -1576,6 +1576,7 @@ impl App {
             | Method::PaneFileChunk(_)
             | Method::PaneFileBytes(_)
             | Method::PaneFileInfo(_)
+            | Method::PaneFileEntries(_)
             | Method::PaneFileTicket(_)
             | Method::PaneFileSearch(_)
             | Method::PaneTree(_)

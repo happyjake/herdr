@@ -39,8 +39,10 @@ pub(super) use changes::{handle_name_find, handle_related, handle_search, handle
 pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
+pub(crate) use open::archive;
 pub(super) use open::CHUNK_BYTES;
 pub(super) use open::{handle_bytes, handle_chunk, handle_info, handle_open, handle_stat};
+pub(super) use open::{handle_entries, is_entry, unsupported_entry};
 pub(super) use open::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError,
 };
@@ -858,6 +860,7 @@ impl DiskAnswers {
 pub(crate) struct PaneFiles {
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,
+    entry_ids: Mutex<open::EntryIds>,
     changed_ids: Mutex<changes::IdTable>,
     // The checkout ids this pane was given, and its commit ids.
     checkouts: Mutex<changes::Grants>,

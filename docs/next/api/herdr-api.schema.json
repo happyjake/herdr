@@ -3287,6 +3287,39 @@
           ],
           "type": "string"
         },
+        "PaneFileEntriesParams": {
+          "properties": {
+            "dir": {
+              "description": "The id of the folder to list. Absent lists the archive's top folder.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "query": {
+              "description": "Search the whole archive for entries whose own name holds this text.\n`dir` is ignored beside it, and an empty query is no query.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id",
+            "version"
+          ],
+          "type": "object"
+        },
         "PaneFileHistoryParams": {
           "properties": {
             "file_id": {
@@ -7644,6 +7677,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PaneFileInfoParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.file.entries",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileEntriesParams"
             }
           },
           "required": [
@@ -12760,6 +12809,74 @@
           ],
           "type": "string"
         },
+        "PaneFileEntry": {
+          "description": "One file or folder inside an archive.",
+          "properties": {
+            "count": {
+              "description": "How many files and folders a folder holds itself.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "dir": {
+              "type": "boolean"
+            },
+            "id": {
+              "description": "Absent when the entry can neither be listed nor opened.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "modified_ms": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "The entry's own name, cleaned for display.",
+              "type": "string"
+            },
+            "packed": {
+              "description": "A file's size in bytes inside the archive.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "The folders above a search match, joined by `/` and empty at the top.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "secret": {
+              "description": "The server hands over nothing of an entry with this path.",
+              "type": "boolean"
+            },
+            "size": {
+              "description": "A file's size in bytes once inflated.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
         "PaneFileHistory": {
           "anyOf": [
             {
@@ -13017,6 +13134,16 @@
             "text"
           ],
           "type": "object"
+        },
+        "PaneFileListing": {
+          "description": "How a client reads an archive's contents.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "List with `pane.file.entries`. Entries open.",
+              "type": "string"
+            }
+          ]
         },
         "PaneFileOriginal": {
           "properties": {
@@ -17243,6 +17370,17 @@
                   "description": "GitHub issues URL prefix for the opened file's checkout.",
                   "type": "string"
                 },
+                "listing": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PaneFileListing"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Sent in place of `archive` when the open accepts `entries`."
+                },
                 "original": {
                   "anyOf": [
                     {
@@ -17402,6 +17540,44 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "container": {
+                  "description": "The kind of archive, an open set of words such as `zip`.",
+                  "type": "string"
+                },
+                "entries": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PaneFileEntry"
+                  },
+                  "type": "array"
+                },
+                "more": {
+                  "description": "The folder, or the search, holds more than was sent.",
+                  "type": "boolean"
+                },
+                "total": {
+                  "description": "How many entries the archive's index gives. Absent from a search,\nand for a container without an index.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "pane_file_entries",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "container",
+                "entries",
+                "more"
               ],
               "type": "object"
             },

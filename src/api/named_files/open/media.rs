@@ -34,13 +34,9 @@ pub(super) fn sniff_source(
     if bytes.get(257..262) == Some(b"ustar") && archive::valid_tar_header(bytes) {
         return Sniffed::Archive(PaneFileArchiveFormat::Tar);
     }
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-        let package = path.extension().is_some_and(|ext| {
-            ["docx", "xlsx", "pptx", "jar", "apk", "ipa", "epub"]
-                .iter()
-                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-        });
-        return if package {
+    if starts_zip(bytes) {
+        const PACKAGES: &[&str] = &["docx", "xlsx", "pptx", "jar", "apk", "ipa", "epub"];
+        return if has_extension(path, PACKAGES) {
             OTHER
         } else {
             Sniffed::Archive(PaneFileArchiveFormat::Zip)
@@ -68,6 +64,18 @@ pub(super) fn sniff_source(
         Some((kind, media_type)) => Sniffed::Container(kind, media_type),
         None => OTHER,
     }
+}
+
+pub(super) fn starts_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
+pub(super) fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        extensions
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
 }
 
 fn container(

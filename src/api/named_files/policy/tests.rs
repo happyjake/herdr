@@ -813,3 +813,31 @@ fn named_files_policy_cache_serves_last_snapshot_during_a_stalled_refresh() {
     drop(shared);
     drop(release);
 }
+
+#[test]
+fn archive_entries_are_judged_by_their_path_alone() {
+    let home = Some(PathBuf::from("/home/owner"));
+    let globs = ["**/plans".to_owned(), "*.sqlite".to_owned()];
+    let policy = Policy::new(home, [], &[], &globs, []);
+    for (path, dir, refused) in [
+        ("app/.env", false, true),
+        ("app/.env/readme.txt", false, true),
+        ("app/env", false, false),
+        ("cert.pem", false, true),
+        ("Library/Containers", true, true),
+        ("Library/Containers/a/b.txt", false, true),
+        ("app/Library/Containers/a/b.txt", false, false),
+        ("data/app.sqlite", false, true),
+        ("a/plans", true, true),
+        // The pattern stops at the folder, and the folder's lock does not.
+        ("a/plans/next/one.txt", false, true),
+        ("a/plan/next/one.txt", false, false),
+    ] {
+        assert_eq!(policy.refuses_entry(path, dir), refused, "{path}");
+    }
+    let homeless = Policy::new(None, [], &[], &[], []);
+    assert!(homeless.refuses_entry(".ssh/config", false));
+    assert!(!homeless.refuses_entry("ssh/config", false));
+    let broken = Policy::new(None, [], &[], &["[abc".to_owned()], []);
+    assert!(broken.refuses_entry("ssh/config", false));
+}

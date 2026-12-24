@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::io::{Read, Seek};
 
-use super::{Index, Parsed, Source, Stop, NAME_BYTES, RAW_NAME_BYTES};
+use super::{Entry, Parsed, Sink, Source, Stop};
 
 const END: usize = 22;
 const LOCAL: u64 = 30;
@@ -71,11 +71,16 @@ fn find(source: &mut Source<'_, impl Read + Seek>, entry: &[u8]) -> Parsed<bool>
     Ok(false)
 }
 
-pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) -> Parsed<bool> {
+/// Hand over every entry of the index. Whether the sink wanted no more.
+pub(crate) fn walk<S: Sink>(
+    mut source: Source<'_, impl Read + Seek>,
+    sink: &mut S,
+) -> Parsed<bool> {
     let directory = directory(&mut source)?;
+    sink.total(directory.count);
     let mut at = directory.start;
     for _ in 0..directory.count {
-        if index.entries.len() == super::ENTRY_COUNT {
+        if sink.full() {
             return Ok(true);
         }
         let meta = at
@@ -145,8 +150,20 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
         let attributes = le32(&header, 38);
         let dir =
             name.ends_with(b"/") || attributes & 0x10 != 0 || attributes >> 16 & 0xf000 == 0x4000;
-        let name = unicode_name.map_or_else(|| decode_name(name, le16(&header, 8)), Cow::Borrowed);
-        if !index.push(&name, size, modified_ms.map(i128::from), dir)? {
+        let name = unicode_name.map_or_else(
+            || decode_name(name, le16(&header, 8), S::NAME_BYTES),
+            Cow::Borrowed,
+        );
+        let entry = Entry {
+            // Some writers on Windows use the separator of their own paths.
+            backslashes: header[5] == 0 && !name.contains('/'),
+            name: &name,
+            dir,
+            size,
+            packed: Some(compressed),
+            modified_ms: modified_ms.map(i128::from),
+        };
+        if !sink.push(entry)? {
             return Ok(true);
         }
     }
@@ -165,15 +182,15 @@ pub(super) fn walk(mut source: Source<'_, impl Read + Seek>, index: &mut Index) 
     Ok(false)
 }
 
-fn decode_name(name: &[u8], flags: u16) -> Cow<'_, str> {
+fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> {
     if flags & UTF8_FLAG != 0 {
-        String::from_utf8_lossy(&name[..name.len().min(RAW_NAME_BYTES)])
+        String::from_utf8_lossy(&name[..name.len().min(most)])
     } else if let Ok(name) = std::str::from_utf8(name) {
         Cow::Borrowed(name)
     } else {
         Cow::Owned(
             name.iter()
-                .take(NAME_BYTES)
+                .take(most)
                 .map(|&byte| {
                     if byte.is_ascii() {
                         char::from(byte)

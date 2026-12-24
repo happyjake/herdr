@@ -500,6 +500,21 @@ impl Policy {
             && !self.is_secret_kind(canonical, file)
     }
 
+    /// Whether the secret rules refuse an archive entry, by its path inside
+    /// the archive: its folders joined by `/`. Nothing is looked up on disk.
+    /// Shapes anchored at the home folder are tried at the archive's top, and
+    /// a refused folder refuses what it holds.
+    pub(super) fn refuses_entry(&self, path: &str, dir: bool) -> bool {
+        let top = self.home.as_deref().unwrap_or(Path::new("/"));
+        let entry = top.join(path);
+        self.is_secret_kind(&entry, !dir)
+            || entry
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| *folder != top)
+                .any(|folder| self.is_secret_kind(folder, false))
+    }
+
     #[cfg(test)]
     fn is_secret(&self, path: &Path) -> bool {
         self.is_secret_kind(path, true)

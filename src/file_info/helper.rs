@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::listing::{self, Container, Listing, Question};
 use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES};
+use crate::api::named_files::archive::Stop;
 use crate::api::schema::FormatInfo;
 
 /// The hidden subcommand a child runs.
@@ -21,11 +23,13 @@ pub(crate) const COMMAND: &str = "file-helper";
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// How many helpers one process runs at once.
 const HELPERS: usize = 2;
+/// The most a listing takes: every path of the longest, each byte escaped.
+const MAX_LISTING_BYTES: usize = listing::MAX_ENTRIES * (6 * listing::MAX_PATH_BYTES + 256);
 
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// What a child is asked, passed as one JSON argument.
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +37,11 @@ const PROTOCOL: u32 = 1;
 enum Request {
     /// Read the file's info with the named format's reader.
     Info { format: String },
+    /// List a folder of the archive, or search it by name.
+    List {
+        container: String,
+        question: Question,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +50,14 @@ enum InfoAnswer {
     Info(FormatInfo),
     Malformed,
     TooLarge,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ListAnswer {
+    Listing(Listing),
+    TooLarge,
+    Malformed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +119,27 @@ pub(crate) fn info(
         Ok(InfoAnswer::Info(info)) => Ok(info),
         Ok(InfoAnswer::Malformed) => Err(Refusal::Malformed),
         Ok(InfoAnswer::TooLarge) => Err(Refusal::TooLarge),
+        Err(_) => Err(Refusal::Crashed),
+    }
+}
+
+/// List a part of the archive in `file` in a child process.
+pub(crate) fn list(
+    _turn: &Turn,
+    container: &Container,
+    question: Question,
+    file: std::fs::File,
+    deadline: Instant,
+) -> Result<Listing, Refusal> {
+    let request = Request::List {
+        container: container.name.into(),
+        question,
+    };
+    let body = run(&request, file, deadline, MAX_LISTING_BYTES)?;
+    match serde_json::from_slice(&body) {
+        Ok(ListAnswer::Listing(listing)) => Ok(listing),
+        Ok(ListAnswer::TooLarge) => Err(Refusal::TooLarge),
+        Ok(ListAnswer::Malformed) => Err(Refusal::Malformed),
         Err(_) => Err(Refusal::Crashed),
     }
 }
@@ -242,6 +280,19 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                     }
                 }
                 Err(super::Malformed) => InfoAnswer::Malformed,
+            };
+            serde_json::to_writer(&mut stdout, &answer)?;
+        }
+        Request::List {
+            container,
+            question,
+        } => {
+            let container = listing::container(&container).ok_or(io::ErrorKind::InvalidInput)?;
+            let file = crate::platform::named_file::standard_input()?;
+            let answer = match container.list(Source::new(file)?, &question) {
+                Ok(listing) => ListAnswer::Listing(listing),
+                Err(Stop::Limit) => ListAnswer::TooLarge,
+                Err(Stop::Invalid | Stop::Eof) => ListAnswer::Malformed,
             };
             serde_json::to_writer(&mut stdout, &answer)?;
         }

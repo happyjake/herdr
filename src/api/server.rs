@@ -985,6 +985,7 @@ fn handle_request(
         Method::PaneFileStat(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileBytes(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileInfo(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneFileEntries(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileTicket(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileRelated(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileHistory(params) => Some((&params.pane_id, &params.file_id)),
@@ -992,6 +993,15 @@ fn handle_request(
         Method::PaneNameFind(params) => Some((&params.pane_id, &params.file_id)),
         _ => None,
     };
+    let file_id = match &request.method {
+        Method::PaneFileOpen(params) => Some(&params.file_id),
+        Method::PaneFileLinks(params) => Some(&params.file_id),
+        Method::PaneFileChunk(params) => Some(&params.file_id),
+        _ => unsupported.map(|(_, file)| file),
+    };
+    if file_id.is_some_and(|id| super::named_files::is_entry(id)) {
+        return super::named_files::unsupported_entry(request.id, &live.named_files);
+    }
     if let Some((pane, file)) =
         unsupported.filter(|(_, file)| super::named_files::is_commit_file(file))
     {
@@ -1092,6 +1102,13 @@ fn handle_request(
             credentials,
         ),
         Method::PaneFileInfo(params) => super::named_files::handle_info(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
+        Method::PaneFileEntries(params) => super::named_files::handle_entries(
             request.id,
             params,
             api_tx,

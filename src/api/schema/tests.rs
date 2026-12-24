@@ -549,6 +549,18 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.file.entries",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test","dir":"fe_test"}),
+            json!({
+                "type":"pane_file_entries","container":"zip","total":3,"entries":[
+                    {"id":"fe_lib","name":"lib","dir":true,"count":38},
+                    {"id":"fe_app","name":"app","path":"lib","size":9,"packed":4,"modified_ms":5},
+                    {"name":".env","size":412,"secret":true}
+                ],
+                "more":false
+            }),
+        ),
+        (
             "pane.file.ticket",
             json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test"}),
             json!({
@@ -652,7 +664,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
         .unwrap();
     let fields = file_reply["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 9);
+    assert_eq!(fields.len(), 10);
     for field in [
         "type",
         "file",
@@ -660,6 +672,7 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         "image",
         "original",
         "archive",
+        "listing",
         "head_b64",
         "checkout",
         "issue_base",

@@ -329,6 +329,9 @@ pub enum ResponseResult {
         original: Option<PaneFileOriginal>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archive: Option<PaneFileArchive>,
+        /// Sent in place of `archive` when the open accepts `entries`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listing: Option<super::PaneFileListing>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head_b64: Option<String>,
     },
@@ -357,6 +360,17 @@ pub enum ResponseResult {
         bytes_b64: String,
     },
     PaneFileInfo(super::FormatInfo),
+    PaneFileEntries {
+        /// The kind of archive, an open set of words such as `zip`.
+        container: String,
+        /// How many entries the archive's index gives. Absent from a search,
+        /// and for a container without an index.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+        entries: Vec<super::PaneFileEntry>,
+        /// The folder, or the search, holds more than was sent.
+        more: bool,
+    },
     PaneFileTicket {
         ticket: String,
         path: String,

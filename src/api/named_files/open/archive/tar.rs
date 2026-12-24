@@ -2,12 +2,14 @@ use std::io::{BufReader, Read, Seek};
 
 use flate2::bufread::MultiGzDecoder;
 
-use super::{Index, Parsed, Source, Stop, RAW_NAME_BYTES};
+use super::{Entry, Parsed, Sink, Source, Stop};
 
 const BLOCK: u64 = 512;
-const INFLATED_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const INFLATED_BYTES: u64 = 16 * 1024 * 1024;
+/// The most extended metadata one entry holds in memory.
+const ATTRIBUTE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) trait Stream {
+pub(crate) trait Stream {
     fn check_read(&self, len: u64) -> Parsed<()>;
     fn read(&mut self, bytes: &mut [u8]) -> Parsed<()>;
     fn skip(&mut self, len: u64) -> Parsed<()>;
@@ -42,21 +44,22 @@ impl<R: Read + Seek> Stream for Source<'_, R> {
     }
 }
 
-pub(super) struct Gzip<R: Read> {
-    decoder: MultiGzDecoder<BufReader<R>>,
+/// A compressed tar, read forward within a limit.
+pub(crate) struct Inflated<D> {
+    decoder: D,
     left: u64,
 }
 
-impl<R: Read> Gzip<R> {
-    pub(super) fn new(source: R) -> Self {
+impl<R: Read> Inflated<MultiGzDecoder<BufReader<R>>> {
+    pub(crate) fn gzip(source: R, limit: u64) -> Self {
         Self {
             decoder: MultiGzDecoder::new(BufReader::new(source)),
-            left: INFLATED_BYTES,
+            left: limit,
         }
     }
 }
 
-impl<R: Read> Stream for Gzip<R> {
+impl<D: Read> Stream for Inflated<D> {
     fn check_read(&self, len: u64) -> Parsed<()> {
         if len > self.left {
             return Err(Stop::Limit);
@@ -85,7 +88,7 @@ impl<R: Read> Stream for Gzip<R> {
     }
 
     fn finish(&mut self) -> Parsed<()> {
-        // Read the gzip trailer even when the tar terminator has already been seen.
+        // Read the compressed trailer even when the tar terminator has already been seen.
         let mut buf = [0; 8192];
         while self.left != 0 {
             let take = self.left.min(buf.len() as u64) as usize;
@@ -99,7 +102,9 @@ impl<R: Read> Stream for Gzip<R> {
     }
 }
 
-pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
+/// Hand over every entry from the start. Whether the walk ended early: the
+/// sink wanted no more, or the rest cannot be read.
+pub(crate) fn walk<S: Sink>(mut stream: impl Stream, sink: &mut S) -> Parsed<bool> {
     let mut defaults = Attributes::default();
     let mut next = Attributes::default();
     let mut pending = false;
@@ -121,15 +126,17 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
         if matches!(kind, b'L' | b'K' | b'x' | b'g') {
             match kind {
                 b'L' => {
-                    let mut name = [0; RAW_NAME_BYTES];
-                    let take = raw_size.min(name.len() as u64) as usize;
-                    stream.read(&mut name[..take])?;
-                    next.name = Some(field(&name[..take]).to_vec());
-                    stream.skip(padded(raw_size)? - take as u64)?;
+                    let mut name = vec![0; raw_size.min(S::NAME_BYTES as u64) as usize];
+                    stream.read(&mut name)?;
+                    next.name = Some(field(&name).to_vec());
+                    stream.skip(padded(raw_size)? - name.len() as u64)?;
                 }
                 b'K' => stream.skip(padded(raw_size)?)?,
                 _ => {
                     stream.check_read(raw_size)?;
+                    if raw_size > ATTRIBUTE_BYTES {
+                        return Err(Stop::Limit);
+                    }
                     let mut attributes =
                         vec![0; usize::try_from(raw_size).map_err(|_| Stop::Invalid)?];
                     stream.read(&mut attributes)?;
@@ -140,6 +147,7 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
                         } else {
                             &mut next
                         },
+                        S::NAME_BYTES,
                     )?;
                     stream.skip(padded(raw_size)? - raw_size)?;
                 }
@@ -188,12 +196,15 @@ pub(super) fn walk(mut stream: impl Stream, index: &mut Index) -> Parsed<bool> {
                 .then(|| number(raw)?.checked_mul(1000))
                 .flatten()
         });
-        if !index.push(
-            &String::from_utf8_lossy(name),
-            logical_size,
+        let entry = Entry {
+            name: &String::from_utf8_lossy(name),
+            backslashes: false,
+            dir: kind == b'5',
+            size: logical_size,
+            packed: None,
             modified_ms,
-            kind == b'5',
-        )? {
+        };
+        if !sink.push(entry)? {
             return Ok(true);
         }
         match stream.skip(stored_size) {
@@ -321,9 +332,9 @@ struct PaxSparse {
 }
 
 impl PaxSparse {
-    fn read(&mut self, key: &[u8], value: &[u8]) -> Option<()> {
+    fn read(&mut self, key: &[u8], value: &[u8], name_bytes: usize) -> Option<()> {
         match key {
-            b"name" => self.name = bounded_name(value),
+            b"name" => self.name = bounded_name(value, name_bytes),
             b"size" => self.size = Some(decimal_text(value)?.parse().unwrap_or(u64::MAX)),
             b"realsize" => self.real_size = Some(decimal_text(value)?.parse().unwrap_or(u64::MAX)),
             b"major" => self.major = Some(decimal(value)?),
@@ -350,11 +361,11 @@ impl PaxSparse {
     }
 }
 
-fn bounded_name(bytes: &[u8]) -> Option<Vec<u8>> {
-    (!bytes.is_empty()).then(|| bytes[..bytes.len().min(RAW_NAME_BYTES)].to_vec())
+fn bounded_name(bytes: &[u8], most: usize) -> Option<Vec<u8>> {
+    (!bytes.is_empty()).then(|| bytes[..bytes.len().min(most)].to_vec())
 }
 
-fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
+fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes, name_bytes: usize) -> Parsed<()> {
     while !bytes.is_empty() {
         // A decimal length fitting this record can have at most 20 digits.
         let space = bytes
@@ -375,7 +386,7 @@ fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
         let value = &field[equal + 1..];
         let key = &field[..equal];
         match key {
-            b"path" => attrs.name = bounded_name(value),
+            b"path" => attrs.name = bounded_name(value, name_bytes),
             b"size" => {
                 attrs.size = if value.is_empty() {
                     None
@@ -393,7 +404,7 @@ fn parse_pax(mut bytes: &[u8], attrs: &mut Attributes) -> Parsed<()> {
             _ => {
                 if let Some(key) = key.strip_prefix(b"GNU.sparse.") {
                     let sparse = attrs.sparse.get_or_insert_with(PaxSparse::default);
-                    sparse.unsupported |= sparse.read(key, value).is_none();
+                    sparse.unsupported |= sparse.read(key, value, name_bytes).is_none();
                 }
             }
         }

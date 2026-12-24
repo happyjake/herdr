@@ -901,6 +901,38 @@ fn a_commit_file_has_no_info_and_its_open_names_no_format() {
 }
 
 #[test]
+fn a_commit_file_keeps_the_flat_archive_index() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let bytes = super::super::open::preview_kinds::fixtures::zip(&[b"docs/a.txt"], 0);
+    fs::write(root.join("bundle.zip"), &bytes).unwrap();
+    fs::write(root.join("app.apk"), &bytes).unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let commit_id = show(fixture, &pane, &tip(&root));
+    let listed = files(fixture, &pane, &commit_id);
+    for (name, kind) in [("bundle.zip", "archive"), ("app.apk", "other")] {
+        let id = &file(&listed, name)["id"];
+        let mut params = json!({"pane_id":pane,"file_id":id,"preview":2});
+        let plain = file_read(fixture, "pane.file.open", params.clone());
+        assert_eq!(plain["result"]["file"]["kind"], kind, "{plain}");
+        let index = plain["result"].get("archive");
+        assert_eq!(index.is_some(), kind == "archive", "{plain}");
+        params["accept"] = json!(["entries"]);
+        assert_eq!(file_read(fixture, "pane.file.open", params), plain);
+        let version = &plain["result"]["file"]["version"];
+        let reply = file_read(
+            fixture,
+            "pane.file.entries",
+            json!({"pane_id":pane,"file_id":id,"version":version}),
+        );
+        assert_eq!(code(&reply), "invalid_params");
+    }
+}
+
+#[test]
 fn a_hash_inside_a_named_file_mark_is_excluded() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);

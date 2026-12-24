@@ -10,6 +10,7 @@ mod dex;
 mod elf;
 pub(crate) mod helper;
 mod links;
+pub(crate) mod listing;
 mod macho;
 mod pe;
 mod plist;
@@ -183,7 +184,7 @@ impl Source {
 }
 
 /// A name found in a file, as text that is safe to show on one line.
-fn display(bytes: &[u8]) -> String {
+pub(crate) fn display(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
         .map(|ch| {

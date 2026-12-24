@@ -41,6 +41,8 @@ pub(super) struct OpenFacts {
     pub(super) size: Option<u64>,
     pub(super) kind: Option<PaneFileKind>,
     pub(super) format: Option<&'static str>,
+    pub(super) container: Option<&'static str>,
+    pub(super) count: Option<u64>,
     pub(super) ms: Option<u64>,
 }
 
@@ -63,6 +65,10 @@ struct Line<'a> {
     kind: Option<PaneFileKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ms: Option<u64>,
 }
@@ -152,6 +158,8 @@ impl Trace {
             size: facts.size,
             kind: facts.kind,
             format: facts.format,
+            container: facts.container,
+            count: facts.count,
             ms: facts.ms,
         };
         if let Err(error) = self.append(&line) {

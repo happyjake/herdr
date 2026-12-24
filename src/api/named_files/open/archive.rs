@@ -1,5 +1,5 @@
-mod tar;
-mod zip;
+pub(crate) mod tar;
+pub(crate) mod zip;
 
 pub(super) use tar::valid_header_prefix as valid_tar_header;
 
@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::api::schema::{
     PaneFileArchive, PaneFileArchiveEntry, PaneFileArchiveFormat, PaneFileInfo, PaneFileKind,
+    PaneFileListing,
 };
 
 use super::{encode_with, head, Details, Failure, MAX_INITIAL_REQUEST_BYTES};
@@ -32,6 +33,16 @@ impl Format {
             Self::Unknown => "application/octet-stream",
         }
     }
+
+    /// The word clients see, which is also the container the helper lists.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::Unknown => "",
+        }
+    }
 }
 
 pub(super) fn preview(
@@ -40,6 +51,7 @@ pub(super) fn preview(
     source: impl Read + Seek,
     prefix: &[u8],
     format: Format,
+    listing: Option<PaneFileListing>,
 ) -> Result<(String, PaneFileKind), Failure> {
     let mut archive_file = file.clone();
     archive_file.kind = PaneFileKind::Archive;
@@ -67,9 +79,15 @@ pub(super) fn preview(
             archive_file,
             None,
             None,
-            Details {
-                archive: Some(archive),
-                ..Details::default()
+            match listing {
+                Some(_) => Details {
+                    listing,
+                    ..Details::default()
+                },
+                None => Details {
+                    archive: Some(archive),
+                    ..Details::default()
+                },
             },
         )?;
         return Ok((reply, PaneFileKind::Archive));
@@ -109,7 +127,7 @@ fn index(
     let more = match match format {
         Format::Zip => zip::walk(source, &mut index),
         Format::Tar => tar::walk(source, &mut index),
-        Format::TarGz => tar::walk(tar::Gzip::new(source), &mut index),
+        Format::TarGz => tar::walk(tar::Inflated::gzip(source, tar::INFLATED_BYTES), &mut index),
         Format::Unknown => return None,
     } {
         Ok(more) => more,
@@ -123,8 +141,9 @@ fn index(
     })
 }
 
-#[derive(Debug)]
-enum Stop {
+/// Why a walk ended before the archive did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
     Invalid,
     Eof,
     Limit,
@@ -153,14 +172,55 @@ impl std::fmt::Display for ReadLimit {
 
 impl std::error::Error for ReadLimit {}
 
-type Parsed<T> = Result<T, Stop>;
+pub(crate) type Parsed<T> = Result<T, Stop>;
 
-struct Source<'a, R> {
+/// One entry as its archive writes it.
+pub(crate) struct Entry<'a> {
+    pub(crate) name: &'a str,
+    /// The name separates its folders with backslashes.
+    pub(crate) backslashes: bool,
+    pub(crate) dir: bool,
+    pub(crate) size: u64,
+    pub(crate) packed: Option<u64>,
+    pub(crate) modified_ms: Option<i128>,
+}
+
+/// Takes the entries a walk finds, in the archive's order.
+pub(crate) trait Sink {
+    /// How many bytes of a name are of use. A longer one may arrive cut.
+    const NAME_BYTES: usize;
+
+    /// The archive's own count of its entries, where it keeps one.
+    fn total(&mut self, _count: u64) {}
+
+    /// Whether the walk can end before it reads the next entry.
+    fn full(&self) -> bool {
+        false
+    }
+
+    /// Whether the entry was taken. The walk ends with one that was not.
+    fn push(&mut self, entry: Entry<'_>) -> Parsed<bool>;
+}
+
+/// A file read within a limit.
+pub(crate) struct Source<'a, R> {
     reader: R,
     prefix: &'a [u8],
     size: u64,
     left: u64,
     position: u64,
+}
+
+impl<R: Read + Seek> Source<'static, R> {
+    pub(crate) fn new(reader: R, size: u64, limit: u64) -> Self {
+        Self {
+            reader,
+            prefix: &[],
+            size,
+            left: limit,
+            position: 0,
+        }
+    }
 }
 
 impl<R: Read + Seek> Source<'_, R> {
@@ -209,20 +269,40 @@ impl<R: Read + Seek> Read for Source<'_, R> {
     }
 }
 
+/// A number JSON readers keep whole.
+pub(crate) fn exact(number: u64) -> Option<u64> {
+    (number <= MAX_EXACT_INTEGER).then_some(number)
+}
+
+pub(crate) fn exact_time(ms: i128) -> Option<i64> {
+    i64::try_from(ms)
+        .ok()
+        .filter(|ms| ms.unsigned_abs() <= MAX_EXACT_INTEGER)
+}
+
 struct Index {
     entries: Vec<PaneFileArchiveEntry>,
     budget: usize,
 }
 
-impl Index {
+impl Sink for Index {
+    const NAME_BYTES: usize = RAW_NAME_BYTES;
+
+    fn full(&self) -> bool {
+        self.entries.len() == ENTRY_COUNT
+    }
+
     fn push(
         &mut self,
-        name: &str,
-        size: u64,
-        modified_ms: Option<i128>,
-        dir: bool,
+        Entry {
+            name,
+            dir,
+            size,
+            modified_ms,
+            ..
+        }: Entry<'_>,
     ) -> Parsed<bool> {
-        if self.entries.len() == ENTRY_COUNT {
+        if self.full() {
             return Ok(false);
         }
         let mut display = String::new();
@@ -241,10 +321,8 @@ impl Index {
         }
         let entry = PaneFileArchiveEntry {
             name: display,
-            size: (size <= MAX_EXACT_INTEGER).then_some(size),
-            modified_ms: modified_ms
-                .and_then(|ms| i64::try_from(ms).ok())
-                .filter(|ms| ms.unsigned_abs() <= MAX_EXACT_INTEGER),
+            size: exact(size),
+            modified_ms: modified_ms.and_then(exact_time),
             dir,
         };
         let bytes = serde_json::to_vec(&entry).map_err(|_| Stop::Invalid)?.len()

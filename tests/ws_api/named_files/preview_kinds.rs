@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use super::*;
 
 #[path = "../../support/named_file_archives.rs"]
-pub(super) mod fixtures;
+pub(in super::super) mod fixtures;
 
 fn preview(client: &mut Client<'_>, pane: &str, id: &str) -> Value {
     client.both(

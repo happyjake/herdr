@@ -7,6 +7,8 @@ mod byte_places;
 mod bytes;
 #[path = "chunks.rs"]
 mod chunks;
+#[path = "entries.rs"]
+mod entries;
 #[path = "images.rs"]
 mod images;
 #[path = "info.rs"]
@@ -16,7 +18,7 @@ mod jpeg_orientation;
 #[path = "models.rs"]
 mod models;
 #[path = "preview_kinds.rs"]
-mod preview_kinds;
+pub(super) mod preview_kinds;
 #[path = "stat.rs"]
 mod stat;
 #[path = "tickets.rs"]

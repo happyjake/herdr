@@ -1,8 +1,9 @@
 //! Connection-thread access to files already listed by the server.
 
-mod archive;
+pub(crate) mod archive;
 mod bytes;
 mod chunk;
+mod entries;
 mod head;
 mod image;
 mod info;
@@ -17,6 +18,8 @@ mod trace;
 pub(in crate::api) use bytes::handle_bytes;
 pub(super) use bytes::READ_BYTES;
 pub(in crate::api) use chunk::handle_chunk;
+pub(super) use entries::EntryIds;
+pub(in crate::api) use entries::{handle_entries, is_entry, unsupported_entry};
 pub(in crate::api) use info::handle_info;
 pub(in crate::api) use ticket::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,
@@ -35,8 +38,8 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
     Method, PaneFileArchive, PaneFileArchiveFormat, PaneFileImage, PaneFileInfo, PaneFileKind,
-    PaneFileOpenParams, PaneFileOriginal, PaneFilePlace, PaneFileStatParams, PaneFileText,
-    PanePictureMediaType, Request, ResponseResult, SuccessResponse,
+    PaneFileListing, PaneFileOpenParams, PaneFileOriginal, PaneFilePlace, PaneFileStatParams,
+    PaneFileText, PanePictureMediaType, Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
@@ -100,6 +103,12 @@ pub(super) enum Failure {
     TicketRefused,
     TicketUnknown,
     InfoUnavailable,
+    EntryRead,
+    EntryUnknown,
+    EntryRefused,
+    NotAFolder,
+    ArchiveTooLarge,
+    ArchiveMalformed,
     Helper(crate::file_info::helper::Refusal),
 }
 
@@ -119,6 +128,11 @@ impl Failure {
             Self::TicketRefused => "ticket_refused",
             Self::TicketUnknown => "ticket_unknown",
             Self::InfoUnavailable => "info_unavailable",
+            Self::EntryRead | Self::NotAFolder => "invalid_params",
+            Self::EntryUnknown => "entry_unknown",
+            Self::EntryRefused => "entry_refused",
+            Self::ArchiveTooLarge => "archive_too_large",
+            Self::ArchiveMalformed => "archive_malformed",
             Self::Helper(refusal) => refusal.code(),
         }
     }
@@ -138,6 +152,12 @@ impl Failure {
             Self::TicketRefused => "the file kind does not support tickets",
             Self::TicketUnknown => "the file ticket is unknown or expired",
             Self::InfoUnavailable => "no format reader takes this file",
+            Self::EntryRead => "this method does not read an archive entry",
+            Self::EntryUnknown => "the entry id is unknown for this archive",
+            Self::EntryRefused => "the server does not hand over that entry",
+            Self::NotAFolder => "dir must be the id of a folder",
+            Self::ArchiveTooLarge => "the archive could not be read within the server's limits",
+            Self::ArchiveMalformed => "the file does not read as an archive",
             Self::Helper(refusal) => refusal.message(),
         }
     }
@@ -469,6 +489,12 @@ impl OpenState {
             (_, Some(media_type)) => Sniffed::Container(PaneFileKind::Model, media_type),
             (kind, None) => kind,
         };
+        let listing = params.accepts("entries").then_some(PaneFileListing::Open);
+        let kind = if listing.is_some() {
+            kind.with_packages(path, &prefix)
+        } else {
+            kind
+        };
         if params.accepts("info") {
             if let Some(format) = kind.format(path, &prefix) {
                 file.format = Some(format.name.into());
@@ -489,7 +515,8 @@ impl OpenState {
                 );
             }
             Sniffed::Archive(format) => {
-                let (reply, kind) = archive::preview(id, file, opened.file, &prefix, format)?;
+                let (reply, kind) =
+                    archive::preview(id, file, opened.file, &prefix, format, listing)?;
                 trace.kind = Some(kind);
                 return Ok(reply);
             }
@@ -701,6 +728,18 @@ enum Sniffed {
 }
 
 impl Sniffed {
+    /// The same kind, with the packages that are zips told as archives.
+    fn with_packages(self, path: &Path, prefix: &[u8]) -> Self {
+        let package = matches!(self, Self::Other(_))
+            && media::starts_zip(prefix)
+            && media::has_extension(path, &["apk", "jar", "ipa"]);
+        if package {
+            Self::Archive(PaneFileArchiveFormat::Zip)
+        } else {
+            self
+        }
+    }
+
     /// The format whose info stands for a file of this kind. The kinds a
     /// client draws itself have none.
     fn format(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
@@ -802,7 +841,7 @@ pub(super) fn commit_preview(
                 return image::preview(id, file, data, prefix, format, params.width_px, MAX_BYTES);
             }
             Sniffed::Archive(format) if whole => {
-                return archive::preview(id, file, data, prefix, format)
+                return archive::preview(id, file, data, prefix, format, None)
                     .map(|(response, _)| response);
             }
             Sniffed::Raster(format) => {
@@ -962,6 +1001,7 @@ fn encode(
 struct Details {
     original: Option<PaneFileOriginal>,
     archive: Option<PaneFileArchive>,
+    listing: Option<PaneFileListing>,
     head_b64: Option<String>,
 }
 
@@ -973,6 +1013,7 @@ fn encode_with(
     Details {
         original,
         archive,
+        listing,
         head_b64,
     }: Details,
 ) -> Result<String, Failure> {
@@ -986,6 +1027,7 @@ fn encode_with(
             image,
             original,
             archive,
+            listing,
             head_b64,
         },
     )
