@@ -164,6 +164,17 @@ fn an_image_has_a_bounded_number_of_partitions() {
 }
 
 #[test]
+fn an_image_that_lists_no_block_table_is_damage() {
+    let whole = image(&hfs(&[(0, vec![folder(1, "Disk", 2)])]));
+    let at = whole.windows(4).position(|part| part == b"blkx").unwrap();
+    let mut other = whole.clone();
+    other[at..at + 4].copy_from_slice(b"plst");
+    assert!(read(&mut source(&whole)).is_ok());
+    assert_eq!(read(&mut source(&other)), Err(Malformed));
+    assert_eq!(names(&other), Err(Stop::Invalid));
+}
+
+#[test]
 fn a_chunk_outside_the_images_data_is_damage() {
     let volume = hfs(&[(0, vec![folder(1, "Disk", 2)])]);
     let whole = image(&volume);

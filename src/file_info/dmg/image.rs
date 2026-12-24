@@ -291,6 +291,8 @@ fn tables(xml: &[u8]) -> Parsed<Vec<Table>> {
                 }
                 _ => {}
             },
+            // Every image has one, if only for its empty disk.
+            Event::Eof if tables.is_empty() => return Err(Stop::Invalid),
             Event::Eof => return Ok(tables),
             _ => {}
         }
