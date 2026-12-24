@@ -95,7 +95,11 @@ fn named_file_entry_ticket_reads_like_a_files() {
             answers_ranges(&fixture, path(&issued), bytes, media_type);
         }
         for (entry, _) in others {
-            let reply = archive.at(entry).call("pane.file.ticket", json!({}));
+            let file = archive.at(entry);
+            // Its size alone says that it can be exported.
+            let opened = file.open()["result"]["file"].clone();
+            assert_eq!(opened["exportable"], true, "{name} {entry}: {opened}");
+            let reply = file.call("pane.file.ticket", json!({}));
             assert_eq!(code(&reply), "ticket_refused", "{name} {entry}");
         }
     }
