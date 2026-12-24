@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 
-const MP3: &[u8] = include_bytes!("fixtures/id3.mp3");
+pub(super) const MP3: &[u8] = include_bytes!("fixtures/id3.mp3");
 const MP4: &[u8] = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
 
 fn file_version(fixture: &NamedFileServer, pane: &str, id: &str) -> String {
@@ -12,14 +12,14 @@ fn file_version(fixture: &NamedFileServer, pane: &str, id: &str) -> String {
     result(&reply)["file"]["version"].as_str().unwrap().into()
 }
 
-fn issue(fixture: &NamedFileServer, pane: &str, id: &str, version: &str) -> Value {
+pub(super) fn issue(fixture: &NamedFileServer, pane: &str, id: &str, version: &str) -> Value {
     fixture.request(
         "pane.file.ticket",
         json!({"pane_id":pane,"file_id":id,"version":version}),
     )
 }
 
-fn ticket(reply: &Value) -> &Value {
+pub(in super::super) fn ticket(reply: &Value) -> &Value {
     assert_eq!(reply["result"]["type"], "pane_file_ticket", "{reply}");
     let result = &reply["result"];
     let token = result["ticket"].as_str().unwrap();
@@ -170,34 +170,34 @@ fn named_file_stat_open_and_tickets_share_versions_across_in_place_rewrites() {
     );
 }
 
-fn path(ticket: &Value) -> &str {
+pub(in super::super) fn path(ticket: &Value) -> &str {
     ticket["path"].as_str().unwrap()
 }
 
-fn renew(fixture: &NamedFileServer, pane: &str, id: &str, ticket: &Value) -> Value {
+pub(super) fn renew(fixture: &NamedFileServer, pane: &str, id: &str, ticket: &Value) -> Value {
     fixture.request(
         "pane.file.ticket",
         json!({"pane_id":pane,"file_id":id,"ticket":ticket["ticket"]}),
     )
 }
 
-fn drop_ticket(fixture: &NamedFileServer, ticket: &Value) {
+pub(super) fn drop_ticket(fixture: &NamedFileServer, ticket: &Value) {
     let reply = fixture.request("pane.file.ticket.drop", json!({"ticket":ticket["ticket"]}));
     assert_eq!(reply["result"]["type"], "ok", "{reply}");
 }
 
-fn connect_http(fixture: &NamedFileServer, request: &str) -> BufReader<TcpStream> {
+pub(super) fn connect_http(fixture: &NamedFileServer, request: &str) -> BufReader<TcpStream> {
     let peer = TcpStream::connect(fixture.server.as_ref().unwrap().ws_addr).unwrap();
     send_http_request(peer, request)
 }
 
-fn send_http_request(mut peer: TcpStream, request: &str) -> BufReader<TcpStream> {
+pub(super) fn send_http_request(mut peer: TcpStream, request: &str) -> BufReader<TcpStream> {
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.write_all(request.as_bytes()).unwrap();
     BufReader::new(peer)
 }
 
-fn connect_with_receive_buffer(addr: SocketAddr, bytes: libc::c_int) -> TcpStream {
+pub(super) fn connect_with_receive_buffer(addr: SocketAddr, bytes: libc::c_int) -> TcpStream {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let SocketAddr::V4(addr) = addr else {
@@ -230,7 +230,7 @@ fn connect_with_receive_buffer(addr: SocketAddr, bytes: libc::c_int) -> TcpStrea
     TcpStream::from(socket)
 }
 
-fn response_head(
+pub(super) fn response_head(
     peer: &mut BufReader<TcpStream>,
 ) -> (u16, std::collections::BTreeMap<String, String>) {
     let mut peer = PeerReader::new(peer, Instant::now() + PEER_DRAIN_TIMEOUT);
@@ -264,17 +264,25 @@ fn response_head(
     }
 }
 
-struct HttpReply {
-    status: u16,
-    headers: std::collections::BTreeMap<String, String>,
-    body: Vec<u8>,
+pub(super) struct HttpReply {
+    pub(super) status: u16,
+    pub(super) headers: std::collections::BTreeMap<String, String>,
+    pub(super) body: Vec<u8>,
 }
 
-fn http(fixture: &NamedFileServer, method: &str, path: &str, headers: &str) -> HttpReply {
-    let mut peer = connect_http(
+pub(super) fn http(
+    fixture: &NamedFileServer,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> HttpReply {
+    http_reply(connect_http(
         fixture,
         &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"),
-    );
+    ))
+}
+
+pub(super) fn http_reply(mut peer: BufReader<TcpStream>) -> HttpReply {
     let (status, headers) = response_head(&mut peer);
     let mut body = Vec::new();
     PeerReader::new(&mut peer, Instant::now() + PEER_DRAIN_TIMEOUT)
@@ -309,58 +317,67 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
     let id = &marks["track.bin"];
     let version = file_version(&fixture, &pane, id);
     let issued = issue(&fixture, &pane, id, &version);
-    let path = ticket(&issued)["path"].as_str().unwrap();
-    let size = MP3.len();
+    answers_ranges(&fixture, path(ticket(&issued)), MP3, "audio/mpeg");
+}
+
+/// Every range a player asks for, of a ticket for a file with these bytes.
+pub(in super::super) fn answers_ranges(
+    fixture: &NamedFileServer,
+    path: &str,
+    file: &[u8],
+    media_type: &str,
+) {
+    let size = file.len();
     let last = size - 1;
     let suffix = size - 3;
     for (method, range, status, content_range, body) in [
-        ("GET", "", 200, None, MP3),
+        ("GET", "", 200, None, file),
         (
             "GET",
             "Range: bytes=1-4\r\n",
             206,
             Some((1, 4)),
-            &MP3[1..=4],
+            &file[1..=4],
         ),
         (
             "GET",
             "rAnGe: bytes=7-\r\n",
             206,
             Some((7, last)),
-            &MP3[7..],
+            &file[7..],
         ),
         (
             "GET",
             "Range: bytes=-3\r\n",
             206,
             Some((suffix, last)),
-            &MP3[suffix..],
+            &file[suffix..],
         ),
         (
             "GET",
-            "Range: bytes=8-9999\r\n",
+            &format!("Range: bytes=8-{}\r\n", size + 9999),
             206,
             Some((8, last)),
-            &MP3[8..],
+            &file[8..],
         ),
-        ("GET", "Range: bytes=0-1,5-6\r\n", 200, None, MP3),
+        ("GET", "Range: bytes=0-1,5-6\r\n", 200, None, file),
         (
             "GET",
             "Range: bytes=0-1\r\nRange: bytes=5-6\r\n",
             200,
             None,
-            MP3,
+            file,
         ),
-        ("HEAD", "", 200, None, MP3),
+        ("HEAD", "", 200, None, file),
         (
             "HEAD",
             "Range: bytes=1-4\r\n",
             206,
             Some((1, 4)),
-            &MP3[1..=4],
+            &file[1..=4],
         ),
     ] {
-        let response = http(&fixture, method, path, range);
+        let response = http(fixture, method, path, range);
         assert_eq!(response.status, status, "{method} {range}");
         assert_eq!(response.body, if method == "HEAD" { &[] } else { body });
         assert_eq!(
@@ -369,7 +386,7 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
         );
         assert_eq!(response.headers["content-length"], body.len().to_string());
         assert_eq!(response.headers["accept-ranges"], "bytes");
-        assert_eq!(response.headers["content-type"], "audio/mpeg");
+        assert_eq!(response.headers["content-type"], media_type);
         assert_eq!(response.headers["cache-control"], "no-store");
         assert_eq!(response.headers["x-content-type-options"], "nosniff");
         assert_eq!(
@@ -388,25 +405,25 @@ fn named_file_ticket_answers_single_ranges_and_head_on_the_socket_listener() {
         format!("bytes={}-{}", size + 1, size + 2),
         "bytes=999999999999999999999-".into(),
     ] {
-        let response = http(&fixture, "GET", path, &format!("Range: {range}\r\n"));
+        let response = http(fixture, "GET", path, &format!("Range: {range}\r\n"));
         assert_eq!(response.status, 416);
         assert_eq!(response.headers["content-range"], format!("bytes */{size}"));
         assert!(response.body.is_empty());
     }
     for method in ["POST", "OPTIONS"] {
-        let response = http(&fixture, method, path, "Origin: https://example.org\r\n");
+        let response = http(fixture, method, path, "Origin: https://example.org\r\n");
         assert_eq!(response.status, 405);
         assert!(response.body.is_empty());
         assert!(!response.headers.contains_key("access-control-allow-origin"));
     }
     let response = http(
-        &fixture,
+        fixture,
         "GET",
         &format!("{path}?token=invalid"),
         "Authorization: Bearer invalid\r\n",
     );
     assert_eq!(response.status, 200);
-    assert_eq!(response.body, MP3);
+    assert_eq!(response.body, file);
 }
 
 #[test]
@@ -679,7 +696,7 @@ fn named_file_ticket_streams_files_over_the_chunk_export_ceiling() {
     assert_eq!(suffix, b"last");
 }
 
-const STALL_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const STALL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[test]
 fn named_file_ticket_keeps_streaming_to_a_slow_reader() {
@@ -736,7 +753,10 @@ fn named_file_ticket_keeps_streaming_to_a_slow_reader() {
     assert!(body == expected, "the stream did not preserve byte order");
 }
 
-fn park_eight_readers(fixture: &NamedFileServer, ticket: &Value) -> Vec<BufReader<TcpStream>> {
+pub(super) fn park_eight_readers(
+    fixture: &NamedFileServer,
+    ticket: &Value,
+) -> Vec<BufReader<TcpStream>> {
     let addr = fixture.server.as_ref().unwrap().ws_addr;
     let mut peers = Vec::new();
     for _ in 0..8 {

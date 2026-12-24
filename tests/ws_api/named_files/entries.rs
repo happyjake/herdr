@@ -1052,24 +1052,27 @@ fn write_large_index(path: &Path, entries: u16) {
     file.write_all_at(&end, at as u64 + size).unwrap();
 }
 
+/// 80 MB that inflate to 80 GB, which no listing reads in its time.
+fn write_slow_tar_gz(path: &Path) {
+    let mut head = Vec::new();
+    fixtures::tar_entry(&mut head, b"first", b'0', b"abc");
+    let zeros = 16 * 1024 * 1024;
+    head.extend(fixtures::tar_header(b"zeros", 7 << 30, b'0'));
+    let mut slow = fs::File::create(path).unwrap();
+    slow.write_all(&fixtures::gzip(&head)).unwrap();
+    let member = fixtures::gzip(&vec![0; zeros]);
+    for _ in 0..(80_u64 << 30) / zeros as u64 {
+        slow.write_all(&member).unwrap();
+    }
+}
+
 #[test]
 fn named_file_entries_past_the_limits_cost_one_refusal() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     write_large_index(&fixture.home.join("inside.zip"), 1000);
     write_large_index(&fixture.home.join("past.zip"), 1100);
-    // 80 MB that inflate to 80 GB.
-    let mut head = Vec::new();
-    fixtures::tar_entry(&mut head, b"first", b'0', b"abc");
-    let zeros = 16 * 1024 * 1024;
-    head.extend(fixtures::tar_header(b"zeros", 7 << 30, b'0'));
-    let mut slow = fs::File::create(fixture.home.join("slow.tar.gz")).unwrap();
-    slow.write_all(&fixtures::gzip(&head)).unwrap();
-    let member = fixtures::gzip(&vec![0; zeros]);
-    for _ in 0..(80_u64 << 30) / zeros as u64 {
-        slow.write_all(&member).unwrap();
-    }
-    drop(slow);
+    write_slow_tar_gz(&fixture.home.join("slow.tar.gz"));
     let archives = Archive::all(&fixture, &["inside.zip", "past.zip", "slow.tar.gz"]);
 
     assert_eq!(archives[0].list(json!({}))["total"], 1000);

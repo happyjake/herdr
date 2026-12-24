@@ -24,7 +24,7 @@ pub(super) mod preview_kinds;
 #[path = "stat.rs"]
 mod stat;
 #[path = "tickets.rs"]
-mod tickets;
+pub(super) mod tickets;
 #[path = "wrapped.rs"]
 mod wrapped;
 
