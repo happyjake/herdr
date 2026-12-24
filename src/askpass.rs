@@ -1,6 +1,7 @@
 //! The local password helper runs before Herdr initializes CLI or server logging.
 
 use crate::platform::askpass::{self, Caller};
+use crate::platform::suspend_inclusive_time;
 use interprocess::local_socket::{
     traits::Stream as _, ConnectOptions, GenericFilePath, ToFsName as _,
 };
@@ -8,14 +9,19 @@ use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
+use std::time::Duration;
 
 const NAME: &str = "herdr-askpass";
 const REQUEST_ID: &str = "1";
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const OPEN_TIMEOUT_SECONDS: u64 = 5;
 const END_GRACE_SECONDS: u64 = 10;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+static INSTALLED_HELPER: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn helper_path() -> io::Result<PathBuf> {
     std::path::absolute(crate::session::data_dir().join(NAME))
@@ -27,36 +33,51 @@ pub(crate) fn install() -> io::Result<()> {
 
     let path = helper_path()?;
     let executable = crate::platform::launch_executable()?;
-    if fs::read_link(&path)
-        .as_ref()
-        .is_ok_and(|target| target == &executable)
-    {
-        return Ok(());
+    match fs::read_link(&path) {
+        Ok(target) if target == executable => {}
+        Ok(_) => {
+            // Panes retain this path for life. Replace an existing link atomically.
+            let staging = path.with_file_name(format!(".{NAME}-{}", std::process::id()));
+            symlink(executable, &staging)?;
+            if let Err(err) = crate::platform::replace_file(&staging, &path) {
+                let _ = fs::remove_file(staging);
+                return Err(err);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let directory = path
+                .parent()
+                .ok_or_else(|| io::Error::other("helper has no data directory"))?;
+            fs::create_dir_all(directory)?;
+            symlink(executable, &path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "password helper path is occupied by a non-symlink",
+            ));
+        }
+        Err(err) => return Err(err),
     }
-    let directory = path
-        .parent()
-        .ok_or_else(|| io::Error::other("helper has no data directory"))?;
-    fs::create_dir_all(directory)?;
-    // Panes retain this path for life. Replacing the symlink atomically also
-    // leaves every invocation with a direct exec of the Herdr binary.
-    let staging = directory.join(format!(".{NAME}-{}", std::process::id()));
-    symlink(executable, &staging)?;
-    let result = crate::platform::replace_file(&staging, &path);
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
-    }
-    result
+    INSTALLED_HELPER.get_or_init(|| path);
+    Ok(())
 }
 
 pub(crate) fn apply_pane_env(cmd: &mut portable_pty::CommandBuilder) {
-    if let Ok(path) = helper_path() {
-        for key in ["SSH_ASKPASS", "SUDO_ASKPASS"] {
-            if cmd.get_env(key).is_none() {
-                cmd.env(key, &path);
+    let installed = INSTALLED_HELPER.get();
+    for key in ["SSH_ASKPASS", "SUDO_ASKPASS"] {
+        if cmd
+            .get_env(key)
+            .is_none_or(|value| Path::new(value).file_name() == Some(OsStr::new(NAME)))
+        {
+            if let Some(path) = installed {
+                cmd.env(key, path);
+            } else {
+                cmd.env_remove(key);
             }
         }
     }
-    if cmd.get_env("DISPLAY").is_none() {
+    if installed.is_some() && cmd.get_env("DISPLAY").is_none() {
         cmd.env("DISPLAY", "herdr");
     }
 }
@@ -76,22 +97,31 @@ fn say(line: &str) {
 }
 
 fn run(prompt: &OsStr) -> bool {
-    if askpass::stdout_is_terminal_or_file() {
-        say("herdr: this helper answers only a program that called it");
+    let Ok(started) = suspend_inclusive_time() else {
         return false;
-    }
-    let caller = Caller::capture();
-    if caller.is_git() {
-        return false;
-    }
+    };
+    let call = Arc::new(Call {
+        caller: Caller::capture(),
+        started,
+        limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
+    });
+    let mode = std::env::var("SSH_ASKPASS_PROMPT");
     let prompt = prompt.to_string_lossy();
-    match std::env::var("SSH_ASKPASS_PROMPT").as_deref() {
-        Ok("none") => {
-            say(&prompt);
-            return true;
+    if mode.as_deref() == Ok("none") {
+        if !call.watch(false) {
+            return false;
         }
-        Ok("confirm") => return false,
-        _ => {}
+        say(&prompt);
+        return true;
+    }
+    if !askpass::stdout_is_pipe() {
+        if call.watch(false) {
+            say("herdr: this helper answers only a program that called it");
+        }
+        return false;
+    }
+    if call.caller.is_git() || mode.as_deref() == Ok("confirm") {
+        return false;
     }
     if [
         "The authenticity of host ",
@@ -105,15 +135,69 @@ fn run(prompt: &OsStr) -> bool {
         return false;
     }
 
-    match ask(&caller, &prompt) {
+    if !call.watch(true) {
+        call.caller.terminate_ssh();
+        return false;
+    }
+    match ask(&call, &prompt) {
         Ok(()) => true,
         Err(failure) => {
-            if caller.is_still_parent() {
+            if call.caller.is_still_parent() {
                 say(failure.notice());
-                caller.terminate_ssh();
+                call.caller.terminate_ssh();
             }
             false
         }
+    }
+}
+
+struct Call {
+    caller: Caller,
+    started: Duration,
+    limit_seconds: AtomicU64,
+}
+
+impl Call {
+    fn remaining_at(&self, now: Duration) -> Duration {
+        let limit = Duration::from_secs(self.limit_seconds.load(Ordering::Acquire));
+        limit.saturating_sub(now.saturating_sub(self.started))
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        Ok(self.remaining_at(suspend_inclusive_time()?))
+    }
+
+    fn opened(&self, seconds: u64) {
+        self.limit_seconds
+            .store(seconds + END_GRACE_SECONDS, Ordering::Release);
+    }
+
+    fn watch(self: &Arc<Self>, end_ssh: bool) -> bool {
+        let call = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("askpass-watch".into())
+            .spawn(move || {
+                let mut expired = false;
+                loop {
+                    if !call.caller.is_still_parent() {
+                        askpass::exit_blocked_helper();
+                    }
+                    let reached_deadline = call
+                        .remaining()
+                        .map_or(true, |remaining| remaining.is_zero());
+                    // The main thread stops waiting at the deadline. Give it one
+                    // poll interval to write the final notice before forcing exit.
+                    if expired && reached_deadline {
+                        if end_ssh {
+                            call.caller.terminate_ssh();
+                        }
+                        askpass::exit_blocked_helper();
+                    }
+                    expired = reached_deadline;
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            })
+            .is_ok()
     }
 }
 
@@ -244,18 +328,13 @@ impl ReplyReader {
         }
     }
 
-    fn line(
-        &mut self,
-        caller: &Caller,
-        deadline: Instant,
-        timeout: Failure,
-    ) -> Result<&[u8], Failure> {
+    fn line(&mut self, call: &Call, timeout: Failure) -> Result<&[u8], Failure> {
         let mut scanned = self.next;
         loop {
-            if !caller.is_still_parent() {
+            if !call.caller.is_still_parent() {
                 return Err(Failure::Unavailable);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = call.remaining()?;
             if remaining.is_zero() {
                 return Err(timeout);
             }
@@ -292,9 +371,9 @@ impl Drop for ReplyReader {
     }
 }
 
-fn ask(caller: &Caller, prompt: &str) -> Result<(), Failure> {
+fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
     let path = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
-    if !caller.is_still_parent() {
+    if !call.caller.is_still_parent() || call.remaining()?.is_zero() {
         return Err(Failure::Unavailable);
     }
     let mut stream = ConnectOptions::new()
@@ -306,10 +385,9 @@ fn ask(caller: &Caller, prompt: &str) -> Result<(), Failure> {
         "id": REQUEST_ID, "method": "password_request.ask", "params": {"prompt": prompt},
     }))?;
     request.push(b'\n');
-    let deadline = Instant::now() + OPEN_TIMEOUT;
     let mut pending = request.as_slice();
     while !pending.is_empty() {
-        if !caller.is_still_parent() || Instant::now() >= deadline {
+        if !call.caller.is_still_parent() || call.remaining()?.is_zero() {
             return Err(Failure::Unavailable);
         }
         match stream.write(pending) {
@@ -321,9 +399,12 @@ fn ask(caller: &Caller, prompt: &str) -> Result<(), Failure> {
     }
 
     let mut reader = ReplyReader::new(stream);
-    let line = reader.line(caller, deadline, Failure::Unavailable)?;
+    let line = reader.line(call, Failure::Unavailable)?;
     let opened = serde_json::from_slice::<Reply<Opened>>(line)?.result()?;
-    if opened.kind != "password_request_opened" || opened.request_id.is_empty() {
+    if opened.kind != "password_request_opened"
+        || opened.request_id.is_empty()
+        || call.remaining()?.is_zero()
+    {
         return Err(Failure::Unavailable);
     }
     let limit = match opened.seconds {
@@ -331,18 +412,20 @@ fn ask(caller: &Caller, prompt: &str) -> Result<(), Failure> {
         600 => "10 minutes",
         _ => return Err(Failure::Unavailable),
     };
+    call.opened(opened.seconds);
     say(&format!(
         "herdr: waiting for a person to enter the password (up to {limit})"
     ));
-    let deadline = Instant::now() + Duration::from_secs(opened.seconds + END_GRACE_SECONDS);
     let ended =
-        serde_json::from_slice::<Reply<Ended>>(reader.line(caller, deadline, Failure::Expired)?)?
-            .result()?;
+        serde_json::from_slice::<Reply<Ended>>(reader.line(call, Failure::Expired)?)?.result()?;
     if ended.kind != "password_request_ended"
         || ended.request_id != opened.request_id
-        || !caller.is_still_parent()
+        || !call.caller.is_still_parent()
     {
         return Err(Failure::Unavailable);
+    }
+    if call.remaining()?.is_zero() {
+        return Err(Failure::Expired);
     }
     match (ended.outcome.as_str(), ended.password) {
         ("answered", Some(password)) => password.write(),
@@ -350,5 +433,28 @@ fn ask(caller: &Caller, prompt: &str) -> Result<(), Failure> {
         ("expired", None) => Err(Failure::Expired),
         ("command_ended", None) => Err(Failure::PaneClosed),
         _ => Err(Failure::Unavailable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_request_does_not_restart_the_call_budget() {
+        let started = Duration::from_secs(500);
+        let call = Call {
+            caller: Caller::capture(),
+            started,
+            limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
+        };
+        let opened = started + Duration::from_secs(4);
+        assert_eq!(call.remaining_at(opened), Duration::from_secs(1));
+        call.opened(100);
+        assert_eq!(call.remaining_at(opened), Duration::from_secs(106));
+        assert_eq!(
+            call.remaining_at(started + Duration::from_secs(110)),
+            Duration::ZERO
+        );
     }
 }

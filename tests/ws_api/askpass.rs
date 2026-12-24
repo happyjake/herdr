@@ -371,20 +371,38 @@ fn helper_short_circuits_trust_notices_and_confirmation() {
 }
 
 #[test]
-fn helper_refuses_terminal_and_file_outputs_before_notices() {
+fn helper_refuses_non_pipe_output_but_delivers_notices_without_a_pipe() {
+    use std::os::fd::OwnedFd;
+
     let fixture = Fixture::new();
     let listener = UnixListener::bind(&fixture.socket).unwrap();
     let path = fixture.dir.join("stdout");
     let notice = "herdr: this helper answers only a program that called it";
     let output = fixture
-        .helper("Notice")
-        .env("SSH_ASKPASS_PROMPT", "none")
+        .helper("Password:")
         .stdout(fs::File::create(&path).unwrap())
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stderr, format!("{notice}\n").as_bytes());
     assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    for stdout in [
+        Stdio::from(OwnedFd::from(socket)),
+        Stdio::from(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .unwrap(),
+        ),
+    ] {
+        let output = fixture.helper("Password:").stdout(stdout).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_no_ask(&listener);
+        assert_eq!(output.stderr, format!("{notice}\n").as_bytes());
+    }
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -401,6 +419,15 @@ fn helper_refuses_terminal_and_file_outputs_before_notices() {
     let output = fixture.helper("Password:").stdout(tty).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stderr, format!("{notice}\n").as_bytes());
+    let output = fixture
+        .helper("Touch the key")
+        .env("SSH_ASKPASS_PROMPT", "none")
+        .stdout(fs::File::create(&path).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"Touch the key\n");
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     assert_no_ask(&listener);
 }
 
@@ -442,7 +469,7 @@ fn open_pane_keeps_working_askpass_after_replacement_and_relocation() {
             &socket,
             &pane,
             &format!(
-                r#"SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'fixture notice' 2> '{}' | cat; : > '{}'"#,
+                r#"SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'fixture notice' 2> '{}'; : > '{}'"#,
                 notice.display(),
                 finished.display(),
             ),
@@ -575,6 +602,86 @@ fn helper_exits_with_caller_despite_an_incomplete_reply() {
     );
 }
 
+fn full_pipe() -> (fs::File, fs::File) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let mut fds = [-1; 2];
+    // SAFETY: pipe writes two descriptors into the array on success.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: this function owns both newly opened descriptors.
+    let [reader, mut writer] = fds.map(|fd| unsafe { fs::File::from_raw_fd(fd) });
+    let fd = writer.as_raw_fd();
+    for pipe_fd in fds {
+        // SAFETY: the fixture owns each end of the pipe.
+        assert_eq!(
+            unsafe { libc::fcntl(pipe_fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
+    // SAFETY: fd is a valid write end. Restore blocking mode before spawning.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    loop {
+        match writer.write(&[0; 512]) {
+            Ok(count) => assert_eq!(count, 512),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("fill pipe: {err}"),
+        }
+    }
+    while matches!(writer.write(&[0]), Ok(1)) {}
+    // SAFETY: fd still names the same pipe.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, 0) }, 0);
+    (reader, writer)
+}
+
+#[test]
+fn helper_exits_with_caller_when_a_password_or_notice_write_is_blocked() {
+    for block_stdout in [false, true] {
+        let fixture = Fixture::new();
+        let listener = UnixListener::bind(&fixture.socket).unwrap();
+        let marker = ssh::password();
+        let mut command = Command::new("/bin/sh");
+        isolate(&mut command, &fixture.dir);
+        command
+            .args(["-c", r#""$1" Password: & wait"#, "sh"])
+            .arg(&fixture.helper)
+            .env("HERDR_SOCKET_PATH", &fixture.socket);
+        let (mut unread, writer) = full_pipe();
+        if block_stdout {
+            command.stdout(writer).stderr(Stdio::piped());
+        } else {
+            command.stdout(Stdio::piped()).stderr(writer);
+        }
+        let mut caller = Process(Some(command.spawn().unwrap()));
+        drop(command);
+        let mut stream = accept(&listener);
+        OpenAsk::new(&stream, "Password:", 600).end("answered", Some(&marker));
+        if block_stdout {
+            let mut notice = String::new();
+            BufReader::new(caller.0.as_mut().unwrap().stderr.as_mut().unwrap())
+                .read_line(&mut notice)
+                .unwrap();
+            assert!(notice.contains("waiting for a person"));
+        }
+        // Give the helper a chance to reach the full pipe before its parent dies.
+        thread::sleep(Duration::from_millis(150));
+        caller.0.as_mut().unwrap().kill().unwrap();
+        drop(caller);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let stopped = stream.read(&mut [0]);
+        // Unblock the helper before an assertion fails against an older build.
+        let _ = unread.read(&mut [0; 4096]);
+        assert!(
+            matches!(stopped, Ok(0)),
+            "helper outlived its caller with a full output pipe: {stopped:?}"
+        );
+    }
+}
+
 fn api_call(socket: &Path, method: &str, params: Value) -> Value {
     let response = unix_request(
         socket,
@@ -609,7 +716,7 @@ fn read_pane_env(socket: &Path, pane: &str, file: &Path) -> Vec<String> {
         socket,
         pane,
         &format!(
-            r#"printf '%s\n' "${{SSH_ASKPASS-unset}}" "${{SUDO_ASKPASS-unset}}" "${{DISPLAY-unset}}" "${{GIT_ASKPASS-unset}}" "$HERDR_SOCKET_PATH" "$$" > '{file}'; : > '{finished}'"#,
+            r#"printf '%s\n' "${{SSH_ASKPASS-unset}}" "${{SUDO_ASKPASS-unset}}" "${{DISPLAY-unset}}" "${{GIT_ASKPASS-unset}}" "$HERDR_SOCKET_PATH" "$$" "$PATH" "${{SSH_AUTH_SOCK-unset}}" > '{file}'; : > '{finished}'"#,
             file = file.display(),
             finished = finished.display(),
         ),
@@ -622,27 +729,96 @@ fn read_pane_env(socket: &Path, pane: &str, file: &Path) -> Vec<String> {
         .collect()
 }
 
+fn session_socket(fixture: &Fixture, session: &str) -> PathBuf {
+    fixture
+        .dir
+        .join(if cfg!(debug_assertions) {
+            "herdr-dev"
+        } else {
+            "herdr"
+        })
+        .join("sessions")
+        .join(session)
+        .join("herdr.sock")
+}
+
 fn isolated_server(fixture: &Fixture, executable: &Path, session: &str) -> (Process, PathBuf) {
-    let data = fixture.dir.join(if cfg!(debug_assertions) {
-        "herdr-dev"
-    } else {
-        "herdr"
-    });
-    fs::create_dir_all(&data).unwrap();
+    server_with_env(fixture, executable, session, &[])
+}
+
+fn server_with_env(
+    fixture: &Fixture,
+    executable: &Path,
+    session: &str,
+    extra: &[(&str, &Path)],
+) -> (Process, PathBuf) {
+    let socket = session_socket(fixture, session);
+    let data = socket.ancestors().nth(3).unwrap();
+    fs::create_dir_all(data).unwrap();
     fs::write(
         data.join("config.toml"),
         "onboarding = false\n[terminal]\nshell_mode = 'non_login'\n",
     )
     .unwrap();
-    let socket = data.join("sessions").join(session).join("herdr.sock");
     let mut command = Command::new(executable);
     isolate(&mut command, &fixture.dir);
+    let bin = fixture.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
     command
         .args(["--session", session, "server"])
-        .env("SHELL", "/bin/sh");
+        .env("SHELL", "/bin/sh")
+        .envs(extra.iter().copied())
+        .env("PATH", &bin)
+        .env_remove("SSH_AUTH_SOCK");
     let server = Process::spawn(&mut command);
     wait_for_socket(&socket, Duration::from_secs(10));
     (server, socket)
+}
+
+#[test]
+fn pane_replaces_inherited_herdr_helpers_but_explicit_launch_values_win() {
+    let fixture = Fixture::new();
+    let other = session_socket(&fixture, "other").with_file_name("herdr-askpass");
+    let (_server, socket) = server_with_env(
+        &fixture,
+        Path::new(env!("CARGO_BIN_EXE_herdr")),
+        "ask",
+        &[("SSH_ASKPASS", &other), ("SUDO_ASKPASS", &other)],
+    );
+    let _stop = StopServer(socket.clone());
+    let helper = socket.with_file_name("herdr-askpass");
+    let pane = create_pane(&socket, &fixture.dir, json!({"SUDO_ASKPASS":other}));
+    let values = read_pane_env(&socket, &pane, &fixture.dir.join("env"));
+    assert_eq!(
+        &values[..2],
+        [helper.to_str().unwrap(), other.to_str().unwrap()]
+    );
+}
+
+#[test]
+fn pane_has_no_askpass_defaults_when_helper_location_is_occupied() {
+    let fixture = Fixture::new();
+    let helper = session_socket(&fixture, "ask").with_file_name("herdr-askpass");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    let marker = ssh::password();
+    fs::write(&helper, &marker).unwrap();
+    let (_server, socket) =
+        isolated_server(&fixture, Path::new(env!("CARGO_BIN_EXE_herdr")), "ask");
+    let _stop = StopServer(socket.clone());
+    assert!(!fs::symlink_metadata(&helper).unwrap().is_symlink());
+    assert!(fs::read_to_string(&helper).unwrap() == marker);
+    let pane = create_pane(&socket, &fixture.dir, json!({}));
+    let values = read_pane_env(&socket, &pane, &fixture.dir.join("env"));
+    assert_eq!(&values[..4], ["unset", "unset", "unset", "unset"]);
+    let log = helper.with_file_name("herdr-server.log");
+    assert!(support::wait_until(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || {
+            fs::read_to_string(&log)
+                .is_ok_and(|text| text.contains("could not install the password helper"))
+        }
+    ));
 }
 
 fn isolate(command: &mut Command, dir: &Path) {
@@ -661,15 +837,21 @@ fn isolate(command: &mut Command, dir: &Path) {
         .env_remove("SSH_ASKPASS_REQUIRE")
         .env_remove("SSH_ASKPASS_PROMPT")
         .env_remove("SUDO_ASKPASS")
+        .env_remove("SSH_AUTH_SOCK")
         .env_remove("GIT_ASKPASS")
-        .env_remove("DISPLAY");
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
 }
 
 #[test]
 fn named_pane_exports_helper_and_preserves_launch_overrides() {
     let fixture = Fixture::new();
-    let (_server, socket) =
-        isolated_server(&fixture, Path::new(env!("CARGO_BIN_EXE_herdr")), "ask");
+    let (_server, socket) = server_with_env(
+        &fixture,
+        Path::new(env!("CARGO_BIN_EXE_herdr")),
+        "ask",
+        &[("SSH_AUTH_SOCK", &fixture.dir.join("agent.sock"))],
+    );
     let pane = create_pane(&socket, &fixture.dir, json!({}));
     let actual = read_pane_env(&socket, &pane, &fixture.dir.join("defaults"));
     let helper = socket.with_file_name("herdr-askpass");
@@ -684,6 +866,8 @@ fn named_pane_exports_helper_and_preserves_launch_overrides() {
         ]
     );
     assert!(helper.is_file());
+    assert_eq!(actual[6], fixture.dir.join("bin").to_str().unwrap());
+    assert_eq!(actual[7], "unset");
 
     let pane = create_pane(
         &socket,

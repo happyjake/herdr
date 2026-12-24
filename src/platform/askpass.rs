@@ -1,15 +1,16 @@
-use std::io::{self, IsTerminal as _};
-
-pub(crate) fn stdout_is_terminal_or_file() -> bool {
-    if io::stdout().is_terminal() {
-        return true;
-    }
+pub(crate) fn stdout_is_pipe() -> bool {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes the stat structure on success.
     unsafe {
-        libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) != 0
-            || stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+        libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
     }
+}
+
+pub(crate) fn exit_blocked_helper() -> ! {
+    // SAFETY: This is the one-shot helper process. It must exit without
+    // draining stdio or waiting for the thread that holds its output lock.
+    unsafe { libc::_exit(1) }
 }
 
 fn parent_pid() -> u32 {

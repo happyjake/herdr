@@ -198,12 +198,12 @@ fn take_startup_cwd() -> Option<PathBuf> {
     (!cwd.is_empty()).then(|| PathBuf::from(cwd))
 }
 
-#[cfg(unix)]
 fn pane_shell_launch(config: &config::Config) -> crate::pane::PaneShellLaunch {
     crate::pane::PaneShellConfig::new(&config.terminal.default_shell, config.terminal.shell_mode)
         .launch()
 }
 
+#[cfg(unix)]
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
     let loaded_config = config::Config::load();
     let mut received = crate::server::handoff::receive(socket_path, token)?;
