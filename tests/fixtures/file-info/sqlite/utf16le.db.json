@@ -1,0 +1,75 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-16 little-endian"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "wörter",
+          "value": "1 row",
+          "to": "table-1"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "wörter",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE wörter (wort TEXT, n INT);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "wort",
+            "n"
+          ],
+          "rows": [
+            [
+              "Größe 雪 😀",
+              1
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

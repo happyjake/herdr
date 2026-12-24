@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 
 #[path = "support/macho_fixture.rs"]
 mod macho_fixture;
+#[path = "support/sqlite_fixture.rs"]
+mod sqlite_fixture;
 
 fn herdr(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_herdr"))
@@ -331,6 +333,51 @@ fn a_number_is_printed_with_every_digit() {
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("\"precise\":249.99998474121094,"), "{text}");
     }
+}
+
+#[test]
+fn a_long_table_gives_its_first_rows_and_its_total() {
+    let dir = TempDir::new("table");
+    for page_size in [512, 4096, 65536] {
+        let path = dir.file("numbers", &sqlite_fixture::with_rows(page_size, 10_000));
+        let (status, reply) = info(&path);
+        assert_eq!(status, Some(0), "{page_size}: {reply}");
+        let row = &reply["parts"][1]["rows"][0];
+        let expected = json!({"label":"numbers","value":"10000 rows","to":"table-1"});
+        assert_eq!(*row, expected, "{page_size}");
+        let table = &reply["pages"]["table-1"]["parts"][2];
+        assert_eq!(table["total"], 10_000);
+        let rows = table["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 50);
+        for (id, row) in (1..).zip(rows) {
+            assert_eq!(*row, json!([id, id / 2]));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_database_locked_by_a_writer_is_read() {
+    use std::os::fd::AsRawFd as _;
+
+    let dir = TempDir::new("locked");
+    let path = dir.file("numbers", &sqlite_fixture::with_rows(4096, 10));
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    // The bytes SQLite locks, all of them, as a writer that commits does.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = 0x4000_0000;
+    lock.l_len = 512;
+    let locked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
+    assert_eq!(locked, 0);
+    let (status, reply) = info(&path);
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["parts"][1]["rows"][0]["value"], "10 rows");
 }
 
 #[test]

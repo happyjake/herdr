@@ -16,6 +16,7 @@ mod macho;
 mod pe;
 mod plist;
 mod region;
+mod sqlite;
 #[cfg(debug_assertions)]
 mod test_formats;
 mod wasm;
@@ -109,6 +110,13 @@ const FORMATS: &[Format] = &[
         matches: font::matches,
         info_first: false,
         read: font::read,
+    },
+    Format {
+        name: "sqlite",
+        endings: &[],
+        matches: sqlite::matches,
+        info_first: false,
+        read: sqlite::read,
     },
 ];
 

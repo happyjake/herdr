@@ -1,0 +1,176 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "512 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "0"
+        },
+        {
+          "label": "Tables",
+          "value": "4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tables",
+      "rows": [
+        {
+          "label": "places",
+          "value": "virtual table",
+          "to": "table-1"
+        },
+        {
+          "label": "places_rowid",
+          "value": "1 row",
+          "to": "table-2"
+        },
+        {
+          "label": "places_node",
+          "value": "1 row",
+          "to": "table-3"
+        },
+        {
+          "label": "places_parent",
+          "value": "0 rows",
+          "to": "table-4"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "table-1": {
+      "title": "places",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "virtual table"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE VIRTUAL TABLE places using rtree(id, west, east);"
+          ]
+        }
+      ]
+    },
+    "table-2": {
+      "title": "places_rowid",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE \"places_rowid\"(rowid INTEGER PRIMARY KEY,nodeno);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "rowid",
+            "nodeno"
+          ],
+          "rows": [
+            [
+              1,
+              1
+            ]
+          ]
+        }
+      ]
+    },
+    "table-3": {
+      "title": "places_node",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "1 row"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE \"places_node\"(nodeno INTEGER PRIMARY KEY,data);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "nodeno",
+            "data"
+          ],
+          "rows": [
+            [
+              1,
+              "<blob, 448 bytes>"
+            ]
+          ]
+        }
+      ]
+    },
+    "table-4": {
+      "title": "places_parent",
+      "parts": [
+        {
+          "type": "rows",
+          "rows": [
+            {
+              "label": "Rows",
+              "value": "0 rows"
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "title": "Schema",
+          "items": [
+            "CREATE TABLE \"places_parent\"(nodeno INTEGER PRIMARY KEY,parentnode);"
+          ]
+        },
+        {
+          "type": "table",
+          "title": "First rows",
+          "columns": [
+            "nodeno",
+            "parentnode"
+          ],
+          "rows": []
+        }
+      ]
+    }
+  }
+}

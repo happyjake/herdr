@@ -1,0 +1,27 @@
+{
+  "format": "sqlite",
+  "title": "SQLite database",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Page size",
+          "value": "1024 bytes"
+        },
+        {
+          "label": "Encoding",
+          "value": "UTF-8"
+        },
+        {
+          "label": "User version",
+          "value": "-1"
+        },
+        {
+          "label": "Tables",
+          "value": "0"
+        }
+      ]
+    }
+  ]
+}
