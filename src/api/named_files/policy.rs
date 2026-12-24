@@ -33,6 +33,16 @@ pub(super) struct JudgedFile {
     pub(super) facts: crate::platform::named_file::Facts,
 }
 
+/// What a `.pem` is refused by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PemRule {
+    /// Its ending, whatever it holds.
+    Ending,
+    /// Its content, which the caller has to judge with [`holds_only_certificates`]
+    /// when [`judged_by_content`] says so. Every other rule still refuses it.
+    Content,
+}
+
 pub(super) struct RejectedPath {
     pub(super) reason: Refusal,
     pub(super) canonical: Option<PathBuf>,
@@ -197,7 +207,7 @@ impl Policy {
     pub(super) fn resolve(&self, path: &str, folders: &Folders) -> Option<ListedFile> {
         match self
             .read_candidate(path, folders, false, |spelling, folders| {
-                Ok::<_, std::convert::Infallible>(self.check_candidate(spelling, folders))
+                Ok::<_, std::convert::Infallible>(self.check_named(spelling, folders))
             })
             .ok()?
         {
@@ -272,18 +282,39 @@ impl Policy {
         Ok(Candidate::Refused)
     }
 
-    pub(super) fn check_candidate(
+    /// Judge a path that a pane printed. This reads a `.pem`, once every rule
+    /// about its path has let it pass.
+    pub(super) fn check_named(
+        &self,
+        spelling: &Path,
+        include_folders: bool,
+    ) -> Result<(ListedFile, bool), Refusal> {
+        let (file, folder) = self.check_candidate(spelling, include_folders)?;
+        if !folder && judged_by_content(&file.spelling, &file.canonical) {
+            let certificates = crate::platform::named_file::open_read(&file.canonical)
+                .and_then(|opened| holds_only_certificates(&opened))
+                .map_err(refusal_for_io)?;
+            if !certificates {
+                return Err(Refusal::Refused);
+            }
+        }
+        Ok((file, folder))
+    }
+
+    /// Judge a path alone. A `.pem` that passes here still needs its content judged.
+    fn check_candidate(
         &self,
         spelling: &Path,
         include_folders: bool,
     ) -> Result<(ListedFile, bool), Refusal> {
         if !include_folders {
-            return self.check_absolute(spelling).map(|file| (file, false));
+            return self
+                .check_file(spelling, PemRule::Content)
+                .map(|file| (file, false));
         }
         let path = PathSpelling::new(spelling);
-        if !self.allows_lexical(spelling, &path.lexical, true)
-            && !self.allows_lexical(spelling, &path.lexical, false)
-        {
+        let file_allowed = self.allows_file_lexical(spelling, &path.lexical, PemRule::Content);
+        if !file_allowed && !self.allows_lexical(spelling, &path.lexical, false) {
             return Err(Refusal::Refused);
         }
         let canonical = path.canonical().map_err(refusal_for_io)?;
@@ -296,8 +327,8 @@ impl Policy {
             .symlink_metadata()
             .map_err(refusal_for_io)?;
         if kind.is_file()
-            && self.allows_lexical(spelling, &path.lexical, true)
-            && self.allows_canonical(&resolved.canonical)
+            && file_allowed
+            && self.allows_canonical_file(&resolved.canonical, PemRule::Content)
         {
             return Ok((resolved, false));
         }
@@ -335,8 +366,12 @@ impl Policy {
     }
 
     pub(crate) fn check_absolute(&self, spelling: &Path) -> Result<ListedFile, Refusal> {
+        self.check_file(spelling, PemRule::Ending)
+    }
+
+    fn check_file(&self, spelling: &Path, pem: PemRule) -> Result<ListedFile, Refusal> {
         let resolved = self
-            .resolve_absolute(spelling)
+            .resolve_absolute(spelling, pem)
             .map_err(|rejected| rejected.reason)?;
         // Reject a final link if it appeared after canonicalization.
         if !resolved
@@ -351,7 +386,17 @@ impl Policy {
     }
 
     pub(super) fn judge_open(&self, spelling: &Path) -> Result<JudgedFile, RejectedPath> {
-        let resolved = self.resolve_absolute(spelling)?;
+        self.judge_file(spelling, PemRule::Ending)
+    }
+
+    /// Judge a file that a pane named, by its path alone. The caller judges
+    /// what a `.pem` holds before it hands over any of it.
+    pub(super) fn judge_named_open(&self, spelling: &Path) -> Result<JudgedFile, RejectedPath> {
+        self.judge_file(spelling, PemRule::Content)
+    }
+
+    fn judge_file(&self, spelling: &Path, pem: PemRule) -> Result<JudgedFile, RejectedPath> {
+        let resolved = self.resolve_absolute(spelling, pem)?;
         match crate::platform::named_file::inspect(&resolved.canonical) {
             Ok(facts) => Ok(JudgedFile {
                 canonical: resolved.canonical,
@@ -443,17 +488,26 @@ impl Policy {
     pub(super) fn allows_file_alias(&self, file: &ListedFile) -> bool {
         file.spelling == file.canonical
             || self
-                .resolve_absolute(&file.spelling)
+                .resolve_absolute(&file.spelling, PemRule::Ending)
                 .is_ok_and(|current| current.canonical == file.canonical)
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
-        self.resolve_absolute(spelling)
+        self.resolve_absolute(spelling, PemRule::Ending)
             .map(|place| place.canonical)
             .map_err(|rejected| rejected.reason)
     }
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
+        self.holds_lexical(spelling, lexical) && !self.is_secret_kind(spelling, file)
+    }
+
+    fn allows_file_lexical(&self, spelling: &Path, lexical: &Path, pem: PemRule) -> bool {
+        self.holds_lexical(spelling, lexical) && !self.is_secret_file(spelling, pem)
+    }
+
+    /// Whether a spelling lies in the allowed area.
+    fn holds_lexical(&self, spelling: &Path, lexical: &Path) -> bool {
         spelling.is_absolute()
             && lexical.is_absolute()
             && self
@@ -461,12 +515,11 @@ impl Policy {
                 .iter()
                 .flat_map(Root::forms)
                 .any(|root| ascii_prefix(lexical, root))
-            && !self.is_secret_kind(spelling, file)
     }
 
-    fn resolve_absolute(&self, spelling: &Path) -> Result<ListedFile, RejectedPath> {
+    fn resolve_absolute(&self, spelling: &Path, pem: PemRule) -> Result<ListedFile, RejectedPath> {
         let path = PathSpelling::new(spelling);
-        if !self.allows_lexical(spelling, &path.lexical, true) {
+        if !self.allows_file_lexical(spelling, &path.lexical, pem) {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: None,
@@ -476,7 +529,7 @@ impl Policy {
             reason: refusal_for_io(error),
             canonical: None,
         })?;
-        if !self.allows_canonical(&canonical) {
+        if !self.allows_canonical_file(&canonical, pem) {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: Some(canonical),
@@ -493,11 +546,18 @@ impl Policy {
     }
 
     fn allows_canonical_kind(&self, canonical: &Path, file: bool) -> bool {
+        self.holds_canonical(canonical) && !self.is_secret_kind(canonical, file)
+    }
+
+    fn allows_canonical_file(&self, canonical: &Path, pem: PemRule) -> bool {
+        self.holds_canonical(canonical) && !self.is_secret_file(canonical, pem)
+    }
+
+    fn holds_canonical(&self, canonical: &Path) -> bool {
         self.roots
             .iter()
             .filter_map(|root| root.canonical.as_ref())
             .any(|root| canonical.starts_with(root))
-            && !self.is_secret_kind(canonical, file)
     }
 
     /// Whether the secret rules refuse an archive entry, by its path inside
@@ -521,6 +581,14 @@ impl Policy {
     }
 
     fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
+        self.is_secret_shape(path, file, PemRule::Ending)
+    }
+
+    fn is_secret_file(&self, path: &Path, pem: PemRule) -> bool {
+        self.is_secret_shape(path, true, pem)
+    }
+
+    fn is_secret_shape(&self, path: &Path, file: bool, pem: PemRule) -> bool {
         let Some(globs) = &self.extra_secrets else {
             return true;
         };
@@ -547,10 +615,14 @@ impl Policy {
                 .iter()
                 .any(|(dir, files)| parents.ends_with(dir) && files.contains(&name))
                 || parents.contains(&".git") && matches!(name, "config" | "config.worktree"))
-            || shapes
-                .iter()
-                .enumerate()
-                .any(|(index, part)| secret_component(part, file && index == parents.len()))
+            || shapes.iter().enumerate().any(|(index, part)| {
+                let file_name = file && index == parents.len();
+                // The name as it is, not what a backup was made of.
+                let by_content = file_name
+                    && pem == PemRule::Content
+                    && components.last().is_some_and(|name| is_pem_name(name));
+                secret_component(part, file_name, by_content)
+            })
             || SECRET_TREES
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
@@ -566,6 +638,41 @@ impl Policy {
                 extra_secret(&plain, globs) || extra_secret(&plain.join(""), globs)
             }
     }
+}
+
+/// The largest `.pem` whose content is judged. A larger one stays refused.
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+const CERTIFICATE_LABELS: &[&[u8]] = &[b"CERTIFICATE", b"TRUSTED CERTIFICATE", b"X509 CRL"];
+
+/// Whether only its content can let this file pass. Either name of a link counts.
+pub(super) fn judged_by_content(spelling: &Path, canonical: &Path) -> bool {
+    [spelling, canonical].iter().any(|path| {
+        fold_components(path)
+            .last()
+            .is_some_and(|name| is_pem_name(name))
+    })
+}
+
+/// Reads the whole file, up to [`MAX_PEM_BYTES`], without moving its cursor.
+pub(super) fn holds_only_certificates(file: &std::fs::File) -> std::io::Result<bool> {
+    use crate::platform::named_file;
+
+    let size = named_file::descriptor_facts(file)?.size;
+    if size > MAX_PEM_BYTES {
+        return Ok(false);
+    }
+    let mut text = vec![0; size as usize];
+    if !text.is_empty() {
+        named_file::read_exact_at(file, &mut text, 0)?;
+    }
+    let mut blocks = crate::file_info::pem::blocks(&text).peekable();
+    Ok(blocks.peek().is_some()
+        && blocks.all(|block| block.is_ok_and(|block| CERTIFICATE_LABELS.contains(&block.label))))
+}
+
+/// `name` in lowercase.
+fn is_pem_name(name: &str) -> bool {
+    name.ends_with(".pem")
 }
 
 fn absolute(path: PathBuf) -> Option<PathBuf> {
@@ -953,7 +1060,7 @@ fn without_backups(mut part: &str) -> &str {
     }
 }
 
-fn secret_component(part: &str, is_file_name: bool) -> bool {
+fn secret_component(part: &str, is_file_name: bool, pem_by_content: bool) -> bool {
     let base = part.trim_start_matches('.');
     let (stem, extension) = part.rsplit_once('.').unwrap_or((part, ""));
     let token_extension = base.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -963,7 +1070,7 @@ fn secret_component(part: &str, is_file_name: bool) -> bool {
         || part == ".env"
         || part.starts_with(".env.")
             && !matches!(extension, "example" | "sample" | "template" | "dist")
-        || SECRET_EXTENSIONS.contains(&extension)
+        || SECRET_EXTENSIONS.contains(&extension) && !(pem_by_content && extension == "pem")
     {
         return true;
     }

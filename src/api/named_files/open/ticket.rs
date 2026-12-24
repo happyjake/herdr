@@ -436,6 +436,7 @@ fn open_ticket_with_admission<'a>(
             shared,
             || binding.lookup(),
             || Ok(slot),
+            super::Content::Read,
             &mut trace,
             |_, _, opened, _, _| {
                 if state.version(opened.facts)? != binding.version {

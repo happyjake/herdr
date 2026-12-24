@@ -841,3 +841,42 @@ fn archive_entries_are_judged_by_their_path_alone() {
     let broken = Policy::new(None, [], &[], &["[abc".to_owned()], []);
     assert!(broken.refuses_entry("ssh/config", false));
 }
+
+#[test]
+fn a_pem_is_judged_by_its_content_only_where_a_pane_named_it() {
+    const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    let temp = TestDir::new();
+    let home = temp.path();
+    let policy = Policy::new(Some(home.to_owned()), [], &[], &[], []);
+    let certificate = plant(home, "certs/chain.pem");
+    std::fs::write(&certificate, CERTIFICATE).unwrap();
+    let key = plant(home, "certs/server.pem");
+    std::fs::write(&key, CERTIFICATE.replace("CERTIFICATE", "PRIVATE KEY")).unwrap();
+
+    for folders in [false, true] {
+        assert!(policy.check_named(&certificate, folders).is_ok());
+        assert!(policy.check_named(&key, folders).is_err());
+    }
+    // By its path alone an open lets both pass, and says that it did.
+    for path in [&certificate, &key] {
+        assert!(policy.judge_named_open(path).is_ok());
+        assert!(judged_by_content(path, path));
+    }
+    assert!(!judged_by_content(
+        &home.join("a.pem/b.crt"),
+        Path::new("/a.pem.bak")
+    ));
+
+    // Whatever lists or reads without that judgment refuses every one.
+    assert!(policy.check_absolute(&certificate).is_err());
+    assert!(policy.judge_open(&certificate).is_err());
+    assert!(policy.judge_open_exact(&certificate).is_err());
+    assert!(policy.judge_listing(&certificate).is_err());
+    assert!(!policy.allows_spelling(&certificate));
+    assert!(!policy.allows_canonical(&certificate));
+    let file = ListedFile {
+        canonical: certificate.clone(),
+        spelling: home.join("certs/../certs/chain.pem"),
+    };
+    assert!(!policy.allows_file_alias(&file));
+}

@@ -47,7 +47,7 @@ use crate::api::server::{
 use crate::api::ApiRequestSender;
 use crate::platform::named_file::{self, Facts};
 
-use super::policy::{JudgedFile, Policy, Refusal};
+use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
 use super::{FileLookup, SharedNamedFiles};
 use trace::{OpenFacts, Trace};
 
@@ -86,6 +86,14 @@ impl Default for OpenState {
             infos: info::Cache::default(),
         }
     }
+}
+
+/// Whether a request may hand over any of a file's content. One that may has
+/// the content judged first, where the secret rules ask for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Read,
+    Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,9 +255,11 @@ pub(in crate::api) fn handle_stat(
 ) -> String {
     let state = &shared.access;
     let mut trace = OpenFacts::default();
-    match state.with_file(
+    match state.with_admitted_file(
         shared,
         || lookup(api_tx, &params.pane_id, &params.file_id),
+        || state.admit(),
+        Content::Unread,
         &mut trace,
         |_, _, opened, _, _| {
             encode_result(
@@ -381,7 +391,7 @@ impl OpenState {
         trace: &mut OpenFacts,
         read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        self.with_admitted_file(shared, lookup, || self.admit(), trace, read)
+        self.with_admitted_file(shared, lookup, || self.admit(), Content::Read, trace, read)
     }
 
     fn with_admitted_file<'a, T>(
@@ -389,6 +399,7 @@ impl OpenState {
         shared: &SharedNamedFiles,
         lookup: impl FnOnce() -> Result<Option<FileLookup>, Failure>,
         admit: impl FnOnce() -> Result<SemaphorePermit<'a>, Failure>,
+        content: Content,
         trace: &mut OpenFacts,
         read: impl FnOnce(&Path, &Policy, OpenedFile, &mut OpenFacts, FileLookup) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
@@ -420,6 +431,12 @@ impl OpenState {
         trace.size = Some(judged.facts.size);
         let opened = open_judged(&judged)?;
         trace.size = Some(opened.facts.size);
+        if content == Content::Read
+            && judged_by_content(&listed.file.spelling, &judged.canonical)
+            && !holds_only_certificates(&opened.file).map_err(|_| Failure::Refused)?
+        {
+            return Err(Failure::Refused);
+        }
         read(&judged.canonical, policy, opened, trace, listed)
     }
 
@@ -436,16 +453,15 @@ impl OpenState {
         let wrong_place = |path: &Path| {
             listed.scope == super::FileScope::WrittenOutside && path != listed.file.canonical
         };
-        let judgment = if matches!(
-            listed.scope,
-            super::FileScope::Named | super::FileScope::WrittenOutside
-        ) {
-            policy.judge_open(&listed.file.spelling)
-        } else {
-            if !policy.allows_file_alias(&listed.file) {
-                return Err(Failure::Refused);
+        let judgment = match listed.scope {
+            super::FileScope::Named => policy.judge_named_open(&listed.file.spelling),
+            super::FileScope::WrittenOutside => policy.judge_open(&listed.file.spelling),
+            _ => {
+                if !policy.allows_file_alias(&listed.file) {
+                    return Err(Failure::Refused);
+                }
+                policy.judge_open_exact(&listed.file.canonical)
             }
-            policy.judge_open_exact(&listed.file.canonical)
         };
         match judgment {
             Ok(judged) if wrong_place(&judged.canonical) => Err(Failure::Unknown),
@@ -1286,6 +1302,7 @@ mod tests {
                 shared.wait_for_reloaded_policy();
                 state.admit()
             },
+            Content::Read,
             &mut trace,
             |_, _, _, _, _| Ok(()),
         );

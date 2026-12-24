@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader};
 mod byte_places;
 #[path = "bytes.rs"]
 mod bytes;
+#[path = "certificates.rs"]
+mod certificates;
 #[path = "chunks.rs"]
 mod chunks;
 #[path = "entries.rs"]

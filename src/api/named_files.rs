@@ -326,7 +326,7 @@ impl Listing {
                     .policy
                     .read_candidate(path, folders, named_folders, |spelling, folders| {
                         budget.probe(Instant::now, || {
-                            policy.policy.check_candidate(spelling, folders)
+                            policy.policy.check_named(spelling, folders)
                         })
                     })
             })
@@ -346,9 +346,8 @@ impl Listing {
                     policy
                         .policy
                         .read_fallback(&relative, folders, roots, |spelling| {
-                            budget.probe(Instant::now, || {
-                                policy.policy.check_candidate(spelling, false)
-                            })
+                            budget
+                                .probe(Instant::now, || policy.policy.check_named(spelling, false))
                         })
                 })
             });
