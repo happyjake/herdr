@@ -11390,6 +11390,10 @@
             },
             {
               "properties": {
+                "cut": {
+                  "description": "Items were left out, and how many is not known.",
+                  "type": "boolean"
+                },
                 "items": {
                   "items": {
                     "type": "string"
@@ -11455,6 +11459,10 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "cut": {
+                  "description": "Rows were left out, and how many is not known.",
+                  "type": "boolean"
                 },
                 "rows": {
                   "items": {

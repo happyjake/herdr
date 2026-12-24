@@ -239,6 +239,7 @@ impl Names {
             title,
             total: (self.total > self.kept.len() as u64).then_some(self.total),
             items: self.kept,
+            cut: false,
         }
     }
 }
@@ -324,12 +325,21 @@ fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<bool> {
             freed += sizes[keep];
         }
         match part {
-            InfoPart::List { items, total, .. } => {
-                total.get_or_insert(items.len() as u64);
+            // The length of a part that is cut already is not its total.
+            InfoPart::List {
+                items, total, cut, ..
+            } => {
+                if !*cut {
+                    total.get_or_insert(items.len() as u64);
+                }
                 items.truncate(keep);
             }
-            InfoPart::Table { rows, total, .. } => {
-                total.get_or_insert(rows.len() as u64);
+            InfoPart::Table {
+                rows, total, cut, ..
+            } => {
+                if !*cut {
+                    total.get_or_insert(rows.len() as u64);
+                }
                 rows.truncate(keep);
             }
             InfoPart::Rows { .. }
@@ -358,6 +368,7 @@ mod tests {
             title: None,
             items: vec!["x".repeat(20); count],
             total,
+            cut: false,
         }
     }
 
@@ -388,6 +399,47 @@ mod tests {
         let (left, total) = lengths(&info.pages["more"].parts[0]);
         assert!(left < 200);
         assert_eq!(total, Some(200));
+    }
+
+    #[test]
+    fn a_part_that_was_cut_before_gets_no_total() {
+        let mut info = FormatInfo {
+            format: "test".into(),
+            title: "Test".into(),
+            parts: vec![
+                InfoPart::List {
+                    title: None,
+                    items: vec!["x".repeat(20); 100],
+                    total: None,
+                    cut: true,
+                },
+                InfoPart::Table {
+                    title: None,
+                    columns: vec!["a".into()],
+                    rows: vec![vec![None]; 1000],
+                    total: None,
+                    cut: true,
+                },
+            ],
+            pages: Default::default(),
+        };
+        assert!(cut_to_fit(&mut info, 1000).unwrap());
+        let InfoPart::List {
+            items, total, cut, ..
+        } = &info.parts[0]
+        else {
+            unreachable!()
+        };
+        assert!(items.len() < 100);
+        assert_eq!((*total, *cut), (None, true));
+        let InfoPart::Table {
+            rows, total, cut, ..
+        } = &info.parts[1]
+        else {
+            unreachable!()
+        };
+        assert!(rows.len() < 1000);
+        assert_eq!((*total, *cut), (None, true));
     }
 
     #[test]

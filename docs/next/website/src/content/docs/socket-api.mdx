@@ -2574,9 +2574,9 @@ Ignore part types you do not know.
 | Part | Fields |
 | --- | --- |
 | `rows` | `title?` and `rows` of `label` and `value` text. `to` names the key in `pages` a row leads to. `mono` asks for a fixed-width face. |
-| `list` | `title?`, `items` of text, and `total` when the list was cut. |
+| `list` | `title?`, `items` of text, and `total` when the list was cut. `cut: true` in place of `total` when items were left out and their number is not known. |
 | `tree` | `title?` and `value`, any JSON nested at most 64 deep. `cut: true` when the reader stopped early. |
-| `table` | `title?`, `columns`, `rows` of text, number, or null, and `total` when rows were cut. |
+| `table` | `title?`, `columns`, `rows` of text, number, or null, and `total` when rows were cut. `cut: true` in place of `total` when rows were left out and their number is not known. |
 | `picture` | `media_type`, always `image/png`, `b64`, `px` as `[width, height]`, and `alt`. At most 262,144 bytes and 4,194,304 pixels. |
 
 A key of `pages` is at most 64 characters of `[a-z0-9_-]` and never holds

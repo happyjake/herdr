@@ -3432,3 +3432,21 @@ fn an_info_keeps_the_parts_it_knows_beside_an_unknown_one() {
     assert_eq!(info.pages["more"].parts.len(), 2);
     assert_eq!(info.pages["more"].parts[0], known);
 }
+
+#[test]
+fn a_list_and_a_table_say_when_an_unknown_number_was_left_out() {
+    use serde_json::json;
+
+    for whole in [
+        json!({"type":"list","items":["one"]}),
+        json!({"type":"table","columns":["a"],"rows":[[1]]}),
+    ] {
+        let part: InfoPart = serde_json::from_value(whole.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&part).unwrap(), whole);
+        let mut cut = whole;
+        cut["cut"] = true.into();
+        let cut_part: InfoPart = serde_json::from_value(cut.clone()).unwrap();
+        assert_ne!(cut_part, part);
+        assert_eq!(serde_json::to_value(&cut_part).unwrap(), cut);
+    }
+}

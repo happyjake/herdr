@@ -44,6 +44,9 @@ pub enum InfoPart {
         /// How many items there are, when the list was cut.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<u64>,
+        /// Items were left out, and how many is not known.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     Tree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +65,9 @@ pub enum InfoPart {
         /// How many rows there are, when the table was cut.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total: Option<u64>,
+        /// Rows were left out, and how many is not known.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     Picture {
         media_type: String,

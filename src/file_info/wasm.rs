@@ -48,6 +48,7 @@ impl Rows {
             columns: columns.iter().map(|&column| column.into()).collect(),
             total: (self.total > self.kept.len() as u64).then_some(self.total),
             rows: self.kept,
+            cut: false,
         }
     }
 }
@@ -494,6 +495,7 @@ mod tests {
                     "0 bytes at start, 1025 bytes at most".into(),
                 ],
                 total: None,
+                cut: false,
             }]
         );
     }

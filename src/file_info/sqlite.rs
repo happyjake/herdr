@@ -112,6 +112,7 @@ fn read_within(source: &mut Source, count_time: Duration) -> Result<FormatInfo, 
                 columns: peek.columns,
                 rows: peek.rows,
                 total,
+                cut: false,
             });
         }
         let key = format!("table-{}", at + 1);
@@ -333,6 +334,7 @@ fn schema<'a>(objects: impl Iterator<Item = &'a Object>, room: &mut usize) -> In
         title: Some("Schema".into()),
         total: (total > items.len() as u64).then_some(total),
         items,
+        cut: false,
     }
 }
 

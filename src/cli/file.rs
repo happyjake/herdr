@@ -114,8 +114,10 @@ fn push_part(text: &mut String, part: &InfoPart) {
 }
 
 fn push_body(text: &mut String, part: &InfoPart) {
-    let more = |shown: usize, total: &Option<u64>| {
-        total.map_or(String::new(), |total| format!("  ({shown} of {total})\n"))
+    let more = |shown: usize, total: &Option<u64>, cut: bool| match total {
+        Some(total) => format!("  ({shown} of {total})\n"),
+        None if cut => format!("  ({shown} shown, and more left out)\n"),
+        None => String::new(),
     };
     match part {
         InfoPart::Rows { rows, .. } => {
@@ -128,11 +130,13 @@ fn push_body(text: &mut String, part: &InfoPart) {
                 text.push_str(&format!("  {:width$}  {}\n", row.label, row.value));
             }
         }
-        InfoPart::List { items, total, .. } => {
+        InfoPart::List {
+            items, total, cut, ..
+        } => {
             for item in items {
                 text.push_str(&format!("  {item}\n"));
             }
-            text.push_str(&more(items.len(), total));
+            text.push_str(&more(items.len(), total, *cut));
         }
         InfoPart::Tree { value, cut, .. } => {
             text.push_str(&format!("{value:#}\n"));
@@ -144,6 +148,7 @@ fn push_body(text: &mut String, part: &InfoPart) {
             columns,
             rows,
             total,
+            cut,
             ..
         } => {
             text.push_str(&format!("  {}\n", columns.join("\t")));
@@ -158,7 +163,7 @@ fn push_body(text: &mut String, part: &InfoPart) {
                     .collect();
                 text.push_str(&format!("  {}\n", cells.join("\t")));
             }
-            text.push_str(&more(rows.len(), total));
+            text.push_str(&more(rows.len(), total, *cut));
         }
         InfoPart::Picture { px, alt, .. } => {
             text.push_str(&format!("  [picture, {} × {}: {alt}]\n", px[0], px[1]));
