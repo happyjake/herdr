@@ -930,6 +930,13 @@ fn pane_file_typed_client_accepts_an_unfamiliar_archive_format() {
     assert_eq!(file.name, "data.arc");
     assert_eq!(listing, Some(PaneFileListing::Unknown));
     assert!(serde_json::to_value(listing).is_err());
+    listed["result"]["listing"] = "names".into();
+    let parsed = crate::api::client::parse_response_value(listed.clone()).unwrap();
+    let ResponseResult::PaneFile { listing, .. } = parsed.result else {
+        panic!("expected file metadata");
+    };
+    assert_eq!(listing, Some(PaneFileListing::Names));
+    assert_eq!(serde_json::to_value(listing).unwrap(), "names");
     listed["result"]["listing"] = 42.into();
     assert!(crate::api::client::parse_response_value(listed).is_err());
 

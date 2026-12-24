@@ -16,11 +16,16 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use super::packed::{ended, payload, Part};
-use super::{Entry, File, Parsed, Sink, Stop, Tree, Under, MAX_FOLDERS, MAX_PATH_BYTES};
+use super::{
+    Entry, File, Parsed, Sink, Stop, Tree, Under, MAX_FOLDERS, MAX_PATH_BYTES, NODE_BYTES,
+    TREE_BYTES,
+};
 
 const START: u64 = 28;
 /// The largest table of contents, unpacked. It names parts, not files.
 const MAX_TABLE: u64 = 16 * 1024 * 1024;
+/// The most parts. The tree holds no more.
+const MAX_PARTS: usize = TREE_BYTES / NODE_BYTES;
 /// How deep elements may nest: each folder is one, and few surround them.
 const MAX_NESTING: usize = MAX_FOLDERS + 16;
 
@@ -48,6 +53,7 @@ pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
     let table = flate2::read::ZlibDecoder::new(table).take(MAX_TABLE);
     let parts = parts(BufReader::new(table))?;
 
+    let mut room = TREE_BYTES;
     let mut paths: Vec<(String, Vec<u8>)> = Vec::new();
     for part in &parts {
         if part.name.is_empty() {
@@ -60,6 +66,10 @@ pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
         }
         stored.extend(&part.name);
         let text = String::from_utf8_lossy(&stored).into_owned();
+        // Parts with one path cost the tree nothing more, and are held here.
+        room = room
+            .checked_sub(text.len() + stored.len())
+            .ok_or(Stop::Limit)?;
         tree.push(Entry {
             name: &text,
             stored: &stored,
@@ -153,6 +163,9 @@ fn parts(table: impl BufRead) -> Parsed<Vec<Named>> {
                 let name = element.name();
                 let element = match (around, name.as_ref()) {
                     (_, "file") => {
+                        if parts.len() == MAX_PARTS {
+                            return Err(Stop::Limit);
+                        }
                         let folder = files.last().copied();
                         files.push(parts.len());
                         parts.push(Named {
@@ -274,7 +287,44 @@ fn cpio(mut content: impl Read, sink: &mut impl Sink) -> Parsed<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Write as _};
+
+    use super::super::{within, Source};
     use super::*;
+
+    #[test]
+    fn a_table_names_a_bounded_number_of_parts() {
+        let count = |count: usize| {
+            let table = "<x>".to_owned() + &"<file/>".repeat(count) + "</x>";
+            parts(table.as_bytes()).map(|parts| parts.len())
+        };
+        assert_eq!(count(MAX_PARTS), Ok(MAX_PARTS));
+        assert_eq!(count(MAX_PARTS + 1), Err(Stop::Limit));
+    }
+
+    #[test]
+    fn parts_of_one_path_are_held_within_a_bound() {
+        let list = |count: usize| {
+            let folder = "a".repeat(4000);
+            let table = format!("<file><name>{folder}</name>")
+                + &"<file><name>b</name></file>".repeat(count)
+                + "</file>";
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            encoder.write_all(table.as_bytes()).unwrap();
+            let packed = encoder.finish().unwrap();
+            let mut bytes = b"xar!\0\x1c\0\x01".to_vec();
+            bytes.extend((packed.len() as u64).to_be_bytes());
+            bytes.extend((table.len() as u64).to_be_bytes());
+            bytes.extend([0; 4]);
+            bytes.extend(packed);
+            let source = Source::new(Cursor::new(bytes)).unwrap();
+            walk(within(source, u64::MAX), &mut Tree::new(TREE_BYTES))
+        };
+        // Each path takes 4,002 bytes, twice.
+        let fit = TREE_BYTES / 8004 - 1;
+        assert_eq!(list(fit), Ok(false));
+        assert_eq!(list(fit + 1), Err(Stop::Limit));
+    }
 
     #[test]
     fn a_table_names_its_files_and_not_what_belongs_to_them() {

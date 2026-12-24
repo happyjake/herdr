@@ -560,6 +560,9 @@ fn named_file_entries_refuse_damaged_names() {
     assert_eq!(seven[header], 0x17);
     seven[header] = 0x16;
     let nameless = "<xar><toc><file><type>file</type></file></toc></xar>";
+    // More than a table may hold, whatever it says of itself.
+    let padding = " ".repeat(16 * 1024 * 1024);
+    let larger = format!("<xar><toc><file><name>a</name></file>{padding}</toc></xar>");
     let cases = [
         ("kind4.rar", kind4),
         ("name4.rar", name4),
@@ -569,6 +572,7 @@ fn named_file_entries_refuse_damaged_names() {
         ("no-files.deb", ar(&[start, ("other", b"\0")])),
         ("payload.pkg", pkg(&[("Payload", &payload)])),
         ("nameless.pkg", xar(nameless, None, b"")),
+        ("larger.pkg", xar(&larger, Some(100), b"")),
         ("open.pkg", xar("<xar><toc><file>", None, b"")),
         ("header.7z", seven),
     ];
@@ -592,7 +596,14 @@ fn named_file_entries_past_the_limits_of_a_names_only_archive_are_refused() {
     let fixture = NamedFileServer::start();
     let long = "x".repeat(4097);
     let start = ("debian-binary", &b"2.0\n"[..]);
-    let deep = "<file><name>a</name><type>directory</type>".repeat(400) + &"</file>".repeat(400);
+    // Elements that name nothing, so that only their depth counts.
+    let deep = "<x>".repeat(200) + &"</x>".repeat(200);
+    let piece = [
+        &b"pbzx\0\0\0\0\x01\0\0\0"[..],
+        &(1_u64 << 24).to_be_bytes(),
+        &(32_u64 * 1024 * 1024 + 1).to_be_bytes(),
+    ]
+    .concat();
     let cases = [
         (
             "name4.rar",
@@ -609,6 +620,7 @@ fn named_file_entries_past_the_limits_of_a_names_only_archive_are_refused() {
             "payload.pkg",
             pkg(&[("Payload", &cpio(&[(&long, Some(b"abc"))]))]),
         ),
+        ("piece.pkg", pkg(&[("Payload", &piece)])),
         (
             "window.deb",
             ar(&[start, ("data.tar.xz", &xz_with_window(34))]),
