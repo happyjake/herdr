@@ -1,7 +1,7 @@
 //! An archive's folders and entries, listed by a helper process.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -163,7 +163,7 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         // The file-read slot is given back here, before the helper's own wait.
-        let (opened, container, pane, policy) = self.with_file(
+        let (opened, container, question, pane, policy) = self.with_file(
             shared,
             lookup,
             trace,
@@ -171,6 +171,11 @@ impl OpenState {
                 if self.version(opened.facts)? != params.version {
                     return Err(Failure::Changed);
                 }
+                let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
+                let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
+                // A folder's id is judged before the bytes: at another version
+                // the file may be no archive any more.
+                let question = question(params, &pane.entry_ids, &policy.policy)?;
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
                 let Sniffed::Archive(format) = kind.with_packages(path, &prefix) else {
@@ -180,30 +185,9 @@ impl OpenState {
                     listing::container(format.name()).ok_or(Failure::ArchiveMalformed)?;
                 trace.kind = Some(PaneFileKind::Archive);
                 trace.container = Some(container.name);
-                let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
-                let policy = shared.current().policy.get().ok_or(Failure::Refused)?;
-                Ok((opened, container, pane, policy))
+                Ok((opened, container, question, pane, policy))
             },
         )?;
-        let ids = || {
-            pane.entry_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        let question = match (&params.query, &params.dir) {
-            (Some(query), _) if !query.is_empty() => {
-                let end = query.floor_char_boundary(MAX_QUERY_BYTES);
-                Question::Search(query[..end].to_owned())
-            }
-            (_, Some(dir)) => {
-                let folder = ids().folder(dir, &params.file_id, &params.version)?;
-                if policy.policy.refuses_entry(&folder, true) {
-                    return Err(Failure::EntryRefused);
-                }
-                Question::Folder(folder)
-            }
-            _ => Question::Folder(String::new()),
-        };
         let searched = matches!(question, Question::Search(_));
         let listing = self.list(&opened, container, question, deadline);
         // A write during the read explains any failure of it.
@@ -241,7 +225,10 @@ impl OpenState {
             shown.push((entry, listed.path));
         }
         trace.count = Some(shown.len() as u64);
-        let mut ids = ids();
+        let mut ids = pane
+            .entry_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let entries = shown
             .into_iter()
             .map(|(mut entry, path)| {
@@ -279,6 +266,30 @@ impl OpenState {
             helper::Refusal::Busy | helper::Refusal::Unavailable => Failure::Helper(refusal),
         })
     }
+}
+
+/// What the request asks of the archive.
+fn question(
+    params: &PaneFileEntriesParams,
+    ids: &Mutex<EntryIds>,
+    policy: &Policy,
+) -> Result<Question, Failure> {
+    if let Some(query) = params.query.as_deref().filter(|query| !query.is_empty()) {
+        let end = query.floor_char_boundary(MAX_QUERY_BYTES);
+        return Ok(Question::Search(query[..end].to_owned()));
+    }
+    let Some(dir) = &params.dir else {
+        return Ok(Question::Folder(String::new()));
+    };
+    let folder = ids.lock().unwrap_or_else(PoisonError::into_inner).folder(
+        dir,
+        &params.file_id,
+        &params.version,
+    )?;
+    if policy.refuses_entry(&folder, true) {
+        return Err(Failure::EntryRefused);
+    }
+    Ok(Question::Folder(folder))
 }
 
 /// An entry as clients see it, still without its id.

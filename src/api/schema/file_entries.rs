@@ -46,9 +46,26 @@ pub struct PaneFileEntry {
 }
 
 /// How a client reads an archive's contents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneFileListing {
     /// List with `pane.file.entries`. Entries open.
     Open,
+    /// A future word received by a client.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
+impl schemars::JsonSchema for PaneFileListing {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PaneFileListing".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "description": "How a client reads an archive's contents. With `open` it lists them with `pane.file.entries`. Clients accept future words.",
+            "examples": ["open"]
+        })
+    }
 }

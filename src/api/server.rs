@@ -997,6 +997,7 @@ fn handle_request(
         Method::PaneFileOpen(params) => Some(&params.file_id),
         Method::PaneFileLinks(params) => Some(&params.file_id),
         Method::PaneFileChunk(params) => Some(&params.file_id),
+        Method::PaneCommitChange(params) => Some(&params.file_id),
         _ => unsupported.map(|(_, file)| file),
     };
     if file_id.is_some_and(|id| super::named_files::is_entry(id)) {

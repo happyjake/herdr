@@ -13136,14 +13136,11 @@
           "type": "object"
         },
         "PaneFileListing": {
-          "description": "How a client reads an archive's contents.",
-          "oneOf": [
-            {
-              "const": "open",
-              "description": "List with `pane.file.entries`. Entries open.",
-              "type": "string"
-            }
-          ]
+          "description": "How a client reads an archive's contents. With `open` it lists them with `pane.file.entries`. Clients accept future words.",
+          "examples": [
+            "open"
+          ],
+          "type": "string"
         },
         "PaneFileOriginal": {
           "properties": {

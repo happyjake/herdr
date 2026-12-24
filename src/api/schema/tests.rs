@@ -920,6 +920,19 @@ fn pane_file_typed_client_accepts_an_unfamiliar_archive_format() {
     assert!(archive.more);
     assert!(serde_json::to_value(archive.format).is_err());
 
+    let mut listed = reply.clone();
+    listed["result"].as_object_mut().unwrap().remove("archive");
+    listed["result"]["listing"] = "future_listing".into();
+    let parsed = crate::api::client::parse_response_value(listed.clone()).unwrap();
+    let ResponseResult::PaneFile { file, listing, .. } = parsed.result else {
+        panic!("expected file metadata");
+    };
+    assert_eq!(file.name, "data.arc");
+    assert_eq!(listing, Some(PaneFileListing::Unknown));
+    assert!(serde_json::to_value(listing).is_err());
+    listed["result"]["listing"] = 42.into();
+    assert!(crate::api::client::parse_response_value(listed).is_err());
+
     let mut bad = reply;
     bad["result"]["archive"]["format"] = 42.into();
     assert!(crate::api::client::parse_response_value(bad).is_err());
@@ -932,6 +945,9 @@ fn pane_file_typed_client_accepts_an_unfamiliar_archive_format() {
         format["examples"],
         serde_json::json!(["zip", "tar", "tar.gz"])
     );
+    let listing = &schema["schemas"]["success_response"]["$defs"]["PaneFileListing"];
+    assert_eq!(listing["type"], "string");
+    assert!(listing.get("enum").is_none() && listing.get("oneOf").is_none());
 }
 
 #[test]
