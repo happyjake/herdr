@@ -292,6 +292,18 @@ fn a_large_property_list_is_cut_and_says_so() {
 }
 
 #[test]
+fn a_number_is_printed_with_every_digit() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/plist");
+    for name in ["values", "values-xml"] {
+        let path = folder.join(name);
+        let output = herdr(&["file", "info", path.to_str().unwrap(), "--json"]);
+        // The text itself: a parser may round a wrong digit and the right one alike.
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("\"precise\":249.99998474121094,"), "{text}");
+    }
+}
+
+#[test]
 fn readable_text_names_the_rows_and_the_pages() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho/unsigned");
