@@ -185,6 +185,8 @@ fn starts_frame(first: u8) -> bool {
 struct Frame<R> {
     source: R,
     decoder: FrameDecoder,
+    /// How many bytes came out.
+    given: u64,
     /// Why the frame cannot be read on, told behind what came before.
     broken: Option<io::Error>,
 }
@@ -196,7 +198,13 @@ impl<R> Frame<R> {
         if stated.is_some() && stated != self.decoder.get_calculated_checksum() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(0)
+        // The decoder has zero for a size that is not stated.
+        match self.decoder.content_size() {
+            0 => Ok(0),
+            size if self.given < size => Err(io::ErrorKind::UnexpectedEof.into()),
+            size if self.given > size => Err(io::ErrorKind::InvalidData.into()),
+            _ => Ok(0),
+        }
     }
 }
 
@@ -216,7 +224,10 @@ impl<R: Read> Read for Frame<R> {
         }
         match self.decoder.read(output)? {
             0 => self.broken.take().map_or_else(|| self.check(), Err),
-            count => Ok(count),
+            count => {
+                self.given += count as u64;
+                Ok(count)
+            }
         }
     }
 }
@@ -234,6 +245,7 @@ fn zstd<R: BufRead>(mut source: R) -> io::Result<Option<Frame<R>>> {
                 return Ok(Some(Frame {
                     source,
                     decoder,
+                    given: 0,
                     broken: None,
                 }))
             }
