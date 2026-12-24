@@ -12,7 +12,7 @@ use quick_xml::Reader;
 
 use super::{be32, be64, field, lzfse, Parsed, Source, Stop, MAX_READ_BYTES};
 
-const SECTOR: u64 = 512;
+pub(super) const SECTOR: u64 = 512;
 const TRAILER_BYTES: u64 = 512;
 /// Where a table's list of chunks starts, and how long each of them is.
 const CHUNKS_AT: usize = 204;
@@ -29,6 +29,8 @@ const UNPACK_KIB: u32 = 64 * 1024;
 pub(super) struct Image<'a> {
     source: &'a mut Source,
     pub(super) partitions: Vec<Partition>,
+    /// How long the whole disk is, as the trailer says.
+    pub(super) sectors: u64,
     /// The chunks unpacked last, the oldest first.
     unpacked: VecDeque<(Chunk, Vec<u8>)>,
 }
@@ -90,6 +92,7 @@ impl<'a> Image<'a> {
         Ok(Self {
             source,
             partitions,
+            sectors: be64(&trailer, 492)?,
             unpacked: VecDeque::new(),
         })
     }

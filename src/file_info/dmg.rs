@@ -95,7 +95,9 @@ fn info(source: &mut Source) -> Parsed<FormatInfo> {
 
     let mut image = Image::open(source)?;
     let mut packings = BTreeSet::new();
-    let (mut size, mut locked, mut readable) = (0_u64, false, true);
+    let size = image.sectors.checked_mul(image::SECTOR);
+    let size = size.ok_or(Stop::Invalid)?;
+    let (mut locked, mut readable) = (false, true);
     let (mut volumes, mut partitions) = (Vec::new(), Vec::new());
     for index in 0..image.partitions.len() {
         let partition = &image.partitions[index];
@@ -108,7 +110,6 @@ fn info(source: &mut Source) -> Parsed<FormatInfo> {
             Packing::Other => Some("unknown"),
         }));
         let (name, bytes) = (partition.name.clone(), partition.bytes);
-        size = size.checked_add(bytes).ok_or(Stop::Invalid)?;
 
         // What cannot be read of a volume is left out of an image's info, and
         // takes only the way to its contents.

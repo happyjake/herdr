@@ -10,6 +10,8 @@ pub const SECTOR: usize = 512;
 pub struct Image {
     data: Vec<u8>,
     tables: String,
+    /// How long the trailer says the disk is.
+    pub sectors: u64,
 }
 
 impl Image {
@@ -18,6 +20,7 @@ impl Image {
         let mut image = Self {
             data: Vec::new(),
             tables: String::new(),
+            sectors: 0,
         };
         image.table("Boot (MBR : 0)", 1, &[(ZLIB, 1, &zlib(&[0; SECTOR]))]);
         image
@@ -43,6 +46,7 @@ impl Image {
     /// A partition whose chunks are bytes the image already has, each by the
     /// offset and length of them.
     pub fn table_at(&mut self, name: &str, sectors: u64, chunks: &[(u32, u64, (u64, u64))]) {
+        self.sectors += sectors;
         let mut table = b"mish\0\0\0\x01".to_vec();
         for number in [0, sectors, 0] {
             table.extend(u64::to_be_bytes(number));
@@ -79,7 +83,12 @@ impl Image {
         let mut trailer = [0; 512];
         trailer[..4].copy_from_slice(b"koly");
         let data = self.data.len() as u64;
-        for (at, number) in [(32, data), (216, data), (224, xml.len() as u64)] {
+        for (at, number) in [
+            (32, data),
+            (216, data),
+            (224, xml.len() as u64),
+            (492, self.sectors),
+        ] {
             trailer[at..at + 8].copy_from_slice(&number.to_be_bytes());
         }
         [&self.data, xml.as_bytes(), &trailer].concat()

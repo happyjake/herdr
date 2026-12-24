@@ -339,6 +339,19 @@ fn an_encrypted_volume_in_a_plain_image_is_told() {
 }
 
 #[test]
+fn the_unpacked_size_is_the_disks_own() {
+    let size = |sectors| {
+        let mut image = fixture::Image::new().raw("disk", &vec![7; 64 * SECTOR]);
+        image.sectors = sectors;
+        image.finish()
+    };
+    // More than the tables cover, and less.
+    assert_eq!(row(&size(1000), "Unpacked size").unwrap(), "512.0 kB");
+    assert_eq!(row(&size(2), "Unpacked size").unwrap(), "1.0 kB");
+    assert_eq!(read(&mut source(&size(1 << 55))), Err(Malformed));
+}
+
+#[test]
 fn an_image_without_a_volume_to_list_still_has_its_info() {
     let other = image(&vec![7; 64 * SECTOR]);
     assert_eq!(names(&other), Err(Stop::Invalid));
