@@ -152,7 +152,7 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let text: String = (0..60_000).map(|n| format!("line {n}\n")).collect();
-    let files: [(&str, Vec<u8>); 9] = [
+    let files: [(&str, Vec<u8>); 10] = [
         ("notes.md", text.into_bytes()),
         ("wide.png", png(192, 96, [220, 40, 50])),
         ("settings.plist", info_fixture("plist/Info.plist")),
@@ -161,6 +161,7 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
         ("dots.ttf", info_fixture("font/dots.ttf")),
         ("compose.yaml", info_fixture("yaml/compose.yaml")),
         ("server.der", info_fixture("x509/server.der")),
+        ("app.apk", info_fixture("apk/release.apk")),
         ("empty.txt", Vec::new()),
     ];
     for (name, bytes) in &files {
@@ -227,6 +228,7 @@ fn named_file_entries_open_like_the_same_file_on_disk() {
             ("dots.ttf", "font"),
             ("compose.yaml", "yaml"),
             ("server.der", "x509"),
+            ("app.apk", "apk"),
         ] {
             let reply = archive.at(&format!("in/{file}")).open();
             assert_eq!(reply["result"]["file"]["format"], format, "{file}");
@@ -361,7 +363,7 @@ fn named_file_entry_is_judged_at_the_version_of_the_request() {
     }
     // A current id beside a version that is not: that comes before the secret
     // list, the folder and the size, and before any copy.
-    for mut file in [held, archive.at("over.bin"), archive.at("docs"), locked] {
+    for mut file in [archive.at("over.bin"), held, archive.at("docs"), locked] {
         file.version = "v_stale".into();
         for (method, more) in reads() {
             if !matches!(method, "pane.file.open" | "pane.file.stat") {

@@ -463,6 +463,8 @@ mod tests {
         let (finish, finished) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
             let (copies, of) = (&copies, &of);
+            // Dropped by a panic here, which ends the maker as well.
+            let finish = finish;
             let maker = scope.spawn(move || {
                 copies.get(of, Instant::now() + HANG, || {
                     started.send(()).unwrap();

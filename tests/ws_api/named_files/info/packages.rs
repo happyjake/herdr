@@ -161,10 +161,15 @@ fn a_package_tells_nothing_of_a_locked_entry() {
         ("damaged.ipa", app("Answer", b"words")),
         ("locked-damaged.ipa", app("Secret", b"words")),
     ];
+    let contents = files.each_ref().map(|(name, app)| (*name, Some(&app[..])));
+    let outer = super::super::entries::zip(&contents);
+    fs::write(fixture.home.join("outer.zip"), outer).unwrap();
+    let mut names = vec!["outer.zip"];
     for (name, bytes) in &files {
         fs::write(fixture.home.join(name), bytes).unwrap();
+        names.push(name);
     }
-    let marks = listed_here(&fixture, &pane, &files.each_ref().map(|(name, _)| *name));
+    let marks = listed_here(&fixture, &pane, &names);
     let ask = |name: &str| {
         let id = &marks[name];
         let params = info_params(&pane, id, &version(&fixture, &pane, id));
@@ -177,6 +182,20 @@ fn a_package_tells_nothing_of_a_locked_entry() {
     let (locked, params) = ask("locked.ipa");
     assert_eq!(code(&locked), "info_unavailable");
     assert!(!locked.to_string().contains("app.id"), "{locked}");
+
+    // Nor when the package is itself an entry of an archive.
+    let id = &marks["outer.zip"];
+    let outer = info_params(&pane, id, &version(&fixture, &pane, id));
+    let listing = fixture.request("pane.file.entries", outer.clone());
+    for entry in listing["result"]["entries"].as_array().unwrap() {
+        let mut inside = outer.clone();
+        inside["file_id"] = entry["id"].clone();
+        let inside = fixture.request("pane.file.info", inside);
+        let whole = ask(entry["name"].as_str().unwrap()).0;
+        assert_eq!(inside["result"], whole["result"], "{entry}");
+        assert_eq!(inside["error"], whole["error"], "{entry}");
+    }
+    assert_eq!(listing["result"]["entries"].as_array().unwrap().len(), 4);
 
     // The archive still lists, and shows the lock.
     let top = fixture.request("pane.file.entries", params.clone());
