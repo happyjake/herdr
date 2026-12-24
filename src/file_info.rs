@@ -15,6 +15,7 @@ mod links;
 pub(crate) mod listing;
 mod macho;
 mod mobileprovision;
+pub(crate) mod package;
 mod pe;
 pub(crate) mod pem;
 mod plist;
@@ -155,6 +156,30 @@ const FORMATS: &[Format] = &[
         info_first: false,
         container: false,
         read: mobileprovision::read,
+    },
+    Format {
+        name: "apk",
+        endings: &[".apk"],
+        matches: package::matches,
+        info_first: false,
+        container: true,
+        read: package::apk::read,
+    },
+    Format {
+        name: "ipa",
+        endings: &[".ipa"],
+        matches: package::matches,
+        info_first: false,
+        container: true,
+        read: package::ipa::read,
+    },
+    Format {
+        name: "jar",
+        endings: &[".jar"],
+        matches: package::matches,
+        info_first: false,
+        container: true,
+        read: package::jar::read,
     },
 ];
 

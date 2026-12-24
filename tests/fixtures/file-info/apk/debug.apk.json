@@ -1,0 +1,79 @@
+{
+  "format": "apk",
+  "title": "Android package",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "App ID",
+          "value": "com.example.answer"
+        },
+        {
+          "label": "Version",
+          "value": "1.4.0"
+        },
+        {
+          "label": "Version code",
+          "value": "42"
+        },
+        {
+          "label": "Minimum SDK",
+          "value": "21"
+        },
+        {
+          "label": "Target SDK",
+          "value": "35"
+        },
+        {
+          "label": "Permissions",
+          "value": "3 permissions",
+          "to": "permissions"
+        },
+        {
+          "label": "ABIs",
+          "value": "arm64-v8a · armeabi-v7a"
+        },
+        {
+          "label": "Contents",
+          "value": "4 entries",
+          "to": "@entries"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Signature",
+      "rows": [
+        {
+          "label": "Signed by",
+          "value": "Android Debug"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Certificate SHA-256",
+          "value": "02fff457106bed10b99db04cb2a24c8b2330551788d9c651acca1400e8a4f611",
+          "mono": true
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "permissions": {
+      "title": "Permissions",
+      "parts": [
+        {
+          "type": "list",
+          "items": [
+            "android.permission.INTERNET",
+            "android.permission.CAMERA",
+            "android.permission.READ_CONTACTS"
+          ]
+        }
+      ]
+    }
+  }
+}

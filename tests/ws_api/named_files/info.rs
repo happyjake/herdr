@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "../../support/macho_fixture.rs"]
 mod macho_fixture;
+#[path = "info/packages.rs"]
+mod packages;
 #[path = "info/plist.rs"]
 mod plist;
 #[path = "info/sqlite.rs"]

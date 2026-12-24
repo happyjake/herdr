@@ -9,6 +9,7 @@ const CENTRAL: u64 = 46;
 /// The most a search for one entry reads past the sniffed bytes. An archive
 /// with a larger index is not one of the packages this looks for.
 const SEARCH_BYTES: u64 = 1024 * 1024;
+const ENCRYPTED_FLAG: u16 = 1;
 const UTF8_FLAG: u16 = 1 << 11;
 const CP437_HIGH: [char; 128] = [
     'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
@@ -19,6 +20,16 @@ const CP437_HIGH: [char; 128] = [
     '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
     '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
 ];
+
+/// Where an entry's content is, and how to read it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    local: u64,
+    packed: u64,
+    size: u64,
+    method: u16,
+    encrypted: bool,
+}
 
 struct Directory {
     start: u64,
@@ -41,10 +52,15 @@ pub(in super::super) fn holds(
         left: SEARCH_BYTES,
         position: 0,
     };
-    find(&mut source, entry).unwrap_or(false)
+    find(&mut source, |name| name == entry).unwrap_or(false)
 }
 
-fn find(source: &mut Source<'_, impl Read + Seek>, entry: &[u8]) -> Parsed<bool> {
+/// Whether the index names an entry that `wanted` takes. Reads the index alone,
+/// within the source's limit.
+pub(crate) fn find(
+    source: &mut Source<'_, impl Read + Seek>,
+    wanted: impl Fn(&[u8]) -> bool,
+) -> Parsed<bool> {
     let directory = directory(source)?;
     let len = directory.end - directory.start;
     if len > source.available(directory.start) {
@@ -63,7 +79,7 @@ fn find(source: &mut Source<'_, impl Read + Seek>, entry: &[u8]) -> Parsed<bool>
         let end = name_end + usize::from(le16(header, 30)) + usize::from(le16(header, 32));
         // A record the index cuts short names nothing.
         let next = rest.get(end..).ok_or(Stop::Invalid)?;
-        if rest.get(CENTRAL as usize..name_end) == Some(entry) {
+        if rest.get(CENTRAL as usize..name_end).is_some_and(&wanted) {
             return Ok(true);
         }
         rest = next;
@@ -165,6 +181,14 @@ pub(crate) fn walk<S: Sink>(
             packed: Some(compressed),
             modified_ms: modified_ms.map(i128::from),
         };
+        let flags = le16(&header, 8);
+        sink.place(Place {
+            local,
+            packed: compressed,
+            size,
+            method: le16(&header, 10),
+            encrypted: flags & ENCRYPTED_FLAG != 0,
+        });
         if !sink.push(entry)? {
             return Ok(true);
         }
@@ -182,6 +206,44 @@ pub(crate) fn walk<S: Sink>(
         }
     }
     Ok(false)
+}
+
+/// Where the index starts, which is where the entries end.
+pub(crate) fn index_start(source: &mut Source<'_, impl Read + Seek>) -> Parsed<u64> {
+    Ok(directory(source)?.start)
+}
+
+/// One entry's content. More than `most` bytes are a limit, whatever size the
+/// index states, and a content of another size than stated is not valid.
+pub(crate) fn content(
+    source: &mut Source<'_, impl Read + Seek>,
+    place: Place,
+    most: u64,
+) -> Parsed<Vec<u8>> {
+    if place.encrypted {
+        return Err(Stop::Invalid);
+    }
+    if place.size > most {
+        return Err(Stop::Limit);
+    }
+    // Leaves the source where the names end and the content starts.
+    let mut header = [0; LOCAL as usize];
+    source.read_at(place.local, &mut header)?;
+    source.position += u64::from(le16(&header, 26)) + u64::from(le16(&header, 28));
+    let packed = source.take(place.packed);
+    let mut bytes = Vec::new();
+    match place.method {
+        0 => packed.take(most + 1).read_to_end(&mut bytes)?,
+        8 => flate2::read::DeflateDecoder::new(packed)
+            .take(most + 1)
+            .read_to_end(&mut bytes)?,
+        _ => return Err(Stop::Invalid),
+    };
+    match bytes.len() as u64 {
+        len if len > most => Err(Stop::Limit),
+        len if len == place.size => Ok(bytes),
+        _ => Err(Stop::Invalid),
+    }
 }
 
 fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> {

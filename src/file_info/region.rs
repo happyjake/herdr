@@ -24,6 +24,10 @@ impl Region {
             .ok_or(Malformed)
     }
 
+    pub(super) fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
     /// What is left of it from `at` on.
     pub(super) fn after(self, at: u64) -> Result<Self, Malformed> {
         Ok(Self {

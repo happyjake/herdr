@@ -1,0 +1,36 @@
+{
+  "format": "jar",
+  "title": "Java archive",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Name",
+          "value": "Answer"
+        },
+        {
+          "label": "Version",
+          "value": "2.1"
+        },
+        {
+          "label": "Main class",
+          "value": "com.example.Main"
+        },
+        {
+          "label": "Module",
+          "value": "com.example.answer.with.a.name.long.enough.to.go.on.in.the.next.line.of.it"
+        },
+        {
+          "label": "Created by",
+          "value": "17.0.21.1 (Homebrew)"
+        },
+        {
+          "label": "Contents",
+          "value": "5 entries",
+          "to": "@entries"
+        }
+      ]
+    }
+  ]
+}

@@ -83,9 +83,20 @@ impl Signature {
 
 /// The common name of the certificate a CMS message's first signer names.
 pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
-    const SEQUENCE: u8 = 0x30;
+    subject_part(signer_certificate(cms)?, COMMON_NAME)
+}
+
+const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+const ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
+
+/// Who a certificate is for: its common name, or its organization without one.
+pub(in crate::file_info) fn certificate_name(der: &[u8]) -> Option<String> {
+    subject_part(der, COMMON_NAME).or_else(|| subject_part(der, ORGANIZATION))
+}
+
+/// The certificate a CMS message's first signer names, as it is in the message.
+pub(in crate::file_info) fn signer_certificate(cms: &[u8]) -> Option<&[u8]> {
     const SET: u8 = 0x31;
-    const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 
     let message = Element::first(cms)?.children()?;
     let signed = message.get(1)?.children()?;
@@ -96,17 +107,32 @@ pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
     let named = named.get(1)?.children()?;
     let (issuer, serial) = (named.first()?, named.get(1)?);
 
-    let subject = certificates.iter().find_map(|certificate| {
-        let fields = certificate.children()?;
-        let mut fields = fields.first()?.children()?;
-        // The version is left out of a version 1 certificate.
-        if fields.first()?.tag == 0xa0 {
-            fields.remove(0);
-        }
-        (fields.first()?.body == serial.body && fields.get(2)?.body == issuer.body)
-            .then(|| fields.get(4).copied())?
+    let certificate = certificates.iter().find(|certificate| {
+        certificate_fields(**certificate).is_some_and(|fields| {
+            fields.first().map(|field| field.body) == Some(serial.body)
+                && fields.get(2).map(|field| field.body) == Some(issuer.body)
+        })
     })?;
-    let names = subject.children()?;
+    Some(certificate.whole)
+}
+
+/// A certificate's fields from its serial number on.
+fn certificate_fields(certificate: Element) -> Option<Vec<Element>> {
+    let mut fields = certificate.children()?.first()?.children()?;
+    // The version is left out of a version 1 certificate.
+    if fields.first()?.tag == 0xa0 {
+        fields.remove(0);
+    }
+    Some(fields)
+}
+
+/// The last value of this kind in the name of a certificate's subject.
+fn subject_part(der: &[u8], kind: &[u8]) -> Option<String> {
+    const SEQUENCE: u8 = 0x30;
+
+    let names = certificate_fields(Element::first(der)?)?
+        .get(4)?
+        .children()?;
     names.iter().rev().find_map(|name| {
         let attributes = name.children()?;
         let attribute = attributes
@@ -114,7 +140,7 @@ pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
             .filter(|attribute| attribute.tag == SEQUENCE)
             .find_map(|attribute| {
                 let fields = attribute.children()?;
-                (fields.first()?.body == COMMON_NAME).then(|| fields.get(1).copied())?
+                (fields.first()?.body == kind).then(|| fields.get(1).copied())?
             })?;
         Some(attribute.text())
     })

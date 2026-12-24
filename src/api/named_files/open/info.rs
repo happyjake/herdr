@@ -9,7 +9,7 @@ use crate::api::credentials::CredentialContext;
 use crate::api::schema::{FormatInfo, PaneFileInfoParams, PaneFileKind, ResponseResult};
 use crate::api::server::error_response_json;
 use crate::api::ApiRequestSender;
-use crate::file_info::{helper, Format};
+use crate::file_info::{helper, package::has_manifest, Format};
 use crate::platform::named_file::{self, Facts};
 
 use super::{
@@ -109,6 +109,9 @@ impl OpenState {
                 let kind = media::sniff_level_two(&prefix, path, &opened);
                 let format = kind
                     .format(path, &prefix, opened.facts.size)
+                    .filter(|format| {
+                        has_manifest(format, &opened.file, opened.facts.size) != Some(false)
+                    })
                     .ok_or(Failure::InfoUnavailable)?;
                 trace.kind = Some(match kind {
                     Sniffed::Text => PaneFileKind::Text,

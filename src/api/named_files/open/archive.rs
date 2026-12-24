@@ -93,6 +93,8 @@ pub(super) fn preview(
         return Ok((reply, PaneFileKind::Archive));
     }
     file.kind = PaneFileKind::Other;
+    // The reader walks the same index and would refuse it as well.
+    file.format = None;
     let reply = encode_with(
         id,
         file,
@@ -203,6 +205,9 @@ pub(crate) trait Sink {
     fn full(&self) -> bool {
         false
     }
+
+    /// Where a zip keeps the entry that comes next.
+    fn place(&mut self, _place: zip::Place) {}
 
     /// Whether the entry was taken. The walk ends with one that was not.
     fn push(&mut self, entry: Entry<'_>) -> Parsed<bool>;

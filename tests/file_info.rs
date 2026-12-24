@@ -144,6 +144,29 @@ fn any_cut_of_a_fixture_ends_in_an_answer() {
     }
 }
 
+#[test]
+fn a_package_reads_only_whole_and_with_its_own_entry() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info");
+    let dir = TempDir::new("packages");
+    for (name, others) in [
+        ("apk/debug.apk", ["other.ipa", "other.jar"]),
+        ("ipa/no-profile.ipa", ["other.apk", "other.jar"]),
+        ("jar/answer.jar", ["other.apk", "other.ipa"]),
+    ] {
+        let bytes = fs::read(root.join(name)).unwrap();
+        for other in others {
+            let path = dir.file(other, &bytes);
+            assert_eq!(refusal(&path), "info_unavailable", "{name} as {other}");
+        }
+        let cut = format!("cut.{}", name.rsplit('.').next().unwrap());
+        let last = bytes.len() - 4..bytes.len();
+        for len in (8..bytes.len()).step_by(bytes.len() / 8).chain(last) {
+            let path = dir.file(&cut, &bytes[..len]);
+            assert_eq!(refusal(&path), "info_malformed", "{name} cut at {len}");
+        }
+    }
+}
+
 /// A Mach-O fixture with words of it replaced, each at its place in the file.
 fn patched(name: &str, words: &[(usize, [u8; 4])]) -> Vec<u8> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho");

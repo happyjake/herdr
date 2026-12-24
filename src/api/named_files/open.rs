@@ -45,6 +45,7 @@ use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
 };
 use crate::api::ApiRequestSender;
+use crate::file_info::package::has_manifest;
 use crate::platform::named_file::{self, Facts};
 
 use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
@@ -512,7 +513,11 @@ impl OpenState {
             kind
         };
         if params.accepts("info") {
-            if let Some(format) = kind.format(path, &prefix, file.size) {
+            // A package is one only with the entry its info is read from.
+            let format = kind.format(path, &prefix, file.size).filter(|format| {
+                has_manifest(format, &opened.file, opened.facts.size) == Some(true)
+            });
+            if let Some(format) = format {
                 file.format = Some(format.name.into());
                 file.info_first = format.info_first && matches!(kind, Sniffed::Text);
             }

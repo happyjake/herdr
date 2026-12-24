@@ -1,0 +1,32 @@
+{
+  "format": "ipa",
+  "title": "iOS package",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Bundle ID",
+          "value": "com.example.answer"
+        },
+        {
+          "label": "Version",
+          "value": "1.4.0"
+        },
+        {
+          "label": "Build",
+          "value": "42"
+        },
+        {
+          "label": "Minimum iOS",
+          "value": "16.0"
+        },
+        {
+          "label": "Contents",
+          "value": "5 entries",
+          "to": "@entries"
+        }
+      ]
+    }
+  ]
+}
