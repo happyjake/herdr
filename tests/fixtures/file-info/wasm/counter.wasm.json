@@ -1,0 +1,36 @@
+{
+  "format": "wasm",
+  "title": "WebAssembly module",
+  "parts": [
+    { "type": "rows", "rows": [
+      {"label": "Version", "value": "1"},
+      {"label": "Imports", "value": "2", "to": "imports"},
+      {"label": "Exports", "value": "4", "to": "exports"},
+      {"label": "Memory", "value": "128 KiB at start, 1 MiB at most"},
+      {"label": "Custom sections", "value": "3", "to": "custom"}
+    ] }
+  ],
+  "pages": {
+    "imports": { "title": "Imports", "parts": [
+      { "type": "table", "columns": ["Module", "Name", "Kind"], "rows": [
+        ["env", "log", "function"],
+        ["env", "clock", "function"]
+      ] }
+    ] },
+    "exports": { "title": "Exports", "parts": [
+      { "type": "table", "columns": ["Name", "Kind"], "rows": [
+        ["memory", "memory"],
+        ["run", "function"],
+        ["__indirect_function_table", "table"],
+        ["__heap_base", "global"]
+      ] }
+    ] },
+    "custom": { "title": "Custom sections", "parts": [
+      { "type": "table", "columns": ["Name", "Bytes"], "rows": [
+        ["name", 64],
+        ["producers", 37],
+        ["target_features", 132]
+      ] }
+    ] }
+  }
+}

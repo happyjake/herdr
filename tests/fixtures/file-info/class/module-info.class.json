@@ -1,0 +1,13 @@
+{
+  "format": "class",
+  "title": "Java class",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Class", "value": "module-info" },
+      { "label": "Super class", "value": "none" },
+      { "label": "Java version", "value": "17 (class file 61.0)" },
+      { "label": "Fields", "value": "0" },
+      { "label": "Methods", "value": "0" }
+    ] }
+  ]
+}

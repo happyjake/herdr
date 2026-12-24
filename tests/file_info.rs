@@ -369,9 +369,6 @@ fn files_no_reader_takes_and_bad_paths_are_refused() {
         "info_unavailable"
     );
     assert_eq!(refusal(&dir.file("empty", b"")), "info_unavailable");
-    // A Java class shares its first four bytes with a universal binary.
-    let class = b"\xca\xfe\xba\xbe\x00\x00\x00\x41 a class file";
-    assert_eq!(refusal(&dir.file("Main.class", class)), "info_unavailable");
     assert_eq!(refusal(&dir.0.join("absent")), "file_gone");
     assert_eq!(refusal(&dir.0), "file_refused");
 

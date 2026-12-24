@@ -1,0 +1,39 @@
+{
+  "format": "wasm",
+  "title": "WebAssembly module",
+  "parts": [
+    { "type": "rows", "rows": [
+      {"label": "Version", "value": "1"},
+      {"label": "Imports", "value": "6", "to": "imports"},
+      {"label": "Exports", "value": "2", "to": "exports"},
+      {"label": "Memory", "value": "64 KiB at start, no maximum, imported"},
+      {"label": "Custom sections", "value": "4", "to": "custom"}
+    ] }
+  ],
+  "pages": {
+    "imports": { "title": "Imports", "parts": [
+      { "type": "table", "columns": ["Module", "Name", "Kind"], "rows": [
+        ["env", "memory", "memory"],
+        ["env", "__indirect_function_table", "table"],
+        ["env", "__memory_base", "global"],
+        ["env", "__table_base", "global"],
+        ["env", "log", "function"],
+        ["env", "clock", "function"]
+      ] }
+    ] },
+    "exports": { "title": "Exports", "parts": [
+      { "type": "table", "columns": ["Name", "Kind"], "rows": [
+        ["__wasm_call_ctors", "function"],
+        ["run", "function"]
+      ] }
+    ] },
+    "custom": { "title": "Custom sections", "parts": [
+      { "type": "table", "columns": ["Name", "Bytes"], "rows": [
+        ["dylink.0", 6],
+        ["name", 115],
+        ["producers", 37],
+        ["target_features", 132]
+      ] }
+    ] }
+  }
+}

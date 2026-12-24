@@ -5,6 +5,8 @@
 //! Readers run only in the helper process (see [`helper`]), so a parser that
 //! crashes, loops or runs out of memory takes nothing else down.
 
+mod class;
+mod dex;
 mod elf;
 pub(crate) mod helper;
 mod links;
@@ -14,6 +16,7 @@ mod plist;
 mod region;
 #[cfg(debug_assertions)]
 mod test_formats;
+mod wasm;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -76,6 +79,27 @@ const FORMATS: &[Format] = &[
         matches: plist::matches,
         info_first: false,
         read: plist::read,
+    },
+    Format {
+        name: "class",
+        endings: &[],
+        matches: class::matches,
+        info_first: false,
+        read: class::read,
+    },
+    Format {
+        name: "dex",
+        endings: &[],
+        matches: dex::matches,
+        info_first: false,
+        read: dex::read,
+    },
+    Format {
+        name: "wasm",
+        endings: &[],
+        matches: wasm::matches,
+        info_first: false,
+        read: wasm::read,
     },
 ];
 

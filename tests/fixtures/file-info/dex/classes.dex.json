@@ -1,0 +1,12 @@
+{
+  "format": "dex",
+  "title": "Dex file",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Version", "value": "035" },
+      { "label": "Classes", "value": "3" },
+      { "label": "Methods", "value": "14" },
+      { "label": "Strings", "value": "47" }
+    ] }
+  ]
+}

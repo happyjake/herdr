@@ -1,0 +1,32 @@
+{
+  "format": "wasm",
+  "title": "WebAssembly component",
+  "parts": [
+    { "type": "rows", "rows": [
+      {"label": "Version", "value": "13"},
+      {"label": "Modules", "value": "1"},
+      {"label": "Imports", "value": "2", "to": "imports"},
+      {"label": "Exports", "value": "1", "to": "exports"},
+      {"label": "Custom sections", "value": "2", "to": "custom"}
+    ] }
+  ],
+  "pages": {
+    "imports": { "title": "Imports", "parts": [
+      { "type": "table", "columns": ["Name", "Kind"], "rows": [
+        ["example:counter/clock@1.0.0", "instance"],
+        ["log", "function"]
+      ] }
+    ] },
+    "exports": { "title": "Exports", "parts": [
+      { "type": "table", "columns": ["Name", "Kind"], "rows": [
+        ["run", "function"]
+      ] }
+    ] },
+    "custom": { "title": "Custom sections", "parts": [
+      { "type": "table", "columns": ["Name", "Bytes"], "rows": [
+        ["component-name", 217],
+        ["producers", 37]
+      ] }
+    ] }
+  }
+}

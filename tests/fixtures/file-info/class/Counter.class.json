@@ -1,0 +1,13 @@
+{
+  "format": "class",
+  "title": "Java class",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Class", "value": "com.example.Counter" },
+      { "label": "Super class", "value": "java.lang.Number" },
+      { "label": "Java version", "value": "17 (class file 61.0)" },
+      { "label": "Fields", "value": "3" },
+      { "label": "Methods", "value": "9" }
+    ] }
+  ]
+}
