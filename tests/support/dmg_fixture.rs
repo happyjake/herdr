@@ -26,6 +26,23 @@ impl Image {
     /// A partition of `sectors` with chunks of a kind, a length in sectors, and
     /// their bytes in the file.
     pub fn table(&mut self, name: &str, sectors: u64, chunks: &[(u32, u64, &[u8])]) {
+        let mut placed = Vec::new();
+        for (kind, sectors, bytes) in chunks {
+            let place = (self.data.len() as u64, bytes.len() as u64);
+            placed.push((*kind, *sectors, place));
+            self.data.extend(*bytes);
+        }
+        self.table_at(name, sectors, &placed);
+    }
+
+    /// Where the next bytes go.
+    pub fn end(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// A partition whose chunks are bytes the image already has, each by the
+    /// offset and length of them.
+    pub fn table_at(&mut self, name: &str, sectors: u64, chunks: &[(u32, u64, (u64, u64))]) {
         let mut table = b"mish\0\0\0\x01".to_vec();
         for number in [0, sectors, 0] {
             table.extend(u64::to_be_bytes(number));
@@ -33,13 +50,12 @@ impl Image {
         table.resize(200, 0);
         table.extend((chunks.len() as u32).to_be_bytes());
         let mut at = 0;
-        for (kind, sectors, bytes) in chunks {
+        for (kind, sectors, (offset, packed)) in chunks {
             table.extend(kind.to_be_bytes());
             table.extend([0; 4]);
-            for number in [at, *sectors, self.data.len() as u64, bytes.len() as u64] {
+            for number in [at, *sectors, *offset, *packed] {
                 table.extend(number.to_be_bytes());
             }
-            self.data.extend(*bytes);
             at += sectors;
         }
         let table = base64::engine::general_purpose::STANDARD.encode(table);

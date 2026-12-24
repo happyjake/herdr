@@ -29,8 +29,8 @@ const UNPACK_KIB: u32 = 64 * 1024;
 pub(super) struct Image<'a> {
     source: &'a mut Source,
     pub(super) partitions: Vec<Partition>,
-    /// The chunks unpacked last, by their place in the file, the oldest first.
-    unpacked: VecDeque<(u64, Vec<u8>)>,
+    /// The chunks unpacked last, the oldest first.
+    unpacked: VecDeque<(Chunk, Vec<u8>)>,
 }
 
 pub(super) struct Partition {
@@ -51,7 +51,7 @@ pub(super) enum Packing {
     Other,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Chunk {
     packing: Packing,
     /// Its place in the partition, in bytes.
@@ -131,10 +131,10 @@ impl<'a> Image<'a> {
 
     /// All of a packed chunk.
     fn unpack(&mut self, chunk: Chunk) -> Parsed<&[u8]> {
-        let kept = |(offset, bytes): &(u64, Vec<u8>)| {
-            *offset == chunk.offset && bytes.len() as u64 == chunk.len
-        };
-        let index = match self.unpacked.iter().position(kept) {
+        // The same bytes of the file, packed the same way. Where they stand in
+        // a partition says nothing of them.
+        let chunk = Chunk { start: 0, ..chunk };
+        let index = match self.unpacked.iter().position(|(kept, _)| *kept == chunk) {
             Some(index) => index,
             None => {
                 if chunk.len > MAX_CHUNK_BYTES || chunk.packed > MAX_READ_BYTES {
@@ -145,7 +145,7 @@ impl<'a> Image<'a> {
                 if self.unpacked.len() == KEPT_CHUNKS {
                     self.unpacked.pop_front();
                 }
-                self.unpacked.push_back((chunk.offset, bytes));
+                self.unpacked.push_back((chunk, bytes));
                 self.unpacked.len() - 1
             }
         };

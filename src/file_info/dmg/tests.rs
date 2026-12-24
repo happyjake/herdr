@@ -116,6 +116,30 @@ fn chunks_of_every_kind_make_one_volume() {
 }
 
 #[test]
+fn a_chunk_gives_nothing_to_a_table_that_places_it_otherwise() {
+    let volume = hfs(&[(0, vec![folder(1, "Disk", 2), file(2, "a", 20, 7, 0)])]);
+    let sectors = (volume.len() / SECTOR) as u64;
+    let packed = zlib(&volume);
+    let list = |kind, len| {
+        let mut image = fixture::Image::new();
+        let at = image.end();
+        image.table("disk", sectors, &[(ZLIB, sectors, &packed)]);
+        image.table_at("disk", sectors, &[(kind, sectors, (at, len))]);
+        names(&image.finish())
+    };
+    let len = packed.len() as u64;
+    assert_eq!(
+        list(ZLIB, len).unwrap(),
+        ["Disk (2)/", "Disk (2)/a", "Disk/", "Disk/a"]
+    );
+    assert_eq!(list(ZLIB, 1), Err(Stop::Invalid));
+    // Bzip2, and a kind no reader unpacks.
+    for kind in [0x8000_0006, 0x8000_0004] {
+        assert_eq!(list(kind, len), Err(Stop::Invalid), "{kind:x}");
+    }
+}
+
+#[test]
 fn a_chunk_unpacks_to_a_bounded_size() {
     let image = |sectors: u64| {
         let mut image = fixture::Image::new();
