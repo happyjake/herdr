@@ -596,7 +596,7 @@ impl OpenState {
 
 enum TextPreview {
     Svg(String),
-    Window(PaneFileInfo, Option<PaneFileText>),
+    Window(Box<PaneFileInfo>, Option<PaneFileText>),
 }
 
 impl TextPreview {
@@ -624,7 +624,7 @@ impl TextPreview {
             file.kind = PaneFileKind::Other;
             file.media_type = "application/octet-stream".into();
         }
-        Ok(Self::Window(file, window))
+        Ok(Self::Window(Box::new(file), window))
     }
 
     fn kind(&self) -> PaneFileKind {
@@ -641,7 +641,7 @@ impl TextPreview {
                 let head_b64 = head_b64.filter(|_| file.kind == PaneFileKind::Other);
                 encode_with(
                     id,
-                    file,
+                    *file,
                     window,
                     None,
                     Details {
