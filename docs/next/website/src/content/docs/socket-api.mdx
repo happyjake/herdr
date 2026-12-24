@@ -2642,15 +2642,20 @@ It reads `.yaml`, `.yml`, `.toml`, and `.xml` files into one `tree` each:
 - A date is text. So is an integer past 2^53 or a number that is not finite.
 - Several YAML documents are a list of them. An alias is a copy of what it
   names, a merge key stays under `<<`, `!!binary` is `<data, N bytes>`, and
-  any other tag is an object with the tag as its key: `{"!Ref": "Bucket"}`.
+  any other tag is an object with the tag as its key: `{"!Ref": "Bucket"}`,
+  or `{"!!python/name:os.system": ""}`.
 - An XML attribute is a key that starts with `@`, and the text beside
   attributes or children is `#text`: `<a id="7">x</a>` is
   `{"a": {"@id": "7", "#text": "x"}}`. An element with only text is that
   text, and an empty one is `null`. Children that share a name are a list,
   and so are the pieces of a text between children. Entities the document
-  declares stay as written.
+  declares stay as written. An XML file in another encoding than UTF-8, or
+  one that declares another than UTF-8 or UTF-16, has no `format`.
+- The keys of an object are listed by name, not in the file's order. A cut
+  TOML or XML tree lacks the names that sort last.
 - A file longer than the result allows is cut and says `cut: true`. One that
-  nests more than 64 deep, or whose YAML aliases outgrow the result, is
+  nests more than 64 deep, or whose YAML anchors or aliases outgrow the
+  result, is
   `info_too_large`.
 
 Each read applies the current file policy and version, then runs in a

@@ -75,8 +75,10 @@ fn depth(value: &Value) -> usize {
 }
 
 /// What is left of a tree's limit. Everything is paid for before it is kept.
-/// Once something does not fit nothing more does, so a cut tree ends at one
-/// place in the file.
+/// Once something does not fit nothing more does. A YAML tree is paid for as the
+/// file goes and so ends at one place in it. TOML and XML trees are paid for
+/// when they are whole, with each object's keys in name order, and so lose the
+/// names that sort last.
 pub(super) struct Room {
     left: usize,
     pub(super) cut: bool,
