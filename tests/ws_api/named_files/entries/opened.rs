@@ -460,11 +460,24 @@ fn named_file_entry_is_judged_at_the_version_of_the_request() {
 
 #[test]
 fn named_file_entry_without_room_for_its_copy_is_busy() {
+    no_room_is_busy("0");
+}
+
+#[test]
+fn named_file_entry_is_busy_when_the_request_ends_before_its_wait_for_room() {
+    no_room_is_busy("1000");
+}
+
+/// `late` is by how many milliseconds the wait for room outlasts the request.
+fn no_room_is_busy(late: &str) {
     let _lock = test_lock();
     let fixture = NamedFileServer::start_with(
         unique_test_dir(),
         "",
-        &[("HERDR_TEST_ENTRY_COPY_BYTES", "100")],
+        &[
+            ("HERDR_TEST_ENTRY_COPY_BYTES", "100"),
+            ("HERDR_TEST_ENTRY_ROOM_LATE_MS", late),
+        ],
     );
     let contents: &[Content<'_>] = &[
         ("small.bin", Some(&[1; 100])),

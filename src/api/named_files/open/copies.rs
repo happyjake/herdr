@@ -27,8 +27,8 @@ pub(super) struct Copies(Arc<Shared>);
 
 impl Default for Copies {
     fn default() -> Self {
-        // Lets a test see a copy go without waiting two minutes.
-        // Or have no room for one without 64 MiB of others.
+        // Lets a test see a copy go without waiting two minutes, or have no
+        // room for one without 64 MiB of others.
         #[cfg(debug_assertions)]
         let (max, unread) = {
             let number = |name| std::env::var(name).ok()?.parse().ok();
@@ -181,6 +181,13 @@ impl Copies {
     /// until there is enough, and then waits for reads that still use theirs.
     pub(super) fn room(&self, deadline: Instant) -> impl FnOnce(u64) -> Option<Room> + Send {
         let shared = self.0.clone();
+        // Lets a test have the request's own time end before this wait does.
+        #[cfg(debug_assertions)]
+        let deadline = deadline
+            + std::env::var("HERDR_TEST_ENTRY_ROOM_LATE_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_millis);
         move |bytes| {
             let mut state = shared.lock();
             loop {
