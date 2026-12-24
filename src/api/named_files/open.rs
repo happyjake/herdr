@@ -742,10 +742,9 @@ impl OpenState {
                     }
                 } else {
                     let archive = entries::ArchiveKey::of(&opened, &params.file_id, &file.version);
-                    let facts = opened.inside(&compressed, &prefix);
                     let pane = listed.pane.upgrade().ok_or(Failure::Unknown)?;
                     Details {
-                        single: Some(entries::single(&pane, archive, &compressed, &facts)?),
+                        single: Some(entries::single(&pane, archive, &compressed)?),
                         ..Details::default()
                     }
                 };
@@ -1519,6 +1518,8 @@ mod tests {
 
     #[test]
     fn named_file_open_reads_the_end_of_a_file_once_and_only_to_tell_an_image() {
+        use std::io::Write as _;
+
         let (dir, path) = fixture();
         let shared = SharedNamedFiles::default();
         shared.start_policy_worker();
@@ -1526,9 +1527,17 @@ mod tests {
         // An image starts as it likes, and this download stopped before its
         // end.
         let bytes = [&[0x79, 0, 0xff, 0xfe][..], &[7; 20_000]].concat();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gzip.write_all(b"words").unwrap();
+        let gzip = gzip.finish().unwrap();
+        let pane = Arc::default();
         let reads = |name: &str, accept: &[&str]| {
             let path = path.with_file_name(name);
-            std::fs::write(&path, &bytes).unwrap();
+            let (bytes, kind) = match name {
+                "a.txt.gz" => (&gzip, r#""kind":"archive""#),
+                _ => (&bytes, r#""kind":"other""#),
+            };
+            std::fs::write(&path, bytes).unwrap();
             let params = PaneFileOpenParams {
                 pane_id: "w1:p1".into(),
                 file_id: "f_image".into(),
@@ -1543,7 +1552,7 @@ mod tests {
                         canonical: path.clone(),
                         spelling: path.clone(),
                     },
-                    pane: std::sync::Weak::new(),
+                    pane: Arc::downgrade(&pane),
                     scope: super::super::FileScope::Named,
                     context: None,
                     entry: None,
@@ -1555,7 +1564,7 @@ mod tests {
                 .access
                 .open("open", &params, &shared, lookup, &mut trace)
                 .unwrap();
-            assert!(reply.contains(r#""kind":"other""#), "{reply}");
+            assert!(reply.contains(kind), "{reply}");
             let mut reads = content::READS.take();
             reads.retain(|&(at, _)| at != 0);
             reads
@@ -1567,6 +1576,8 @@ mod tests {
         assert_eq!(reads("stopped.dmg", &[]), []);
         assert_eq!(reads("stopped.dmg", &["model"]), []);
         assert_eq!(reads("stopped.bin", &["info", "entries"]), []);
+        // The size at the end of a gzip is that of its last member alone.
+        assert_eq!(reads("a.txt.gz", &["info", "entries"]), []);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

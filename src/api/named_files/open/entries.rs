@@ -111,7 +111,6 @@ pub(super) fn single(
     pane: &PaneFiles,
     archive: ArchiveKey,
     compressed: &Compressed,
-    facts: &listing::Facts,
 ) -> Result<PaneFileSingle, Failure> {
     if archive.singles() == MAX_SINGLES {
         return Err(Failure::EntryTooDeep);
@@ -133,11 +132,12 @@ pub(super) fn single(
         .entry_ids
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    Ok(PaneFileSingle {
-        id: ids.remember(entry, facts).ok_or(Failure::Refused)?,
-        name,
-        size: facts.size,
-    })
+    let id = ids
+        .remember(entry, &compressed.facts())
+        .ok_or(Failure::Refused)?;
+    // Known once the entry was read.
+    let size = ids.find(&id).and_then(|entry| entry.size);
+    Ok(PaneFileSingle { id, name, size })
 }
 
 impl EntryKey {
@@ -371,12 +371,12 @@ impl OpenState {
                 };
                 let opens = !matches!(kind, Sniffed::Listed(..));
                 let single = match kind {
-                    Sniffed::Compressed(file) => Some((opened.inside(&file, &prefix), file)),
+                    Sniffed::Compressed(file) => Some(file),
                     _ => None,
                 };
                 let name = match (container, &single) {
                     (Some(container), _) => Some(container.name),
-                    (None, single) => single.as_ref().map(|(_, file)| file.packing.single),
+                    (None, single) => single.as_ref().map(|file| file.packing.single),
                 };
                 if name.is_some() {
                     trace.kind = Some(PaneFileKind::Archive);
@@ -412,9 +412,9 @@ impl OpenState {
         // The one entry of a file that holds no tar needs no helper.
         let (container, listing) = match (listing, single) {
             (Some(listing), _) => listing,
-            (None, Some((facts, file))) => (
+            (None, Some(file)) => (
                 file.packing.single,
-                listing::single(&file.inside, &facts, &question)
+                listing::single(&file.inside, &file.facts(), &question)
                     .map_err(|_| Failure::ArchiveMalformed)?,
             ),
             (None, None) => return Err(Failure::ArchiveMalformed),
@@ -479,6 +479,11 @@ impl OpenState {
                         )
                         .ok_or(Failure::Refused)?,
                     );
+                }
+                if compressed::is_single(container) {
+                    // Known once the entry was read.
+                    let held = entry.id.as_deref().and_then(|id| ids.find(id));
+                    entry.size = held.and_then(|held| held.size);
                 }
                 Ok(entry)
             })

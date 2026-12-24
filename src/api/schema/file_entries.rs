@@ -52,7 +52,7 @@ pub struct PaneFileSingle {
     pub id: String,
     /// The compressed file's name less its ending.
     pub name: String,
-    /// Its size in bytes once inflated, when the format tells it.
+    /// Its size in bytes, known once it was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
 }

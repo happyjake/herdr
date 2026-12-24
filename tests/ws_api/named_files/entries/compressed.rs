@@ -100,18 +100,18 @@ fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
     // unpacked to find out.
     let damaged = [&packed("words.txt.xz")[..12], b"noise"].concat();
     let skipping = [skipped(9), packed("data.json.zst")].concat();
-    type Case<'a> = (&'a str, &'a str, &'a str, Option<u64>, &'a [u8]);
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [u8]);
     let singles: &[Case<'_>] = &[
-        ("app.log.gz", "app.log", "gzip", Some(11_890), gzip),
-        ("data.json.zst", "data.json", "zstd", None, &files[1].2),
-        ("words.txt.xz", "words.txt", "x-xz", None, &files[2].2),
-        ("table.csv.bz2", "table.csv", "x-bzip2", None, &files[3].2),
-        ("LOUD.LOG.GZ", "LOUD.LOG", "gzip", Some(11_890), gzip),
-        ("damaged.xz", "damaged", "x-xz", None, &damaged),
-        ("skipping.zst", "skipping", "zstd", None, &skipping),
+        ("app.log.gz", "app.log", "gzip", gzip),
+        ("data.json.zst", "data.json", "zstd", &files[1].2),
+        ("words.txt.xz", "words.txt", "x-xz", &files[2].2),
+        ("table.csv.bz2", "table.csv", "x-bzip2", &files[3].2),
+        ("LOUD.LOG.GZ", "LOUD.LOG", "gzip", gzip),
+        ("damaged.xz", "damaged", "x-xz", &damaged),
+        ("skipping.zst", "skipping", "zstd", &skipping),
         // Not one of a tar, though the first bytes may say so.
-        ("plain.tar.gz", "plain.tar", "gzip", Some(11_890), gzip),
-        ("plain.tgz", "plain", "gzip", Some(11_890), gzip),
+        ("plain.tar.gz", "plain.tar", "gzip", gzip),
+        ("plain.tgz", "plain", "gzip", gzip),
     ];
     // Neither the name nor the bytes decide alone.
     let others: &[(&str, &[u8])] = &[
@@ -122,7 +122,7 @@ fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
     ];
     let all: Vec<_> = singles
         .iter()
-        .map(|case| (case.0, case.4.to_vec()))
+        .map(|case| (case.0, case.3.to_vec()))
         .chain(others.iter().map(|case| (case.0, case.1.to_vec())))
         .collect();
     let archives = planted(&fixture, &all);
@@ -141,7 +141,7 @@ fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
             assert_eq!(open(archive, accept), plain, "{name}");
         }
         let asked = open(archive, json!(["info", "entries"]));
-        let Some((_, inside, media_type, size, _)) = singles.get(n) else {
+        let Some((_, inside, media_type, _)) = singles.get(n) else {
             assert_eq!(asked, plain, "{name}");
             continue;
         };
@@ -152,10 +152,8 @@ fn named_file_open_offers_the_file_in_a_compressed_one_only_when_asked() {
         let single = asked["result"]["single"].as_object_mut().unwrap();
         let id = single.remove("id").unwrap();
         assert!(id.as_str().unwrap().starts_with("fe_"), "{id}");
-        let mut expected = json!({"name":inside});
-        if let Some(size) = size {
-            expected["size"] = (*size).into();
-        }
+        // Nobody knows a size before the file was unpacked.
+        let expected = json!({"name":inside});
         let mut file = plain["result"]["file"].clone();
         file["kind"] = "archive".into();
         file["media_type"] = format!("application/{media_type}").into();
@@ -195,8 +193,7 @@ fn named_file_in_a_compressed_one_opens_like_the_same_file_on_disk() {
         let (file, disk) = (archive.single(), disk.whole());
         let stat = file.call("pane.file.stat", json!({}))["result"].clone();
         assert_eq!(stat["version"], archive.version, "{name}: {stat}");
-        // The formats that do not tell the size let nobody guess it.
-        assert_eq!(stat.get("size").is_some(), name.ends_with(".gz"), "{stat}");
+        assert_eq!(stat.get("size"), None, "{name}: {stat}");
 
         let open = |target: &Opened<'_>| {
             let mut reply = target.open();
@@ -225,6 +222,10 @@ fn named_file_in_a_compressed_one_opens_like_the_same_file_on_disk() {
         // By now the size is known.
         let stat = file.call("pane.file.stat", json!({}));
         assert_eq!(stat["result"]["size"], content.len(), "{name}");
+        let single = archive.whole().open()["result"]["single"].clone();
+        assert_eq!(single["size"], content.len(), "{name}");
+        let listing = archive.list(json!({}));
+        assert_eq!(listing["entries"][0]["size"], content.len(), "{name}");
     }
     let made = trace(&fixture, "entry");
     let containers: Vec<_> = made
@@ -314,7 +315,6 @@ fn named_file_entries_of_a_file_named_as_a_tar_give_the_single_one_it_is() {
     for (archive, (name, inside, container, (_, content))) in archives.iter().zip(cases) {
         let mut expected = json!({"name":inside});
         if container == "gz" {
-            expected["size"] = content.len().into();
             expected["modified_ms"] = TIME.into();
         }
         let reply = |entries: Value| {
@@ -424,8 +424,8 @@ fn named_file_in_a_compressed_one_uses_no_level_of_depth() {
         "~/x.zip.gz \u{203a} x.zip \u{203a} second.zip.bz2 \u{203a} second.zip \u{203a} \
          third.zip.zst \u{203a} third.zip \u{203a} c.txt"
     );
-    // An entry's own bytes tell the size of the file in it.
     let inside = third.at("app.log.gz").archive().single();
+    inside.open();
     assert_eq!(inside.whole("pane.file.bytes").len(), 11_890);
     let deep = third.at("fourth.zip.gz").archive().single();
     for deep in [&third.at("fourth.zip"), &deep, &third.at("fourth.tar.xz")] {
@@ -461,23 +461,15 @@ fn named_file_that_inflates_past_the_limit_is_stopped_there() {
     let most = fixtures::gzip(&zeros[..32 * MIB]);
     let one_more = bzip2(&zeros[..32 * MIB + 1]);
     let files = [
-        ("honest.gz", honest, Some(33 * MIB)),
-        ("lying.gz", lying, None),
-        ("zeros.zst", packed("zeros.zst"), None),
-        ("zeros.xz", packed("zeros.xz"), None),
-        ("zeros.bz2", packed("zeros.bz2"), None),
-        ("more.bz2", one_more, None),
-        ("most.gz", most, Some(32 * MIB)),
+        ("honest.gz", honest),
+        ("lying.gz", lying),
+        ("zeros.zst", packed("zeros.zst")),
+        ("zeros.xz", packed("zeros.xz")),
+        ("zeros.bz2", packed("zeros.bz2")),
+        ("more.bz2", one_more),
+        ("most.gz", most),
     ];
-    let archives = planted(
-        &fixture,
-        &files
-            .each_ref()
-            .map(|(name, bytes, _)| (*name, bytes.clone())),
-    );
-    for (archive, (name, _, told)) in archives.iter().zip(&files) {
-        let reply = archive.whole().open()["result"]["single"].clone();
-        assert_eq!(reply.get("size"), told.map(Value::from).as_ref(), "{name}");
+    for (archive, (name, _)) in planted(&fixture, &files).iter().zip(&files) {
         let (file, before) = (archive.single(), made(&fixture).len());
         let reply = file.bytes(32 * MIB - 1);
         if *name == "most.gz" {
@@ -485,15 +477,10 @@ fn named_file_that_inflates_past_the_limit_is_stopped_there() {
             continue;
         }
         assert_eq!(code(&reply), "entry_too_large", "{name}");
-        // The one that tells its size is refused by it, before it is read.
-        let expected: &[_] = if told.is_some() {
-            &[]
-        } else {
-            &[(Value::Null, json!("entry_too_large"))]
-        };
-        assert_eq!(made(&fixture)[before..], *expected, "{name}");
+        let stopped = [(Value::Null, json!("entry_too_large"))];
+        assert_eq!(made(&fixture)[before..], stopped, "{name}");
         let stat = file.call("pane.file.stat", json!({}))["result"].clone();
-        assert_eq!(stat.get("size"), told.map(Value::from).as_ref(), "{name}");
+        assert_eq!(stat.get("size"), None, "{name}: {stat}");
     }
 }
 
@@ -720,4 +707,22 @@ fn named_file_whose_frame_ends_before_its_stated_size_is_cut() {
     let listing = early_tar.list(json!({}));
     assert_eq!(names(&listing), ["a.txt"]);
     assert_eq!(listing["cut"], true, "{listing}");
+}
+
+#[test]
+fn named_file_in_a_gzip_has_its_time_whatever_else_the_header_says() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let log = packed("app.log.gz");
+    // A comment longer than what an open reads, put before the file's name.
+    let mut long = log[..10].to_vec();
+    long[3] = 0x10;
+    long.extend([b'c'; 8300]);
+    long.push(0);
+    let name = log[10..].iter().position(|&byte| byte == 0).unwrap();
+    long.extend(&log[10 + name + 1..]);
+    let archive = Archive::new(&fixture, "long.log.gz", &long);
+    let reply = archive.single().open();
+    assert_eq!(reply["result"]["file"]["size"], 11_890, "{reply}");
+    assert_eq!(reply["result"]["file"]["modified_ms"], TIME, "{reply}");
 }

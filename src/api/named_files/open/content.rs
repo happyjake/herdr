@@ -9,7 +9,6 @@ use std::sync::Arc;
 use crate::file_info::compressed::{self, Compressed};
 use crate::file_info::entry::Step;
 use crate::file_info::helper::Input;
-use crate::file_info::listing;
 use crate::file_info::recognize_disk_image;
 use crate::platform::named_file::{self, Facts};
 
@@ -69,22 +68,6 @@ impl OpenedFile {
     /// first bytes.
     pub(super) fn compressed(&self, path: &Path, prefix: &[u8]) -> Option<Compressed> {
         compressed::recognize(&path.file_name()?.to_string_lossy(), prefix, self.size)
-    }
-
-    /// What is known of the file in a compressed one without unpacking it. A
-    /// gzip keeps the size in its last bytes, which this reads.
-    pub(super) fn inside(&self, compressed: &Compressed, prefix: &[u8]) -> listing::Facts {
-        let mut last = [0; 4];
-        let at = self.size.checked_sub(last.len() as u64);
-        match at {
-            Some(at)
-                if compressed.packing.single == "gz"
-                    && self.content.read_exact_at(&mut last, at).is_ok() =>
-            {
-                compressed::gzip_facts(prefix, self.size, last)
-            }
-            _ => listing::Facts::default(),
-        }
     }
 
     pub(super) fn revision(&self) -> Revision {

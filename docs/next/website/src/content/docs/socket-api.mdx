@@ -2760,13 +2760,13 @@ file inside. Its reply has `single` in place of `listing`:
 ```json
 { "type": "pane_file",
   "file": { "name": "app.log.gz", "kind": "archive", "media_type": "application/gzip" },
-  "single": { "id": "fe_x81…", "name": "app.log", "size": 1048576 } }
+  "single": { "id": "fe_x81…", "name": "app.log" } }
 ```
 
 `name` is the file's name less its ending, and `id` opens the file inside as
-an entry's `id` does. `size` is what the end of a gzip claims. It is absent
-for the other packings, and for a gzip whose claim cannot be true of the
-whole file, such as one of several members. A single file in a file named as
+an entry's `id` does. `size` joins them once the file inside was read, as a
+packed file does not tell it: a gzip states that of its last member only. A
+gzip's own time is the `modified_ms` of the file inside. A single file in a file named as
 a tar gives the same reply when the first bytes of a gzip show it. With the
 other packings the open cannot tell, and `pane.file.entries` does.
 
@@ -2902,7 +2902,7 @@ take at most 64 MiB. The one read longest ago goes first, and one that nobody
 has read for two minutes goes too. The next read makes it again. A stat
 inflates nothing and keeps no entry in memory. An entry's `size` in a listing
 or a stat is what the archive claims until the entry was read once. A stat has
-no `size` while nothing tells it, as in a `.zst`, `.xz`, or `.bz2` file.
+no `size` for the file in a single compressed one that was never read.
 
 A file in a single compressed one takes no level of depth: a ZIP in `x.zip.gz`
 opens three deep. The way to an entry leads through at most eight of these.

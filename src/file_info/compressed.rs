@@ -7,7 +7,7 @@
 
 use std::io::Read as _;
 
-use flate2::bufread::{GzDecoder, MultiGzDecoder};
+use flate2::bufread::MultiGzDecoder;
 
 use super::listing::Facts;
 use crate::api::named_files::archive::tar;
@@ -86,6 +86,20 @@ pub(crate) struct Compressed {
     pub(crate) tar: bool,
     /// The file's name less its ending.
     pub(crate) inside: String,
+    /// The time of the file inside, which only a gzip keeps.
+    pub(crate) modified_ms: Option<i64>,
+}
+
+impl Compressed {
+    /// What is known of the file inside before it was unpacked. Its size is
+    /// not: a gzip ends with that of its last member alone, less every whole
+    /// 4 GiB.
+    pub(crate) fn facts(&self) -> Facts {
+        Facts {
+            modified_ms: self.modified_ms,
+            ..Facts::default()
+        }
+    }
 }
 
 /// What a file of `size` bytes is by its name's ending and its first bytes.
@@ -108,6 +122,7 @@ pub(crate) fn recognize(name: &str, head: &[u8], size: u64) -> Option<Compressed
         packing,
         tar,
         inside: inside.to_owned(),
+        modified_ms: (packing.single == "gz").then(|| gzip_time(head)).flatten(),
     })
 }
 
@@ -127,32 +142,11 @@ fn gzip_holds_tar(head: &[u8], size: u64) -> Option<bool> {
     (ended || block.len() as u64 == tar::BLOCK).then(|| starts_tar(&block))
 }
 
-/// What the first bytes and the last four say about the file in a gzip. The
-/// other packings say nothing without being unpacked.
-///
-/// The last four are the size of the last member, and of a large one its low
-/// bits. They are only told when a single member of that size can take up
-/// this file.
-pub(crate) fn gzip_facts(head: &[u8], size: u64, last: [u8; 4]) -> Facts {
-    /// Deflate packs no tighter than this.
-    const MOST: u64 = 1032;
-    let header = GzDecoder::new(head);
-    let Some(header) = header.header() else {
-        return Facts::default();
-    };
-    let fields = [header.filename(), header.comment()];
-    let fields: usize = fields.iter().flatten().map(|field| field.len() + 1).sum();
-    let extra = header.extra().map_or(0, |extra| extra.len() + 2);
-    let packed = size.saturating_sub((10 + fields + extra + 8) as u64);
-    let stated = u64::from(u32::from_le_bytes(last));
-    // Bytes that do not pack are stored, in blocks with a few of their own.
-    let holds = stated <= packed.saturating_mul(MOST) && packed <= stated + stated / 1000 + 64;
-    Facts {
-        size: holds.then_some(stated),
-        packed: None,
-        // Zero says that it is not known.
-        modified_ms: (header.mtime() != 0).then(|| i64::from(header.mtime()) * 1000),
-    }
+/// When the file in a gzip was last changed. Its header says so at a fixed
+/// place, and zero says that it is not known.
+fn gzip_time(head: &[u8]) -> Option<i64> {
+    let seconds = u32::from_le_bytes(*head.get(4..)?.first_chunk()?);
+    (seconds != 0).then(|| i64::from(seconds) * 1000)
 }
 
 #[cfg(test)]
@@ -164,16 +158,9 @@ mod tests {
     fn gzip(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::GzBuilder::new()
             .filename("name.txt")
-            .extra(&b"abc"[..])
-            .mtime(1_700_000_000)
             .write(Vec::new(), flate2::Compression::default());
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
-    }
-
-    fn size(file: &[u8]) -> Option<u64> {
-        let last = *file.last_chunk().unwrap();
-        gzip_facts(&file[..file.len().min(8192)], file.len() as u64, last).size
     }
 
     #[test]
@@ -200,32 +187,5 @@ mod tests {
         ] {
             assert_eq!(inside(name, &gzip), None, "{name}");
         }
-    }
-
-    #[test]
-    fn a_gzip_tells_a_size_only_when_it_can_be_that_of_all_it_holds() {
-        let mut state = 1_u32;
-        let noise: Vec<u8> = (0..300_000)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect();
-        for bytes in [&[][..], b"words", &noise, &vec![0; 5_000_000]] {
-            assert_eq!(size(&gzip(bytes)), Some(bytes.len() as u64));
-        }
-        // More than this file could hold, and less than fills it. The second
-        // is what several members, or one past 4 GiB, look like.
-        let mut more = gzip(b"words");
-        let end = more.len() - 4;
-        more[end..].copy_from_slice(&1_000_000_u32.to_le_bytes());
-        assert_eq!(size(&more), None);
-        assert_eq!(size(&[gzip(&noise), gzip(b"words")].concat()), None);
-
-        let time = |file: &[u8]| gzip_facts(file, 100, [0; 4]).modified_ms;
-        let mut file = gzip(b"");
-        assert_eq!(time(&file), Some(1_700_000_000_000));
-        file[4..8].fill(0);
-        assert_eq!(time(&file), None);
     }
 }

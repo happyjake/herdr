@@ -348,8 +348,7 @@ pub enum ResponseResult {
     },
     PaneFileStat {
         version: String,
-        /// Absent for an archive's entry whose size is not known until it is
-        /// read.
+        /// Absent for the file in a single compressed one until it was read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
         modified_ms: i64,
