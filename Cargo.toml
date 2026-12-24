@@ -68,6 +68,8 @@ getrandom = "0.3"
 # Read archived Codex rollouts without a subprocess or native cross-build tooling.
 ruzstd = { version = "0.8.3", default-features = false, features = ["std"] }
 zune-jpeg = { version = "0.5.15", default-features = false }
+# XML plists, read only in the file helper process.
+quick-xml = { version = "0.43.0", default-features = false }
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }

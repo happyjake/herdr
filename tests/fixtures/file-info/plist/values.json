@@ -1,0 +1,56 @@
+{
+  "format": "plist",
+  "title": "Binary property list",
+  "parts": [
+    {
+      "type": "tree",
+      "value": {
+        "": "an empty key",
+        "exact": 9007199254740992,
+        "far ahead": "4001-01-01T00:00:00Z",
+        "infinite": "Infinity",
+        "largest": "18446744073709551615",
+        "line": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "long ago": "0001-01-01T00:00:00Z",
+        "long reference": {
+          "CF$UID": 70000
+        },
+        "many": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19
+        ],
+        "negative": -1,
+        "negative exact": -9007199254740992,
+        "negative infinite": "-Infinity",
+        "not a number": "NaN",
+        "nothing": "<data, 0 bytes>",
+        "past exact": "9007199254740993",
+        "precise": 249.99998474121094,
+        "reference": {
+          "CF$UID": 7
+        },
+        "smallest": "-9223372036854775808",
+        "tiny": 5e-324,
+        "whole": 2.0
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@
 
 pub(crate) mod helper;
 mod macho;
+mod plist;
 #[cfg(debug_assertions)]
 mod test_formats;
 
@@ -42,13 +43,23 @@ pub(crate) struct Format {
 }
 
 /// Every format this server reads. The first line that takes a file wins.
-const FORMATS: &[Format] = &[Format {
-    name: "macho",
-    endings: &[],
-    matches: macho::matches,
-    info_first: false,
-    read: macho::read,
-}];
+const FORMATS: &[Format] = &[
+    Format {
+        name: "macho",
+        endings: &[],
+        matches: macho::matches,
+        info_first: false,
+        read: macho::read,
+    },
+    // Before any format that takes XML in general.
+    Format {
+        name: "plist",
+        endings: &[],
+        matches: plist::matches,
+        info_first: false,
+        read: plist::read,
+    },
+];
 
 fn formats() -> impl Iterator<Item = &'static Format> {
     #[cfg(debug_assertions)]

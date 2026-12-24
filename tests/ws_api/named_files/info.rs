@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "../../support/macho_fixture.rs"]
 mod macho_fixture;
+#[path = "info/plist.rs"]
+mod plist;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

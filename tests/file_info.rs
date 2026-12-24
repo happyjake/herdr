@@ -258,6 +258,40 @@ fn a_long_list_is_cut_to_fit_and_keeps_its_total() {
 }
 
 #[test]
+fn a_large_property_list_is_cut_and_says_so() {
+    let dir = TempDir::new("trees");
+    let words = "words that repeat until the tree is full";
+    let mut xml = "<plist><array>".to_owned();
+    for _ in 0..50_000 {
+        xml.push_str(&format!("<string>{words}</string>"));
+    }
+    xml.push_str("</array></plist>");
+    // An array of 50,000 references, all to the one string after it.
+    let mut binary = b"bplist00\xaf\x12".to_vec();
+    binary.extend(50_000_u32.to_be_bytes());
+    binary.extend(vec![1; 50_000]);
+    let string_at = binary.len() as u32;
+    binary.extend([0x5f, 0x10, words.len() as u8]);
+    binary.extend(words.as_bytes());
+    let table_at = binary.len() as u64;
+    binary.extend(8_u32.to_be_bytes());
+    binary.extend(string_at.to_be_bytes());
+    binary.extend([0, 0, 0, 0, 0, 0, 4, 1]);
+    for number in [2, 0, table_at] {
+        binary.extend(number.to_be_bytes());
+    }
+    for (name, bytes) in [("xml", xml.as_bytes()), ("binary", &binary)] {
+        let (status, reply) = info(&dir.file(name, bytes));
+        assert_eq!(status, Some(0), "{name}: {reply}");
+        let len = serde_json::to_vec(&reply).unwrap().len();
+        assert!((990_000..=1_000_000).contains(&len), "{name}: {len}");
+        let part = &reply["parts"][0];
+        assert_eq!(part["cut"], true, "{name}");
+        assert_eq!(part["value"][20_000], words, "{name}");
+    }
+}
+
+#[test]
 fn readable_text_names_the_rows_and_the_pages() {
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho/unsigned");

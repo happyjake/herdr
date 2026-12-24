@@ -2589,6 +2589,11 @@ the signer and hardened runtime its code signature states. It does not
 verify the signature. When it names a signer, the row `Verified` beside the
 name says `not checked`.
 
+It reads binary and XML property lists, whatever the file's name, into one
+`tree`. An XML one stays a `text` file with its source, unless it is UTF-16. A date is ISO text, data is `<data, N bytes>`, and an integer past
+2^53 or a number that is not finite is text. A keyed archive's reference is
+`{"CF$UID": N}`.
+
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server

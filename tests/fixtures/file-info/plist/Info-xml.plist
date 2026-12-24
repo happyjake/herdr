@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- What an app says about itself. -->
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.example.reader</string>
+	<key>CFBundleName</key>
+	<string>Reader &amp; Writer</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.4.2</string>
+	<key>CFBundleDisplayName</key>
+	<string>Lesen — 読む 📖</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>reader</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UIFileSharingEnabled</key>
+	<false/>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+		<integer>2</integer>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict/>
+	<key>UIBackgroundModes</key>
+	<array/>
+	<key>BuildDate</key>
+	<date>2026-03-04T05:06:07Z</date>
+	<key>BuildScale</key>
+	<real>1.5</real>
+	<key>BuildSeal</key>
+	<data>
+	AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+	</data>
+	<key>BuildNotes</key>
+	<string>First line
+Second	line</string>
+</dict>
+</plist>
