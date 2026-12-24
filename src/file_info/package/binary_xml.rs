@@ -268,7 +268,7 @@ struct Element<'a> {
 #[derive(PartialEq, Eq)]
 enum Key {
     Id(u32),
-    /// The name of an attribute that has no id.
+    /// The name of an attribute that has no id and no namespace.
     Name(String),
 }
 
@@ -282,6 +282,7 @@ impl Element<'_> {
         mut each: impl FnMut(Key, Value) -> Result<(), Malformed>,
     ) -> Result<(), Malformed> {
         const ATTRIBUTE_BYTES: usize = 20;
+        const NO_NAMESPACE: u32 = u32::MAX;
 
         let body = self.chunk.body()?;
         let fields = Fields::little(body);
@@ -297,7 +298,8 @@ impl Element<'_> {
             let name = attribute.u32(4)?;
             let key = match self.names.id(name) {
                 Some(id) => Key::Id(id),
-                None => Key::Name(self.names.text(name)?),
+                None if attribute.u32(0)? == NO_NAMESPACE => Key::Name(self.names.text(name)?),
+                None => continue,
             };
             let value = Value {
                 kind: (attribute.u16(14)? >> 8) as u8,
@@ -533,6 +535,19 @@ mod tests {
         let bytes = chunk(STRING_POOL, &header, &body);
         let pool = Chunk::first(&bytes).and_then(Pool::new);
         assert_eq!(pool.and_then(|pool| pool.text(0)), Err(Malformed));
+    }
+
+    #[test]
+    fn the_app_id_is_the_package_without_a_namespace() {
+        let head = [(7, 3, 8), (7, 3, 11)];
+        let mut bytes = sample(&TEXTS, true, &head, &[]);
+        let app_id = |bytes: &[u8]| Manifest::read(bytes).ok().unwrap().app_id;
+        assert_eq!(app_id(&bytes).as_deref(), Some("a.b.CAMERA"));
+        // The second one gets a namespace, whatever its text.
+        let second = bytes.len() - end().len() - 20;
+        assert_eq!(bytes[second..second + 4], NO_TEXT.to_le_bytes());
+        bytes[second..second + 4].copy_from_slice(&9_u32.to_le_bytes());
+        assert_eq!(app_id(&bytes).as_deref(), Some("com.example.é"));
     }
 
     #[test]
