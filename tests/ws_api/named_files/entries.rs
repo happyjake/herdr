@@ -1116,3 +1116,33 @@ fn named_file_entries_write_one_trace_line_each() {
     ];
     assert_eq!(seen, expected);
 }
+
+#[test]
+fn named_file_entries_find_a_name_however_its_accents_are_stored() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let (apart, whole) = ("Re\u{301}sume\u{301}.txt", "r\u{e9}sum\u{e9} 2.txt");
+    let archive = Archive::new(
+        &fixture,
+        "mac.zip",
+        &zip(&[(apart, Some(b"1")), (whole, Some(b"2")), ("resume", None)]),
+    );
+    let found = |query: &str| {
+        let listing = archive.list(json!({"query":query}));
+        names(&listing)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Each is shown as it is stored.
+    for query in ["r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}"] {
+        assert_eq!(found(query), [apart, whole], "{query}");
+    }
+    for query in ["R\u{e9}sum\u{e9}", "Re\u{301}sume\u{301}"] {
+        assert_eq!(found(query), [apart], "{query}");
+    }
+    // An id of one is good for it, by its stored name.
+    let top = archive.list(json!({}));
+    let searched = archive.list(json!({"query":"r\u{e9}sum\u{e9}"}));
+    assert_eq!(entry(&top, apart)["id"], entry(&searched, apart)["id"]);
+}

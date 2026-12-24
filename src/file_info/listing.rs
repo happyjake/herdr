@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization as _;
 
 use super::{dmg, Source};
 use crate::api::named_files::archive::{
@@ -360,6 +361,16 @@ fn resolve(stored: &[u8], text: &str) -> Parsed<Resolved> {
     })
 }
 
+/// Text with each accent in its letter. Macs store many names with the two
+/// apart, and nobody types them so.
+fn composed(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    }
+}
+
 fn other_text(path: &[u8], text: &str) -> Option<Box<str>> {
     (path != text.as_bytes()).then(|| text.into())
 }
@@ -410,13 +421,14 @@ impl Tree {
             Question::Folder(at) => nodes.filter(|(path, ..)| folder(path) == at).collect(),
             Question::Search(query) => {
                 let exact = query.chars().any(char::is_uppercase);
+                let query = composed(query);
                 nodes
                     .filter(|(_, text, _)| {
                         let name = split(text).1;
                         if exact {
-                            name.contains(query)
+                            composed(name).contains(&*query)
                         } else {
-                            name.to_lowercase().contains(query)
+                            composed(&name.to_lowercase()).contains(&*query)
                         }
                     })
                     .collect()

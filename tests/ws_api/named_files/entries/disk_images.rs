@@ -139,6 +139,16 @@ fn named_file_entries_list_and_search_a_disk_image() {
         let folder = archive.list(json!({"query":"en.lproj"}));
         let folder = archive.list(json!({"dir":folder["entries"][0]["id"]}));
         assert_eq!(names(&folder), ["Main.strings"], "{name}");
+        // HFS+ keeps the accent apart from its letter, and APFS as it came.
+        for query in ["caf\u{e9}", "cafe\u{301}"] {
+            let found = archive.list(json!({"query":query}));
+            let stored = if name.starts_with("hfs") {
+                "cafe\u{301}.txt"
+            } else {
+                "caf\u{e9}.txt"
+            };
+            assert_eq!(names(&found), [stored], "{name} {query}");
+        }
         // A colon is how the system shows a slash in a name.
         let found = archive.list(json!({"query":"a:b"}));
         assert_eq!(found["entries"][0]["path"], "Read me", "{name}");
