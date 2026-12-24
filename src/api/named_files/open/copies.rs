@@ -30,15 +30,16 @@ impl Default for Copies {
         // Lets a test see a copy go without waiting two minutes.
         // Or have no room for one without 64 MiB of others.
         #[cfg(debug_assertions)]
-        {
+        let (max, unread) = {
             let number = |name| std::env::var(name).ok()?.parse().ok();
-            return Self::new(
+            (
                 number("HERDR_TEST_ENTRY_COPY_BYTES").unwrap_or(MAX_BYTES),
                 number("HERDR_TEST_ENTRY_COPY_MS").map_or(UNREAD, Duration::from_millis),
-            );
-        }
+            )
+        };
         #[cfg(not(debug_assertions))]
-        Self::new(MAX_BYTES, UNREAD)
+        let (max, unread) = (MAX_BYTES, UNREAD);
+        Self::new(max, unread)
     }
 }
 
