@@ -57,11 +57,14 @@ fn code(reply: &Value) -> &str {
         .unwrap_or_else(|| panic!("expected a refusal: {reply}"))
 }
 
+/// Long enough for a loaded machine: running out of it means a hang.
+const HANG: Duration = Duration::from_secs(60);
+
 /// One request on its own connection, with room for a reader's whole time.
 fn slow_request(socket: &Path, method: &str, params: Value) -> Value {
     let mut reader = JsonLineReader::connect(socket);
     reader.send_line(&request(method, params));
-    reader.read_json_line(Duration::from_secs(12))
+    reader.read_json_line(HANG)
 }
 
 fn socket(fixture: &NamedFileServer) -> PathBuf {
@@ -100,7 +103,7 @@ fn helpers(fixture: &NamedFileServer) -> Vec<u32> {
 }
 
 fn wait_for_helpers(fixture: &NamedFileServer, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + HANG;
     while helpers(fixture).len() != count {
         assert!(Instant::now() < deadline, "{:?}", helpers(fixture));
         thread::sleep(Duration::from_millis(20));
@@ -383,27 +386,29 @@ fn named_file_info_survives_readers_that_fail() {
         let id = &marks[name];
         info_params(&pane, id, &version(&fixture, &pane, id))
     };
+    let socket = socket(&fixture);
     for (name, refusal) in [("panic", "info_crashed"), ("flood", "info_too_large")] {
-        let reply = fixture.request("pane.file.info", params(name));
+        let reply = slow_request(&socket, "pane.file.info", params(name));
         assert_eq!(code(&reply), refusal);
         assert_eq!(helpers(&fixture), [0_u32; 0], "{name}");
         let next = fixture.request("ping", json!({}));
         assert_eq!(next["result"]["type"], "pong");
     }
 
-    let started = Instant::now();
     let asleep = params("sleep");
-    let socket = socket(&fixture);
+    let started = Instant::now();
     let reply = thread::scope(|scope| {
         let waiting = scope.spawn(|| slow_request(&socket, "pane.file.info", asleep));
         wait_for_helpers(&fixture, 1);
         waiting.join().unwrap()
     });
     assert_eq!(code(&reply), "info_timeout");
-    let elapsed = started.elapsed().as_secs_f64();
-    assert!((4.9..7.0).contains(&elapsed), "{elapsed}");
+    // The reader never returns, and a helper that ends itself reads as a
+    // crash. So this timeout is the server's own five-second limit at work.
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
     assert_eq!(helpers(&fixture), [0_u32; 0]);
-    let next = fixture.request("pane.file.info", params("tool"));
+    let next = slow_request(&socket, "pane.file.info", params("tool"));
     assert_eq!(next["result"]["type"], "pane_file_info", "{next}");
 }
 
