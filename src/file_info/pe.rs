@@ -227,7 +227,10 @@ impl Image {
             return Ok(None);
         }
         Ok(Some(match message.and_then(signer) {
-            Some(name) => vec![InfoRow::new("Signed by", name)],
+            Some(name) => vec![
+                InfoRow::new("Signed by", name),
+                InfoRow::new("Verified", "not checked"),
+            ],
             None => vec![InfoRow::new("Signed by", "unreadable certificate")],
         }))
     }
@@ -463,6 +466,7 @@ mod tests {
         let size = (file.len() - 0xe00) as u32;
         let file = patched(&file, &[(0x124, &size.to_le_bytes())]);
         assert_eq!(value(&file, "Signed by").unwrap(), "Example Corp");
+        assert_eq!(value(&file, "Verified").unwrap(), "not checked");
     }
 
     #[test]
