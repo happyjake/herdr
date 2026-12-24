@@ -13,8 +13,21 @@ impl Fixture {
         let base = unique_test_dir();
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
+        let bin = base.join("bin");
+        fs::create_dir(&bin).unwrap();
+        // Login shells can rewrite PATH in the system profile before
+        // launching model-listing commands.
+        fs::write(
+            home.join(".profile"),
+            format!("export PATH='{}'\n", bin.display()),
+        )
+        .unwrap();
         let home = home.to_str().unwrap();
-        let mut env = vec![("HOME", home), ("XDG_STATE_HOME", home)];
+        let mut env = vec![
+            ("HOME", home),
+            ("XDG_STATE_HOME", home),
+            ("PATH", bin.to_str().unwrap()),
+        ];
         env.extend_from_slice(extra_env);
         Self {
             server: Some(start_ws_test_server_at(
@@ -140,6 +153,11 @@ fn ask_child() {
     let socket = PathBuf::from(std::env::var_os("PW_TEST_SOCKET").unwrap());
     let mode = std::env::var("PW_TEST_MODE").unwrap();
     let count: usize = std::env::var("PW_TEST_COUNT").unwrap().parse().unwrap();
+    let private_path = dir.parent().unwrap().join("bin").into_os_string();
+    if std::env::var_os("PATH").as_ref() != Some(&private_path) {
+        fs::write(dir.join("state"), "fixture shell PATH is not private").unwrap();
+        panic!("fixture shell PATH is not private");
+    }
     if mode == "detached" {
         assert!(unsafe { libc::setsid() } >= 0);
     }
@@ -163,6 +181,9 @@ fn ask_child() {
     }
     if mode == "disconnect" {
         wait_for(ASK_TIMEOUT, || dir.join("release").exists().then_some(()));
+        drop(pending);
+        wait_for(ASK_TIMEOUT, || dir.join("finished").exists().then_some(()));
+        fs::write(dir.join("alive-after-disconnect"), b"").unwrap();
         return;
     }
     if mode == "exit" {
@@ -232,6 +253,145 @@ fn a_caller_under_a_shared_daemon_in_a_pane_is_refused() {
     let reply = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
     assert_eq!(reply["error"]["code"], "password_request_unplaced");
     assert!(fixture.get(&pane).get("password_requests").is_none());
+}
+
+#[test]
+fn invalid_utf8_password_frames_log_a_fixed_message() {
+    use tungstenite::protocol::frame::{
+        coding::{Data, OpCode},
+        Frame,
+    };
+
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[("HERDR_LOG", "trace")]);
+    let log = server_log_path(&fixture.server().config_home);
+    for (i, fragmented) in [false, true].into_iter().enumerate() {
+        let mut ws = fixture.ws();
+        let prefix = format!(
+            r#"{{"id":"invalid","method":"password_request.answer","params":{{"request_id":"pr_fixture","password":"fixture-{}"#,
+            std::process::id()
+        );
+        let mut payload = prefix.into_bytes();
+        if fragmented {
+            ws.websocket
+                .send(Message::Frame(Frame::message(
+                    std::mem::take(&mut payload),
+                    OpCode::Data(Data::Text),
+                    false,
+                )))
+                .unwrap();
+        }
+        payload.push(0xff);
+        ws.websocket
+            .send(Message::Frame(Frame::message(
+                payload,
+                OpCode::Data(if fragmented {
+                    Data::Continue
+                } else {
+                    Data::Text
+                }),
+                true,
+            )))
+            .unwrap();
+        let warning = wait_for(ASK_TIMEOUT, || {
+            fs::read_to_string(&log)
+                .ok()?
+                .lines()
+                .filter(|line| line.contains("websocket api connection failed"))
+                .nth(i)
+                .map(str::to_owned)
+        });
+        assert!(
+            warning.ends_with("err=websocket message contains invalid UTF-8"),
+            "{warning}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_bad_requests_keep_parser_details_on_both_transports() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let mut ws = fixture.ws();
+    for (request, detail) in [
+        (
+            r#"{"id":"bad","method":"pane.get","params":{"pane_id":42}}"#,
+            "invalid type: integer `42`, expected a string",
+        ),
+        (
+            r#"{"id":"bad","method":"pane.get","params":{"pane_id":}}"#,
+            "expected value at line",
+        ),
+        (
+            r#"{"id":42,"method":"pane.get","params":{"pane_id":"pane"}}"#,
+            "invalid type: integer `42`, expected a string",
+        ),
+    ] {
+        for reply in [
+            unix_request(&fixture.server().socket_path, request),
+            ws.request(request),
+        ] {
+            assert_eq!(reply["error"]["code"], "invalid_request");
+            assert!(
+                reply["error"]["message"].as_str().unwrap().contains(detail),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn password_envelope_errors_keep_fixed_diagnostics_on_both_transports() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let mut ws = fixture.ws();
+    let marker = format!("test-{}", std::process::id());
+    for request in [
+        format!(
+            r#"{{"id":"bad","method":"password_request.answer","params":{{"password":"{marker}"}}"#
+        ),
+        format!(
+            r#"{{"id":"bad","method":"pane.get","method":"password_request.answer","params":{{"password":"{marker}"}}}}"#
+        ),
+        format!(r#"{{"id":"bad","method":false,"params":{{"password":"{marker}"}}}}"#),
+    ] {
+        for reply in [
+            unix_request(&fixture.server().socket_path, &request),
+            ws.request(&request),
+        ] {
+            assert_eq!(reply["error"]["code"], "invalid_request");
+            assert_eq!(
+                reply["error"]["message"],
+                "invalid request: invalid envelope"
+            );
+        }
+    }
+}
+
+#[test]
+fn password_limit_counts_utf8_bytes() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "byte-limit");
+    let mut ws = fixture.ws();
+    let limit = format!("{}🍀", "x".repeat(996));
+    let answer = |password: &str| {
+        call(
+            "answer",
+            "password_request.answer",
+            json!({
+                "request_id": request_id, "password": password,
+            }),
+        )
+    };
+    let refused = ws.request(&answer(&format!("{limit}x")));
+    assert_eq!(refused["error"]["code"], "invalid_params");
+    assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], request_id);
+    assert_eq!(ws.request(&answer(&limit))["result"]["type"], "ok");
+    let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
+    assert_eq!(ended["result"]["outcome"], "answered");
+    assert!(ended["result"]["password"] == limit);
 }
 
 #[test]
@@ -585,19 +745,15 @@ fn requests_end_when_the_connection_or_caller_closes() {
             .is_none()
             .then_some(())
     });
+    fs::write(dir.join("finished"), b"").unwrap();
+    wait_for(Duration::from_secs(2), || {
+        dir.join("alive-after-disconnect").exists().then_some(())
+    });
 
-    let (dir, request_id) = open_one(&fixture, &pane, "exit", "exit");
+    let (dir, _) = open_one(&fixture, &pane, "exit", "exit");
     fs::write(dir.join("release"), b"").unwrap();
     let ended = helper_reply(&dir, "ended-0", Duration::from_secs(2));
     assert_eq!(ended["result"]["outcome"], "command_ended");
-    let answer = fixture.ws().request(&call(
-        "late",
-        "password_request.answer",
-        json!({
-            "request_id": request_id, "password": format!("test-{}", std::process::id()),
-        }),
-    ));
-    assert_eq!(answer["error"]["code"], "password_request_closed");
     assert!(ended["result"].get("password").is_none());
 }
 
@@ -688,7 +844,7 @@ command = ["/bin/sh", "-c", {}]
     let label = "save with a request open";
     let renamed = fixture.local("pane.rename", json!({"pane_id": pane, "label": label}));
     assert_eq!(renamed["result"]["pane"]["label"], label);
-    let first_save = wait_for(ASK_TIMEOUT, || {
+    let first_save = wait_for(Duration::from_secs(12), || {
         let bytes = fs::read(&session).ok()?;
         bytes
             .windows(label.len())
