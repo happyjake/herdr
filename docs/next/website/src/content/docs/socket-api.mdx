@@ -2686,7 +2686,8 @@ An entry whose path inside the archive has a secret's shape has `secret:
 true` and no `id`, and so has everything in a secret folder. Shapes that
 belong to the home folder are tried at the archive's top, and
 `extra_secrets` applies too. Every `.pem` entry is secret. A stored path with `..` is judged as stored,
-too: `.ssh/../notes.txt` is secret.
+too: `.ssh/../notes.txt` is secret. So is a path with its backslashes read as
+separators, whatever wrote the archive: `app\.ssh\config` is secret.
 
 An entry's `id` stays the same while the server holds it. The server keeps
 4,096 of them for a pane, apart from its file ids, and drops the one used

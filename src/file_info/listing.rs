@@ -20,7 +20,7 @@ pub(crate) const MAX_ENTRIES: usize = 500;
 /// The longest path an entry may have, as text.
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 /// How many folders deep an entry may sit.
-const MAX_FOLDERS: usize = 128;
+pub(crate) const MAX_FOLDERS: usize = 128;
 /// How much of a zip is read for its index.
 const INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// How much memory the paths of an archive may take, counted roughly.

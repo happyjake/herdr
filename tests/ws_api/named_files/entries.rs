@@ -896,6 +896,92 @@ fn named_file_entries_judge_a_path_as_stored_and_as_resolved() {
     secret(&windows, 2, &["notes.txt"]);
 }
 
+/// The zip as if a program on the system with this code had written it.
+fn written_on(system: u8, mut zip: Vec<u8>) -> Vec<u8> {
+    for at in 0..zip.len() - 6 {
+        if zip[at..at + 4] == *b"PK\x01\x02" {
+            zip[at + 5] = system;
+        }
+    }
+    zip
+}
+
+#[test]
+fn named_file_entries_judge_backslashes_as_separators() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let deep = "./".to_owned() + &"a\\".repeat(1500) + "deep.txt";
+    // What each archive stores, and whether that is secret.
+    let spellings: [&[(&str, bool)]; 3] = [
+        &[
+            ("app\\.ssh\\id_ed25519", true),
+            ("app\\ssh\\notes.txt", false),
+        ],
+        &[
+            ("./app\\.ssh\\id_ed25519", true),
+            ("./app\\ssh\\notes.txt", false),
+        ],
+        &[
+            ("dist/app\\secrets.json", true),
+            ("dist/app\\public.json", false),
+            ("\\Library\\Containers\\a.txt", true),
+            ("x\\..\\Library\\Containers\\b.txt", true),
+            ("x\\Library\\Containers\\c.txt", false),
+            ("y\\.ssh/d.txt", true),
+            ("y\\ssh/e.txt", false),
+            // More folders than any other entry may have.
+            (&deep, true),
+        ],
+    ];
+    let mut archives = Vec::new();
+    for (n, spelling) in spellings.iter().enumerate() {
+        let contents: Vec<_> = spelling
+            .iter()
+            .map(|(name, _)| (*name, Some(&b"abc"[..])))
+            .collect();
+        for system in [0, 3, 10, 14] {
+            let bytes = written_on(system, zip(&contents));
+            archives.push((format!("{n}-{system}.zip"), bytes, *spelling));
+        }
+        // A tar header has room for 100 bytes of a name.
+        let short: Vec<_> = contents
+            .into_iter()
+            .filter(|(name, _)| name.len() < 100)
+            .collect();
+        archives.push((format!("{n}.tar"), tar(&short), *spelling));
+    }
+    for (name, bytes, _) in &archives {
+        fs::write(fixture.home.join(name), bytes).unwrap();
+    }
+    let names: Vec<_> = archives.iter().map(|(name, ..)| name.as_str()).collect();
+    for (archive, (name, _, spelling)) in Archive::all(&fixture, &names).iter().zip(&archives) {
+        for (stored, secret) in *spelling {
+            if name.ends_with(".tar") && stored.len() >= 100 {
+                continue;
+            }
+            // The end of the name finds the entry however it is split.
+            let leaf = stored.rsplit(['/', '\\']).next().unwrap();
+            let found = archive.list(json!({"query":leaf}));
+            assert_eq!(
+                found["entries"].as_array().unwrap().len(),
+                1,
+                "{name} {leaf}"
+            );
+            let entry = &found["entries"][0];
+            assert_eq!(entry["secret"] == true, *secret, "{name} {leaf}: {entry}");
+            assert_eq!(entry.get("id").is_none(), *secret, "{name} {leaf}: {entry}");
+        }
+    }
+    // A folder is locked by the same reading.
+    let tar = &archives
+        .iter()
+        .position(|(name, ..)| name == "2.tar")
+        .unwrap();
+    let top = Archive::all(&fixture, &names)[*tar].list(json!({}));
+    assert_eq!(entry(&top, "y\\.ssh")["secret"], true);
+    assert!(entry(&top, "y\\ssh")["id"].is_string());
+}
+
 /// A zip whose index is mostly comments, written as holes.
 fn write_large_index(path: &Path, entries: u16) {
     use std::os::unix::fs::FileExt as _;

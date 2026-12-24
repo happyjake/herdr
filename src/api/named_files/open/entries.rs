@@ -298,13 +298,35 @@ fn question(
 }
 
 /// Whether the secret rules refuse the entry where it is, or by a folder its
-/// stored path passes on the way there.
+/// stored path passes on the way there. Backslashes are tried as separators
+/// too, whatever wrote the archive: many writers on Windows leave them in.
 fn is_secret(policy: &Policy, path: &EntryPath, dir: bool) -> bool {
+    let stored = path.spelling.as_deref().unwrap_or(&path.text);
     policy.refuses_entry(&path.text, dir)
-        || path
-            .spelling
-            .as_deref()
-            .is_some_and(|spelling| policy.refuses_entry(spelling, dir))
+        || path.spelling.is_some() && policy.refuses_entry(stored, dir)
+        || stored.contains('\\') && is_secret_on_windows(policy, stored, dir)
+}
+
+fn is_secret_on_windows(policy: &Policy, stored: &str, dir: bool) -> bool {
+    let spelled: Vec<_> = stored
+        .split(['/', '\\'])
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    // The listing bounds the folders it splits itself. A path with more of
+    // them in this reading is refused unjudged, as that work grows fast.
+    if spelled.len() > listing::MAX_FOLDERS + 1 {
+        return true;
+    }
+    let mut resolved = Vec::new();
+    for &part in &spelled {
+        if part == ".." {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    policy.refuses_entry(&spelled.join("/"), dir)
+        || resolved.len() != spelled.len() && policy.refuses_entry(&resolved.join("/"), dir)
 }
 
 /// An entry as clients see it, still without its id.
