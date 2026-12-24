@@ -790,11 +790,9 @@ fn authentication_command_with_config(
     target: &str,
     config: ManagedSshConfig,
 ) -> SshAuthenticationCommand {
-    let mut command = Command::new("ssh");
+    let mut command = ssh_transport_command("ssh");
     apply_managed_ssh_options(&mut command, Some(&config.options));
     command
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env_remove("SSH_ASKPASS")
         .arg("-o")
         .arg("BatchMode=no")
         .arg("-o")
@@ -968,7 +966,7 @@ impl RemoteSsh {
 
     #[cfg(unix)]
     fn shared_control_command(&self, options: &ManagedSshOptions, control: &Path) -> Command {
-        let mut command = Command::new("ssh");
+        let mut command = ssh_transport_command("ssh");
         command
             .arg("-C")
             .arg("-F")
@@ -1014,13 +1012,13 @@ impl RemoteSsh {
     }
 
     fn base_command(&self) -> Command {
-        let mut command = Command::new("ssh");
+        let mut command = ssh_transport_command("ssh");
         apply_managed_ssh_options(&mut command, self.options());
         command
     }
 
     fn scp_command(&self) -> Command {
-        let mut command = Command::new("scp");
+        let mut command = ssh_transport_command("scp");
         apply_managed_scp_options(&mut command, self.options());
         command
     }
@@ -1394,6 +1392,14 @@ fn decode_windows_remote_path(encoded: &str) -> io::Result<String> {
         return Err(io::Error::other("remote path result is empty"));
     }
     Ok(path)
+}
+
+fn ssh_transport_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env_remove("SSH_ASKPASS");
+    command
 }
 
 fn apply_noninteractive_ssh_options(command: &mut Command) {
@@ -3260,7 +3266,7 @@ fn bridge_connection(
     noninteractive: bool,
     bridge_stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let mut command = Command::new("ssh");
+    let mut command = ssh_transport_command("ssh");
     apply_managed_ssh_options(&mut command, ssh_options);
     if noninteractive {
         apply_noninteractive_ssh_options(&mut command);
@@ -4271,6 +4277,31 @@ mod tests {
         assert!(env
             .iter()
             .any(|(key, value)| *key == std::ffi::OsStr::new("SSH_ASKPASS") && value.is_none()));
+    }
+
+    #[test]
+    fn remote_transports_disable_pane_askpass() {
+        fn assert_disabled(command: &Command) {
+            let env = command.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("SSH_ASKPASS_REQUIRE")),
+                Some(&Some(std::ffi::OsStr::new("never")))
+            );
+            assert_eq!(env.get(std::ffi::OsStr::new("SSH_ASKPASS")), Some(&None));
+        }
+
+        let ssh = RemoteSsh::new("example".into(), false, "main".into());
+        assert_disabled(&ssh.command());
+        assert_disabled(&ssh.scp_command());
+        assert_disabled(&ssh_transport_command("ssh"));
+
+        // Also catch new launch sites that construct a transport directly.
+        let direct =
+            regex::Regex::new(r#"Command\s*::\s*new\s*\(\s*"(?:ssh|scp)(?:\.exe)?""#).unwrap();
+        assert!(
+            !direct.is_match(include_str!("attach.rs")),
+            "use ssh_transport_command for SSH and SCP"
+        );
     }
 
     #[test]
