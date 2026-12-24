@@ -12,12 +12,22 @@ use super::{tar, File, Parsed, Stop, Tree, Under};
 
 const START: &[u8] = b"!<arch>\n";
 const HEADER: u64 = 60;
+/// The length of the name a header starts with.
+const NAME: usize = 16;
 
 /// Whether a file starts as a package. Its first member tells it from any
 /// other `ar` archive, such as a static library.
 pub(crate) fn matches(head: &[u8]) -> bool {
     head.strip_prefix(START)
-        .is_some_and(|member| member.starts_with(b"debian-binary"))
+        .and_then(|header| header.get(..NAME))
+        .is_some_and(|name| member(name) == b"debian-binary")
+}
+
+/// A member's name without what fills its field. Some writers end it in a
+/// slash.
+fn member(field: &[u8]) -> &[u8] {
+    let name = field.trim_ascii_end();
+    name.strip_suffix(b"/").unwrap_or(name)
 }
 
 pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
@@ -29,8 +39,7 @@ pub(super) fn walk(mut file: File, tree: &mut Tree) -> Parsed<bool> {
         if header[58..] != *b"`\n" {
             return Err(Stop::Invalid);
         }
-        let name = header[..16].trim_ascii_end();
-        let name = name.strip_suffix(b"/").unwrap_or(name);
+        let name = member(&header[..NAME]);
         let len = std::str::from_utf8(header[48..58].trim_ascii())
             .ok()
             .and_then(|len| len.parse::<u64>().ok())

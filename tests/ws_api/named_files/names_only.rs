@@ -242,7 +242,14 @@ fn named_file_open_offers_only_the_names_of_some_archives() {
     let [rar4, rar5] = rars();
     let deb = fixture_bytes("xz.deb");
     let library = ar(&[("part.o", b"\0\x01\x02")]);
-    let cases: [(&str, &[u8], Option<&str>); 10] = [
+    // A package's first member has one name, which some writers end in a slash.
+    let [slash, object, longer] = ["debian-binary/", "debian-binary.o", "debian-binary2"]
+        .map(|first| ar(&[(first, b"2.0\n"), ("data.tar", &tar(&[]))]));
+    let deb_type = Some("application/vnd.debian.binary-package");
+    let cases: [(&str, &[u8], Option<&str>); 13] = [
+        ("slash.deb", &slash, deb_type),
+        ("object.a", &object, None),
+        ("longer.deb", &longer, None),
         ("a.7z", &seven, Some("application/x-7z-compressed")),
         ("b.rar", &rar4, Some("application/vnd.rar")),
         ("c.cbr", &rar5, Some("application/vnd.rar")),
