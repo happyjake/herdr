@@ -1,0 +1,45 @@
+{
+  "format": "x509",
+  "title": "X.509 certificate",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Subject",
+          "value": "CN=Prüfstelle, O=Example Trust, C=US"
+        },
+        {
+          "label": "Issuer",
+          "value": "CN=Prüfstelle, O=Example Trust, C=US"
+        },
+        {
+          "label": "Verified",
+          "value": "not checked"
+        },
+        {
+          "label": "Valid from",
+          "value": "2026-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Valid until",
+          "value": "2036-03-01 08:00:00 UTC"
+        },
+        {
+          "label": "Key",
+          "value": "EC, P-256"
+        },
+        {
+          "label": "SHA-256",
+          "value": "CC:37:20:FA:04:48:78:6D:5E:C2:9B:90:49:94:DD:70:A0:3C:C6:AA:04:D9:21:91:BB:D9:66:D4:52:61:81:92",
+          "mono": true
+        },
+        {
+          "label": "SHA-1",
+          "value": "5B:28:9F:E1:80:E1:CD:AA:2E:BD:61:9F:66:16:7E:88:03:E1:83:21",
+          "mono": true
+        }
+      ]
+    }
+  ]
+}

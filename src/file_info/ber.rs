@@ -77,17 +77,41 @@ impl<'a> Element<'a> {
         (children.len() <= Self::MAX_CHILDREN).then_some(children)
     }
 
+    /// A string by its kind. Where it ends inside a character or holds none,
+    /// it shows a replacement mark.
     pub(super) fn text(self) -> String {
+        const TELETEX_STRING: u8 = 0x14;
+        const UNIVERSAL_STRING: u8 = 0x1c;
         const BMP_STRING: u8 = 0x1e;
-        if self.tag == BMP_STRING {
-            let units: Vec<u16> = self
-                .body
-                .chunks_exact(2)
-                .map(|unit| u16::from_be_bytes([unit[0], unit[1]]))
-                .collect();
-            return display(String::from_utf16_lossy(&units).as_bytes());
+        const MARK: char = char::REPLACEMENT_CHARACTER;
+
+        let (mut text, whole): (String, bool) = match self.tag {
+            // Latin-1 is what issuers wrote in it and what other tools show.
+            TELETEX_STRING => (self.body.iter().copied().map(char::from).collect(), true),
+            UNIVERSAL_STRING => {
+                let units = self.body.chunks_exact(4);
+                let whole = units.remainder().is_empty();
+                let read = |unit: &[u8]| {
+                    let code = unit
+                        .iter()
+                        .fold(0, |code, &byte| code << 8 | u32::from(byte));
+                    char::from_u32(code).unwrap_or(MARK)
+                };
+                (units.map(read).collect(), whole)
+            }
+            BMP_STRING => {
+                let units = self.body.chunks_exact(2);
+                let whole = units.remainder().is_empty();
+                let units = units.map(|unit| u16::from_be_bytes([unit[0], unit[1]]));
+                let text = char::decode_utf16(units).map(|ch| ch.unwrap_or(MARK));
+                (text.collect(), whole)
+            }
+            _ => return display(self.body),
+        };
+        if !whole {
+            text.push(MARK);
         }
-        display(self.body)
+        display(text.as_bytes())
     }
 }
 
@@ -108,6 +132,28 @@ mod tests {
         };
         assert_eq!(count(1024), Some(1024));
         assert_eq!(count(1025), None);
+    }
+
+    #[test]
+    fn a_string_is_read_by_its_kind() {
+        let text = |tag: u8, body: &[u8]| {
+            let mut bytes = vec![tag, body.len() as u8];
+            bytes.extend(body);
+            Element::first(&bytes).unwrap().text()
+        };
+        let wide = |text: &str| -> Vec<u8> {
+            text.chars()
+                .flat_map(|ch| u32::from(ch).to_be_bytes())
+                .collect()
+        };
+        assert_eq!(text(0x0c, "Prüf".as_bytes()), "Prüf");
+        assert_eq!(text(0x14, b"Pr\xfcf"), "Prüf");
+        assert_eq!(text(0x1c, &wide("Prüf 𝄞")), "Prüf 𝄞");
+        assert_eq!(text(0x1e, b"\0P\0r\0\xfc\xd8\x34\xdd\x1e"), "Prü𝄞");
+        // No character, and an end inside one.
+        assert_eq!(text(0x1c, &[0, 0, 0, 0x50, 0, 0x11, 0, 0]), "P\u{fffd}");
+        assert_eq!(text(0x1c, &[0, 0, 0, 0x50, 0, 0]), "P\u{fffd}");
+        assert_eq!(text(0x1e, b"\0P\0"), "P\u{fffd}");
     }
 
     #[test]
