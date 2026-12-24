@@ -817,7 +817,7 @@ fn named_files_policy_cache_serves_last_snapshot_during_a_stalled_refresh() {
 #[test]
 fn archive_entries_are_judged_by_their_path_alone() {
     let home = Some(PathBuf::from("/home/owner"));
-    let globs = ["**/plans".to_owned(), "*.sqlite".to_owned()];
+    let globs = ["**/a/plans".to_owned(), "*.sqlite".to_owned()];
     let policy = Policy::new(home, [], &[], &globs, []);
     for (path, dir, refused) in [
         ("app/.env", false, true),
