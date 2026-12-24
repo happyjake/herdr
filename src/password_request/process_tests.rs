@@ -131,6 +131,43 @@ fn a_command_word_with_invalid_utf8_makes_the_command_unreadable() {
     assert!(facts.command.is_none());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_short_name_cut_inside_a_character_does_not_break_ancestry() {
+    let mut child = TestChild(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > /proc/self/comm && printf 'ready\\n'; read -r line",
+                "display",
+                "abcdefghijklmn界",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    let pid = child.0.id();
+    for entry in ["stat", "status"] {
+        let bytes = fs::read(format!("/proc/{pid}/{entry}")).unwrap();
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "{entry} must contain the cut name"
+        );
+    }
+    let identity = ProcessIdentity::read(pid).expect("the requester is still live");
+    let (caller, facts) = read_requester_facts(identity, None, None).unwrap();
+    assert_eq!(caller, identity);
+    assert_eq!(facts.name, "abcdefghijklmn\u{fffd}");
+    assert_eq!(parent(pid), Some(std::process::id()));
+    assert_eq!(password_request_ancestry(pid).unwrap(), [pid]);
+}
+
 #[test]
 fn direct_socket_peer_is_the_requester() {
     use interprocess::local_socket::traits::Listener as _;

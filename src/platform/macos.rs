@@ -1018,7 +1018,7 @@ fn process_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
 }
 
 pub(super) mod password_request {
-    use super::{bsdinfo_start_token, comm_from_bsdinfo, kern_procargs2, process_bsdinfo};
+    use super::{bsdinfo_start_token, command_name_bytes, kern_procargs2, process_bsdinfo};
     use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
     use std::{
         ffi::{CStr, OsString},
@@ -1032,27 +1032,24 @@ pub(super) mod password_request {
 
     pub(in crate::platform) fn process(pid: u32) -> Option<Process> {
         if let Some(info) = process_bsdinfo(pid) {
-            let identity = bsd_identity(pid, &info)?;
-            return Some(Process {
-                identity,
-                parent: info.pbi_ppid,
-                name: comm_from_bsdinfo(&info)?,
-                real_uid: info.pbi_ruid,
-            });
+            return process_from_bsdinfo(pid, &info);
         }
         let identity = privileged_identity(pid)?;
         let info = short_info(pid)?;
-        // SAFETY: The kernel returned a fixed-size command name; bound the
-        // scan to that field, which need not have a final NUL.
-        let name = unsafe {
-            std::slice::from_raw_parts(info.pbsi_comm.as_ptr().cast::<u8>(), info.pbsi_comm.len())
-        };
-        let name = name.split(|byte| *byte == 0).next()?;
         Some(Process {
             identity,
             parent: info.pbsi_ppid,
-            name: String::from_utf8_lossy(name).into_owned(),
+            name: String::from_utf8_lossy(command_name_bytes(&info.pbsi_comm)).into_owned(),
             real_uid: info.pbsi_ruid,
+        })
+    }
+
+    fn process_from_bsdinfo(pid: u32, info: &libc::proc_bsdinfo) -> Option<Process> {
+        Some(Process {
+            identity: bsd_identity(pid, info)?,
+            parent: info.pbi_ppid,
+            name: String::from_utf8_lossy(command_name_bytes(&info.pbi_comm)).into_owned(),
+            real_uid: info.pbi_ruid,
         })
     }
 
@@ -1180,7 +1177,12 @@ pub(super) mod password_request {
                 .ok()?;
             return Some(CommandLine::Words(words));
         }
-        let output = Command::new("/bin/ps")
+        command_from_ps(Command::new("/bin/ps"), pid, name)
+    }
+
+    fn command_from_ps(mut ps: Command, pid: u32, name: &str) -> Option<CommandLine> {
+        let output = ps
+            .env("LC_ALL", "en_US.UTF-8")
             .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
             .output()
             .ok()?;
@@ -1188,6 +1190,51 @@ pub(super) mod password_request {
             return None;
         }
         ps_command_line(&output.stdout, name)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_short_name_cut_inside_a_character_keeps_the_process_live() {
+        let pid = std::process::id();
+        let mut info = process_bsdinfo(pid).unwrap();
+        let parent = info.pbi_ppid;
+        let name = "abcdefghijklmn界";
+        for (out, byte) in info.pbi_comm.iter_mut().zip(name.as_bytes()) {
+            *out = *byte as libc::c_char;
+        }
+        info.pbi_comm[15] = 0;
+        let process = process_from_bsdinfo(pid, &info).expect("the requester is still live");
+        assert_eq!(process.identity.pid, pid);
+        assert_eq!(process.parent, parent);
+        assert_eq!(process.name, "abcdefghijklmn\u{fffd}");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ps_displays_unicode_in_an_empty_or_non_utf8_environment() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut child = Command::new("/bin/sleep")
+            .arg0("café 中文")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let results = [None, Some("C")].map(|locale| {
+            let mut ps = Command::new("/bin/ps");
+            ps.env_clear();
+            if let Some(locale) = locale {
+                ps.env("LC_ALL", locale);
+            }
+            command_from_ps(ps, child.id(), "sleep")
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        for command in results {
+            let Some(CommandLine::Display(command)) = command else {
+                panic!("expected a command from ps");
+            };
+            assert_eq!(command, "café 中文 30");
+        }
     }
 
     fn ps_command_line(stdout: &[u8], name: &str) -> Option<CommandLine> {
@@ -1231,18 +1278,19 @@ pub(super) mod password_request {
     }
 }
 
+fn command_name_bytes(comm: &[libc::c_char]) -> &[u8] {
+    let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    // SAFETY: C chars and u8 have the same size and alignment. The prefix
+    // stays within the kernel's command-name field.
+    unsafe { std::slice::from_raw_parts(comm.as_ptr().cast::<u8>(), end) }
+}
+
 fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
-    let end = info
-        .pbi_comm
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(info.pbi_comm.len());
-    if end == 0 {
+    let name = command_name_bytes(&info.pbi_comm);
+    if name.is_empty() {
         return None;
     }
-
-    let bytes: Vec<u8> = info.pbi_comm[..end].iter().map(|&b| b as u8).collect();
-    String::from_utf8(bytes).ok()
+    std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
 pub(crate) fn process_parent_and_name(pid: u32) -> Option<(u32, String)> {

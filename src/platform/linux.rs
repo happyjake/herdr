@@ -745,21 +745,18 @@ fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
 }
 
 pub(super) mod password_request {
-    use super::{
-        process_job_stat, process_job_stat_from_stat, process_parent_and_name,
-        process_ppid_and_comm_from_stat,
-    };
+    use super::{process_job_stat_from_stat, process_ppid_and_comm_from_stat};
     use crate::platform::password_request::{
         linux_sudo_without_executable, CommandLine, Executable, Process, ProcessIdentity,
     };
     use std::{fs, io, path::PathBuf};
 
     pub(in crate::platform) fn process(pid: u32) -> Option<Process> {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = process_text(pid, "stat")?;
         let job = process_job_stat_from_stat(&stat)?;
         let identity = identity(pid, job)?;
         let (parent, name) = process_ppid_and_comm_from_stat(&stat)?;
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = process_text(pid, "status")?;
         let mut uids = status
             .lines()
             .find_map(|line| line.strip_prefix("Uid:"))?
@@ -774,11 +771,21 @@ pub(super) mod password_request {
     }
 
     pub(in crate::platform) fn live_identity(pid: u32) -> Option<ProcessIdentity> {
-        identity(pid, process_job_stat(pid)?)
+        identity(
+            pid,
+            process_job_stat_from_stat(&process_text(pid, "stat")?)?,
+        )
     }
 
     pub(in crate::platform) fn parent(pid: u32) -> Option<u32> {
-        process_parent_and_name(pid).map(|(parent, _)| parent)
+        process_ppid_and_comm_from_stat(&process_text(pid, "stat")?).map(|(parent, _)| parent)
+    }
+
+    fn process_text(pid: u32, entry: &str) -> Option<String> {
+        // Both records include the kernel's short name, which can end in
+        // the middle of a UTF-8 character. Numeric fields stay readable.
+        let bytes = fs::read(format!("/proc/{pid}/{entry}")).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn identity(pid: u32, job: super::ProcessJobStat) -> Option<ProcessIdentity> {
