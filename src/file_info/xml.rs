@@ -180,6 +180,21 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     tree::info(source, "XML".into(), value, &room)
 }
 
+/// An attribute's value in which the document's own entities stay as they are
+/// written, as they do in the text of an element.
+fn own_entities_as_text(value: &str) -> String {
+    let mut pieces = value.split('&');
+    let mut text = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        let own = piece
+            .split_once(';')
+            .is_some_and(|(name, _)| !name.starts_with('#') && resolve_xml_entity(name).is_none());
+        text.push_str(if own { "&amp;" } else { "&" });
+        text.push_str(piece);
+    }
+    text
+}
+
 struct Element {
     name: String,
     /// Attributes and children.
@@ -197,12 +212,11 @@ impl Element {
         }
         let mut entries = Map::new();
         for attribute in tag.attributes() {
-            let attribute = attribute.map_err(|_| Malformed)?;
-            let value = match attribute.normalized_value(VERSION) {
-                Ok(value) => value,
-                Err(_) if doctype => attribute.value.clone(),
-                Err(_) => return Err(Malformed),
-            };
+            let mut attribute = attribute.map_err(|_| Malformed)?;
+            if doctype {
+                attribute.value = own_entities_as_text(&attribute.value).into();
+            }
+            let value = attribute.normalized_value(VERSION)?;
             let key = format!("@{}", attribute.key.as_ref());
             entries.insert(key, value.into_owned().into());
         }
