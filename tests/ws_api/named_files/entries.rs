@@ -1,6 +1,9 @@
 use super::preview_kinds::fixtures;
 use super::*;
 
+#[path = "names_only.rs"]
+mod names_only;
+
 /// A file's bytes, or `None` for a folder the archive lists itself.
 type Content<'a> = (&'a str, Option<&'a [u8]>);
 

@@ -33,7 +33,7 @@ const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_B
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 6;
 
 /// What a child is asked, passed as one JSON argument.
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +68,7 @@ enum ListAnswer {
     Listing(Listing),
     TooLarge,
     Malformed,
+    Encrypted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,8 @@ pub(crate) enum Refusal {
     Malformed,
     Crashed,
     Unavailable,
+    /// An archive hides its names behind a password.
+    Encrypted,
 }
 
 impl Refusal {
@@ -89,6 +92,7 @@ impl Refusal {
             Self::Malformed => "info_malformed",
             Self::Crashed => "info_crashed",
             Self::Unavailable => "helper_unavailable",
+            Self::Encrypted => "archive_encrypted",
         }
     }
 
@@ -100,6 +104,7 @@ impl Refusal {
             Self::Malformed => "the file does not read as its format",
             Self::Crashed => "the format reader stopped",
             Self::Unavailable => "the file helper is missing or is another program",
+            Self::Encrypted => "the archive hides its names behind a password",
         }
     }
 }
@@ -161,6 +166,7 @@ pub(crate) fn list(
         Ok(ListAnswer::Listing(listing)) => Ok(listing),
         Ok(ListAnswer::TooLarge) => Err(Refusal::TooLarge),
         Ok(ListAnswer::Malformed) => Err(Refusal::Malformed),
+        Ok(ListAnswer::Encrypted) => Err(Refusal::Encrypted),
         Err(_) => Err(Refusal::Crashed),
     }
 }
@@ -318,6 +324,7 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                 Ok(listing) => ListAnswer::Listing(listing),
                 Err(Stop::Limit) => ListAnswer::TooLarge,
                 Err(Stop::Invalid | Stop::Eof) => ListAnswer::Malformed,
+                Err(Stop::Encrypted) => ListAnswer::Encrypted,
             };
             serde_json::to_writer(&mut stdout, &answer)?;
         }

@@ -59,6 +59,16 @@ impl<R: Read> Inflated<MultiGzDecoder<BufReader<R>>> {
     }
 }
 
+impl<D: Read> Inflated<D> {
+    /// A tar as its decoder gives it.
+    pub(crate) fn new(decoder: D, limit: u64) -> Self {
+        Self {
+            decoder,
+            left: limit,
+        }
+    }
+}
+
 impl<D: Read> Stream for Inflated<D> {
     fn check_read(&self, len: u64) -> Parsed<()> {
         if len > self.left {

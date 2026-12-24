@@ -246,7 +246,7 @@ pub(crate) fn content(
     }
 }
 
-fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> {
+pub(crate) fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> {
     if flags & UTF8_FLAG != 0 {
         String::from_utf8_lossy(&name[..name.len().min(most)])
     } else if let Ok(name) = std::str::from_utf8(name) {
@@ -390,7 +390,7 @@ fn zip64_end(source: &mut Source<'_, impl Read + Seek>, at: u64) -> Parsed<(u64,
     Ok((le64(&record, 48), le64(&record, 40), count, at))
 }
 
-fn dos_date(date: u16, clock: u16) -> Option<i64> {
+pub(crate) fn dos_date(date: u16, clock: u16) -> Option<i64> {
     let year = 1980 + i32::from(date >> 9);
     let month = time::Month::try_from(((date >> 5) & 15) as u8).ok()?;
     let date = time::Date::from_calendar_date(year, month, (date & 31) as u8).ok()?;

@@ -5,6 +5,13 @@
 //! the folders, the search and the bounds from them, the same for every
 //! container. Like the format readers, this runs only in the helper process.
 
+pub(crate) mod deb;
+mod fields;
+mod packed;
+pub(crate) mod pkg;
+pub(crate) mod rar;
+pub(crate) mod seven;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -58,9 +65,28 @@ const CONTAINERS: &[Container] = &[
             tar::walk(tar::Inflated::gzip(file, u64::MAX), tree)
         },
     },
+    // From here on the names are listed and no entry opens.
+    Container {
+        name: "7z",
+        walk: |file, tree| seven::walk(within(file, u64::MAX), tree),
+    },
+    Container {
+        name: "rar",
+        walk: |file, tree| rar::walk(within(file, u64::MAX), tree),
+    },
+    Container {
+        name: "pkg",
+        walk: |file, tree| pkg::walk(within(file, u64::MAX), tree),
+    },
+    Container {
+        name: "deb",
+        walk: |file, tree| deb::walk(within(file, u64::MAX), tree),
+    },
 ];
 
-fn within(file: Source, limit: u64) -> archive::Source<'static, Box<dyn super::ReadSeek>> {
+type File = archive::Source<'static, Box<dyn super::ReadSeek>>;
+
+fn within(file: Source, limit: u64) -> File {
     archive::Source::new(file.inner, file.size, limit)
 }
 
@@ -218,6 +244,40 @@ impl Sink for Tree {
             modified_ms: entry.modified_ms.and_then(exact_time),
         };
         Ok(true)
+    }
+}
+
+/// A folder of the tree that takes the entries of an archive inside the
+/// archive.
+struct Under<'a> {
+    tree: &'a mut Tree,
+    text: &'a str,
+    stored: &'a [u8],
+    /// Whether any entry came.
+    pushed: bool,
+}
+
+impl<'a> Under<'a> {
+    fn new(tree: &'a mut Tree, text: &'a str, stored: &'a [u8]) -> Self {
+        Self {
+            tree,
+            text,
+            stored,
+            pushed: false,
+        }
+    }
+}
+
+impl Sink for Under<'_> {
+    const NAME_BYTES: usize = Tree::NAME_BYTES;
+
+    fn push(&mut self, entry: Entry<'_>) -> Parsed<bool> {
+        self.pushed = true;
+        self.tree.push(Entry {
+            name: &[self.text, entry.name].join("/"),
+            stored: &[self.stored, entry.stored].join(&b'/'),
+            ..entry
+        })
     }
 }
 

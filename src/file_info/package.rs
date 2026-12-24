@@ -77,7 +77,7 @@ fn zipped<T>(
     match read(archive::Source::new(reading, size, u64::MAX)) {
         Ok(value) => Ok(value),
         Err(Stop::Limit) => Err(source.too_large()),
-        Err(Stop::Invalid | Stop::Eof) => Err(Malformed),
+        Err(Stop::Invalid | Stop::Eof | Stop::Encrypted) => Err(Malformed),
     }
 }
 

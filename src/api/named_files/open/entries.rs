@@ -163,7 +163,7 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<String, Failure> {
         // The file-read slot is given back here, before the helper's own wait.
-        let (opened, container, question, pane, policy) = self.with_file(
+        let (opened, container, opens, question, pane, policy) = self.with_file(
             shared,
             lookup,
             trace,
@@ -176,10 +176,13 @@ impl OpenState {
                 let question = question(params, &pane.entry_ids, &policy.policy);
                 let prefix = opened.sniff_prefix()?;
                 let kind = media::sniff_level_two(&prefix, path, &opened);
-                let container = match kind.with_packages(path, &prefix) {
+                let kind = kind.with_packages(path, &prefix, opened.facts.size);
+                let container = match kind {
                     Sniffed::Archive(format) => listing::container(format.name()),
+                    Sniffed::Listed(container, _) => listing::container(container),
                     _ => None,
                 };
+                let opens = !matches!(kind, Sniffed::Listed(..));
                 if let Some(container) = container {
                     trace.kind = Some(PaneFileKind::Archive);
                     trace.container = Some(container.name);
@@ -188,7 +191,7 @@ impl OpenState {
                 // the file may be no archive any more.
                 let question = question?;
                 let container = container.ok_or(Failure::ArchiveMalformed)?;
-                Ok((opened, container, question, pane, policy))
+                Ok((opened, container, opens, question, pane, policy))
             },
         )?;
         let searched = matches!(question, Question::Search(_));
@@ -237,7 +240,7 @@ impl OpenState {
         let entries = shown
             .into_iter()
             .map(|(mut entry, path)| {
-                if !entry.secret {
+                if !entry.secret && (entry.dir || opens) {
                     entry.id = Some(
                         ids.remember(EntryKey {
                             file_id: params.file_id.clone(),
@@ -268,7 +271,9 @@ impl OpenState {
         listing.map_err(|refusal| match refusal {
             helper::Refusal::Timeout | helper::Refusal::TooLarge => Failure::ArchiveTooLarge,
             helper::Refusal::Malformed | helper::Refusal::Crashed => Failure::ArchiveMalformed,
-            helper::Refusal::Busy | helper::Refusal::Unavailable => Failure::Helper(refusal),
+            helper::Refusal::Busy | helper::Refusal::Unavailable | helper::Refusal::Encrypted => {
+                Failure::Helper(refusal)
+            }
         })
     }
 }

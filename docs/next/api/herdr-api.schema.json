@@ -13144,9 +13144,10 @@
           "type": "object"
         },
         "PaneFileListing": {
-          "description": "How a client reads an archive's contents. With `open` it lists them with `pane.file.entries`. Clients accept future words.",
+          "description": "How a client reads an archive's contents. It lists them with `pane.file.entries`. With `open` entries open, and with `names` they do not. Clients accept future words.",
           "examples": [
-            "open"
+            "open",
+            "names"
           ],
           "type": "string"
         },

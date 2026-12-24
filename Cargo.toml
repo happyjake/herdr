@@ -80,6 +80,10 @@ brotli-decompressor = "6.4.2"
 # YAML files as trees, read only in the file helper process. It gives events,
 # so the reader can stop an alias that repeats itself before it is copied.
 granit-parser = { version = "3.1.1", default-features = false }
+# The packings inside package files, read only in the file helper process: LZMA
+# and xz, and bzip2 on its pure Rust backend.
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
+bzip2 = "0.6.1"
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }

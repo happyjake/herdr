@@ -70,6 +70,24 @@ pub(super) fn starts_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
 }
 
+/// The container and media type of an archive that is listed and whose entries
+/// do not open.
+pub(super) fn listed(bytes: &[u8], path: &Path, size: u64) -> Option<(&'static str, &'static str)> {
+    use crate::file_info::listing::{deb, pkg, rar, seven};
+
+    if seven::matches(bytes, size) {
+        Some(("7z", "application/x-7z-compressed"))
+    } else if rar::matches(bytes) {
+        Some(("rar", "application/vnd.rar"))
+    } else if deb::matches(bytes) {
+        Some(("deb", "application/vnd.debian.binary-package"))
+    } else if pkg::matches(bytes) && has_extension(path, &["pkg", "mpkg"]) {
+        Some(("pkg", "application/x-xar"))
+    } else {
+        None
+    }
+}
+
 pub(super) fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension().is_some_and(|extension| {
         extensions
@@ -231,6 +249,7 @@ pub(super) fn ticket_kind(
         Sniffed::Raster(format) => (Image, format.media_type()),
         Sniffed::Image(format) => (Image, format.media_type()),
         Sniffed::Archive(format) => (PaneFileKind::Archive, format.media_type()),
+        Sniffed::Listed(_, media_type) => (PaneFileKind::Archive, media_type),
         Sniffed::Other(media_type) => (Other, media_type),
         Sniffed::Text => (Text, text_media_type(path)),
         Sniffed::Container(kind, media_type) => (kind, media_type),

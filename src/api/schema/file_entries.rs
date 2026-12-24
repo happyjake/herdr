@@ -51,6 +51,8 @@ pub struct PaneFileEntry {
 pub enum PaneFileListing {
     /// List with `pane.file.entries`. Entries open.
     Open,
+    /// List with `pane.file.entries`. Entries do not open.
+    Names,
     /// A future word received by a client.
     #[serde(other, skip_serializing)]
     Unknown,
@@ -64,8 +66,8 @@ impl schemars::JsonSchema for PaneFileListing {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "How a client reads an archive's contents. With `open` it lists them with `pane.file.entries`. Clients accept future words.",
-            "examples": ["open"]
+            "description": "How a client reads an archive's contents. It lists them with `pane.file.entries`. With `open` entries open, and with `names` they do not. Clients accept future words.",
+            "examples": ["open", "names"]
         })
     }
 }

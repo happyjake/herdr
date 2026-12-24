@@ -137,7 +137,7 @@ fn index(
         Ok(more) => more,
         Err(Stop::Limit) => true,
         Err(Stop::Eof) if cut && !index.entries.is_empty() => true,
-        Err(Stop::Invalid | Stop::Eof) => return None,
+        Err(Stop::Invalid | Stop::Eof | Stop::Encrypted) => return None,
     };
     Some(PaneFileArchive {
         format,
@@ -152,11 +152,15 @@ pub(crate) enum Stop {
     Invalid,
     Eof,
     Limit,
+    /// The names are behind a password.
+    Encrypted,
 }
 
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        if error.get_ref().is_some_and(|error| error.is::<ReadLimit>()) {
+        if error.get_ref().is_some_and(|error| error.is::<ReadLimit>())
+            || error.kind() == io::ErrorKind::OutOfMemory
+        {
             Self::Limit
         } else if error.kind() == io::ErrorKind::UnexpectedEof {
             Self::Eof
@@ -235,11 +239,25 @@ impl<R: Read + Seek> Source<'static, R> {
 }
 
 impl<R: Read + Seek> Source<'_, R> {
-    fn available(&self, at: u64) -> u64 {
-        self.left + (self.prefix.len() as u64).saturating_sub(at)
+    pub(crate) fn size(&self) -> u64 {
+        self.size
     }
 
-    fn read_at(&mut self, at: u64, bytes: &mut [u8]) -> Parsed<()> {
+    /// Where the next read starts that goes forward.
+    pub(crate) fn seek_to(&mut self, at: u64) -> Parsed<()> {
+        if at > self.size {
+            return Err(Stop::Eof);
+        }
+        self.position = at;
+        Ok(())
+    }
+
+    fn available(&self, at: u64) -> u64 {
+        self.left
+            .saturating_add((self.prefix.len() as u64).saturating_sub(at))
+    }
+
+    pub(crate) fn read_at(&mut self, at: u64, bytes: &mut [u8]) -> Parsed<()> {
         let end = at.checked_add(bytes.len() as u64).ok_or(Stop::Invalid)?;
         if end > self.size {
             return Err(Stop::Eof);
@@ -273,7 +291,9 @@ impl<R: Read + Seek> Read for Source<'_, R> {
         }
         self.read_at(self.position, &mut output[..count])
             .map_err(|stop| match stop {
-                Stop::Invalid | Stop::Eof => io::Error::from(io::ErrorKind::UnexpectedEof),
+                Stop::Invalid | Stop::Eof | Stop::Encrypted => {
+                    io::Error::from(io::ErrorKind::UnexpectedEof)
+                }
                 Stop::Limit => io::Error::other(ReadLimit),
             })?;
         Ok(count)

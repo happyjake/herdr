@@ -508,7 +508,7 @@ impl OpenState {
         };
         let listing = params.accepts("entries").then_some(PaneFileListing::Open);
         let kind = if listing.is_some() {
-            kind.with_packages(path, &prefix)
+            kind.with_packages(path, &prefix, file.size)
         } else {
             kind
         };
@@ -540,6 +540,16 @@ impl OpenState {
                     archive::preview(id, file, opened.file, &prefix, format, listing)?;
                 trace.kind = Some(kind);
                 return Ok(reply);
+            }
+            Sniffed::Listed(_, media_type) => {
+                file.kind = PaneFileKind::Archive;
+                file.media_type = media_type.into();
+                trace.kind = Some(file.kind);
+                let details = Details {
+                    listing: Some(PaneFileListing::Names),
+                    ..Details::default()
+                };
+                return encode_with(id, file, None, None, details);
             }
             Sniffed::Raster(format) => {
                 file.media_type = format.media_type().into();
@@ -744,21 +754,25 @@ enum Sniffed {
     Raster(raster::Format),
     Image(image::Format),
     Archive(PaneFileArchiveFormat),
+    /// An archive whose entries do not open, by its container and media type.
+    Listed(&'static str, &'static str),
     Other(&'static str),
     Container(PaneFileKind, &'static str),
 }
 
 impl Sniffed {
-    /// The same kind, with the packages that are zips told as archives.
-    fn with_packages(self, path: &Path, prefix: &[u8]) -> Self {
-        let package = matches!(self, Self::Other(_))
-            && media::starts_zip(prefix)
-            && media::has_extension(path, &["apk", "jar", "ipa"]);
-        if package {
-            Self::Archive(PaneFileArchiveFormat::Zip)
-        } else {
-            self
+    /// The same kind, with what only a client that lists entries is told is
+    /// an archive: the packages that are zips, and those listed by name alone.
+    fn with_packages(self, path: &Path, prefix: &[u8], size: u64) -> Self {
+        if !matches!(self, Self::Other(_)) {
+            return self;
         }
+        if media::starts_zip(prefix) && media::has_extension(path, &["apk", "jar", "ipa"]) {
+            return Self::Archive(PaneFileArchiveFormat::Zip);
+        }
+        media::listed(prefix, path, size).map_or(self, |(container, media_type)| {
+            Self::Listed(container, media_type)
+        })
     }
 
     /// The format whose info stands for a file of this kind. The kinds a
@@ -775,7 +789,9 @@ impl Sniffed {
             Self::Other(_) => {
                 crate::file_info::recognize(&name, prefix, size).filter(|format| !format.is_text())
             }
-            Self::Archive(_) => crate::file_info::recognize_archive(&name, prefix),
+            Self::Archive(_) | Self::Listed(..) => {
+                crate::file_info::recognize_archive(&name, prefix)
+            }
             Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
         }
     }
@@ -897,7 +913,7 @@ pub(super) fn commit_preview(
                 }
             }
             Sniffed::Image(format) => file.media_type = format.media_type().into(),
-            Sniffed::Archive(_) => {}
+            Sniffed::Archive(_) | Sniffed::Listed(..) => {}
             Sniffed::Other(media_type) => file.media_type = media_type.into(),
             Sniffed::Container(kind, media_type) => {
                 file.kind = kind;

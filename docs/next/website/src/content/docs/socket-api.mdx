@@ -2727,6 +2727,15 @@ object, and ZIP packages with `.apk`, `.jar`, or `.ipa` suffixes are
 `archive` too. An archive that does not read is still `other` with its
 `head_b64`. Commit files ignore `accept`.
 
+`listing: "names"` marks an archive whose entries are listed and never open:
+7z, RAR 4 and 5, a Debian package, and a flat installer package of macOS with
+the `.pkg` or `.mpkg` suffix. Without `accept: ["entries"]` these are `other`,
+as before. They list and search as below, but only a folder has an `id`. A
+Debian package shows the files it installs, and its control files under
+`DEBIAN`. An installer package shows its parts. Where the files it installs
+can be read, `Payload` is a folder of them, and `Scripts` one of its install
+scripts. Where they cannot, that part is a file with its `size`.
+
 Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
 the open to list the archive's top folder. Pass a folder's `id` as `dir` to
 list that folder, or text as `query` to search the whole archive. `dir` is
@@ -2741,12 +2750,14 @@ ignored beside a `query`, and an empty `query` is no query:
   "more": false }
 ```
 
-`container` is `zip`, `tar`, or `tar.gz`. `total` is the entry count a ZIP's
-index gives. Tar has no index, and a search reply has no `total`. Folders
+`container` is `zip`, `tar`, `tar.gz`, `7z`, `rar`, `pkg`, or `deb`. `total`
+is the entry count the index of a ZIP or a 7z gives. The others have no such
+index, and a search reply has no `total`. Folders
 come first, then files, each by name in byte order. Folders are made from
 the entries' paths, so an archive need not list them. `count` is how many
 files and folders a folder holds itself. A file has its inflated `size`, its
-`packed` size in a ZIP, and `modified_ms` when the archive gives them.
+`packed` size in a ZIP or a RAR and for the parts of an installer package,
+and `modified_ms` when the archive gives them.
 
 A search matches files and folders whose own name holds the query, not the
 names of the folders above them. It ignores case until the query holds a
@@ -2760,7 +2771,9 @@ download, or that its rest cannot be read. The reply then lists, counts, and
 searches the entries read until there, and their ids work like any others. It
 has no `total`. The field is absent for a whole archive. With
 `accept: ["entries"]`, an open names such a file an `archive` when at least
-one entry can be read.
+one entry can be read. A RAR and the two packages can be cut the same way,
+and one volume of a RAR is cut when a file continues in another. A 7z keeps
+its names at its end, so one that ended early is `other`.
 
 `name` and `path` are display text, cleaned as the archive index above is,
 and never name a file on disk. `.` and `..` in a stored path are followed inside the archive
@@ -2784,7 +2797,9 @@ cannot be opened, and the methods that take a `file_id` answer
 Each listing runs like the read of a file's info: in a separate process,
 within five seconds counted from the request, two at a time. The server
 reads at most 64 MiB for a ZIP's index. It reads a tar from its start for
-every listing. An open's refusals also apply.
+every listing, and the packed file lists of a Debian or an installer package
+too. Of a 7z it reads the header, at most 32 MiB, and of a RAR the headers
+between the files. An open's refusals also apply.
 
 | Error code | Meaning |
 | --- | --- |
@@ -2792,6 +2807,7 @@ every listing. An open's refusals also apply.
 | `entry_refused` | The folder now has a secret's shape. |
 | `archive_too_large` | The archive could not be read within the limits. The server never sends a part of the list instead. |
 | `archive_malformed` | The file does not read as an archive, or it ended before its first entry. |
+| `archive_encrypted` | The 7z or RAR hides its names behind a password. One that encrypts only its contents is listed. |
 | `helper_unavailable` | The server could not start its own program, as for a file's info. |
 | `file_changed` | The version is stale, or `dir` belongs to another version. Open the file again. |
 
