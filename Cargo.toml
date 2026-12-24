@@ -70,6 +70,11 @@ ruzstd = { version = "0.8.3", default-features = false, features = ["std"] }
 zune-jpeg = { version = "0.5.15", default-features = false }
 # XML plists, read only in the file helper process.
 quick-xml = { version = "0.43.0", default-features = false }
+# Font files, read only in the file helper process: their tables and outlines,
+# the picture of a line of text, and the one compression WOFF2 uses.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "variable-fonts"] }
+ab_glyph_rasterizer = "0.1.10"
+brotli-decompressor = "6.4.2"
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }

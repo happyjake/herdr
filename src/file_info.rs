@@ -8,6 +8,7 @@
 mod class;
 mod dex;
 mod elf;
+mod font;
 pub(crate) mod helper;
 mod links;
 pub(crate) mod listing;
@@ -101,6 +102,13 @@ const FORMATS: &[Format] = &[
         matches: wasm::matches,
         info_first: false,
         read: wasm::read,
+    },
+    Format {
+        name: "font",
+        endings: &[".ttf", ".otf", ".ttc", ".woff", ".woff2"],
+        matches: font::matches,
+        info_first: false,
+        read: font::read,
     },
 ];
 
