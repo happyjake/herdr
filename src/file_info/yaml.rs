@@ -267,16 +267,59 @@ impl Tree {
     }
 }
 
-/// A tag that is not one of YAML's own.
-fn own_tag(tag: Option<&Tag>) -> Option<String> {
-    let tag = tag.filter(|tag| !tag.is_yaml_core_schema())?;
+/// The types of YAML's own tag repository. They say how to read a node, and the
+/// tree shows it read.
+const YAML_TYPES: [&str; 15] = [
+    "binary",
+    "bool",
+    "float",
+    "int",
+    "map",
+    "merge",
+    "null",
+    "omap",
+    "pairs",
+    "seq",
+    "set",
+    "str",
+    "timestamp",
+    "value",
+    "yaml",
+];
+
+/// What a tag says, however it is written.
+enum Meaning {
+    Yaml(&'static str),
+    /// The file's own, as `!name`, `!!name` or a whole URI.
+    Own(String),
+}
+
+fn meaning(tag: &Tag) -> Option<Meaning> {
     let name = format!("{}{}", tag.handle(), tag.suffix());
     // A bare `!` only says that a scalar is text.
-    (name != "!").then_some(name)
+    if name == "!" {
+        return None;
+    }
+    let Some(short) = name.strip_prefix("tag:yaml.org,2002:") else {
+        return Some(Meaning::Own(name));
+    };
+    let known = YAML_TYPES.into_iter().find(|known| *known == short);
+    Some(known.map_or_else(|| Meaning::Own(format!("!!{short}")), Meaning::Yaml))
+}
+
+/// A tag that is not one of YAML's own.
+fn own_tag(tag: Option<&Tag>) -> Option<String> {
+    match meaning(tag?)? {
+        Meaning::Own(name) => Some(name),
+        Meaning::Yaml(_) => None,
+    }
 }
 
 fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>) -> Value {
-    let core = tag.filter(|tag| tag.is_yaml_core_schema()).map(Tag::suffix);
+    let core = match tag.and_then(meaning) {
+        Some(Meaning::Yaml(name)) => Some(name),
+        _ => None,
+    };
     let value = match (core, tag, style) {
         (Some("binary"), ..) => data(&text),
         (Some("null" | "bool" | "int" | "float"), ..) | (None, None, ScalarStyle::Plain { .. }) => {
