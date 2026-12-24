@@ -42,7 +42,7 @@ pub(super) fn password_server(
     Process::spawn(&mut node)
 }
 
-fn passphrase_server(
+pub(super) fn passphrase_server(
     fixture: &Fixture,
     listener: &TcpListener,
     host: &Path,
@@ -76,7 +76,7 @@ fn passphrase_server(
     Process(Some(command.spawn().unwrap()))
 }
 
-fn keygen(fixture: &Fixture, path: &Path, passphrase: &str) {
+pub(super) fn keygen(fixture: &Fixture, path: &Path, passphrase: &str) {
     let mut command = Command::new("ssh-keygen");
     isolate(&mut command, &fixture.dir);
     let output = Process::spawn(
@@ -88,7 +88,7 @@ fn keygen(fixture: &Fixture, path: &Path, passphrase: &str) {
     assert!(output.status.success(), "could not make fixture key");
 }
 
-fn ssh_options(listener: &TcpListener) -> Vec<String> {
+pub(super) fn ssh_options(listener: &TcpListener) -> Vec<String> {
     [
         "-F",
         "/dev/null",
@@ -110,7 +110,7 @@ fn ssh_options(listener: &TcpListener) -> Vec<String> {
     .collect()
 }
 
-fn password_options() -> [&'static str; 6] {
+pub(super) fn password_options() -> [&'static str; 6] {
     [
         "-o",
         "PreferredAuthentications=password",

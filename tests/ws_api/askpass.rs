@@ -9,6 +9,9 @@ use super::*;
 
 #[path = "askpass_git.rs"]
 mod git;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "askpass_real.rs"]
+mod real;
 #[path = "askpass_ssh.rs"]
 mod ssh;
 
@@ -752,12 +755,22 @@ fn server_with_env(
     session: &str,
     extra: &[(&str, &Path)],
 ) -> (Process, PathBuf) {
+    server_with_config(fixture, executable, session, "", extra)
+}
+
+fn server_with_config(
+    fixture: &Fixture,
+    executable: &Path,
+    session: &str,
+    config: &str,
+    extra: &[(&str, &Path)],
+) -> (Process, PathBuf) {
     let socket = session_socket(fixture, session);
     let data = socket.ancestors().nth(3).unwrap();
     fs::create_dir_all(data).unwrap();
     fs::write(
         data.join("config.toml"),
-        "onboarding = false\n[terminal]\nshell_mode = 'non_login'\n",
+        format!("onboarding = false\n[terminal]\nshell_mode = 'non_login'\n{config}"),
     )
     .unwrap();
     let mut command = Command::new(executable);
