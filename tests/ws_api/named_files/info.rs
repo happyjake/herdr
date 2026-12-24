@@ -249,6 +249,38 @@ fn named_file_open_names_a_format_only_when_asked() {
 }
 
 #[test]
+fn named_file_info_reads_bytecode() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let files = [
+        ("counter.wasm", "wasm"),
+        ("Counter.class", "class"),
+        ("classes.dex", "dex"),
+    ];
+    for (name, format) in files {
+        plant(&fixture, name, &format!("../{format}/{name}"));
+    }
+    let marks = listed_here(&fixture, &pane, &files.map(|(name, _)| name));
+    for (name, format) in files {
+        let id = &marks[name];
+        let open = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2,"accept":["info"]}),
+        );
+        let file = &open["result"]["file"];
+        assert_eq!(file["kind"], "other", "{open}");
+        assert_eq!(file["format"], format, "{open}");
+        let version = file["version"].as_str().unwrap();
+        let info = fixture.request("pane.file.info", info_params(&pane, id, version));
+        let beside = fixture_path(&format!("../{format}/{name}.json"));
+        let mut expected: Value = serde_json::from_slice(&fs::read(beside).unwrap()).unwrap();
+        expected["type"] = "pane_file_info".into();
+        assert_eq!(info["result"], expected, "{name}");
+    }
+}
+
+#[test]
 fn named_file_info_refuses_as_an_open_does() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

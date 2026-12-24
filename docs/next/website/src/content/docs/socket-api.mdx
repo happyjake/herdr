@@ -2605,6 +2605,13 @@ date is ISO text, data is `<data, N bytes>`, and an integer past 2^53 or a
 number that is not finite is text. A keyed archive's reference is
 `{"CF$UID": N}`. A property list over 64 MiB is `info_too_large`.
 
+It reads compiled bytecode. For WebAssembly it gives the version, imports,
+exports, memories, and custom sections, and for a component the number of
+modules in it. For a Java class it gives the class name, super class, Java
+version, and counts of fields and methods. For an Android dex file it gives
+the version and counts of classes, methods, and strings. A dex file's
+methods include those it calls in other files.
+
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server
