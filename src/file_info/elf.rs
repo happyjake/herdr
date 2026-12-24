@@ -1,8 +1,9 @@
 //! ELF executables, libraries and object files.
 
-use super::links::{name, Links};
+use super::links::Links;
 use super::macho::Fields;
-use super::{Malformed, Source};
+use super::region::{Region, Texts};
+use super::{display, Malformed, Source};
 use crate::api::schema::{FormatInfo, InfoPart, InfoRow};
 
 const OBJECT: u16 = 1;
@@ -33,11 +34,16 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         2 => true,
         _ => return Err(Malformed),
     };
-    let header = source.bytes(0, class.pick(52, 64))?;
+    let header_size = class.pick(52, 64);
+    let header = source.bytes(0, header_size.into())?;
     let header = Fields {
         bytes: &header,
         big,
     };
+    let version = header.u32(20)?;
+    if ident[6] != 1 || version != 1 || header.u16(class.pick(40, 52))? != header_size {
+        return Err(Malformed);
+    }
     let kind = header.u16(16)?;
     let mut rows = vec![
         InfoRow::new("Format", class.pick("ELF 32-bit", "ELF 64-bit")),
@@ -97,12 +103,16 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         _ => "file",
     };
     if matches!(kind, EXECUTABLE | SHARED) {
+        let mut texts = Texts::default();
         let interpreter = segments
             .iter()
             .find(|segment| segment.kind == 3)
-            .map(|segment| name(source, segment.offset))
+            .map(|segment| {
+                let region = Region::new(source, segment.offset, segment.size)?;
+                texts.read(source, region).map(|text| display(&text))
+            })
             .transpose()?;
-        let dynamic = Dynamic::read(source, class, big, &segments, &mut links)?;
+        let dynamic = Dynamic::read(source, class, big, &segments, &mut texts, &mut links)?;
         // An executable that loads at any address has a library's type. Older
         // linkers do not mark it, but only a library gives itself a name.
         if dynamic.executable || (interpreter.is_some() && !dynamic.named) {
@@ -180,10 +190,11 @@ fn sections(
 ) -> Result<(Vec<Section>, First), Malformed> {
     let start = class.word(header, 32, 40)?;
     let entry = u64::from(header.u16(class.pick(46, 58))?);
-    if start == 0 || entry == 0 {
+    let count = header.u16(class.pick(48, 60))?;
+    if start == 0 && count == 0 {
         return Ok(Default::default());
     }
-    if entry < class.pick(40, 64) {
+    if start == 0 || entry != class.pick(40, 64) {
         return Err(Malformed);
     }
     let first = source.bytes(start, entry)?;
@@ -191,10 +202,13 @@ fn sections(
         bytes: &first,
         big: header.big,
     };
-    let count = match header.u16(class.pick(48, 60))? {
+    let count = match count {
         0 => class.word(first, 20, 32)?,
         count => count.into(),
     };
+    if count == 0 {
+        return Err(Malformed);
+    }
     let first = First {
         segments: first.u32(class.pick(28, 44))?,
     };
@@ -237,14 +251,15 @@ fn segments(
 ) -> Result<Vec<Segment>, Malformed> {
     let count = match header.u16(class.pick(44, 56))? {
         0 => return Ok(Vec::new()),
+        0xffff if first.segments == 0 => return Err(Malformed),
         0xffff => first.segments.into(),
         count => u64::from(count),
     };
     let entry = u64::from(header.u16(class.pick(42, 54))?);
-    if entry < class.pick(32, 56) {
+    let start = class.word(header, 28, 32)?;
+    if start == 0 || entry != class.pick(32, 56) {
         return Err(Malformed);
     }
-    let start = class.word(header, 28, 32)?;
     source
         .bytes(start, count * entry)?
         .chunks_exact(entry as usize)
@@ -276,41 +291,54 @@ impl Dynamic {
         class: Class,
         big: bool,
         segments: &[Segment],
+        texts: &mut Texts,
         links: &mut Links,
     ) -> Result<Self, Malformed> {
         let mut dynamic = Self::default();
         let Some(segment) = segments.iter().find(|segment| segment.kind == 2) else {
             return Ok(dynamic);
         };
-        let table = source.bytes(segment.offset, segment.size)?;
+        let table = Region::new(source, segment.offset, segment.size)?.bytes(source)?;
         let mut needed = Vec::new();
         let mut strings = None;
+        let mut strings_size = None;
+        let mut ended = false;
         for bytes in table.chunks_exact(class.pick(8, 16)) {
             let fields = Fields { bytes, big };
             let value = class.word(fields, 4, 8)?;
             match class.word(fields, 0, 0)? {
-                0 => break,
+                0 => {
+                    ended = true;
+                    break;
+                }
                 1 => needed.push(value),
                 5 => strings = Some(value),
+                10 => strings_size = Some(value),
                 14 => dynamic.named = true,
                 0x6fff_fffb => dynamic.executable = value & 0x0800_0000 != 0,
                 _ => {}
             }
         }
+        if !ended {
+            return Err(Malformed);
+        }
         if needed.is_empty() {
             return Ok(dynamic);
         }
-        let strings = strings.ok_or(Malformed)?;
-        let strings = segments
+        let (address, size) = strings.zip(strings_size).ok_or(Malformed)?;
+        let (segment, inside) = segments
             .iter()
             .filter(|segment| segment.kind == 1)
             .find_map(|segment| {
-                let inside = strings.checked_sub(segment.address)?;
-                (inside < segment.size).then(|| segment.offset.checked_add(inside))?
+                let inside = address.checked_sub(segment.address)?;
+                (inside < segment.size).then_some((segment, inside))
             })
             .ok_or(Malformed)?;
+        let strings = Region::new(source, segment.offset, segment.size)?
+            .after(inside)?
+            .first(size)?;
         for at in needed {
-            links.push(name(source, strings.checked_add(at).ok_or(Malformed)?)?);
+            links.add(&texts.read(source, strings.after(at)?)?);
         }
         Ok(dynamic)
     }
@@ -481,6 +509,110 @@ mod tests {
         ] {
             assert_eq!(cpu_name(machine, wide, big), name);
         }
+    }
+
+    fn patched(patches: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut file = APP.to_vec();
+        for (at, bytes) in patches {
+            file[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        file
+    }
+
+    /// The executable with another dynamic array and string table, and one
+    /// load segment that holds the whole file.
+    fn with_libraries(strings: &[u8], needed: &[u64]) -> Vec<u8> {
+        let mut file = APP.to_vec();
+        let table = file.len();
+        file.extend(strings);
+        let dynamic = file.len();
+        let entries = needed.iter().map(|&at| (1, at));
+        let ends = [(5, table as u64), (10, strings.len() as u64), (0, 0)];
+        for (tag, value) in entries.chain(ends) {
+            file.extend(u64::to_le_bytes(tag));
+            file.extend(value.to_le_bytes());
+        }
+        let size = file.len();
+        let mut put = |at: usize, value: usize| {
+            file[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        };
+        let segment = |kind: u8| {
+            (u64_at(APP, 32)..)
+                .step_by(56)
+                .find(|&at| APP[at..at + 4] == [kind, 0, 0, 0])
+                .unwrap()
+        };
+        put(segment(1) + 32, size);
+        put(segment(2) + 8, dynamic);
+        put(segment(2) + 32, size - dynamic);
+        file
+    }
+
+    #[test]
+    fn what_is_shown_lies_where_the_file_says() {
+        let mut accepted = Vec::new();
+        let mut check = |what: &str, file: &[u8]| {
+            if rows(file) != Err(Malformed) {
+                accepted.push(what.to_owned());
+            }
+        };
+        assert!(rows(&patched(&[])).is_ok());
+        for (what, patches) in [
+            (
+                "a library name past the string table",
+                &[(0x3c8, &[0xb4, 1][..])][..],
+            ),
+            ("an interpreter with no end", &[(0x98, &[1])]),
+            ("a dynamic array of no whole record", &[(0x1b0, &[7, 0])]),
+            ("a dynamic array with no end", &[(0x1b0, &[0xd0, 0])]),
+            ("program headers with no place", &[(0x20, &[0])]),
+            ("program headers of another size", &[(0x36, &[64])]),
+            ("a program header count left out", &[(0x38, &[0xff, 0xff])]),
+            ("sections of no size", &[(0x3a, &[0])]),
+            ("sections with no place", &[(0x28, &[0, 0])]),
+            ("a section count left out", &[(0x3c, &[0])]),
+            ("no version", &[(6, &[0])]),
+            ("another version", &[(20, &[2])]),
+            ("a header of another size", &[(52, &[52])]),
+        ] {
+            check(what, &patched(patches));
+        }
+        for (what, tag) in [("place", 5), ("size", 10)] {
+            let mut file = APP.to_vec();
+            retag(&mut file, tag, 0x6fff_0000);
+            check(&format!("a string table with no {what}"), &file);
+        }
+        let mut file = with_libraries(b"\0a.so\0", &[1]);
+        assert_eq!(value(&file, "Links").unwrap(), "1 library");
+        let size = file.len() - 24;
+        file[size..size + 8].copy_from_slice(&4096_u64.to_le_bytes());
+        check("a string table past its segment", &file);
+        let mut zeros = vec![0; 64];
+        zeros[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        check("a magic number and zeros", &zeros);
+        assert_eq!(accepted, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_library_named_many_times_is_read_once() {
+        let file = with_libraries(b"\0a.so\0", &[1; 20_000]);
+        assert_eq!(value(&file, "Links").unwrap(), "1 library");
+    }
+
+    #[test]
+    fn libraries_past_what_an_info_holds_are_counted_once() {
+        let strings = (0..260)
+            .map(|index| format!("{index:04}{}\0", "n".repeat(4000)))
+            .collect::<String>();
+        let needed: Vec<_> = (0..260).chain([259, 0]).map(|index| index * 4005).collect();
+        let file = with_libraries(strings.as_bytes(), &needed);
+        let info = read(&mut Source::new(std::io::Cursor::new(file.clone())).unwrap()).unwrap();
+        assert_eq!(value(&file, "Links").unwrap(), "260 libraries");
+        let InfoPart::List { items, total, .. } = &info.pages["links"].parts[0] else {
+            panic!();
+        };
+        assert!(items.len() < 260);
+        assert_eq!(*total, Some(260));
     }
 
     #[test]

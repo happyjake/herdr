@@ -11,6 +11,7 @@ mod links;
 mod macho;
 mod pe;
 mod plist;
+mod region;
 #[cfg(debug_assertions)]
 mod test_formats;
 

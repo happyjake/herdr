@@ -1,7 +1,8 @@
 //! Windows PE executables and libraries.
 
-use super::links::{name, Links};
+use super::links::Links;
 use super::macho::{signature::signer, Fields};
+use super::region::{Region, Texts};
 use super::{Malformed, Source};
 use crate::api::schema::{FormatInfo, InfoPart, InfoRow};
 
@@ -13,6 +14,9 @@ const CERTIFICATES: u32 = 4;
 const DEBUG: u32 = 6;
 const DELAYED_IMPORTS: u32 = 13;
 const MANAGED: u32 = 14;
+
+/// The most sections Windows loads.
+const MAX_SECTIONS: u16 = 96;
 
 pub(super) fn matches(head: &[u8]) -> bool {
     let start = Fields::little(head).u32(0x3c).map(|start| start as usize);
@@ -33,36 +37,27 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let image = Image::read(source, start + 24, header.u16(6)?, header.u16(20)?)?;
 
     let mut links = Links::default();
-    if let Some((address, _)) = image.directory(IMPORTS)? {
-        let mut at = image.offset(address).ok_or(Malformed)?;
+    let mut texts = Texts::default();
+    for (directory, record) in [(IMPORTS, 20), (DELAYED_IMPORTS, 32)] {
+        let Some(table) = image.directory(source, directory)? else {
+            continue;
+        };
+        let table = table.bytes(source)?;
+        let mut records = table.chunks_exact(record);
         loop {
-            let entry = source.bytes(at, 20)?;
-            let entry = Fields::little(&entry);
-            let address = entry.u32(12)?;
-            if address == 0 || entry.u32(16)? == 0 {
+            // The list ends at a record of zeros, inside its table.
+            let record = records.next().ok_or(Malformed)?;
+            if record.iter().all(|&byte| byte == 0) {
                 break;
             }
-            let offset = image.offset(address).ok_or(Malformed)?;
-            links.push(name(source, offset)?);
-            at += 20;
-        }
-    }
-    if let Some((address, _)) = image.directory(DELAYED_IMPORTS)? {
-        let mut at = image.offset(address).ok_or(Malformed)?;
-        loop {
-            let entry = source.bytes(at, 32)?;
-            let entry = Fields::little(&entry);
-            let mut address = entry.u32(4)?;
-            if address == 0 {
-                break;
-            }
-            // Old linkers wrote whole addresses here.
-            if entry.u32(0)? & 1 == 0 {
+            let record = Fields::little(record);
+            let mut address = record.u32(if directory == IMPORTS { 12 } else { 4 })?;
+            // Old linkers wrote whole addresses in the delayed list.
+            if directory == DELAYED_IMPORTS && record.u32(0)? & 1 == 0 {
                 address = address.wrapping_sub(image.base);
             }
-            let offset = image.offset(address).ok_or(Malformed)?;
-            links.push(name(source, offset)?);
-            at += 32;
+            let name = image.region(source, address)?;
+            links.add(&texts.read(source, name)?);
         }
     }
 
@@ -73,7 +68,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     } else {
         cpu_name(machine).map_or_else(|| format!("CPU {machine:#x}"), str::to_owned)
     };
-    let timestamp = if image.is_reproducible(source) {
+    let timestamp = if image.is_reproducible(source)? {
         // The linker put a hash of the file where the time goes.
         "none (reproducible build)".into()
     } else {
@@ -90,17 +85,10 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             InfoRow::new("Timestamp", timestamp),
         ],
     }];
-    // Unlike every other directory, this one gives a place in the file.
-    if let Some((offset, _)) = image.directory(CERTIFICATES)? {
-        let len = Fields::little(&source.bytes(offset.into(), 8)?).u32(0)?;
-        let len = len.checked_sub(8).ok_or(Malformed)?;
-        let message = source.bytes(u64::from(offset) + 8, len.into())?;
+    if let Some(rows) = image.signature(source)? {
         parts.push(InfoPart::Rows {
             title: Some("Signature".into()),
-            rows: vec![InfoRow::new(
-                "Signed by",
-                signer(&message).unwrap_or_else(|| "unreadable certificate".into()),
-            )],
+            rows,
         });
     }
     let mut info = FormatInfo {
@@ -131,6 +119,9 @@ struct Section {
 
 impl Image {
     fn read(source: &mut Source, start: u64, count: u16, len: u16) -> Result<Self, Malformed> {
+        if count > MAX_SECTIONS {
+            return Err(Malformed);
+        }
         let header = source.bytes(start, len.into())?;
         let fields = Fields::little(&header);
         let wide = match fields.u16(0)? {
@@ -168,65 +159,119 @@ impl Image {
         })
     }
 
-    /// The address and size of one of the tables the header lists.
-    fn directory(&self, index: u32) -> Result<Option<(u32, u32)>, Malformed> {
+    /// The address and size the header gives for one of its tables.
+    fn entry(&self, index: u32) -> Result<Option<(u32, u32)>, Malformed> {
         let fields = Fields::little(&self.header);
         let count = if self.wide { 108 } else { 92 };
         if index >= fields.u32(count)? {
             return Ok(None);
         }
         let at = count + 4 + index as usize * 8;
-        let (address, size) = (fields.u32(at)?, fields.u32(at + 4)?);
-        Ok((address != 0 && size != 0).then_some((address, size)))
+        match (fields.u32(at)?, fields.u32(at + 4)?) {
+            (0, 0) => Ok(None),
+            (0, _) => Err(Malformed),
+            entry => Ok(Some(entry)),
+        }
     }
 
-    /// Where in the file the byte at an address in memory comes from.
-    fn offset(&self, address: u32) -> Option<u64> {
-        self.sections
+    /// Where one of the header's tables lies in the file.
+    fn directory(&self, source: &Source, index: u32) -> Result<Option<Region>, Malformed> {
+        self.entry(index)?
+            .map(|(address, size)| self.region(source, address)?.first(size.into()))
+            .transpose()
+    }
+
+    /// Where in the file the bytes at an address in memory come from, up to
+    /// the end of their section.
+    fn region(&self, source: &Source, address: u32) -> Result<Region, Malformed> {
+        let headers = Section {
+            address: 0,
+            offset: 0,
+            size: self.headers_size,
+        };
+        let (section, inside) = self
+            .sections
             .iter()
+            .chain([&headers])
             .find_map(|section| {
                 let inside = address.checked_sub(section.address)?;
-                (inside < section.size).then(|| u64::from(section.offset) + u64::from(inside))
+                (inside < section.size).then_some((section, inside))
             })
-            .or_else(|| (address < self.headers_size).then(|| address.into()))
+            .filter(|_| address != 0)
+            .ok_or(Malformed)?;
+        Region::new(source, section.offset.into(), section.size.into())?.after(inside.into())
+    }
+
+    /// Who the first signature names, when the file carries certificates.
+    fn signature(&self, source: &mut Source) -> Result<Option<Vec<InfoRow>>, Malformed> {
+        const SIGNED_DATA: u16 = 2;
+
+        // Unlike every other table, this one gives a place in the file.
+        let Some((offset, size)) = self.entry(CERTIFICATES)? else {
+            return Ok(None);
+        };
+        let table = Region::new(source, offset.into(), size.into())?.bytes(source)?;
+        let mut rest = table.as_slice();
+        let mut message = None;
+        while !rest.is_empty() {
+            let fields = Fields::little(rest);
+            let (len, kind) = (fields.u32(0)? as usize, fields.u16(6)?);
+            let record = rest.get(8..len).ok_or(Malformed)?;
+            if kind == SIGNED_DATA && message.is_none() {
+                message = Some(record);
+            }
+            // Records start at multiples of eight.
+            rest = rest.get(len.next_multiple_of(8)..).unwrap_or_default();
+        }
+        if table.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(match message.and_then(signer) {
+            Some(name) => vec![InfoRow::new("Signed by", name)],
+            None => vec![InfoRow::new("Signed by", "unreadable certificate")],
+        }))
     }
 
     /// A .NET program in portable code carries a 32-bit x86 header and runs on
     /// every CPU, unless it asks for a 32-bit one.
     fn runs_on_any_cpu(&self, source: &mut Source) -> Result<bool, Malformed> {
+        const HEADER_BYTES: u32 = 72;
         const PORTABLE: u32 = 0x1;
         const NEEDS_32_BIT: u32 = 0x2;
         const PREFERS_32_BIT: u32 = 0x2_0000;
 
-        let Some((address, _)) = self.directory(MANAGED)? else {
+        let Some(header) = self.directory(source, MANAGED)? else {
             return Ok(false);
         };
-        let offset = self.offset(address).ok_or(Malformed)?;
-        let flags = Fields::little(&source.bytes(offset, 20)?).u32(16)?;
+        let header = header.first(HEADER_BYTES.into())?.bytes(source)?;
+        let header = Fields::little(&header);
+        if header.u32(0)? < HEADER_BYTES {
+            return Err(Malformed);
+        }
+        let flags = header.u32(16)?;
         Ok(flags & PORTABLE != 0 && (flags & NEEDS_32_BIT == 0 || flags & PREFERS_32_BIT != 0))
     }
 
-    fn is_reproducible(&self, source: &mut Source) -> bool {
+    fn is_reproducible(&self, source: &mut Source) -> Result<bool, Malformed> {
         const REPRODUCIBLE: u32 = 16;
 
-        let Ok(Some((address, size))) = self.directory(DEBUG) else {
-            return false;
+        let Some(table) = self.directory(source, DEBUG)? else {
+            return Ok(false);
         };
-        let Some(entries) = self
-            .offset(address)
-            .and_then(|offset| source.bytes(offset, size.into()).ok())
-        else {
-            return false;
-        };
-        entries
-            .chunks_exact(28)
-            .any(|entry| Fields::little(entry).u32(12) == Ok(REPRODUCIBLE))
+        let table = table.bytes(source)?;
+        let records = table.chunks_exact(28);
+        if !records.remainder().is_empty() {
+            return Err(Malformed);
+        }
+        Ok(records
+            .into_iter()
+            .any(|record| Fields::little(record).u32(12) == Ok(REPRODUCIBLE)))
     }
 }
 
 fn timestamp(seconds: u32) -> String {
     match time::OffsetDateTime::from_unix_timestamp(seconds.into()) {
-        Ok(at) if seconds != 0 => format!(
+        Ok(at) if !matches!(seconds, 0 | u32::MAX) => format!(
             "{}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
             at.year(),
             u8::from(at.month()),
@@ -328,7 +373,9 @@ mod tests {
             let mut file = DLL.to_vec();
             // Put the .NET header over the text of the DOS program.
             let directory = start(&file) + 24 + 96 + 14 * 8;
-            file[directory..directory + 8].copy_from_slice(&[0x40, 0, 0, 0, 20, 0, 0, 0]);
+            file[directory..directory + 8].copy_from_slice(&[0x40, 0, 0, 0, 72, 0, 0, 0]);
+            file[0x40] = 72;
+            file[0x41..0x44].fill(0);
             file[0x50..0x54].copy_from_slice(&flags.to_le_bytes());
             assert_eq!(value(&file, "CPU").unwrap(), cpu, "{flags:#x}");
         }
@@ -349,6 +396,98 @@ mod tests {
         }
     }
 
+    fn patched(file: &[u8], patches: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut file = file.to_vec();
+        for (at, bytes) in patches {
+            file[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        file
+    }
+
+    #[test]
+    fn what_is_shown_lies_where_the_file_says() {
+        let mut accepted = Vec::new();
+        for (what, file, patches) in [
+            (
+                "imports of no whole record",
+                APP,
+                &[(0x10c, &[1, 0][..])][..],
+            ),
+            ("imports with no end", APP, &[(0x10c, &[40, 0])]),
+            ("an import with no name", APP, &[(0x680, &[0; 4])]),
+            ("delayed imports of no whole record", APP, &[(0x16c, &[1])]),
+            ("delayed imports with no end", APP, &[(0x16c, &[32])]),
+            (
+                "a name that runs out of its section",
+                APP,
+                &[(0x680, &[0xff, 0x21]), (0x7ff, b"X")],
+            ),
+            ("a signature past its table", APP, &[(0x124, &[8, 0])]),
+            (
+                "a .NET header of one byte",
+                DLL,
+                &[(0x160, &[0x40, 0, 0, 0, 1])],
+            ),
+            ("half a debug record", DLL, &[(0x124, &[27])]),
+            (
+                "debug records of no section",
+                DLL,
+                &[(0x120, &[0, 0, 0xff])],
+            ),
+        ] {
+            assert!(info_of(file).is_ok());
+            if info_of(&patched(file, patches)) != Err(Malformed) {
+                accepted.push(what);
+            }
+        }
+        assert_eq!(accepted, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn the_import_list_ends_at_an_empty_record() {
+        // The second field an import may leave empty, its address table.
+        let file = patched(APP, &[(0x684, &[0; 4])]);
+        assert_eq!(value(&file, "Links").unwrap(), "3 libraries");
+    }
+
+    #[test]
+    fn the_signer_comes_from_a_record_of_signed_data() {
+        const X509: u8 = 1;
+        let only = patched(APP, &[(0xe06, &[X509])]);
+        assert_eq!(value(&only, "Signed by").unwrap(), "unreadable certificate");
+
+        // Another record before it, whose length is no multiple of eight.
+        let mut file = APP[..0xe00].to_vec();
+        file.extend([12, 0, 0, 0, 0, 2, X509, 0, 1, 2, 3, 4, 0, 0, 0, 0]);
+        file.extend(&APP[0xe00..]);
+        let size = (file.len() - 0xe00) as u32;
+        let file = patched(&file, &[(0x124, &size.to_le_bytes())]);
+        assert_eq!(value(&file, "Signed by").unwrap(), "Example Corp");
+    }
+
+    #[test]
+    fn an_image_has_at_most_96_sections() {
+        const ROOM: u32 = 0x1000;
+        let with_sections = |count: u8| {
+            let start = start(APP);
+            let table = start + 24 + 240;
+            let own = usize::from(APP[start + 6]);
+            let end = table + own * 40;
+            let mut file = APP[..end].to_vec();
+            file.extend([0; ROOM as usize]);
+            file.extend(&APP[end..]);
+            file[start + 6] = count;
+            let places = (0..own).map(|index| table + index * 40 + 20);
+            for at in places.chain([start + 24 + 112 + 4 * 8]) {
+                let place = Fields::little(&file).u32(at).unwrap() + ROOM;
+                file[at..at + 4].copy_from_slice(&place.to_le_bytes());
+            }
+            info_of(&file)
+        };
+        assert_eq!(with_sections(96), info_of(APP));
+        assert_eq!(with_sections(97), Err(Malformed));
+    }
+
     #[test]
     fn any_cut_is_malformed() {
         for len in start(APP) + 4..APP.len() {
@@ -360,8 +499,10 @@ mod tests {
     fn a_time_that_was_left_out_is_not_shown_as_1970() {
         let mut file = APP.to_vec();
         let at = start(&file) + 8;
-        file[at..at + 4].fill(0);
-        assert_eq!(value(&file, "Timestamp").unwrap(), "none");
+        for absent in [0, 0xff] {
+            file[at..at + 4].fill(absent);
+            assert_eq!(value(&file, "Timestamp").unwrap(), "none");
+        }
     }
 
     #[test]

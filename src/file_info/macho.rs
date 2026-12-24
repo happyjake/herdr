@@ -2,9 +2,7 @@
 
 pub(super) mod signature;
 
-use std::collections::HashSet;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-
+use super::links::Links;
 use super::{Malformed, Names, Source};
 use crate::api::schema::{FormatInfo, InfoPage, InfoPart, InfoRow};
 use signature::Signature;
@@ -81,24 +79,6 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         })
         .collect::<Result<Vec<_>, Malformed>>()?;
     Ok(info("Mach-O universal", &slices, links.names))
-}
-
-/// The libraries all slices load, each once.
-#[derive(Default)]
-struct Links {
-    names: Names,
-    /// A hash of each, which stays small where the names would not.
-    seen: HashSet<u64>,
-}
-
-impl Links {
-    fn add(&mut self, name: &[u8]) {
-        let mut hasher = DefaultHasher::new();
-        name.hash(&mut hasher);
-        if self.seen.insert(hasher.finish()) {
-            self.names.push(name);
-        }
-    }
 }
 
 /// What one CPU's part of the file holds.
