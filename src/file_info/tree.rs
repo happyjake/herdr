@@ -9,7 +9,7 @@ use crate::api::schema::{FormatInfo, InfoPart};
 /// How deep an info's tree may nest.
 pub(super) const MAX_DEPTH: usize = 64;
 /// The most JSON a tree may take, with room left for the info around it.
-const MAX_TREE_BYTES: usize = MAX_INFO_BYTES - 1000;
+pub(super) const MAX_TREE_BYTES: usize = MAX_INFO_BYTES - 1000;
 /// The largest integer every JSON client holds exactly.
 const MAX_EXACT_INTEGER: u64 = 1 << 53;
 

@@ -2,7 +2,8 @@
 //!
 //! A tag of the file's own is an object with the tag as its one key. An alias
 //! is a copy of what its anchor names, so aliases alone can make a small file
-//! endless; they are paid for before they are copied.
+//! endless; they are paid for before they are copied. So is what is kept for an
+//! alias to copy.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -15,6 +16,11 @@ use super::tree::{self, Room};
 use super::{Malformed, Source};
 use crate::api::schema::FormatInfo;
 
+/// The most JSON one document may keep for its aliases. Anchored nodes side by
+/// side are never more than the tree itself, so only a file whose anchors lie
+/// inside each other can pass this.
+const MAX_KEPT_BYTES: usize = tree::MAX_TREE_BYTES;
+
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let text = tree::text(source)?;
     let text = tree::without_bom(&text);
@@ -22,6 +28,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         room: Room::new(),
         open: Vec::new(),
         anchors: HashMap::new(),
+        kept: 0,
         copied: 0,
         documents: Vec::new(),
     };
@@ -66,6 +73,8 @@ struct Tree {
     open: Vec<Open>,
     /// Finished nodes that have an anchor, and their length as JSON.
     anchors: HashMap<usize, (Value, usize)>,
+    /// The length of all of them.
+    kept: usize,
     /// How much of the tree is copies.
     copied: usize,
     documents: Vec<Value>,
@@ -141,7 +150,12 @@ impl Tree {
                 let value = self.copy(anchor_id, file_len)?;
                 self.finish(value, 0, None)?;
             }
-            // Where the stream and its documents start and end.
+            // An anchor ends with its document.
+            Event::DocumentStart { .. } => {
+                self.anchors.clear();
+                self.kept = 0;
+            }
+            // The ends of a document and of the stream.
             _ => {}
         }
         Ok(())
@@ -211,8 +225,12 @@ impl Tree {
             None => value,
         };
         if let Some(value) = value.as_ref().filter(|_| anchor != 0) {
-            self.anchors
-                .insert(anchor, (value.clone(), tree::encoded_len(value)));
+            let len = tree::encoded_len(value);
+            self.kept += len;
+            if self.kept > MAX_KEPT_BYTES {
+                return Err(Stop::TooLarge);
+            }
+            self.anchors.insert(anchor, (value.clone(), len));
         }
         let Some(open) = self.open.last_mut() else {
             self.documents.extend(value);
