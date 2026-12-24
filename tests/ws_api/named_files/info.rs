@@ -462,6 +462,40 @@ fn named_file_info_runs_two_helpers_and_leaves_the_file_reads_free() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn named_file_info_that_waited_uses_what_was_read_meanwhile() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    fs::write(fixture.home.join("late"), "\0herdr-test:late\n").unwrap();
+    fs::write(fixture.home.join("slow"), "\0herdr-test:sleep\n").unwrap();
+    let marks = listed_here(&fixture, &pane, &["late", "slow"]);
+    let params = |name: &str| {
+        let id = &marks[name];
+        info_params(&pane, id, &version(&fixture, &pane, id))
+    };
+    let (late, slow) = (params("late"), params("slow"));
+    let socket = socket(&fixture);
+    thread::scope(|scope| {
+        let slow = scope.spawn(|| slow_request(&socket, "pane.file.info", slow));
+        wait_for_helpers(&fixture, 1);
+        let first = scope.spawn(|| slow_request(&socket, "pane.file.info", late.clone()));
+        wait_for_helpers(&fixture, 2);
+        // Both turns are taken for the next second.
+        let second = slow_request(&socket, "pane.file.info", late.clone());
+        let first = first.join().unwrap();
+        assert_eq!(first["result"]["type"], "pane_file_info", "{first}");
+        assert_eq!(second["result"], first["result"]);
+        assert_eq!(code(&slow.join().unwrap()), "info_timeout");
+    });
+    let outcomes: Vec<_> = info_events(&fixture)
+        .iter()
+        .map(|event| event["outcome"].clone())
+        .collect();
+    assert_eq!(json!(outcomes), json!(["ok", "cached", "info_timeout"]));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn named_file_info_describes_the_file_the_server_judged() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

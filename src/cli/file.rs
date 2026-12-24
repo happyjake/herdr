@@ -68,7 +68,9 @@ fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let format = file_info::recognize(&name, &head)
         .ok_or(("info_unavailable", "no format reader takes this file"))?;
-    helper::info(format, file, deadline).map_err(|refusal| (refusal.code(), refusal.message()))
+    helper::turn(deadline)
+        .and_then(|turn| helper::info(&turn, format, file, deadline))
+        .map_err(|refusal| (refusal.code(), refusal.message()))
 }
 
 fn readable(info: &FormatInfo) -> String {

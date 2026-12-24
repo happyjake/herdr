@@ -2574,7 +2574,7 @@ version from them. An open's refusals also apply. Commit files return
 | `info_unavailable` | The server reads no format in this file. |
 | `info_malformed` | The file does not read as its format. |
 | `info_timeout` | The read took longer than its limit. |
-| `info_too_large` | The info is too large to send. |
+| `info_too_large` | The file takes too much reading, or its info is too large to send. |
 | `info_crashed` | The reading process stopped. |
 | `helper_unavailable` | The server could not start its own program for the read, or that program is now another build. Restart the server. |
 | `file_changed` | The version is stale, or the file changed during the read. Open it again. |

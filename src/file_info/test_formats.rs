@@ -1,5 +1,6 @@
 //! Formats only a debug build reads, for the ways a reader can fail.
 
+use std::io::Write as _;
 use std::time::Duration;
 
 use super::{Format, Malformed, Source};
@@ -27,7 +28,19 @@ pub(super) const FORMATS: &[Format] = &[
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:flood\n"),
         info_first: false,
-        read: |_| Ok(one_row("x".repeat(8 * 1024 * 1024))),
+        // Past the child's own checks, as a broken helper would.
+        read: |_| {
+            std::io::stdout().write_all(&vec![b'x'; 8 * 1024 * 1024])?;
+            Ok(one_row(String::new()))
+        },
+    },
+    // An answer that no cut makes small enough.
+    Format {
+        name: "test-large",
+        endings: &[],
+        matches: |head| head.starts_with(b"\0herdr-test:large\n"),
+        info_first: false,
+        read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 40))),
     },
     // Shows the file's bytes as they are a second after the reader started.
     Format {

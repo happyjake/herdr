@@ -119,10 +119,111 @@ fn any_cut_of_a_fixture_ends_in_an_answer() {
         .join("tests/fixtures/file-info/macho/universal-signed");
     let bytes = fs::read(fixture).unwrap();
     let dir = TempDir::new("cuts");
-    for len in (8..bytes.len()).step_by(bytes.len() / 24) {
+    let last = bytes.len() - 4..bytes.len();
+    for len in (8..bytes.len()).step_by(bytes.len() / 24).chain(last) {
         let path = dir.file("cut", &bytes[..len]);
         assert_eq!(refusal(&path), "info_malformed", "cut at {len}");
     }
+}
+
+/// A Mach-O fixture with words of it replaced, each at its place in the file.
+fn patched(name: &str, words: &[(usize, [u8; 4])]) -> Vec<u8> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho");
+    let mut bytes = fs::read(folder.join(name)).unwrap();
+    for (at, word) in words {
+        bytes[*at..at + 4].copy_from_slice(word);
+    }
+    bytes
+}
+
+#[test]
+fn a_macho_that_contradicts_its_own_lengths_is_malformed() {
+    let dir = TempDir::new("lengths");
+    let library = "libanswer.dylib";
+    let mut unterminated = patched("unsigned", &[]);
+    // The one library name, from its first byte to the end of its command.
+    unterminated[1336..1368].fill(b'n');
+    for (what, bytes) in [
+        // 14 load commands; the last one is the signature.
+        (
+            "a command left over",
+            patched(library, &[(16, 13_u32.to_le_bytes())]),
+        ),
+        (
+            "a short signature",
+            patched(library, &[(4212, 12_u32.to_be_bytes())]),
+        ),
+        (
+            "a short directory",
+            patched(library, &[(4232, 8_u32.to_be_bytes())]),
+        ),
+        (
+            "a long directory",
+            patched(library, &[(4232, 169_u32.to_be_bytes())]),
+        ),
+        (
+            "a name in the fixed fields",
+            patched("unsigned", &[(1320, 23_u32.to_le_bytes())]),
+        ),
+        (
+            "a name at the end",
+            patched("unsigned", &[(1320, 56_u32.to_le_bytes())]),
+        ),
+        ("a name with no end", unterminated),
+    ] {
+        assert_eq!(
+            refusal(&dir.file("damaged", &bytes)),
+            "info_malformed",
+            "{what}"
+        );
+    }
+    let whole = dir.file("whole", &patched(library, &[]));
+    assert_eq!(info(&whole).0, Some(0));
+}
+
+#[test]
+fn a_static_library_past_the_end_of_the_file_is_malformed() {
+    let dir = TempDir::new("archive");
+    let library = |size: u32| {
+        let words = [0xcafe_babe, 1, 0x0100_000c, 0, 28, size, 0];
+        let mut bytes: Vec<u8> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+        bytes.extend_from_slice(b"!<arch>\n");
+        bytes
+    };
+    assert_eq!(info(&dir.file("whole", &library(8))).0, Some(0));
+    for size in [4, 9] {
+        assert_eq!(
+            refusal(&dir.file("damaged", &library(size))),
+            "info_malformed",
+            "{size}"
+        );
+    }
+}
+
+#[test]
+fn a_file_that_takes_too_much_reading_is_too_large() {
+    let dir = TempDir::new("reading");
+    // Many CPUs may name one place, so a small file can ask for much reading.
+    let universal = |slices: u32| {
+        const COMMAND: u32 = 2 * 1024 * 1024;
+        let start = 8 + slices * 20;
+        let mut bytes: Vec<u8> = [0xcafe_babe, slices]
+            .into_iter()
+            .chain((0..slices).flat_map(|_| [0x0100_000c, 0, start, 32 + COMMAND, 0]))
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let header = [0xfeed_facf, 0x0100_000c, 0, 2, 1, COMMAND, 0, 0];
+        for word in header.into_iter().chain([0x7f, COMMAND]) {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize((start + 32 + COMMAND) as usize, 0);
+        bytes
+    };
+    assert_eq!(info(&dir.file("within", &universal(30))).0, Some(0));
+    assert_eq!(
+        refusal(&dir.file("beyond", &universal(40))),
+        "info_too_large"
+    );
 }
 
 #[test]
@@ -216,6 +317,7 @@ fn a_reader_that_fails_ends_in_its_own_refusal() {
     for (what, code) in [
         ("panic", "info_crashed"),
         ("flood", "info_too_large"),
+        ("large", "info_too_large"),
         ("sleep", "info_timeout"),
     ] {
         let path = dir.file(what, format!("\0herdr-test:{what}\n").as_bytes());
@@ -223,6 +325,22 @@ fn a_reader_that_fails_ends_in_its_own_refusal() {
     }
     let elapsed = started.elapsed().as_secs_f64();
     assert!((5.0..9.0).contains(&elapsed), "{elapsed}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_helper_that_speaks_another_protocol_is_unavailable() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/macho/unsigned");
+    assert_eq!(info(&path).0, Some(0));
+    let output = Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(["file", "info", path.to_str().unwrap(), "--json"])
+        .env("HERDR_TEST_FILE_HELPER_PROTOCOL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "helper_unavailable");
 }
 
 #[test]

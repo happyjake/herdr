@@ -23,10 +23,17 @@ impl Signature {
     ) -> Result<Self, Malformed> {
         let head = at(0, 12)?;
         let head = Fields::big(&head);
-        let count = head.u32(8)?;
+        let (whole, count) = (u64::from(head.u32(4)?), head.u32(8)?);
         if head.u32(0)? != SUPER_BLOB || count > MAX_BLOBS {
             return Err(Malformed);
         }
+        // The outer blob's own length bounds everything in it.
+        let mut at = |from: u64, len: u64| {
+            if from.checked_add(len).ok_or(Malformed)? > whole {
+                return Err(Malformed);
+            }
+            at(from, len)
+        };
         let index = at(12, u64::from(count) * 8)?;
         let mut hardened = None;
         let mut cms = None;
@@ -37,7 +44,8 @@ impl Signature {
                 CODE_DIRECTORY_SLOT => {
                     let directory = at(start, 16)?;
                     let directory = Fields::big(&directory);
-                    if directory.u32(0)? != CODE_DIRECTORY {
+                    let len = u64::from(directory.u32(4)?);
+                    if directory.u32(0)? != CODE_DIRECTORY || len < 16 || start + len > whole {
                         return Err(Malformed);
                     }
                     hardened = Some(directory.u32(12)? & HARDENED != 0);
@@ -113,6 +121,8 @@ struct Element<'a> {
 
 impl<'a> Element<'a> {
     const MAX_DEPTH: usize = 32;
+    /// A real message has a handful: its certificates, a name's parts.
+    const MAX_CHILDREN: usize = 1024;
 
     fn first(bytes: &'a [u8]) -> Option<Self> {
         Some(Self::next(bytes, Self::MAX_DEPTH)?.0)
@@ -151,6 +161,9 @@ impl<'a> Element<'a> {
         let mut children = Vec::new();
         let mut rest = self.body;
         while !rest.is_empty() {
+            if children.len() == Self::MAX_CHILDREN {
+                return None;
+            }
             let (child, after) = Self::next(rest, Self::MAX_DEPTH)?;
             children.push(child);
             rest = after;
@@ -244,6 +257,16 @@ mod tests {
                 Some("Example Signer")
             );
         }
+    }
+
+    #[test]
+    fn an_element_has_a_bounded_number_of_children() {
+        let children = |count: usize| {
+            let bytes = element(0x30, &[&[5, 0].repeat(count)], false);
+            Some(Element::first(&bytes)?.children()?.len())
+        };
+        assert_eq!(children(1024), Some(1024));
+        assert_eq!(children(1025), None);
     }
 
     #[test]

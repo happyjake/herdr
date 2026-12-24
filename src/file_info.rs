@@ -12,6 +12,8 @@ mod test_formats;
 
 use std::io::{self, Read, Seek, SeekFrom};
 
+use serde::Serialize;
+
 use crate::api::schema::{FormatInfo, InfoPart};
 
 /// How much of a file's start a format is recognized by.
@@ -20,6 +22,9 @@ pub(crate) const HEAD_BYTES: usize = 8192;
 const MAX_INFO_BYTES: usize = 1_000_000;
 /// The most bytes [`Source::bytes`] reads at once, whatever length a file claims.
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// The most bytes [`Source::bytes`] hands out in one run, all reads together.
+/// This bounds what a reader can hold, whatever counts and offsets a file claims.
+const READ_BUDGET: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct Format {
     /// The word clients see.
@@ -75,6 +80,11 @@ impl<T: Read + Seek> ReadSeek for T {}
 struct Source {
     inner: Box<dyn ReadSeek>,
     size: u64,
+    /// What is left of [`READ_BUDGET`].
+    left: u64,
+    /// The reader asked for more than was left. The run then ends as too
+    /// large, whatever the reader made of the refused read.
+    overdrawn: bool,
 }
 
 impl Source {
@@ -84,16 +94,23 @@ impl Source {
         Ok(Self {
             inner: Box::new(inner),
             size,
+            left: READ_BUDGET,
+            overdrawn: false,
         })
     }
 
     /// Exactly `len` bytes at `offset`. A range outside the file, or one too
     /// long to hold, is malformed: such a length comes from the file itself.
+    /// Every read counts against [`READ_BUDGET`], a repeated one too.
     fn bytes(&mut self, offset: u64, len: u64) -> Result<Vec<u8>, Malformed> {
         let end = offset.checked_add(len).ok_or(Malformed)?;
         if end > self.size || len > MAX_READ_BYTES {
             return Err(Malformed);
         }
+        self.left = self.left.checked_sub(len).ok_or_else(|| {
+            self.overdrawn = true;
+            Malformed
+        })?;
         self.inner.seek(SeekFrom::Start(offset))?;
         let mut bytes = vec![0; len as usize];
         self.inner.read_exact(&mut bytes)?;
@@ -117,12 +134,48 @@ fn display(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Cut the longest lists and tables until the info fits, keeping their totals.
-fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<()> {
+/// Names on their way into a list. It keeps no more than one info can carry
+/// and counts the rest, so a file cannot make it grow.
+#[derive(Default)]
+struct Names {
+    kept: Vec<String>,
+    kept_bytes: usize,
+    total: u64,
+}
+
+impl Names {
+    fn push(&mut self, name: &[u8]) {
+        // Each name's quotes and comma count too, so empty names add up.
+        self.kept_bytes = self.kept_bytes.saturating_add(name.len() + 3);
+        if self.kept_bytes <= MAX_INFO_BYTES {
+            self.kept.push(display(name));
+        }
+        self.total += 1;
+    }
+
+    fn into_list(self, title: Option<String>) -> InfoPart {
+        InfoPart::List {
+            title,
+            total: (self.total > self.kept.len() as u64).then_some(self.total),
+            items: self.kept,
+        }
+    }
+}
+
+/// An info as a reply carries it, with the reply's `type` beside its fields.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Sent<'a> {
+    PaneFileInfo(&'a FormatInfo),
+}
+
+/// Cut the longest lists and tables until the info, as it is sent, fits, and
+/// keep their totals. False when nothing is left to cut and it still does not.
+fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<bool> {
     loop {
-        let len = serde_json::to_vec(info)?.len();
+        let len = serde_json::to_vec(&Sent::PaneFileInfo(info))?.len();
         if len <= limit {
-            return Ok(());
+            return Ok(true);
         }
         // Room for the `total` a first cut adds.
         let excess = len - limit + 32;
@@ -146,8 +199,7 @@ fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<()> {
             }
         }
         let Some((_, sizes, part)) = longest.filter(|(_, sizes, _)| !sizes.is_empty()) else {
-            // Nothing is left to cut. The server refuses an answer this long.
-            return Ok(());
+            return Ok(false);
         };
         let mut freed = 0;
         let mut keep = sizes.len();
@@ -173,7 +225,7 @@ fn cut_to_fit(info: &mut FormatInfo, limit: usize) -> serde_json::Result<()> {
 }
 
 /// The length of each item in a JSON array, its comma included.
-fn encoded_sizes(items: &[impl serde::Serialize]) -> serde_json::Result<Vec<usize>> {
+fn encoded_sizes(items: &[impl Serialize]) -> serde_json::Result<Vec<usize>> {
     items
         .iter()
         .map(|item| Ok(serde_json::to_vec(item)?.len() + 1))
@@ -208,7 +260,7 @@ mod tests {
             )]
             .into(),
         };
-        cut_to_fit(&mut info, 3000).unwrap();
+        assert!(cut_to_fit(&mut info, 3000).unwrap());
         let len = serde_json::to_vec(&info).unwrap().len();
         assert!((2900..=3000).contains(&len), "{len}");
         assert_eq!(info.parts[0], list(3, None));
@@ -223,6 +275,37 @@ mod tests {
     }
 
     #[test]
+    fn an_info_is_measured_as_it_is_sent() {
+        let whole = FormatInfo {
+            format: "test".into(),
+            title: "Test".into(),
+            parts: vec![list(100, None)],
+            pages: Default::default(),
+        };
+        let sent = |info: &FormatInfo| {
+            let result = crate::api::schema::ResponseResult::PaneFileInfo(info.clone());
+            serde_json::to_vec(&result).unwrap().len()
+        };
+        let len = sent(&whole);
+        let mut info = whole.clone();
+        assert!(cut_to_fit(&mut info, len).unwrap());
+        assert_eq!(info, whole);
+        for limit in len - 40..len {
+            let mut info = whole.clone();
+            assert!(cut_to_fit(&mut info, limit).unwrap());
+            assert!(sent(&info) <= limit, "{limit}");
+        }
+        // Nothing in it can be cut.
+        let mut info = FormatInfo {
+            parts: Vec::new(),
+            ..whole
+        };
+        let len = sent(&info);
+        assert!(cut_to_fit(&mut info, len).unwrap());
+        assert!(!cut_to_fit(&mut info, len - 1).unwrap());
+    }
+
+    #[test]
     fn a_source_refuses_ranges_outside_the_file() {
         let mut source = Source::new(io::Cursor::new(b"0123456789".to_vec())).unwrap();
         assert_eq!(source.bytes(8, 2), Ok(b"89".to_vec()));
@@ -230,6 +313,35 @@ mod tests {
         for (offset, len) in [(8, 3), (11, 0), (u64::MAX, 2), (0, u64::MAX)] {
             assert_eq!(source.bytes(offset, len), Err(Malformed), "{offset} {len}");
         }
+    }
+
+    #[test]
+    fn a_source_hands_out_a_bounded_number_of_bytes() {
+        const PIECE: u64 = 1024 * 1024;
+        let piece = io::Cursor::new(vec![0; PIECE as usize]);
+        let mut source = Source::new(piece).unwrap();
+        for _ in 0..64 {
+            assert!(source.bytes(0, PIECE).is_ok());
+        }
+        assert!(!source.overdrawn);
+        assert_eq!(source.bytes(0, 1), Err(Malformed));
+        assert!(source.overdrawn);
+    }
+
+    #[test]
+    fn names_are_kept_only_as_far_as_an_info_can_carry_them() {
+        let list = |name: &[u8], count: usize| {
+            let mut names = Names::default();
+            (0..count).for_each(|_| names.push(name));
+            match names.into_list(None) {
+                InfoPart::List { items, total, .. } => (items.len(), total),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(list(b"name", 3), (3, None));
+        assert_eq!(list(&[b'n'; 997], 1000), (1000, None));
+        assert_eq!(list(&[b'n'; 997], 1500), (1000, Some(1500)));
+        assert_eq!(list(b"", 400_000), (333_333, Some(400_000)));
     }
 
     #[test]

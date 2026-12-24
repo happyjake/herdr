@@ -1,7 +1,7 @@
 //! The helper process: this program run once more, for one request about one file.
 //!
 //! The child gets the open file as its standard input and never a path. It
-//! answers on its standard output: a line naming its build, then the answer.
+//! answers on its standard output: a line naming its protocol, then the answer.
 //! The parent bounds how long it waits and how much it reads, and kills a
 //! child that overruns either.
 
@@ -22,6 +22,11 @@ pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
 /// How many helpers one process runs at once.
 const HELPERS: usize = 2;
 
+/// The shape of the conversation. Raise it whenever a request or an answer
+/// below changes shape, [`FormatInfo`] included: a server may start a program
+/// that was replaced under it, and must not misread its answer.
+const PROTOCOL: u32 = 1;
+
 /// What a child is asked, passed as one JSON argument.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +40,7 @@ enum Request {
 enum InfoAnswer {
     Info(FormatInfo),
     Malformed,
+    TooLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,16 +69,26 @@ impl Refusal {
         match self {
             Self::Busy => "the server is at its limit of format readers",
             Self::Timeout => "the file took too long to read",
-            Self::TooLarge => "the file's info is too large",
+            Self::TooLarge => "the file takes too much reading, or its info is too large",
             Self::Malformed => "the file does not read as its format",
             Self::Crashed => "the format reader stopped",
-            Self::Unavailable => "the file helper is missing or is another build",
+            Self::Unavailable => "the file helper is missing or is another program",
         }
     }
 }
 
+/// Wait for one of the turns to run a child. The turn ends when it is dropped.
+pub(crate) fn turn(deadline: Instant) -> Result<Turn, Refusal> {
+    let turn = TURNS.take(deadline).ok_or(Refusal::Busy)?;
+    if Instant::now() >= deadline {
+        return Err(Refusal::Timeout);
+    }
+    Ok(turn)
+}
+
 /// Read `file`'s info in a child process.
 pub(crate) fn info(
+    _turn: &Turn,
     format: &Format,
     file: std::fs::File,
     deadline: Instant,
@@ -85,11 +101,12 @@ pub(crate) fn info(
     match serde_json::from_slice(&body) {
         Ok(InfoAnswer::Info(info)) => Ok(info),
         Ok(InfoAnswer::Malformed) => Err(Refusal::Malformed),
+        Ok(InfoAnswer::TooLarge) => Err(Refusal::TooLarge),
         Err(_) => Err(Refusal::Crashed),
     }
 }
 
-/// Run one child to its end. Gives everything it wrote after its build line,
+/// Run one child to its end. Gives everything it wrote after its protocol line,
 /// at most `max_bytes`; an answer cut short by a crash comes back as it is.
 fn run(
     request: &Request,
@@ -97,7 +114,6 @@ fn run(
     deadline: Instant,
     max_bytes: usize,
 ) -> Result<Vec<u8>, Refusal> {
-    let _turn = TURNS.take(deadline).ok_or(Refusal::Busy)?;
     let executable = crate::api::server_executable_path().ok_or(Refusal::Unavailable)?;
     let request = serde_json::to_string(request).map_err(|_| Refusal::Unavailable)?;
     let mut command = crate::noninteractive_process::command(executable);
@@ -110,8 +126,8 @@ fn run(
     let mut child = KillOnDrop(command.spawn().map_err(|_| Refusal::Unavailable)?);
     let stdout = child.0.stdout.take().ok_or(Refusal::Unavailable)?;
 
-    let build_line = build_line();
-    let limit = build_line.len() + max_bytes;
+    let protocol_line = protocol_line(PROTOCOL);
+    let limit = protocol_line.len() + max_bytes;
     let (send, answer) = mpsc::channel();
     // Ends when the child does, which is no later than this function's return.
     crate::thread_spawn::spawn_named("herdr-file-helper", move || {
@@ -125,7 +141,7 @@ fn run(
         .map_err(|_| Refusal::Timeout)?
         .map_err(|_| Refusal::Crashed)?;
     let body = bytes
-        .strip_prefix(build_line.as_bytes())
+        .strip_prefix(protocol_line.as_bytes())
         .ok_or(Refusal::Unavailable)?;
     if body.len() > max_bytes {
         return Err(Refusal::TooLarge);
@@ -133,12 +149,20 @@ fn run(
     Ok(body.to_vec())
 }
 
-fn build_line() -> String {
-    let committed_at = crate::build_info::committed_at().map_or(0, |stamp| stamp.get());
-    format!(
-        "herdr {} {committed_at}\n",
-        crate::build_info::version().replace('\n', " ")
-    )
+fn protocol_line(protocol: u32) -> String {
+    format!("herdr file helper {protocol}\n")
+}
+
+/// The number a child says. A debug build can be told to say another one.
+fn spoken_protocol() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(protocol) = std::env::var("HERDR_TEST_FILE_HELPER_PROTOCOL")
+        .ok()
+        .and_then(|protocol| protocol.parse().ok())
+    {
+        return protocol;
+    }
+    PROTOCOL
 }
 
 struct KillOnDrop(Child);
@@ -160,7 +184,7 @@ struct Turns {
     freed: Condvar,
 }
 
-struct Turn(&'static Turns);
+pub(crate) struct Turn(&'static Turns);
 
 impl Turns {
     fn take(&'static self, deadline: Instant) -> Option<Turn> {
@@ -190,7 +214,7 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
         std::process::exit(1);
     })?;
     let mut stdout = io::stdout().lock();
-    stdout.write_all(build_line().as_bytes())?;
+    stdout.write_all(protocol_line(spoken_protocol()).as_bytes())?;
     stdout.flush()?;
     let [request] = args else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -201,11 +225,16 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                 .find(|known| known.name == format)
                 .ok_or(io::ErrorKind::InvalidInput)?;
             let file = crate::platform::named_file::standard_input()?;
-            let answer = match (format.read)(&mut Source::new(file)?) {
+            let mut source = Source::new(file)?;
+            let answer = match (format.read)(&mut source) {
+                _ if source.overdrawn => InfoAnswer::TooLarge,
                 Ok(mut info) => {
                     info.format = format.name.into();
-                    cut_to_fit(&mut info, MAX_INFO_BYTES)?;
-                    InfoAnswer::Info(info)
+                    if cut_to_fit(&mut info, MAX_INFO_BYTES)? {
+                        InfoAnswer::Info(info)
+                    } else {
+                        InfoAnswer::TooLarge
+                    }
                 }
                 Err(super::Malformed) => InfoAnswer::Malformed,
             };
@@ -213,4 +242,15 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
         }
     }
     stdout.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_with_no_time_left_is_a_timeout() {
+        assert_eq!(turn(Instant::now()).err(), Some(Refusal::Timeout));
+        assert!(turn(Instant::now() + TIME_LIMIT).is_ok());
+    }
 }

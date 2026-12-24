@@ -117,14 +117,12 @@ impl OpenState {
         if let Some(info) = self.infos.get(opened.facts, format) {
             return Ok((info, "cached"));
         }
-        let info = self.read_info(&opened, format, deadline);
+        let answer = self.read_info(&opened, format, deadline);
         // A write during the read explains any failure of it.
         if self.version(descriptor_facts(&opened.file)?)? != params.version {
             return Err(Failure::Changed);
         }
-        let info = info?;
-        self.infos.keep(opened.facts, info.clone());
-        Ok((info, "ok"))
+        answer
     }
 
     fn read_info(
@@ -132,9 +130,18 @@ impl OpenState {
         opened: &OpenedFile,
         format: &Format,
         deadline: Instant,
-    ) -> Result<FormatInfo, Failure> {
+    ) -> Result<(FormatInfo, &'static str), Failure> {
+        // Held until the info is kept, so the next in line finds it.
+        let turn = helper::turn(deadline).map_err(Failure::Helper)?;
+        if let Some(info) = self.infos.get(opened.facts, format) {
+            return Ok((info, "cached"));
+        }
         let file = opened.file.try_clone().map_err(|_| Failure::Refused)?;
-        helper::info(format, file, deadline).map_err(Failure::Helper)
+        let info = helper::info(&turn, format, file, deadline).map_err(Failure::Helper)?;
+        if descriptor_facts(&opened.file)? == opened.facts {
+            self.infos.keep(opened.facts, info.clone());
+        }
+        Ok((info, "ok"))
     }
 }
 

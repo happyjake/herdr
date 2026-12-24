@@ -2,7 +2,10 @@
 
 mod signature;
 
-use super::{display, Malformed, Source};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+use super::{Malformed, Names, Source};
 use crate::api::schema::{FormatInfo, InfoPage, InfoPart, InfoRow};
 use signature::Signature;
 
@@ -13,6 +16,9 @@ const THIN_64: u32 = 0xfeed_facf;
 /// A Java class starts like a universal file, and its version, from 45 up,
 /// stands where the number of CPUs does.
 const MAX_SLICES: u32 = 44;
+
+/// A file for two systems at once states two.
+const MAX_MINIMUMS: usize = 8;
 
 const EXECUTABLE: u32 = 2;
 /// The mark `strip` leaves, a local symbol of this type.
@@ -39,16 +45,20 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let head = Fields::big(&head);
     let magic = head.u32(0)?;
     let wide = magic == FAT_64;
+    let mut links = Links::default();
     if !wide && magic != FAT {
-        let slice = Slice::read(source, 0, source.size)?;
+        let slice = Slice::read(source, 0, source.size, &mut links)?;
         let format = if slice.wide {
             "Mach-O 64-bit"
         } else {
             "Mach-O 32-bit"
         };
-        return Ok(info(format, &[slice]));
+        return Ok(info(format, &[slice], links.names));
     }
     let count = head.u32(4)?;
+    if !(1..=MAX_SLICES).contains(&count) {
+        return Err(Malformed);
+    }
     let entry = if wide { 32 } else { 20 };
     let index = source.bytes(8, u64::from(count) * entry)?;
     let slices = index
@@ -60,16 +70,35 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
             } else {
                 (arch.u32(8)?.into(), arch.u32(12)?.into())
             };
+            let end = offset.checked_add(size).ok_or(Malformed)?;
+            if size < 8 || end > source.size {
+                return Err(Malformed);
+            }
             if source.bytes(offset, 8)? == *b"!<arch>\n" {
                 return Ok(Slice::static_library(arch.u32(0)?, arch.u32(4)?));
             }
-            Slice::read(source, offset, size)
+            Slice::read(source, offset, size, &mut links)
         })
         .collect::<Result<Vec<_>, Malformed>>()?;
-    if slices.is_empty() {
-        return Err(Malformed);
+    Ok(info("Mach-O universal", &slices, links.names))
+}
+
+/// The libraries all slices load, each once.
+#[derive(Default)]
+struct Links {
+    names: Names,
+    /// A hash of each, which stays small where the names would not.
+    seen: HashSet<u64>,
+}
+
+impl Links {
+    fn add(&mut self, name: &[u8]) {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        if self.seen.insert(hasher.finish()) {
+            self.names.push(name);
+        }
     }
-    Ok(info("Mach-O universal", &slices))
 }
 
 /// What one CPU's part of the file holds.
@@ -83,7 +112,6 @@ struct Slice {
 /// What a slice's load commands say.
 struct Loads {
     minimum: Vec<String>,
-    links: Vec<String>,
     build_id: Option<String>,
     stripped: bool,
     signature: Option<Signature>,
@@ -100,7 +128,12 @@ impl Slice {
         }
     }
 
-    fn read(source: &mut Source, start: u64, size: u64) -> Result<Self, Malformed> {
+    fn read(
+        source: &mut Source,
+        start: u64,
+        size: u64,
+        links: &mut Links,
+    ) -> Result<Self, Malformed> {
         let mut at = |offset: u64, len: u64| {
             if offset.checked_add(len).ok_or(Malformed)? > size {
                 return Err(Malformed);
@@ -122,7 +155,6 @@ impl Slice {
         let commands = at(if wide { 32 } else { 28 }, header.u32(20)?.into())?;
 
         let mut minimum = Vec::new();
-        let mut links = Vec::new();
         let mut build_id = None;
         let mut symbols = None;
         let mut locals = None;
@@ -155,9 +187,14 @@ impl Slice {
                 0xb => locals = Some((fields.u32(8)?, fields.u32(12)?, fields.u32(20)?)),
                 // LC_LOAD_DYLIB and its weak, reexported, lazy and upward forms
                 0xc | 0x8000_0018 | 0x8000_001f | 0x20 | 0x8000_0023 => {
-                    let name = body.get(fields.u32(8)? as usize..).ok_or(Malformed)?;
+                    let start = fields.u32(8)? as usize;
+                    // The name follows the command's own fields and ends in it.
+                    if start < 24 {
+                        return Err(Malformed);
+                    }
+                    let name = body.get(start..).ok_or(Malformed)?;
                     let end = name.iter().position(|&byte| byte == 0);
-                    links.push(display(&name[..end.unwrap_or(name.len())]));
+                    links.add(&name[..end.ok_or(Malformed)?]);
                 }
                 // LC_UUID
                 0x1b => build_id = Some(uuid(body.get(8..24).ok_or(Malformed)?)),
@@ -177,6 +214,13 @@ impl Slice {
                 0x32 => minimum.push(minimum_os(fields.u32(8)?, fields.u32(12)?)),
                 _ => {}
             }
+            if minimum.len() > MAX_MINIMUMS {
+                return Err(Malformed);
+            }
+        }
+        // A command that was left unread may be the signature.
+        if !rest.is_empty() {
+            return Err(Malformed);
         }
 
         let stripped = match (symbols, locals) {
@@ -212,7 +256,6 @@ impl Slice {
             wide,
             loads: Some(Loads {
                 minimum,
-                links,
                 build_id,
                 stripped,
                 signature,
@@ -221,7 +264,7 @@ impl Slice {
     }
 }
 
-fn info(format: &str, slices: &[Slice]) -> FormatInfo {
+fn info(format: &str, slices: &[Slice], links: Names) -> FormatInfo {
     let kind = slices.first().map_or("file", |slice| slice.kind);
     let cpus: Vec<_> = slices.iter().map(|slice| slice.cpu.as_str()).collect();
     let mut rows = vec![
@@ -249,14 +292,7 @@ fn info(format: &str, slices: &[Slice]) -> FormatInfo {
                 }
             }),
         ));
-        let mut seen = std::collections::HashSet::new();
-        let links: Vec<String> = loaded
-            .iter()
-            .flat_map(|(_, loads)| &loads.links)
-            .filter(|link| seen.insert(link.as_str()))
-            .cloned()
-            .collect();
-        rows.push(match links.len() {
+        rows.push(match links.total {
             0 => InfoRow::new("Links", "none"),
             1 => InfoRow::new("Links", "1 library").to("links"),
             count => InfoRow::new("Links", format!("{count} libraries")).to("links"),
@@ -294,16 +330,12 @@ fn info(format: &str, slices: &[Slice]) -> FormatInfo {
             title: Some("Signature".into()),
             rows: signature,
         });
-        if !links.is_empty() {
+        if links.total > 0 {
             pages.insert(
                 "links".to_owned(),
                 InfoPage {
                     title: "Links".into(),
-                    parts: vec![InfoPart::List {
-                        title: None,
-                        items: links,
-                        total: None,
-                    }],
+                    parts: vec![links.into_list(None)],
                 },
             );
         }
