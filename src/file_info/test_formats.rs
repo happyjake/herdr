@@ -36,13 +36,15 @@ pub(super) const FORMATS: &[Format] = &[
             Ok(one_row(String::new()))
         },
     },
-    // An answer that no cut makes small enough.
+    // An answer that no cut makes small enough. As it is sent it is one byte
+    // over the limit, and the helper's own answer around it is still under the
+    // server's, so only the helper's check can refuse it.
     Format {
         name: "test-large",
         endings: &[],
         matches: |head| head.starts_with(b"\0herdr-test:large\n"),
         info_first: false,
-        read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 40))),
+        read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 125))),
     },
     // Pictures inside the rules and outside them, told apart by their `alt`.
     Format {

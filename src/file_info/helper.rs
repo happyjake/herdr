@@ -123,6 +123,10 @@ fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::platform::git_job::configure(&mut command);
+    // Whatever came after the turn was given may have used up the time.
+    if Instant::now() >= deadline {
+        return Err(Refusal::Timeout);
+    }
     let mut child = KillOnDrop(command.spawn().map_err(|_| Refusal::Unavailable)?);
     let stdout = child.0.stdout.take().ok_or(Refusal::Unavailable)?;
 
