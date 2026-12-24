@@ -1,0 +1,44 @@
+{
+  "format": "dmg",
+  "title": "Disk image",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Compression",
+          "value": "LZFSE"
+        },
+        {
+          "label": "Unpacked size",
+          "value": "10.6 MB"
+        },
+        {
+          "label": "Encrypted",
+          "value": "no"
+        },
+        {
+          "label": "Contents",
+          "value": "Sample",
+          "to": "@entries"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Partitions",
+      "columns": [
+        "Name",
+        "File system",
+        "Size"
+      ],
+      "rows": [
+        [
+          "disk image (Apple_APFS : 4)",
+          "APFS",
+          "10.6 MB"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "format": "dmg",
+  "title": "Disk image",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Compression",
+          "value": "LZMA"
+        },
+        {
+          "label": "Unpacked size",
+          "value": "2.0 MB"
+        },
+        {
+          "label": "Encrypted",
+          "value": "no"
+        },
+        {
+          "label": "Contents",
+          "value": "Sample",
+          "to": "@entries"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Partitions",
+      "columns": [
+        "Name",
+        "File system",
+        "Size"
+      ],
+      "rows": [
+        [
+          "disk image (Apple_HFS : 4)",
+          "HFS+",
+          "1.9 MB"
+        ]
+      ]
+    }
+  ]
+}

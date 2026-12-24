@@ -83,6 +83,10 @@ pub(super) fn listed(bytes: &[u8], path: &Path, size: u64) -> Option<(&'static s
         Some(("deb", "application/vnd.debian.binary-package"))
     } else if pkg::matches(bytes) && has_extension(path, &["pkg", "mpkg"]) {
         Some(("pkg", "application/x-xar"))
+    } else if crate::file_info::recognize_archive(&path.to_string_lossy(), bytes)
+        .is_some_and(|format| format.name == "dmg")
+    {
+        Some(("dmg", "application/x-apple-diskimage"))
     } else {
         None
     }

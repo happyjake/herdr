@@ -4,6 +4,9 @@ use super::*;
 #[path = "names_only.rs"]
 mod names_only;
 
+#[path = "entries/disk_images.rs"]
+mod disk_images;
+
 /// A file's bytes, or `None` for a folder the archive lists itself.
 type Content<'a> = (&'a str, Option<&'a [u8]>);
 

@@ -8,6 +8,7 @@
 mod ber;
 mod class;
 mod dex;
+mod dmg;
 mod elf;
 mod font;
 pub(crate) mod helper;
@@ -184,6 +185,14 @@ const FORMATS: &[Format] = &[
         info_first: false,
         container: true,
         read: package::jar::read,
+    },
+    Format {
+        name: "dmg",
+        endings: &[".dmg"],
+        matches: dmg::matches,
+        info_first: false,
+        container: true,
+        read: dmg::read,
     },
 ];
 

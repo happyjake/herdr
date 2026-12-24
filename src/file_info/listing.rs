@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::Source;
+use super::{dmg, Source};
 use crate::api::named_files::archive::{
     self, exact, exact_time, tar, zip, Entry, Parsed, Sink, Stop,
 };
@@ -81,6 +81,11 @@ const CONTAINERS: &[Container] = &[
     Container {
         name: "deb",
         walk: |file, tree| deb::walk(within(file, u64::MAX), tree),
+    },
+    // Reads within the budget of a whole run.
+    Container {
+        name: "dmg",
+        walk: |file, tree| dmg::walk(file, tree),
     },
 ];
 

@@ -1,0 +1,19 @@
+{
+  "format": "dmg",
+  "title": "Disk image",
+  "parts": [
+    {
+      "type": "rows",
+      "rows": [
+        {
+          "label": "Encrypted",
+          "value": "yes"
+        },
+        {
+          "label": "Cipher",
+          "value": "AES-256"
+        }
+      ]
+    }
+  ]
+}
