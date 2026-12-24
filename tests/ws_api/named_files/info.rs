@@ -5,6 +5,8 @@ use super::*;
 mod macho_fixture;
 #[path = "info/plist.rs"]
 mod plist;
+#[path = "info/sqlite.rs"]
+mod sqlite;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
