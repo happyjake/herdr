@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.entries`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -2632,6 +2632,75 @@ version from them. An open's refusals also apply. Commit files return
 Every request writes one `info` line to `named-files.log` with the
 `format`, the time taken in `ms`, and the `outcome`: `ok`, `cached`, or the
 error code.
+
+## Listing an archive
+
+An open with `preview: 2` may carry `accept: ["entries"]`. A `kind:
+"archive"` reply then has `listing: "open"` beside `file` and no `archive`
+object, and ZIP packages with `.apk`, `.jar`, or `.ipa` suffixes are
+`archive` too. An archive that does not read is still `other` with its
+`head_b64`. Commit files ignore `accept`.
+
+Call `pane.file.entries` with the `pane_id`, `file_id`, and `version` from
+the open to list the archive's top folder. Pass a folder's `id` as `dir` to
+list that folder, or text as `query` to search the whole archive. `dir` is
+ignored beside a `query`, and an empty `query` is no query:
+
+```json
+{ "type": "pane_file_entries", "container": "zip", "total": 9382,
+  "entries": [
+    { "id": "fe_Lm2…", "name": "lib", "dir": true, "count": 38 },
+    { "id": "fe_9aT…", "name": "classes.dex", "size": 9543210, "packed": 3120044, "modified_ms": 1796870000000 },
+    { "name": ".env", "size": 412, "secret": true } ],
+  "more": false }
+```
+
+`container` is `zip`, `tar`, or `tar.gz`. `total` is the entry count a ZIP's
+index gives. Tar has no index, and a search reply has no `total`. Folders
+come first, then files, each by name in byte order. Folders are made from
+the entries' paths, so an archive need not list them. `count` is how many
+files and folders a folder holds itself. A file has its inflated `size`, its
+`packed` size in a ZIP, and `modified_ms` when the archive gives them.
+
+A search matches files and folders whose own name holds the query, not the
+names of the folders above them. It ignores case until the query holds a
+capital. Each match has `path`, the folders above it joined by `/`.
+
+A reply holds at most 500 entries, and fewer when their names are very long.
+`more` is true when the folder or the search holds more. `name` and `path`
+are display text, cleaned as the archive index above is, and never name a
+file on disk. `.` and `..` in a stored path are followed inside the archive
+and never lead above its top. When two entries have one path, the later one
+is listed.
+
+An entry whose path inside the archive has a secret's shape has `secret:
+true` and no `id`, and so has everything in a secret folder. Shapes that
+belong to the home folder are tried at the archive's top, and
+`extra_secrets` applies too. Every `.pem` entry is secret.
+
+An entry's `id` stays the same while the server holds it. The server keeps
+4,096 of them for a pane, apart from its file ids, and drops the one used
+longest ago. The pong does not advertise this listing yet: a file entry
+cannot be opened, and the methods that take a `file_id` answer
+`invalid_params` for an entry's id.
+
+Each listing runs like the read of a file's info: in a separate process,
+within five seconds counted from the request, two at a time. The server
+reads at most 64 MiB for a ZIP's index. It reads a tar from its start for
+every listing. An open's refusals also apply.
+
+| Error code | Meaning |
+| --- | --- |
+| `entry_unknown` | The server no longer holds the `dir` id. List again from the top. |
+| `entry_refused` | The folder now has a secret's shape. |
+| `archive_too_large` | The archive could not be read within the limits. The server never sends a part of the list instead. |
+| `archive_malformed` | The file does not read as an archive to its end. |
+| `helper_unavailable` | The server could not start its own program, as for a file's info. |
+| `file_changed` | The version is stale, or `dir` belongs to another version. Open the file again. |
+
+Every request writes one `entries` line to `named-files.log` with the
+`container`, the `count` of entries sent, the time taken in `ms`, and the
+`outcome`: `ok` or the error code.
 
 ## Links in a file preview
 
