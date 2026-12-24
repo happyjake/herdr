@@ -368,11 +368,13 @@ impl Cell<'_> {
                 if Instant::now() >= database.chase_until {
                     return Ok(None);
                 }
-                if !self.passed.insert(self.next) {
+                let start = database.offset(self.next)?;
+                self.passed.insert(self.next);
+                self.next = be_u32(&database.source.bytes(start, 4)?, 0)?;
+                // Checked here, as the row may end on the page stepped onto.
+                if self.passed.contains(&self.next) {
                     return Err(Malformed);
                 }
-                let next = database.offset(self.next)?;
-                self.next = be_u32(&database.source.bytes(next, 4)?, 0)?;
                 self.next_at += room;
                 continue;
             }

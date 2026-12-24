@@ -380,6 +380,28 @@ fn a_long_table_gives_its_first_rows_and_its_total() {
 
 #[cfg(unix)]
 #[test]
+fn a_long_row_whose_pages_turn_back_is_malformed() {
+    let notes =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-info/sqlite/notes.db");
+    let sound = fs::read(notes).unwrap();
+    // Page 12 names page 13 as the one after it, where the row ends.
+    let next = 11 * 512..11 * 512 + 4;
+    assert_eq!(sound[next.clone()], 13u32.to_be_bytes());
+    let dir = TempDir::new("turns-back");
+    for page in [12u32, 11] {
+        let mut bytes = sound.clone();
+        bytes[next.clone()].copy_from_slice(&page.to_be_bytes());
+        let path = dir.file("notes", &bytes);
+        let (_, reply) = info(&path);
+        assert_eq!(
+            reply["error"]["code"], "info_malformed",
+            "to page {page}: {}",
+            reply["pages"]["table-1"]["parts"][2]["rows"][1]
+        );
+    }
+}
+
+#[test]
 fn a_database_locked_by_a_writer_is_read() {
     use std::os::fd::AsRawFd as _;
 
