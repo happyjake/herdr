@@ -556,7 +556,19 @@ fn named_file_open_names_linux_and_windows_executables() {
     for (name, format) in files {
         fs::copy(root.join(format).join(name), fixture.home.join(name)).unwrap();
     }
-    let marks = listed_here(&fixture, &pane, &files.map(|(name, _)| name));
+    let damaged = [
+        ("cut-elf", "elf", "truncated"),
+        ("bad-elf", "elf", "name-outside"),
+        ("cut-pe", "pe", "truncated"),
+        ("bad-pe", "pe", "imports-outside"),
+    ];
+    for (name, format, from) in damaged {
+        let from = root.join(format).join("refused").join(from);
+        fs::copy(from, fixture.home.join(name)).unwrap();
+    }
+    let names = files.iter().map(|file| file.0);
+    let names: Vec<_> = names.chain(damaged.map(|file| file.0)).collect();
+    let marks = listed_here(&fixture, &pane, &names);
     for (name, format) in files {
         let id = &marks[name];
         let open = fixture.request(
@@ -570,5 +582,16 @@ fn named_file_open_names_linux_and_windows_executables() {
         let reply = fixture.request("pane.file.info", info_params(&pane, id, version));
         assert_eq!(reply["result"]["format"], format, "{reply}");
         assert!(reply["result"]["pages"]["links"].is_object(), "{reply}");
+    }
+    for (name, format, _) in damaged {
+        let id = &marks[name];
+        let open = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":id,"preview":2,"accept":["info"]}),
+        );
+        assert_eq!(open["result"]["file"]["format"], format, "{open}");
+        let params = info_params(&pane, id, &version(&fixture, &pane, id));
+        let reply = fixture.request("pane.file.info", params);
+        assert_eq!(code(&reply), "info_malformed", "{name}");
     }
 }
