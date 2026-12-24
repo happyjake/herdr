@@ -471,41 +471,49 @@ fn named_file_entry_ticket_dropped_while_its_copy_is_made_reads_nothing() {
 #[test]
 fn named_file_entry_ticket_outlives_a_copy_that_could_not_be_made_in_time() {
     let _lock = test_lock();
-    let fixture = with_env(&[("HERDR_TEST_ENTRY_COPY_MS", "100")]);
-    write_slow_tar_gz(&fixture.home.join("slow.tar.gz"));
-    // Half a second's work, which a loaded machine still does in five.
-    let long = 256_u64 << 20;
-    let path = fixture.home.join("long.tar.gz");
-    write_long_tar_gz(&path, ("a.bin", MP3), long, long + (16 << 20));
-    let archives = Archive::all(&fixture, &["slow.tar.gz", "long.tar.gz"]);
-    let entry = archives[1].at("a.bin");
+    let base = unique_test_dir();
+    let timeout = base.join("expire-copy");
+    let room = MP3.len().to_string();
+    let fixture = NamedFileServer::start_with(
+        base,
+        "",
+        &[
+            ("HERDR_TEST_ENTRY_COPY_BYTES", &room),
+            (
+                "HERDR_TEST_ENTRY_COPY_TIMEOUT_FILE",
+                timeout.to_str().unwrap(),
+            ),
+        ],
+    );
+    let bytes = zip(&[("a.bin", Some(MP3)), ("b.bin", Some(MP3))]);
+    let archive = Archive::new(&fixture, "tracks.zip", &bytes);
+    let entry = archive.at("a.bin");
     let issued = entry.ticket();
-    let socket = &fixture.server.as_ref().unwrap().socket_path;
-    // Two listings take both turns until the read has a quarter of a second
-    // left. When that goes by before it gets a turn, or it came first, again.
-    let ran_out = (0..5).any(|_| {
-        thread::sleep(Duration::from_millis(300));
-        let mut listings = [(); 2].map(|()| JsonLineReader::connect(socket));
-        for listing in &mut listings {
-            listing.send_line(&request("pane.file.entries", archives[0].params(json!({}))));
-        }
-        thread::sleep(Duration::from_millis(250));
-        let read = ask(&fixture, &issued, "1-4");
-        for listing in &mut listings {
-            let reply = listing.read_json_line(Duration::from_secs(12));
-            assert_eq!(code(&reply), "archive_too_large");
-        }
-        let reply = http_reply(read);
-        if reply.status != 206 {
-            assert_eq!((reply.status, reply.body.len()), (503, 0));
-            assert_eq!(reply.headers["retry-after"], "1");
-            assert!(!reply.headers.contains_key("content-type"));
-        }
-        made(&fixture).last().unwrap().1 == "archive_too_large"
-    });
-    assert!(ran_out, "{:?}", made(&fixture));
-    ticket(&entry.renew(&issued));
+
+    // The cache has room for one copy, so opening the second drops the first.
+    let other = archive.at("b.bin").open();
+    assert_eq!(other["result"]["file"]["kind"], "audio", "{other}");
+    let before = trace(&fixture, "entry").len();
+    fs::write(&timeout, b"").unwrap();
+    let reply = get(&fixture, &issued, "1-4");
+    fs::remove_file(&timeout).unwrap();
+
+    let copies = trace(&fixture, "entry");
+    let [failed] = &copies[before..] else {
+        panic!("expected one copy attempt: {copies:?}");
+    };
+    assert_eq!(failed["pane_id"], entry.pane, "{failed}");
+    assert_eq!(failed["outcome"], "archive_too_large", "{failed}");
+    assert_eq!((reply.status, reply.body.len()), (503, 0));
+    assert_eq!(reply.headers["retry-after"], "1");
+    assert!(!reply.headers.contains_key("content-type"));
+
+    assert_eq!(ticket(&entry.renew(&issued))["ticket"], issued["ticket"]);
     plays(&fixture, &issued);
+    assert_eq!(
+        made(&fixture)[before + 1..],
+        [(json!(MP3.len()), json!("ok"))]
+    );
 }
 
 #[test]

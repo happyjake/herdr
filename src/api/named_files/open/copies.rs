@@ -258,6 +258,15 @@ impl OpenState {
             let turn = helper::turn(deadline).map_err(Failure::reading_archive)?;
             let started = Instant::now();
             let (input, steps) = self.nearest_archive(disk, &of)?;
+            // Lets a test expire the copy's time after it gets a helper turn.
+            #[cfg(debug_assertions)]
+            let deadline = if std::env::var_os("HERDR_TEST_ENTRY_COPY_TIMEOUT_FILE")
+                .is_some_and(|path| std::path::Path::new(&path).is_file())
+            {
+                started
+            } else {
+                deadline
+            };
             let room = self.copies.room(deadline);
             let made = helper::entry(&turn, steps, MAX_ENTRY_BYTES, input, deadline, room);
             // A write during the read explains any failure of it, and what it
