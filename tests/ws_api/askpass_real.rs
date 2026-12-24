@@ -201,13 +201,18 @@ fn assert_system_ssh(request: &Value) {
     assert_eq!(request["requester"]["system"], true);
 }
 
-fn assert_isolated_options(request: &Value) {
+fn assert_unchecked_system_ssh(request: &Value) {
+    assert_system_ssh(request);
     assert_eq!(request["checked"], false, "{request}");
+    assert_eq!(request["asks"], "other");
     let reasons = request["unknown"].as_array().unwrap();
     assert!(
         reasons.iter().any(|reason| reason == "options"),
         "{request}"
     );
+    for field in ["account", "host", "key"] {
+        assert!(request["requester"].get(field).is_none(), "{request}");
+    }
     // Older system SSH executables can also lack the remote prompt marker.
     assert!(
         reasons
@@ -247,7 +252,8 @@ fn files_containing(dir: &Path, marker: &str) -> Vec<PathBuf> {
     matches
 }
 
-fn authenticate_with_password(expect_checked: bool) {
+#[test]
+fn real_pane_ssh_authenticates_and_the_answer_stays_out_of_records() {
     let mut pane = RealPane::new();
     let tcp = ssh::loopback();
     let password = ssh::password();
@@ -262,7 +268,7 @@ fn authenticate_with_password(expect_checked: bool) {
     let command = pane.launch_password(&tcp);
     let remote = ssh::password_server(&pane.fixture, &tcp, &password);
     let request = pane.open();
-    assert_system_ssh(&request);
+    assert_unchecked_system_ssh(&request);
     assert_eq!(request["prompt"], "fixture@127.0.0.1's password: ");
     pane.answer(&request, &password);
     assert_eq!(command.status(), 0, "{}", pane.command_stderr());
@@ -327,26 +333,6 @@ fn authenticate_with_password(expect_checked: bool) {
         [log],
         "the leak check missed a deliberate write to the server log"
     );
-
-    if expect_checked {
-        assert_eq!(request["checked"], true, "{request}");
-        assert_eq!(request["asks"], "password");
-        assert_eq!(request["requester"]["account"], "fixture");
-        assert_eq!(request["requester"]["host"], "127.0.0.1");
-    } else {
-        assert_isolated_options(&request);
-    }
-}
-
-#[test]
-fn real_pane_ssh_authenticates_and_the_answer_stays_out_of_records() {
-    authenticate_with_password(false);
-}
-
-#[test]
-#[ignore = "isolated SSH needs options disallowed for a checked request"]
-fn real_pane_ssh_password_request_is_checked_and_names_account_and_host() {
-    authenticate_with_password(true);
 }
 
 #[test]
@@ -371,7 +357,8 @@ fn real_pane_decline_ends_ssh_without_a_remote_password_attempt() {
     assert!(pane.current().is_null());
 }
 
-fn authenticate_with_passphrase(expect_checked: bool) {
+#[test]
+fn real_pane_ssh_unlocks_a_key_and_authenticates_against_sshd() {
     let pane = RealPane::new();
     let tcp = ssh::loopback();
     let key = pane.fixture.dir.join("identity");
@@ -400,7 +387,7 @@ fn authenticate_with_passphrase(expect_checked: bool) {
     let command = pane.launch("/usr/bin/ssh", &args);
     let remote = ssh::passphrase_server(&pane.fixture, &tcp, &host, &key.with_extension("pub"));
     let request = pane.open();
-    assert_system_ssh(&request);
+    assert_unchecked_system_ssh(&request);
     assert_eq!(
         request["prompt"],
         format!("Enter passphrase for key '{}': ", key.display())
@@ -415,23 +402,6 @@ fn authenticate_with_passphrase(expect_checked: bool) {
     let _ = command.status();
     let _ = remote.output();
     assert_eq!(pane.command_stderr(), format!("{WAITING}\n"));
-    if expect_checked {
-        assert_eq!(request["asks"], "passphrase", "{request}");
-        assert_eq!(request["requester"]["key"], key.to_str().unwrap());
-    } else {
-        assert_isolated_options(&request);
-    }
-}
-
-#[test]
-fn real_pane_ssh_unlocks_a_key_and_authenticates_against_sshd() {
-    authenticate_with_passphrase(false);
-}
-
-#[test]
-#[ignore = "isolated SSH needs options disallowed for a checked request"]
-fn real_pane_ssh_passphrase_request_names_the_key() {
-    authenticate_with_passphrase(true);
 }
 
 #[test]
