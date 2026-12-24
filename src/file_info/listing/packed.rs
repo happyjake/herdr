@@ -129,8 +129,8 @@ pub(crate) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<d
 }
 
 /// The streams of one packing that follow each other, as the one content they
-/// are. Zeros may fill the space between two. Bytes behind the last stream
-/// that start no other are not part of the content, as the usual tools have it.
+/// are. Up to 1 MiB of zeros may fill the space between two. Bytes behind
+/// the last stream that start no other are not part of the content.
 struct Streams<R, D> {
     now: Option<D>,
     /// The decoder of the stream that starts here, if one does.
@@ -163,6 +163,7 @@ impl<R: Read, D: Read> Read for Streams<R, D> {
 
 /// The longest signature of a packing, that of xz.
 const SIGNATURE_BYTES: usize = 6;
+const MAX_STREAM_PADDING: usize = 1024 * 1024;
 
 /// A source with the bytes put back that were read to see what follows. Every
 /// stream is longer than those.
@@ -177,9 +178,18 @@ fn following<R: Read>(
     mut source: Ahead<R>,
     starts: fn(&[u8]) -> bool,
 ) -> io::Result<Option<Ahead<R>>> {
+    let mut padding_left = MAX_STREAM_PADDING;
     loop {
         let bytes = source.fill_buf()?;
-        let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+        let zeros = bytes
+            .iter()
+            .take(padding_left + 1)
+            .take_while(|&&byte| byte == 0)
+            .count();
+        if zeros > padding_left {
+            return Ok(None);
+        }
+        padding_left -= zeros;
         let all = zeros == bytes.len();
         source.consume(zeros);
         if zeros == 0 || !all {
@@ -351,6 +361,55 @@ impl<R: Read> Read for Pieces<R> {
             } else {
                 Box::new(Cursor::new(piece))
             };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn read_gzip_members(padding: usize, second: &[u8]) -> (Vec<u8>, usize) {
+        let first = gzip(b"first");
+        let first_size = first.len();
+        // The cursor records how many compressed bytes the buffered reader fetched.
+        let mut source = Cursor::new([first, vec![0; padding], gzip(second)].concat());
+        let mut decoded = Vec::new();
+        by_ending(b".gz", &mut source)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        (decoded, source.position() as usize - first_size)
+    }
+
+    #[test]
+    fn gzip_members_stop_at_excess_zero_padding() {
+        let buffer = BufReader::new(io::empty()).capacity();
+        // The second member extends past one buffer of read-ahead.
+        let (decoded, read) = read_gzip_members(MIB + 1, &vec![b'x'; buffer]);
+        assert!(
+            decoded == b"first" && read <= MIB + buffer,
+            "decoded {} bytes and read {read} bytes after the first member (limit {})",
+            decoded.len(),
+            MIB + buffer,
+        );
+    }
+
+    #[test]
+    fn gzip_members_join_within_the_zero_padding_limit() {
+        for padding in [MIB - 1, MIB] {
+            let (decoded, _) = read_gzip_members(padding, b"second");
+            assert_eq!(decoded, b"firstsecond", "{padding} zeros");
         }
     }
 }

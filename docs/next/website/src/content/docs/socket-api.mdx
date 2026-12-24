@@ -2909,13 +2909,13 @@ no `size` for the file in a single compressed one that was never read.
 A file in a single compressed one takes no level of depth: a ZIP in `x.zip.gz`
 opens three deep. The way to an entry leads through at most eight of these.
 In a single compressed file or a compressed tar, members, frames, and
-streams that follow each other form one continuous stream. Zeros may fill
-the space between them. Bytes after the last one are ignored if they do
-not start another. A single compressed file that ends early or is damaged
-is `archive_malformed`, as no read of its bytes could say that the rest is
-missing. One whose unpacking would take too much memory is
-`archive_too_large`: a zstd window above 100 MiB, or an xz dictionary above
-256 MiB.
+streams that follow each other form one continuous stream. Up to 1 MiB of
+zeros may separate them. A longer run ends the content. Bytes after the
+last one are ignored if they do not start another. A single compressed
+file that ends early or is damaged is `archive_malformed`, as no read of
+its bytes could say that the rest is missing. One whose unpacking would
+take too much memory is `archive_too_large`. The limits are 100 MiB for a
+zstd window and 256 MiB for an xz dictionary.
 
 These refusals come on top of those for a listing and for the method itself:
 
