@@ -114,6 +114,25 @@ fn unpack(file: &mut File, mut fields: Fields<'_>) -> Parsed<Vec<u8>> {
     }
 }
 
+/// The sections read so far. One that came again could add what is kept of it
+/// each time, so a small header would keep any amount.
+#[derive(Default)]
+struct Seen(Vec<u8>);
+
+impl Seen {
+    fn has(&self, section: u8) -> bool {
+        self.0.contains(&section)
+    }
+
+    fn first(&mut self, section: u8) -> Parsed<u8> {
+        if self.has(section) {
+            return Err(Stop::Invalid);
+        }
+        self.0.push(section);
+        Ok(section)
+    }
+}
+
 /// Files packed together.
 #[derive(Clone, Copy)]
 struct Folder {
@@ -140,20 +159,17 @@ struct Streams<'a> {
 impl<'a> Streams<'a> {
     fn read(fields: &mut Fields<'a>) -> Parsed<Self> {
         let mut streams = Self::default();
-        let mut divided = false;
+        let mut seen = Seen::default();
         loop {
-            match fields.u8()? {
+            match seen.first(fields.u8()?)? {
                 0x00 => break,
                 0x06 => streams.packs(fields)?,
                 0x07 => streams.folders(fields)?,
-                0x08 => {
-                    streams.files(fields)?;
-                    divided = true;
-                }
+                0x08 => streams.files(fields)?,
                 _ => return Err(Stop::Invalid),
             }
         }
-        if !divided {
+        if !seen.has(0x08) {
             streams.sizes = streams.folders.iter().map(|folder| folder.size).collect();
         }
         Ok(streams)
@@ -319,8 +335,9 @@ fn folder<'a>(fields: &mut Fields<'a>) -> Parsed<(Folder, Coders<'a>)> {
 /// Give the tree every file of the header.
 fn list(mut fields: Fields<'_>, tree: &mut Tree) -> Parsed<()> {
     let mut streams = Streams::default();
+    let mut seen = Seen::default();
     loop {
-        match fields.u8()? {
+        match seen.first(fields.u8()?)? {
             0x00 => {
                 // Streams alone, with no file.
                 tree.total(0);
@@ -574,6 +591,34 @@ mod tests {
         let [fits, past] = [0, 1].map(|low| copied(&[0xe2, low, 0, 0]));
         assert_eq!(names(&fits), Err(Stop::Invalid));
         assert_eq!(names(&past), Err(Stop::Limit));
+    }
+
+    #[test]
+    fn a_section_of_a_header_comes_once() {
+        // Each section is valid wherever it is, a second folder of streams
+        // with the sizes of both included. Only its repetition is refused.
+        let packed = &b"\x06\0\0\0"[..];
+        let folders = &b"\x07\x0b\x01\0\x01\x01\0\x0c\x05\0"[..];
+        let again = &b"\x07\x0b\x01\0\x01\x01\0\x0c\x05\x05\0"[..];
+        let files = &b"\x08\0"[..];
+        let file = b"\x05\x01\x11\x05\0a\0\0\0\0\0";
+        let streams = |sections: &[&[u8]]| [b"\x04", &sections.concat()[..], b"\0"].concat();
+        let list = |sections: &[&[u8]]| names(&[b"\x01", &sections.concat()[..], file].concat());
+
+        let whole = streams(&[packed, folders, files]);
+        let (properties, additional) = (&b"\x02\0"[..], &b"\x03\0"[..]);
+        let once = Ok(vec!["a Some(5)".to_owned()]);
+        assert_eq!(list(&[properties, additional, &whole]), once);
+        for sections in [
+            [packed, packed, folders, files],
+            [packed, folders, again, files],
+            [packed, folders, files, files],
+        ] {
+            assert_eq!(list(&[&streams(&sections)]), Err(Stop::Invalid));
+        }
+        for section in [properties, additional, &whole] {
+            assert_eq!(list(&[section, section, &whole]), Err(Stop::Invalid));
+        }
     }
 
     #[test]
