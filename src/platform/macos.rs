@@ -1173,6 +1173,11 @@ pub(super) mod password_request {
 
     pub(in crate::platform) fn command(pid: u32, name: &str) -> Option<CommandLine> {
         if let Some(words) = kern_procargs2(pid).and_then(|bytes| exact_argv(&bytes)) {
+            let words = words
+                .into_iter()
+                .map(OsString::into_string)
+                .collect::<Result<_, _>>()
+                .ok()?;
             return Some(CommandLine::Words(words));
         }
         let output = Command::new("/bin/ps")
@@ -1182,10 +1187,25 @@ pub(super) mod password_request {
         if !output.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        ps_command_line(&output.stdout, name)
+    }
+
+    fn ps_command_line(stdout: &[u8], name: &str) -> Option<CommandLine> {
+        let text = std::str::from_utf8(stdout).ok()?;
         let text = text.strip_suffix('\n')?;
         // ps reports a parenthesized command name when it cannot read args.
         (!text.is_empty() && text != format!("({name})")).then(|| CommandLine::Display(text.into()))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_ps_command_with_invalid_utf8_is_unreadable() {
+        assert!(ps_command_line(b"program a\xffb\n", "program").is_none());
+        let Some(CommandLine::Display(command)) = ps_command_line(b"program a b\n", "program")
+        else {
+            panic!("expected the command as displayed by ps");
+        };
+        assert_eq!(command, "program a b");
     }
 
     fn exact_argv(bytes: &[u8]) -> Option<Vec<OsString>> {

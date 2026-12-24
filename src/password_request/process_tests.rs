@@ -109,6 +109,29 @@ fn an_empty_first_word_does_not_shift_the_command_line() {
 }
 
 #[test]
+fn a_command_word_with_invalid_utf8_makes_the_command_unreadable() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+    let mut child = TestChild(
+        Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; read -r line", "display"])
+            .arg(OsString::from_vec(vec![b'a', 0xff, b'b']))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    let identity = ProcessIdentity::read(child.0.id()).unwrap();
+    let (_, facts) = read_requester_facts(identity, None, None).unwrap();
+    assert!(facts.command.is_none());
+}
+
+#[test]
 fn direct_socket_peer_is_the_requester() {
     use interprocess::local_socket::traits::Listener as _;
 
@@ -148,6 +171,43 @@ fn ssh_mark_is_cached_per_executable_file() {
     assert!(cached_ssh_mark(&old_file));
 }
 
+#[test]
+fn a_failed_ssh_mark_read_is_retried_for_the_same_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new();
+    let path = dir.0.join("ssh");
+    let alias = dir.0.join("alias");
+    fs::write(&path, b"(%s@%s) %s\0").unwrap();
+    symlink(&path, &alias).unwrap();
+    let executable = Executable::new(path.clone(), alias.clone());
+    fs::remove_file(&alias).unwrap();
+    assert!(!cached_ssh_mark(&executable));
+    symlink(&path, &alias).unwrap();
+    assert!(cached_ssh_mark(&executable));
+}
+
+#[test]
+fn linux_sudo_without_an_executable_requires_a_root_sudo_and_a_nonroot_parent() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+    for (name, uid, parent_uid, executable_error, expected) in [
+        ("sudo", 0, Some(1000), Some(PermissionDenied), true),
+        ("sudo", 0, Some(0), Some(PermissionDenied), false),
+        ("sudo", 1000, Some(1000), Some(PermissionDenied), false),
+        ("sudo", 0, None, Some(PermissionDenied), false),
+        ("sudo", 0, Some(1000), None, false),
+        ("other", 0, Some(1000), Some(PermissionDenied), false),
+        ("sudo", 0, Some(1000), Some(NotFound), false),
+    ] {
+        assert_eq!(
+            linux_sudo_without_executable(name, uid, parent_uid, executable_error),
+            expected,
+            "{name}, uid={uid}, parent={parent_uid:?}, executable error={executable_error:?}"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -183,10 +243,11 @@ mod macos {
             .set_nonblocking(ListenerNonblockingMode::Accept)
             .unwrap();
 
-        let proxy = format!("ProxyCommand=exec /usr/bin/nc -U {}", socket.display());
+        let proxy = format!("ProxyCommand=/usr/bin/nc -U {}", socket.display());
         let child = TestChild(
             Command::new(&ssh_link)
                 .args(["-F", "/dev/null", "-o", &proxy, "localhost"])
+                .env("SHELL", "/bin/sh")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()

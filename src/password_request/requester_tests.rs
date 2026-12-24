@@ -178,7 +178,7 @@ fn ssh_checks_only_allowlisted_options() {
         "SendEnv=VAR OTHER",
         "ServerAliveCountMax=2",
         "ServerAliveInterval=60",
-        "SetEnv=SCALAR=%literal",
+        "SetEnv=SCALAR=literal",
         "TCPKeepAlive=yes",
         "User=operator",
     ] {
@@ -238,6 +238,56 @@ fn ssh_checks_only_allowlisted_options() {
             &judge(&ssh(&argv), "operator@host's password: "),
             &["options"],
         );
+    }
+}
+
+#[test]
+fn ssh_rejects_setenv_values_that_expand() {
+    for option in ["SetEnv=SCALAR=%h", "SetEnv SCALAR=$HOME"] {
+        let judged = judge(&ssh(&["-o", option, "host"]), "operator@host's password: ");
+        assert_unchecked(&judged, &["options"]);
+    }
+    assert!(judge(&ssh(&["-oSendEnv=VAR%", "host"]), "").checked);
+}
+
+#[test]
+fn ssh_rejects_dynamic_forward_values_that_expand() {
+    for args in [
+        ["-D/tmp/socket-%r", "host"],
+        ["host", "-D/tmp/socket-$USER"],
+    ] {
+        let judged = judge(&ssh(&args), "operator@host's password: ");
+        assert_unchecked(&judged, &["options"]);
+    }
+    assert!(judge(&ssh(&["-D/tmp/socket", "host"]), "").checked);
+}
+
+#[test]
+fn an_at_sign_in_the_prompt_host_does_not_change_the_account() {
+    let prompt = "deploy@ops@db's password: ";
+    for (argv, expected_asks, account) in [
+        ("deploy@db", "password", Some("deploy")),
+        ("deploy@ops@db", "password", Some("deploy@ops")),
+        ("db", "password", None),
+        ("dep@db", "other", Some("dep")),
+    ] {
+        let judged = judge(&ssh(&[argv]), prompt);
+        assert!(judged.checked);
+        assert_eq!(judged.asks, expected_asks, "{argv}");
+        assert_eq!(judged.requester.account.as_deref(), account, "{argv}");
+    }
+}
+
+#[test]
+fn a_key_path_containing_escaped_characters_is_omitted() {
+    for path in ["/home/operator/key\nfile", "/home/operator/key\u{202e}file"] {
+        let judged = judge(
+            &ssh(&["host"]),
+            &format!("Enter passphrase for key '{path}': "),
+        );
+        assert!(judged.checked);
+        assert_eq!(judged.asks, "passphrase");
+        assert!(judged.requester.key.is_none());
     }
 }
 

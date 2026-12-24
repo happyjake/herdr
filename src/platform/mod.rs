@@ -7,7 +7,7 @@ pub(crate) mod named_file;
 
 pub(crate) mod password_request {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    use std::{ffi::OsString, path::PathBuf};
+    use std::path::PathBuf;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) const SYSTEM_SUDO: &str = "/usr/bin/sudo";
@@ -28,7 +28,7 @@ pub(crate) mod password_request {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) enum CommandLine {
-        Words(Vec<OsString>),
+        Words(Vec<String>),
         // macOS can obtain joined text from ps when exact arguments are private.
         #[cfg_attr(target_os = "linux", allow(dead_code))]
         Display(String),
@@ -38,6 +38,19 @@ pub(crate) mod password_request {
     pub(crate) struct HelperUser {
         pub(crate) name: String,
         pub(crate) home: PathBuf,
+    }
+
+    #[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
+    pub(in crate::platform) fn linux_sudo_without_executable(
+        name: &str,
+        effective_uid: u32,
+        parent_uid: Option<u32>,
+        executable_error: Option<std::io::ErrorKind>,
+    ) -> bool {
+        executable_error == Some(std::io::ErrorKind::PermissionDenied)
+            && name == "sudo"
+            && effective_uid == 0
+            && parent_uid.is_some_and(|uid| uid != 0)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,7 +90,7 @@ pub(crate) mod password_request {
             io::Read,
             os::unix::{ffi::OsStrExt, fs::MetadataExt},
             path::{Path, PathBuf},
-            sync::{Arc, LazyLock, Mutex, OnceLock},
+            sync::{Arc, LazyLock, Mutex},
         };
 
         pub(in crate::platform) struct Process {
@@ -233,7 +246,7 @@ pub(crate) mod password_request {
             }
         }
 
-        type MarkCache = Mutex<HashMap<FileStamp, Arc<OnceLock<bool>>>>;
+        type MarkCache = Mutex<HashMap<FileStamp, Arc<Mutex<Option<bool>>>>>;
         static SSH_MARKS: LazyLock<MarkCache> = LazyLock::new(Mutex::default);
 
         pub(in crate::platform) fn cached_ssh_mark(exe: &Executable) -> bool {
@@ -246,14 +259,27 @@ pub(crate) mod password_request {
                 .entry(stamp)
                 .or_default()
                 .clone();
-            // The map lock is released before file I/O.
-            *mark.get_or_init(|| read_ssh_mark(&exe.read_path, stamp).unwrap_or(false))
+            // Serialize scans of this identity and release the map lock before
+            // file I/O. A failed read leaves the result unset for the next call.
+            let mut mark = mark
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(found) = *mark {
+                return found;
+            }
+            let Ok(found) = read_ssh_mark(&exe.read_path, stamp) else {
+                return false;
+            };
+            *mark = Some(found);
+            found
         }
 
         fn read_ssh_mark(path: &Path, stamp: FileStamp) -> std::io::Result<bool> {
             let mut file = fs::File::open(path)?;
             if FileStamp::from(&file.metadata()?) != stamp {
-                return Ok(false);
+                return Err(std::io::Error::other(
+                    "SSH executable changed before its mark was read",
+                ));
             }
             let mark = b"(%s@%s) %s\0";
             let mut bytes = Vec::new();

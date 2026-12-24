@@ -749,8 +749,10 @@ pub(super) mod password_request {
         process_job_stat, process_job_stat_from_stat, process_parent_and_name,
         process_ppid_and_comm_from_stat,
     };
-    use crate::platform::password_request::{CommandLine, Executable, Process, ProcessIdentity};
-    use std::{ffi::OsString, fs, io, os::unix::ffi::OsStringExt, path::PathBuf};
+    use crate::platform::password_request::{
+        linux_sudo_without_executable, CommandLine, Executable, Process, ProcessIdentity,
+    };
+    use std::{fs, io, path::PathBuf};
 
     pub(in crate::platform) fn process(pid: u32) -> Option<Process> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -796,11 +798,18 @@ pub(super) mod password_request {
         caller: &Process,
         exe: &io::Result<Executable>,
     ) -> bool {
-        exe.as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
-            && caller.name == "sudo"
-            && caller.effective_uid == 0
-            && process(caller.parent).is_some_and(|parent| parent.effective_uid != 0)
+        let executable_error = exe.as_ref().err().map(io::Error::kind);
+        let parent_uid = if executable_error == Some(io::ErrorKind::PermissionDenied) {
+            process(caller.parent).map(|parent| parent.effective_uid)
+        } else {
+            None
+        };
+        linux_sudo_without_executable(
+            &caller.name,
+            caller.effective_uid,
+            parent_uid,
+            executable_error,
+        )
     }
 
     pub(in crate::platform) fn command(pid: u32, _name: &str) -> Option<CommandLine> {
@@ -808,8 +817,9 @@ pub(super) mod password_request {
         let words = bytes
             .strip_suffix(&[0])?
             .split(|&byte| byte == 0)
-            .map(|word| OsString::from_vec(word.to_vec()))
-            .collect();
+            .map(|word| String::from_utf8(word.to_vec()))
+            .collect::<Result<_, _>>()
+            .ok()?;
         Some(CommandLine::Words(words))
     }
 }

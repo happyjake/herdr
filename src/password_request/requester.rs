@@ -2,10 +2,7 @@ use super::{RequestFacts, Requester};
 use crate::platform::password_request::{
     CommandLine, HelperUser, RequesterFacts, SYSTEM_SSH, SYSTEM_SUDO,
 };
-use std::{
-    ffi::{OsStr, OsString},
-    path::Path,
-};
+use std::path::Path;
 
 pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
     let path = facts.path.as_deref();
@@ -13,7 +10,7 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
         || (path.is_none() && facts.root_sudo_without_path && facts.name == "sudo");
     let ssh = facts.root_owned && path == Some(Path::new(SYSTEM_SSH));
     let command = facts.command.as_ref().map(|line| match line {
-        CommandLine::Words(words) => words.join(OsStr::new(" ")).to_string_lossy().into_owned(),
+        CommandLine::Words(words) => words.join(" "),
         CommandLine::Display(display) => display.clone(),
     });
     let (command, command_cut) = match command {
@@ -87,11 +84,11 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
     judgment
 }
 
-fn plain_ssh_destination(argv: &[OsString]) -> Option<(Option<&str>, &str)> {
+fn plain_ssh_destination(argv: &[String]) -> Option<(Option<&str>, &str)> {
     let mut args = argv.get(1..)?.iter().peekable();
     let mut user = None;
     let terminated = read_ssh_options(&mut args, &mut user)?;
-    let destination = args.next()?.to_str()?;
+    let destination = args.next()?.as_str();
     if destination.starts_with("ssh://") {
         return None;
     }
@@ -109,15 +106,15 @@ fn plain_ssh_destination(argv: &[OsString]) -> Option<(Option<&str>, &str)> {
 }
 
 fn read_ssh_options<'a>(
-    args: &mut std::iter::Peekable<std::slice::Iter<'a, OsString>>,
+    args: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
     user: &mut Option<&'a str>,
 ) -> Option<bool> {
     let mut last_consumed_was_separator = false;
-    while let Some(word) = args.peek().filter(|arg| {
-        let bytes = arg.as_encoded_bytes();
-        bytes.starts_with(b"-") && bytes.len() > 1
-    }) {
-        let flags = word.to_str()?.strip_prefix('-')?;
+    while let Some(word) = args
+        .peek()
+        .filter(|arg| arg.starts_with('-') && arg.len() > 1)
+    {
+        let flags = word.strip_prefix('-')?;
         args.next();
         if flags == "-" {
             return Some(true);
@@ -132,7 +129,7 @@ fn read_ssh_options<'a>(
             }
             let glued = &flags[offset + 1..];
             let value = if glued.is_empty() {
-                let value = args.next()?.to_str()?;
+                let value = args.next()?.as_str();
                 last_consumed_was_separator = value == "--";
                 value
             } else {
@@ -146,7 +143,7 @@ fn read_ssh_options<'a>(
                     user.get_or_insert(plain_identity(value)?);
                 }
                 'o' => read_ssh_config_option(value, user)?,
-                'i' | 'L' | 'R' if value.contains(['$', '%']) => return None,
+                'D' | 'i' | 'L' | 'R' if value.contains(['$', '%']) => return None,
                 _ => {}
             }
             // A flag with a value consumes the rest of its word.
@@ -176,7 +173,12 @@ fn read_ssh_config_option<'a>(option: &'a str, user: &mut Option<&'a str>) -> Op
                 return None;
             }
         }
-        "sendenv" | "setenv" => {}
+        "sendenv" => {}
+        "setenv" => {
+            if value.contains(['$', '%']) {
+                return None;
+            }
+        }
         "batchmode"
         | "connectionattempts"
         | "connecttimeout"
@@ -228,18 +230,25 @@ fn judge_ssh_prompt(
     if judgment.far {
         return;
     }
-    if let Some(prompt_user) = prompt
-        .strip_suffix("'s password: ")
-        .and_then(|who| who.rsplit_once('@'))
-        .and_then(|(account, host)| {
-            // A canonical hostname or host-key name may differ from the CLI host.
-            plain_identity(host)?;
-            plain_identity(account)
-        })
-    {
-        if user.is_none_or(|user| user == prompt_user) {
+    if let Some(identity) = prompt.strip_suffix("'s password: ") {
+        // The prompt can use a host-key alias containing an @. Use the
+        // command's account as the separator when it supplies one.
+        let account = if let Some(user) = user {
+            identity
+                .strip_prefix(user)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .and_then(plain_identity)
+                .map(|_| Some(user))
+        } else {
+            identity.split_once('@').and_then(|(account, host)| {
+                let account = plain_identity(account)?;
+                let host = plain_identity(host)?;
+                Some((!host.contains('@')).then_some(account))
+            })
+        };
+        if let Some(account) = account {
             judgment.asks = "password".into();
-            judgment.requester.account = Some(prompt_user.to_owned());
+            judgment.requester.account = account.map(str::to_owned);
         }
     } else if let Some(path) = prompt
         .strip_prefix("Enter passphrase for key '")
@@ -247,7 +256,7 @@ fn judge_ssh_prompt(
         .filter(|path| !path.is_empty())
     {
         judgment.asks = "passphrase".into();
-        if path.len() < 100 && path.starts_with('/') {
+        if path.len() < 100 && path.starts_with('/') && !path.chars().any(needs_escape) {
             let under_home = helper
                 .and_then(|helper| helper.home.to_str())
                 .and_then(|home| path.strip_prefix(home.trim_end_matches('/')))
