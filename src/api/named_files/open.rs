@@ -5,6 +5,7 @@ mod bytes;
 mod chunk;
 mod head;
 mod image;
+mod info;
 mod media;
 mod raster;
 mod svg;
@@ -15,6 +16,7 @@ mod trace;
 pub(in crate::api) use bytes::handle_bytes;
 pub(super) use bytes::READ_BYTES;
 pub(in crate::api) use chunk::handle_chunk;
+pub(in crate::api) use info::handle_info;
 pub(in crate::api) use ticket::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,
 };
@@ -48,7 +50,7 @@ use trace::{OpenFacts, Trace};
 pub(super) const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
 pub(in crate::api) const CHUNK_BYTES: usize = crate::api::attachment::MAX_ATTACHMENT_BYTES;
 const FILE_READS: usize = 4;
-const SNIFF_BYTES: usize = 8192;
+const SNIFF_BYTES: usize = crate::file_info::HEAD_BYTES;
 
 pub(super) struct OpenState {
     pub(super) max_bytes: u64,
@@ -57,6 +59,7 @@ pub(super) struct OpenState {
     text_windows: text::Cache,
     trace: OnceLock<Trace>,
     tickets: ticket::Tickets,
+    infos: info::Cache,
 }
 
 impl Default for OpenState {
@@ -76,6 +79,7 @@ impl Default for OpenState {
             text_windows: text::Cache::default(),
             trace: OnceLock::new(),
             tickets: ticket::Tickets::default(),
+            infos: info::Cache::default(),
         }
     }
 }
@@ -94,6 +98,8 @@ pub(super) enum Failure {
     BadTicketParams,
     TicketRefused,
     TicketUnknown,
+    InfoUnavailable,
+    Helper(crate::file_info::helper::Refusal),
 }
 
 impl Failure {
@@ -111,6 +117,8 @@ impl Failure {
             Self::BadTicketParams => "invalid_params",
             Self::TicketRefused => "ticket_refused",
             Self::TicketUnknown => "ticket_unknown",
+            Self::InfoUnavailable => "info_unavailable",
+            Self::Helper(refusal) => refusal.code(),
         }
     }
 
@@ -128,6 +136,8 @@ impl Failure {
             Self::BadTicketParams => "provide exactly one of version and ticket",
             Self::TicketRefused => "the file kind does not support tickets",
             Self::TicketUnknown => "the file ticket is unknown or expired",
+            Self::InfoUnavailable => "no format reader takes this file",
+            Self::Helper(refusal) => refusal.message(),
         }
     }
 
@@ -449,6 +459,12 @@ impl OpenState {
         } else {
             sniff(&prefix, file.size)
         };
+        if params.accepts("info") {
+            if let Some(format) = kind.format(path, &prefix) {
+                file.format = Some(format.name.into());
+                file.info_first = format.info_first && matches!(kind, Sniffed::Text);
+            }
+        }
         match kind {
             Sniffed::Image(format) => {
                 trace.kind = Some(PaneFileKind::Image);
@@ -539,6 +555,8 @@ impl OpenState {
             kind: PaneFileKind::Other,
             media_type: "application/octet-stream".into(),
             exportable: facts.size <= self.max_bytes,
+            format: None,
+            info_first: false,
         })
     }
 
@@ -579,6 +597,8 @@ impl TextPreview {
         let window = text::window(&mut opened.file, opened.facts, budget, place, cache)
             .map_err(|_| Failure::Refused)?;
         if window.is_none() {
+            file.format = None;
+            file.info_first = false;
             file.kind = PaneFileKind::Other;
             file.media_type = "application/octet-stream".into();
         }
@@ -656,6 +676,17 @@ enum Sniffed {
     Archive(PaneFileArchiveFormat),
     Other(&'static str),
     Container(PaneFileKind, &'static str),
+}
+
+impl Sniffed {
+    /// The format whose info stands for a file of this kind. The kinds a
+    /// client draws itself have none.
+    fn format(&self, path: &Path, prefix: &[u8]) -> Option<&'static crate::file_info::Format> {
+        if !matches!(self, Self::Text | Self::Archive(_) | Self::Other(_)) {
+            return None;
+        }
+        crate::file_info::recognize(&path.file_name()?.to_string_lossy(), prefix)
+    }
 }
 
 fn accepts_text(bytes: &[u8], size: u64) -> bool {
@@ -843,6 +874,8 @@ fn whole_svg(
         return Ok(None);
     };
     let mut file = file.clone();
+    file.format = None;
+    file.info_first = false;
     file.kind = PaneFileKind::Svg;
     file.media_type = "image/svg+xml".into();
     Ok(encode(
@@ -990,6 +1023,7 @@ mod tests {
                         place: None,
                         width_px: None,
                         preview: None,
+                        accept: Vec::new(),
                     },
                     &api_tx,
                     &shared,

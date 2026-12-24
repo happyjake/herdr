@@ -871,6 +871,36 @@ fn reach_loss_refuses_ids_and_drops_the_group_before_the_mark_expires() {
 }
 
 #[test]
+fn a_commit_file_has_no_info_and_its_open_names_no_format() {
+    let _lock = test_lock();
+    let stand_in = stand_in(&[]);
+    let fixture = &stand_in.fixture;
+    let root = checkout(fixture, "own");
+    let program = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-info/macho/libanswer.dylib");
+    fs::copy(program, root.join("lib.dylib")).unwrap();
+    commit(&root);
+    let pane = fixture.pane_at(&root);
+    let commit_id = show(fixture, &pane, &tip(&root));
+    let listed = files(fixture, &pane, &commit_id);
+    let id = &file(&listed, "lib.dylib")["id"];
+
+    let mut params = json!({"pane_id":pane,"file_id":id,"preview":2});
+    let plain = file_read(fixture, "pane.file.open", params.clone());
+    assert_eq!(plain["result"]["file"]["kind"], "other", "{plain}");
+    assert!(plain["result"]["file"].get("format").is_none());
+    params["accept"] = json!(["info"]);
+    assert_eq!(file_read(fixture, "pane.file.open", params), plain);
+    let version = &plain["result"]["file"]["version"];
+    let reply = file_read(
+        fixture,
+        "pane.file.info",
+        json!({"pane_id":pane,"file_id":id,"version":version}),
+    );
+    assert_eq!(code(&reply), "invalid_params");
+}
+
+#[test]
 fn a_hash_inside_a_named_file_mark_is_excluded() {
     let _lock = test_lock();
     let stand_in = stand_in(&[]);

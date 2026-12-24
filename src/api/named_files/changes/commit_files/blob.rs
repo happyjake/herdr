@@ -409,6 +409,8 @@ pub(super) fn preview(
         kind: PaneFileKind::Other,
         media_type: "application/octet-stream".into(),
         exportable: bytes.size <= shared.access.max_bytes,
+        format: None,
+        info_first: false,
     };
     open::commit_preview(
         &id,

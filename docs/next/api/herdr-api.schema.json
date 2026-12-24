@@ -3302,6 +3302,25 @@
           ],
           "type": "object"
         },
+        "PaneFileInfoParams": {
+          "properties": {
+            "file_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "file_id",
+            "version"
+          ],
+          "type": "object"
+        },
         "PaneFileLinksParams": {
           "properties": {
             "end_byte": {
@@ -3335,6 +3354,13 @@
         },
         "PaneFileOpenParams": {
           "properties": {
+            "accept": {
+              "description": "Optional parts of the reply the client draws, read only beside\n`preview: 2`. The server ignores words it does not know.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "file_id": {
               "type": "string"
             },
@@ -7613,6 +7639,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.file.info",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneFileInfoParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.file.ticket",
               "type": "string"
             },
@@ -11136,6 +11178,37 @@
           ],
           "type": "object"
         },
+        "FormatInfo": {
+          "description": "The info of one file. Clients draw the parts and need not know the format.",
+          "properties": {
+            "format": {
+              "description": "The format's short name. Clients treat it as an opaque word.",
+              "type": "string"
+            },
+            "pages": {
+              "additionalProperties": {
+                "$ref": "#/schemas/success_response/$defs/InfoPage"
+              },
+              "description": "Further pages, by the key a row's `to` names.",
+              "type": "object"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/InfoPart"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "title",
+            "parts"
+          ],
+          "type": "object"
+        },
         "HistoryCommit": {
           "description": "A commit as a line's last change or a row of a file's history gives it.",
           "properties": {
@@ -11208,6 +11281,235 @@
             "at",
             "start",
             "end"
+          ],
+          "type": "object"
+        },
+        "InfoCell": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "InfoPage": {
+          "properties": {
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/InfoPart"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "parts"
+          ],
+          "type": "object"
+        },
+        "InfoPart": {
+          "oneOf": [
+            {
+              "properties": {
+                "rows": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/InfoRow"
+                  },
+                  "type": "array"
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "rows",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "rows"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "items": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "description": "How many items there are, when the list was cut.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "items"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "cut": {
+                  "description": "The reader stopped early.",
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "tree",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "Any JSON, nested at most 64 deep."
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "columns": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "rows": {
+                  "items": {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/schemas/success_response/$defs/InfoCell"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "type": "array"
+                  },
+                  "type": "array"
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "total": {
+                  "description": "How many rows there are, when the table was cut.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "table",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "columns",
+                "rows"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "alt": {
+                  "type": "string"
+                },
+                "b64": {
+                  "type": "string"
+                },
+                "media_type": {
+                  "type": "string"
+                },
+                "px": {
+                  "items": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": {
+                  "const": "picture",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "media_type",
+                "b64",
+                "px",
+                "alt"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "InfoRow": {
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "mono": {
+              "description": "Draw the value in the fixed-width face.",
+              "type": "boolean"
+            },
+            "to": {
+              "description": "The key of the page this row leads to, or `@entries` for the archive's contents.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label",
+            "value"
           ],
           "type": "object"
         },
@@ -11756,6 +12058,10 @@
             },
             "history": {
               "description": "The server supports `pane.line.change`, `pane.commit.change` and\n`pane.file.history`.",
+              "type": "boolean"
+            },
+            "info": {
+              "description": "The server supports `pane.file.info`, and `pane.file.open` names a\nfile's format when its `accept` holds `info`.",
               "type": "boolean"
             },
             "max_bytes": {
@@ -12594,6 +12900,17 @@
         "PaneFileInfo": {
           "properties": {
             "exportable": {
+              "type": "boolean"
+            },
+            "format": {
+              "description": "The format `pane.file.info` reads this file as, an opaque word.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "info_first": {
+              "description": "Open this text file on its info, with the source second.",
               "type": "boolean"
             },
             "kind": {
@@ -17064,6 +17381,19 @@
                 "offset",
                 "size",
                 "bytes_b64"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/FormatInfo",
+              "properties": {
+                "type": {
+                  "const": "pane_file_info",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
               ],
               "type": "object"
             },

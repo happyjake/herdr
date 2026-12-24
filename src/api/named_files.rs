@@ -40,7 +40,7 @@ pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(super) use open::CHUNK_BYTES;
-pub(super) use open::{handle_bytes, handle_chunk, handle_open, handle_stat};
+pub(super) use open::{handle_bytes, handle_chunk, handle_info, handle_open, handle_stat};
 pub(super) use open::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError,
 };
@@ -79,6 +79,8 @@ pub(crate) fn capability() -> NamedFilesCapability {
         byte_places: true,
         file_links: cfg!(unix),
         bytes: Some(open::READ_BYTES),
+        // A helper starts only where the server can tell its own program apart.
+        info: cfg!(any(target_os = "linux", target_os = "macos", windows)),
     }
 }
 

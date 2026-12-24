@@ -1480,6 +1480,16 @@ pub struct PaneFileOpenParams {
     /// Request the advertised preview level for additional file kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<u32>,
+    /// Optional parts of the reply the client draws, read only beside
+    /// `preview: 2`. The server ignores words it does not know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept: Vec<String>,
+}
+
+impl PaneFileOpenParams {
+    pub fn accepts(&self, part: &str) -> bool {
+        self.preview == Some(2) && self.accept.iter().any(|word| word == part)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2302,6 +2312,12 @@ pub struct PaneFileInfo {
     pub kind: PaneFileKind,
     pub media_type: String,
     pub exportable: bool,
+    /// The format `pane.file.info` reads this file as, an opaque word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Open this text file on its info, with the source second.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub info_first: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -528,6 +528,25 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
             }),
         ),
         (
+            "pane.file.info",
+            json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test"}),
+            json!({
+                "type":"pane_file_info","format":"test","title":"Test file","parts":[
+                    {"type":"rows","title":"Facts","rows":[
+                        {"label":"Links","value":"14 libraries","to":"links"},
+                        {"label":"Build ID","value":"9F2C","mono":true}
+                    ]},
+                    {"type":"tree","value":{"a":[1,null,"b"]},"cut":true},
+                    {"type":"table","columns":["name","rows"],
+                        "rows":[["users",12],[null,0.5]],"total":40},
+                    {"type":"picture","media_type":"image/png","b64":"YWI=","px":[8,4],"alt":"Aa"}
+                ],
+                "pages":{"links":{"title":"Links","parts":[
+                    {"type":"list","items":["one"],"total":14}
+                ]}}
+            }),
+        ),
+        (
             "pane.file.ticket",
             json!({"pane_id":"w1:p1","file_id":"f_test","version":"v_test"}),
             json!({

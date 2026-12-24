@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -2479,6 +2479,15 @@ At level 2 a reply with `kind: "other"` carries `head_b64`, the first
 a text window returns `other`, the prefix still comes from the start
 of the file.
 
+When the pong advertises `capabilities.named_files.info: true`, an open
+with `preview: 2` may carry `accept: ["info"]`. The `file` object of a
+`text`, `archive`, or `other` file then has `format` when the server can
+read the file's format, such as `"macho"`. The kind stays the same. Treat
+`format` as an opaque word and call `pane.file.info` for the info itself.
+`info_first: true` on a text file asks the client to open on the info with
+the source second. The server ignores words in `accept` that it does not
+know. Commit files ignore `accept`.
+
 An SVG that fits the message is `kind: "svg"` with media type
 `image/svg+xml`. Its `text.content` is the entire document. Larger SVGs
 use ordinary text windows. At preview level 1, PDF carries `application/pdf` with
@@ -2515,6 +2524,64 @@ and closes it without reading file content.
 A successful probe writes no trace line. Refusals are traced as opens.
 Poll at most once every three seconds per visible preview, and stop
 polling after a refusal.
+
+## Reading a file's info
+
+When the pong advertises `capabilities.named_files.info: true` and an open
+named a `format`, call `pane.file.info` with the `pane_id`, `file_id`, and
+`version` from the open. The reply has `type: "pane_file_info"` with the
+`format`, a `title`, `parts`, and optional `pages`:
+
+```json
+{ "type": "pane_file_info", "format": "macho", "title": "Mach-O executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "CPU", "value": "arm64" },
+      { "label": "Links", "value": "14 libraries", "to": "links" } ] } ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["/usr/lib/libSystem.B.dylib"], "total": 14 } ] } } }
+```
+
+A client draws five part types and needs no knowledge of the format.
+Ignore part types you do not know.
+
+| Part | Fields |
+| --- | --- |
+| `rows` | `title?` and `rows` of `label` and `value` text. `to` names the key in `pages` a row leads to. `mono` asks for a fixed-width face. |
+| `list` | `title?`, `items` of text, and `total` when the list was cut. |
+| `tree` | `title?` and `value`, any JSON nested at most 64 deep. `cut: true` when the reader stopped early. |
+| `table` | `title?`, `columns`, `rows` of text, number, or null, and `total` when rows were cut. |
+| `picture` | `media_type`, `b64`, `px` as `[width, height]`, and `alt`. |
+
+The result is at most 1,000,000 bytes. Longer lists and tables are cut to
+fit and give their full length as `total`.
+
+The server reads Mach-O executables and libraries: the format, type, CPUs,
+minimum OS, linked libraries, build id, whether symbols were stripped, and
+the signer and hardened runtime its code signature states. It does not
+verify the signature.
+
+Each read applies the current file policy and version, then runs in a
+separate process that has five seconds, counted from the request. At most
+two such processes run at once, apart from the file-read limit. The server
+keeps the last few infos and answers a repeated request for the same
+version from them. An open's refusals also apply. Commit files return
+`invalid_params`.
+
+| Error code | Meaning |
+| --- | --- |
+| `info_unavailable` | The server reads no format in this file. |
+| `info_malformed` | The file does not read as its format. |
+| `info_timeout` | The read took longer than its limit. |
+| `info_too_large` | The info is too large to send. |
+| `info_crashed` | The reading process stopped. |
+| `helper_unavailable` | The server could not start its own program for the read, or that program is now another build. Restart the server. |
+| `file_changed` | The version is stale, or the file changed during the read. Open it again. |
+
+Every request writes one `info` line to `named-files.log` with the
+`format`, the time taken in `ms`, and the `outcome`: `ok`, `cached`, or the
+error code.
 
 ## Links in a file preview
 

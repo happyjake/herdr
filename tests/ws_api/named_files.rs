@@ -190,6 +190,22 @@ impl NamedFileServer {
         extra_env: &[(&str, &str)],
         listen: bool,
     ) -> Self {
+        Self::start_program(
+            &named_file_server_executable(),
+            base,
+            config_tail,
+            extra_env,
+            listen,
+        )
+    }
+
+    fn start_program(
+        program: &Path,
+        base: PathBuf,
+        config_tail: &str,
+        extra_env: &[(&str, &str)],
+        listen: bool,
+    ) -> Self {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
         let config_home = base.join("config");
@@ -200,7 +216,7 @@ impl NamedFileServer {
         let mut env = vec![("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
         env.extend_from_slice(extra_env);
         let child = spawn_herdr_with_launch(
-            &named_file_server_executable(),
+            program,
             &config_home,
             &runtime_dir,
             Some(&socket_path),
@@ -808,7 +824,7 @@ fn named_files_capability_and_listing_follow_live_config() {
     );
     let limits = json!({
         "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
-        "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536
+        "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true
     });
     assert_eq!(
         ws.request(&ping)["result"]["capabilities"]["named_files"],

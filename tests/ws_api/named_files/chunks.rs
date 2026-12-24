@@ -205,7 +205,7 @@ fn named_file_chunks_are_stateless_ordered_or_pipelined_over_both_transports() {
         caps["result"]["capabilities"]["named_files"],
         json!({
             "chunk_bytes":CHUNK_BYTES,"max_bytes":64*1024*1024,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
-            "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536
+            "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true
         })
     );
     let opened = client.open(&pane, id, Value::Null);

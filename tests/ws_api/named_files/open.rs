@@ -9,6 +9,8 @@ mod bytes;
 mod chunks;
 #[path = "images.rs"]
 mod images;
+#[path = "info.rs"]
+mod info;
 #[path = "jpeg_orientation.rs"]
 mod jpeg_orientation;
 #[path = "preview_kinds.rs"]

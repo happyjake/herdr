@@ -984,6 +984,7 @@ fn handle_request(
     let unsupported = match &request.method {
         Method::PaneFileStat(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileBytes(params) => Some((&params.pane_id, &params.file_id)),
+        Method::PaneFileInfo(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileTicket(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileRelated(params) => Some((&params.pane_id, &params.file_id)),
         Method::PaneFileHistory(params) => Some((&params.pane_id, &params.file_id)),
@@ -1084,6 +1085,13 @@ fn handle_request(
             credentials,
         ),
         Method::PaneFileBytes(params) => super::named_files::handle_bytes(
+            request.id,
+            params,
+            api_tx,
+            &live.named_files,
+            credentials,
+        ),
+        Method::PaneFileInfo(params) => super::named_files::handle_info(
             request.id,
             params,
             api_tx,

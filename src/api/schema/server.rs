@@ -432,4 +432,8 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.file.bytes`. The value is the most bytes one request returns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The server supports `pane.file.info`, and `pane.file.open` names a
+    /// file's format when its `accept` holds `info`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub info: bool,
 }

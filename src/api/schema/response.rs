@@ -356,6 +356,7 @@ pub enum ResponseResult {
         size: u64,
         bytes_b64: String,
     },
+    PaneFileInfo(super::FormatInfo),
     PaneFileTicket {
         ticket: String,
         path: String,
