@@ -317,10 +317,23 @@ fn real_pane_ssh_authenticates_and_the_answer_stays_out_of_records() {
     pane.shutdown();
     let log = pane.stop.0.with_file_name("herdr-server.log");
     let saved = pane.stop.0.with_file_name("session.json");
+    let record = pane.stop.0.with_file_name("password-requests.log");
     assert!(fs::read_to_string(&log).unwrap().contains("DEBUG"));
     assert!(fs::read_to_string(saved)
         .unwrap()
         .contains("save after authentication"));
+
+    let recorded = fs::read_to_string(&record).unwrap();
+    let mut lines = recorded.lines();
+    let entry: Value = serde_json::from_str(lines.next().expect("one request record")).unwrap();
+    assert!(lines.next().is_none(), "one line per request");
+    assert_eq!(entry["id"], request["id"]);
+    assert_eq!(entry["pane_id"], pane.pane);
+    assert_eq!(entry["outcome"], "answered");
+
+    // The fixture-wide search covers the request record and any rotated generation.
+    let request_id = request["id"].as_str().unwrap();
+    assert!(files_containing(&pane.fixture.dir, request_id).contains(&record));
     let leaks = || files_containing(&pane.fixture.dir, &password);
     assert!(leaks().is_empty(), "a password reached disk");
     writeln!(
