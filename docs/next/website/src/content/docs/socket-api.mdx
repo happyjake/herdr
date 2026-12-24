@@ -2474,6 +2474,31 @@ Tar uses a checksum-valid `ustar` header or, for gzip, a `.tgz` or
 `.tar.gz` suffix. Damaged archives and ZIP packages with `.docx`, `.xlsx`,
 `.pptx`, `.jar`, `.apk`, `.ipa`, or `.epub` suffixes are `other`.
 
+Beside `preview: 2` a client can pass `accept`, an array naming the
+optional parts of the reply it draws. Without it the reply is unchanged.
+The server ignores words it does not know, ignores `accept` at other
+preview levels, and ignores it for a file at a commit.
+
+With `accept: ["model"]` a 3D model is named by its ending and confirmed
+by its bytes. A model whose bytes are not text returns `kind: "model"`
+with file metadata only and `media_type` `model/stl`, `model/ply`,
+`model/gltf-binary`, or `model/3mf`. Read it with `pane.file.chunk`,
+within the export limit. A model whose bytes are text keeps
+`kind: "text"` and its text window, and its `file` carries `model`:
+`model/stl`, `model/ply`, `model/obj`, or `model/gltf+json`.
+
+| Ending | What the bytes must hold |
+| --- | --- |
+| `.stl` | Binary: a size of 84 bytes plus 50 for each triangle counted at byte 80. Text: `solid` as the first word. |
+| `.ply` | `ply` and a line ending at the start. |
+| `.glb` | `glTF` and version 2 at the start. |
+| `.3mf` | A ZIP whose index names `3D/3dmodel.model`. The server reads up to 16 MiB to find it. |
+| `.obj` | In the first 8 KiB, every whole line is blank, a `#` comment, or starts with an OBJ keyword, and at least one has a keyword. |
+| `.gltf` | `{` as the first byte that is not white space. |
+
+A file whose bytes do not confirm its ending keeps the kind it has
+without `accept`.
+
 At level 2 a reply with `kind: "other"` carries `head_b64`, the first
 256 bytes encoded in base64. A shorter file gives all its bytes. When
 a text window returns `other`, the prefix still comes from the start
