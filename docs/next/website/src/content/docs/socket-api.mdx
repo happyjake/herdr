@@ -2849,9 +2849,9 @@ Every request writes one `entries` line to `named-files.log` with the
 ### Opening an entry
 
 Pass a file entry's `id` as the `file_id` of `pane.file.open`,
-`pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, or
-`pane.file.entries`. The reply is what the same bytes would get as a file on
-disk, with these facts of the entry:
+`pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`,
+`pane.file.ticket`, or `pane.file.entries`. The reply is what the same bytes
+would get as a file on disk, with these facts of the entry:
 
 - `size` is its inflated size, and `modified_ms` its own time or else the
   archive's.
@@ -2862,11 +2862,10 @@ disk, with these facts of the entry:
   `file_changed` for its old entry ids. A request that names another version
   gets that answer before any other about the entry.
 
-`pane.file.ticket` answers `ticket_refused` for an entry. The methods about
-a file's surroundings answer `invalid_params`: `pane.file.links`,
-`pane.file.related`, `pane.file.history`, `pane.line.change`,
-`pane.commit.change`, and `pane.name.find`. So do the reads for a folder's
-id, which is only good as `dir`.
+The methods about a file's surroundings answer `invalid_params`:
+`pane.file.links`, `pane.file.related`, `pane.file.history`,
+`pane.line.change`, `pane.commit.change`, and `pane.name.find`. So do the
+reads for a folder's id, which is only good as `dir`.
 
 An archive inside an archive lists and opens in the same way, three deep with
 the file on disk as the first. Listing a fourth, or opening it with
@@ -2992,6 +2991,11 @@ an open. Audio, video, and raster images can get tickets. A different
 kind returns `ticket_refused`. A stale version returns `file_changed`.
 The open refusals also apply.
 
+An archive entry's id gets a ticket by the same rules, and its reads give the
+entry's inflated bytes. The refusals for an entry apply: one that is too large
+to open gets no ticket, and a renewal whose id the server no longer holds
+returns `entry_unknown`. A renewal inflates nothing.
+
 The reply has `type: "pane_file_ticket"`, an opaque `ticket`,
 `path` (always `/file/` followed by the ticket), and `expires_ms` in
 Unix milliseconds. Each ticket lives for ten minutes and is bound to
@@ -3029,7 +3033,11 @@ Every read rechecks the file policy, identity, and version. A ticket that
 no longer holds returns an empty 404. Open the file again over the socket
 to learn why. The export ceiling does not apply to streaming. The server
 allows eight concurrent reads and returns 503 with `Retry-After: 1` when
-they are occupied. Body slices are no larger than `chunk_bytes`. A peer
+they are occupied. A read of an archive entry also returns that 503 when the
+server had no turn or no memory to inflate the entry in time; the ticket still
+holds. It inflates an entry again when the held one is gone, also in the middle
+of a response, and a peer that takes its bytes slowly keeps no memory from
+other entries. Body slices are no larger than `chunk_bytes`. A peer
 that stops taking bytes for 30 seconds is disconnected and can resume
 with a new range.
 
@@ -3038,7 +3046,8 @@ The named-files trace records ticket issues and refusals with
 the issuing credential's trace fields when the ticket is known.
 Unknown tickets are logged with the peer address at most once per
 second. Renewals, drops, and successful HTTP reads leave
-no trace line.
+no trace line of their own. Inflating an entry writes its `entry` line,
+whatever asked for it.
 
 ## Waiting for state
 
