@@ -780,6 +780,11 @@ fn accepts_text(bytes: &[u8], size: u64) -> bool {
     text::valid_utf8_prefix(bytes, (bytes.len() as u64) < size).is_some()
 }
 
+/// Whether a whole file is text to its last byte, as a file of kind `text` is.
+pub(super) fn is_text(whole: &[u8]) -> bool {
+    matches!(sniff(whole, whole.len() as u64), Sniffed::Text)
+}
+
 fn sniff(bytes: &[u8], size: u64) -> Sniffed {
     if let Some(format) = raster::Format::sniff(bytes) {
         return Sniffed::Raster(format);

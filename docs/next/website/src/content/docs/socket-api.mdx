@@ -1672,8 +1672,8 @@ path and any line suffix. When a suffix is present, `at` gives a one-based
 The server confirms regular files in its home and temporary directories,
 plus any configured roots. It checks the printed path's resolved spelling
 and the symlink target against the secret list. The list refuses a `.pem`
-unless it is at most 1 MiB and every PEM block in it is a `CERTIFICATE`, a
-`TRUSTED CERTIFICATE`, or an `X509 CRL`. Each request that reads the file
+unless it is at most 1 MiB, is text to its last byte, and every PEM block in
+it is a `CERTIFICATE`, a `TRUSTED CERTIFICATE`, or an `X509 CRL`. Each request that reads the file
 checks that again. This holds only for a path the pane printed: file links,
 the tree, the file search, `pane.files`, and `pane.changes` leave every
 `.pem` out without opening it. A relative path is tried
@@ -2667,7 +2667,8 @@ It reads X.509 certificates in `.cer`, `.crt`, `.der`, and `.pem` files, as
 DER or as PEM blocks. Each certificate is a group of rows: subject, issuer,
 validity, key type, alternative names, and SHA-256 and SHA-1 fingerprints. A
 PEM file opens on its info. Past ten certificates, a table lists all of them.
-A file that also holds a private key is `info_malformed`.
+A file that also holds a private key block is `info_malformed`, and one over
+16 MiB has no `format`.
 
 It reads provisioning profiles, `.mobileprovision` and `.provisionprofile`:
 the name, app ID, team, expiry, and signer, with the devices and the

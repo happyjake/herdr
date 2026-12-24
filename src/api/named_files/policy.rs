@@ -653,7 +653,10 @@ pub(super) fn judged_by_content(spelling: &Path, canonical: &Path) -> bool {
     })
 }
 
-/// Reads the whole file, up to [`MAX_PEM_BYTES`], without moving its cursor.
+/// Whether the file is text, and every block in it a certificate or a list of
+/// revoked ones. A block says nothing about the bytes beside it, so those have
+/// to be text too. Reads the whole file, up to [`MAX_PEM_BYTES`], without
+/// moving its cursor.
 pub(super) fn holds_only_certificates(file: &std::fs::File) -> std::io::Result<bool> {
     use crate::platform::named_file;
 
@@ -664,6 +667,9 @@ pub(super) fn holds_only_certificates(file: &std::fs::File) -> std::io::Result<b
     let mut text = vec![0; size as usize];
     if !text.is_empty() {
         named_file::read_exact_at(file, &mut text, 0)?;
+    }
+    if !super::open::is_text(&text) {
+        return Ok(false);
     }
     let mut blocks = crate::file_info::pem::blocks(&text).peekable();
     Ok(blocks.peek().is_some()

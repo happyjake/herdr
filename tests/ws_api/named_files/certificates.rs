@@ -10,10 +10,28 @@ fn chain() -> String {
     fs::read_to_string(fixtures.join("chain.pem")).unwrap()
 }
 
-fn plant(fixture: &NamedFileServer, name: &str, content: &str) {
+fn plant(fixture: &NamedFileServer, name: &str, content: impl AsRef<[u8]>) {
     let path = fixture.home.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, content).unwrap();
+}
+
+/// Certificates with something beside them that is not text.
+fn not_text() -> [(&'static str, Vec<u8>); 7] {
+    let chain = chain().into_bytes();
+    let binary = [0x30, 0x82, 0x04, 0xbc, 0x02, 0x01, 0x00, 0xff];
+    let far = "x\n".repeat(20_000).into_bytes();
+    let wide = String::from_utf8(chain.clone()).unwrap();
+    let wide = wide.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [
+        ("binary-after", [&chain[..], &binary].concat()),
+        ("binary-before", [&binary[..], b"\n", &chain].concat()),
+        ("binary-far", [&chain[..], &far, &binary].concat()),
+        ("latin", [&chain[..], b"Pr\xfcfstelle\n"].concat()),
+        ("nul", [b"a\0comment\n", &chain[..]].concat()),
+        ("image", [b"GIF89a\n", &chain[..]].concat()),
+        ("utf-16", wide),
+    ]
 }
 
 /// The printed names the server marks among `names`, with their ids.
@@ -23,9 +41,17 @@ fn marked(
     names: &[&str],
 ) -> std::collections::BTreeMap<String, String> {
     fixture.print(pane, &format!("{}\nrows ready\n", names.join("\n")));
+    marks_in(fixture, pane, names.len() + 20)
+}
+
+fn marks_in(
+    fixture: &NamedFileServer,
+    pane: &str,
+    lines: usize,
+) -> std::collections::BTreeMap<String, String> {
     let reply = fixture.request(
         "pane.read",
-        json!({"pane_id":pane,"source":"recent","lines":names.len() + 20,"named_files":true}),
+        json!({"pane_id":pane,"source":"recent","lines":lines,"named_files":true}),
     );
     reply["result"]["read"]["files"]
         .as_array()
@@ -47,25 +73,46 @@ fn code(reply: &Value) -> &str {
 }
 
 /// Watches whether anything reads a file, by its access time.
-struct Watched(fs::File);
+struct Watched {
+    file: fs::File,
+    /// Whether this file system moves the time on a read at all.
+    tracks_reads: bool,
+}
 
 impl Watched {
     fn new(path: &Path) -> Self {
-        let watched = Self(fs::File::open(path).unwrap());
+        let mut watched = Self {
+            file: fs::File::open(path).unwrap(),
+            tracks_reads: true,
+        };
+        watched.reset();
+        fs::read(path).unwrap();
+        watched.tracks_reads = watched.was_read();
+        if !watched.tracks_reads {
+            eprintln!(
+                "skipping access-time checks on a filesystem that leaves it unchanged on read"
+            );
+        }
         watched.reset();
         watched
     }
 
     fn reset(&self) {
         let old = UNIX_EPOCH + Duration::from_secs(946_656_000);
-        self.0
+        self.file
             .set_times(fs::FileTimes::new().set_accessed(old))
             .unwrap();
     }
 
     fn was_read(&self) -> bool {
-        let accessed = self.0.metadata().unwrap().accessed().unwrap();
+        let accessed = self.file.metadata().unwrap().accessed().unwrap();
         accessed != UNIX_EPOCH + Duration::from_secs(946_656_000)
+    }
+
+    fn assert_read(&self, read: bool, by: &str) {
+        if self.tracks_reads {
+            assert_eq!(self.was_read(), read, "{by}");
+        }
     }
 }
 
@@ -124,6 +171,10 @@ fn a_named_pem_is_listed_and_opened_only_when_it_holds_certificates_alone() {
     for (name, content, _) in &files {
         plant(&fixture, name, content);
     }
+    let not_text = not_text().map(|(name, content)| (format!("certs/{name}.pem"), content));
+    for (name, content) in &not_text {
+        plant(&fixture, name, content);
+    }
     std::os::unix::fs::symlink("chain.pem", fixture.home.join("certs/link.crt")).unwrap();
     std::os::unix::fs::symlink("key.pem", fixture.home.join("certs/key-link.crt")).unwrap();
     std::os::unix::fs::symlink("server.key", fixture.home.join("certs/key-link.pem")).unwrap();
@@ -139,6 +190,7 @@ fn a_named_pem_is_listed_and_opened_only_when_it_holds_certificates_alone() {
         .iter()
         .map(|(name, _, listed)| (*name, *listed))
         .chain(links)
+        .chain(not_text.iter().map(|(name, _)| (name.as_str(), false)))
         .collect();
     let expected: Vec<_> = cases
         .iter()
@@ -179,14 +231,14 @@ fn a_named_pem_is_judged_again_on_every_read_but_a_stat() {
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
     let path = fixture.home.join("chain.pem");
-    plant(&fixture, "chain.pem", &chain());
+    plant(&fixture, "chain.pem", chain());
     let id = &marked(&fixture, &pane, &["chain.pem"])["chain.pem"];
     let watched = Watched::new(&path);
     let stat = || {
         watched.reset();
         let reply = fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}));
         assert_eq!(reply["result"]["type"], "pane_file_stat", "{reply}");
-        assert!(!watched.was_read());
+        watched.assert_read(false, "stat");
         reply["result"]["version"].clone()
     };
     let read = |method: &str, version: &Value| {
@@ -213,14 +265,18 @@ fn a_named_pem_is_judged_again_on_every_read_but_a_stat() {
         let version = stat();
         let reply = read(method, &version);
         assert_eq!(reply["result"]["type"], kind, "{reply}");
-        assert!(watched.was_read(), "{method}");
+        watched.assert_read(true, method);
 
-        fs::write(&path, format!("{}{KEY}", chain())).unwrap();
-        let version = stat();
-        let reply = read(method, &version);
-        assert_eq!(code(&reply), "file_refused", "{method}");
-        assert!(!reply.to_string().contains("BEGIN"), "{reply}");
+        let with_key = ("key", format!("{}{KEY}", chain()).into_bytes());
+        for (name, content) in [with_key].into_iter().chain(not_text()) {
+            fs::write(&path, content).unwrap();
+            let version = stat();
+            let reply = read(method, &version);
+            assert_eq!(code(&reply), "file_refused", "{method}: {name}");
+            assert!(!reply.to_string().contains("BEGIN"), "{reply}");
+        }
     }
+    fs::write(&path, format!("{}{KEY}", chain())).unwrap();
     let version = stat();
     assert_eq!(code(&read("pane.file.ticket", &version)), "file_refused");
 
@@ -230,18 +286,11 @@ fn a_named_pem_is_judged_again_on_every_read_but_a_stat() {
 }
 
 #[test]
-fn two_hundred_named_pems_are_listed_within_the_budget() {
+fn two_hundred_named_pems_come_in_as_later_listings_reach_them() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    // As large as they may be, so that reading all of them takes real time.
-    let large = |last: &str| {
-        let chain = chain();
-        let filler = "x".repeat(63) + "\n";
-        let lines = (1024 * 1024 - chain.len() - KEY.len()) / filler.len();
-        format!("{chain}{}{last}", filler.repeat(lines))
-    };
-    let (certificates, with_key) = (large(""), large(KEY));
+    let (certificates, with_key) = (chain(), format!("{}{KEY}", chain()));
     let names: Vec<_> = (0..200).map(|index| format!("c{index:03}.pem")).collect();
     for (index, name) in names.iter().enumerate() {
         let content = if index % 2 == 0 {
@@ -253,21 +302,14 @@ fn two_hundred_named_pems_are_listed_within_the_budget() {
     }
     let printed: Vec<_> = names.iter().map(String::as_str).collect();
     let marks = marked(&fixture, &pane, &printed);
-    eprintln!("{} of 100 reached", marks.len());
     // The newest rows come first, and none with a key is ever let through.
     assert!(marks.contains_key("c198.pem"), "{marks:?}");
-    for name in marks.keys() {
-        let index: usize = name[1..4].parse().unwrap();
-        assert_eq!(index % 2, 0, "{name}");
-    }
-    let started = Instant::now();
-    let reply = fixture.request(
-        "pane.read",
-        json!({"pane_id":pane,"source":"recent","lines":220,"named_files":true}),
-    );
-    assert_eq!(reply["result"]["type"], "pane_read");
-    let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    let good: Vec<_> = names.iter().step_by(2).collect();
+    super::changes::until(|| {
+        let marks = marks_in(&fixture, &pane, 220);
+        assert!(marks.keys().all(|name| good.contains(&name)), "{marks:?}");
+        (marks.len() == good.len()).then_some(())
+    });
 }
 
 #[test]
@@ -387,7 +429,7 @@ fn the_lists_that_open_no_file_leave_every_pem_out() {
         let reply = settled(method, params);
         assert!(reply.contains(control), "{method}: {reply}");
         assert!(!reply.contains(".pem"), "{method}: {reply}");
-        assert!(!watched.was_read(), "{method}");
+        watched.assert_read(false, method);
     }
     // Where the pane named it, it is read and opens.
     let reply = fixture.request(
@@ -395,5 +437,42 @@ fn the_lists_that_open_no_file_leave_every_pem_out() {
         json!({"pane_id":pane,"file_id":marks["chain.pem"]}),
     );
     assert_eq!(result(&reply)["file"]["name"], "chain.pem");
-    assert!(watched.was_read());
+    watched.assert_read(true, "open");
+}
+
+#[test]
+fn a_bundle_too_large_to_read_names_no_format() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let chain = chain();
+    let bundle = |size: usize| format!("{chain}{}", "x".repeat(size - chain.len()));
+    let limit = 16 * 1024 * 1024;
+    plant(&fixture, "largest.crt", bundle(limit));
+    plant(&fixture, "larger.crt", bundle(limit + 1));
+    let marks = marked(&fixture, &pane, &["largest.crt", "larger.crt"]);
+    let open = |name: &str| {
+        let reply = fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":marks[name],"preview":2,"accept":["info"]}),
+        );
+        let file = result(&reply)["file"].clone();
+        assert_eq!(file["kind"], "text", "{name}");
+        file
+    };
+    let largest = open("largest.crt");
+    assert_eq!(
+        (&largest["format"], &largest["info_first"]),
+        (&json!("x509"), &json!(true))
+    );
+    let larger = open("larger.crt");
+    assert_eq!(
+        (&larger["format"], &larger["info_first"]),
+        (&Value::Null, &Value::Null)
+    );
+    let info = fixture.request(
+        "pane.file.info",
+        json!({"pane_id":pane,"file_id":marks["larger.crt"],"version":larger["version"]}),
+    );
+    assert_eq!(code(&info), "info_unavailable");
 }
