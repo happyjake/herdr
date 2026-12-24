@@ -4300,9 +4300,15 @@ mod tests {
     fn production_ssh_launches_use_the_transport_builder() {
         // Also catch new launch sites that construct a transport directly.
         let direct = regex::bytes::Regex::new(
-            r#"Command\s*::\s*new\s*\(\s*"(?:[^"\r\n]*[/\\])?(?:ssh|scp)(?:\.exe)?""#,
+            r#"(?:Command\s*::\s*new|noninteractive_process\s*::\s*command)\s*\(\s*"(?:[^"\r\n]*[/\\])?(?:ssh|scp)(?:\.exe)?""#,
         )
         .unwrap();
+        for constructor in ["Command::new", "crate::noninteractive_process::command"] {
+            for program in ["ssh", "/usr/bin/ssh", "scp", "scp.exe"] {
+                let launch = format!("{constructor}(\"{program}\")");
+                assert!(direct.is_match(launch.as_bytes()), "guard missed {launch}");
+            }
+        }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut pending = vec![root.clone()];
         while let Some(path) = pending.pop() {
