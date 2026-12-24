@@ -2878,8 +2878,8 @@ separate process, within five seconds counted from the request at any depth,
 and holds the bytes in memory. It never writes them to disk. All held entries
 take at most 64 MiB. The one read longest ago goes first, and one that nobody
 has read for two minutes goes too. The next read makes it again. A stat
-inflates nothing and keeps no entry in memory. An entry's `size` in a listing or a
-stat is what the archive claims until the entry was read once.
+inflates nothing and keeps no entry in memory. An entry's `size` in a listing
+or a stat is what the archive claims until the entry was read once.
 
 These refusals come on top of those for a listing and for the method itself:
 
