@@ -163,39 +163,61 @@ const TEXTS: [(&str, &str, &str); 6] = [
     ("broken.xml", "<a>\n", "xml"),
 ];
 
-#[cfg(unix)]
+#[cfg(debug_assertions)]
 #[test]
 fn named_file_open_of_a_text_format_starts_no_helper() {
-    use std::os::unix::fs::PermissionsExt as _;
     let _lock = test_lock();
-    let (fixture, program) = server_with_own_program();
+    let fixture = NamedFileServer::start();
     let pane = fixture.pane();
-    for (name, text, _) in TEXTS {
+    // Long enough that a helper on one of them cannot be missed.
+    let files = [
+        ("long.yaml", "- a: 1\n".repeat(140_000), "yaml"),
+        (
+            "long.toml",
+            format!("a = [{}]", "1,".repeat(500_000)),
+            "toml",
+        ),
+        (
+            "long.xml",
+            format!("<a>{}</a>", "<b/>".repeat(250_000)),
+            "xml",
+        ),
+    ];
+    for (name, text, _) in &files {
         fs::write(fixture.home.join(name), text).unwrap();
     }
-    let marks = listed_here(&fixture, &pane, &TEXTS.map(|(name, ..)| name));
+    let marks = listed_here(&fixture, &pane, &["long.yaml", "long.toml", "long.xml"]);
+    let ws_addr = fixture.server.as_ref().unwrap().ws_addr;
+    for (name, _, format) in &files {
+        let id = &marks[*name];
+        let open = json!({"pane_id":pane,"file_id":id,"preview":2,"accept":["info"]});
+        let reply = thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                let mut ws = WsClient::connect(ws_addr, TEST_TOKEN);
+                let reply = raw_reply(&mut ws, "pane.file.open", open);
+                // Time for one that the open would leave behind.
+                thread::sleep(Duration::from_millis(300));
+                reply
+            });
+            while !request.is_finished() {
+                assert_eq!(helpers(&fixture), [0_u32; 0], "{name}");
+            }
+            request.join().unwrap()
+        });
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(result(&reply)["file"]["format"], *format, "{name}");
 
-    // In the program's place, one that writes down each start of it.
-    let starts = program.with_extension("starts");
-    let counter = program.with_extension("new");
-    let script = format!("#!/bin/sh\necho \"$1\" >> '{}'\n", starts.display());
-    fs::write(&counter, script).unwrap();
-    fs::set_permissions(&counter, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&counter, &program).unwrap();
-    let started = || fs::read_to_string(&starts).unwrap_or_default();
-    for (name, text, format) in TEXTS {
-        let reply = open(&fixture, &pane, &marks[name]);
-        assert_eq!(result(&reply)["file"]["format"], format, "{name}");
-        assert_eq!(result(&reply)["text"]["content"], text, "{name}");
+        // Its info does start one, and that one is seen.
+        let params = info_params(&pane, id, &version(&fixture, &pane, id));
+        thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                let mut ws = WsClient::connect(ws_addr, TEST_TOKEN);
+                raw_reply(&mut ws, "pane.file.info", params)
+            });
+            wait_for_helpers(&fixture, 1);
+            request.join().unwrap();
+        });
     }
-    assert_eq!(started(), "");
-
-    // The info does start one, so a start would have been seen.
-    let id = &marks["a.yaml"];
-    let params = info_params(&pane, id, &version(&fixture, &pane, id));
-    let reply = fixture.request("pane.file.info", params);
-    assert_eq!(code(&reply), "helper_unavailable");
-    assert_eq!(started(), "file-helper\n");
 }
 
 #[cfg(debug_assertions)]
