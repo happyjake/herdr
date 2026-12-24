@@ -1,6 +1,7 @@
 //! What a volume's catalog holds, and the paths made from it. Both file
 //! systems name an entry by its folder's number, in no useful order.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -8,10 +9,24 @@ use super::{Entry, Parsed, Sink, Stop, MAX_FOLDERS, MAX_PATH_BYTES};
 
 /// The size of a file whose catalog does not tell it.
 pub(super) const UNKNOWN: u64 = u64::MAX;
-/// How much memory a volume's names may take, counted roughly.
-const ROOM: usize = 64 * 1024 * 1024;
 /// What an entry takes beside its name.
 const ENTRY_BYTES: usize = 96;
+
+/// How much memory the names of all volumes may take together, counted roughly.
+#[derive(Clone)]
+pub(super) struct Room(Rc<Cell<usize>>);
+
+impl Room {
+    pub(super) fn new() -> Self {
+        Self(Rc::new(Cell::new(64 * 1024 * 1024)))
+    }
+
+    fn spend(&self, bytes: usize) -> Parsed<()> {
+        let left = self.0.get().checked_sub(bytes).ok_or(Stop::Limit)?;
+        self.0.set(left);
+        Ok(())
+    }
+}
 
 pub(super) struct Catalog {
     pub(super) name: String,
@@ -22,7 +37,7 @@ pub(super) struct Catalog {
     facts: HashMap<u64, Facts>,
     /// Folders the file system keeps for itself.
     hidden: HashSet<u64>,
-    room: usize,
+    room: Room,
 }
 
 struct File {
@@ -127,7 +142,7 @@ impl Path {
 }
 
 impl Catalog {
-    pub(super) fn new(root: u64) -> Self {
+    pub(super) fn new(root: u64, room: &Room) -> Self {
         Self {
             name: String::new(),
             root,
@@ -135,23 +150,18 @@ impl Catalog {
             files: Vec::new(),
             facts: HashMap::new(),
             hidden: HashSet::new(),
-            room: ROOM,
+            room: room.clone(),
         }
     }
 
-    fn spend(&mut self, bytes: usize) -> Parsed<()> {
-        self.room = self.room.checked_sub(bytes).ok_or(Stop::Limit)?;
-        Ok(())
-    }
-
     pub(super) fn folder(&mut self, number: u64, parent: u64, name: Name) -> Parsed<()> {
-        self.spend(name.len() + ENTRY_BYTES)?;
+        self.room.spend(name.len() + ENTRY_BYTES)?;
         self.folders.insert(number, (parent, name));
         Ok(())
     }
 
     pub(super) fn file(&mut self, number: u64, folder: u64, name: Name) -> Parsed<()> {
-        self.spend(name.len() + ENTRY_BYTES)?;
+        self.room.spend(name.len() + ENTRY_BYTES)?;
         self.files.push(File {
             folder,
             name,
@@ -162,7 +172,7 @@ impl Catalog {
 
     /// What is known of the files with this number.
     pub(super) fn facts(&mut self, number: u64, facts: Facts) -> Parsed<()> {
-        self.spend(ENTRY_BYTES)?;
+        self.room.spend(ENTRY_BYTES)?;
         self.facts.insert(number, facts);
         Ok(())
     }
@@ -306,7 +316,7 @@ mod tests {
 
     /// Folders one in the other, the innermost first.
     fn nested(depth: u64) -> Catalog {
-        let mut catalog = Catalog::new(2);
+        let mut catalog = Catalog::new(2, &Room::new());
         for number in (3..3 + depth).rev() {
             catalog.folder(number, number - 1, name("d")).unwrap();
         }
@@ -338,7 +348,7 @@ mod tests {
     #[test]
     fn a_catalog_holds_a_bounded_number_of_names() {
         let mut catalog = nested(0);
-        catalog.room = 2 * (ENTRY_BYTES + 4);
+        catalog.room.0.set(2 * (ENTRY_BYTES + 4));
         catalog.file(3, 2, name("file")).unwrap();
         catalog.folder(4, 2, name("fold")).unwrap();
         assert_eq!(catalog.file(5, 2, name("")), Err(Stop::Limit));

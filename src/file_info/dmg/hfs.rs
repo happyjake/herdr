@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::volume::{Catalog, Facts, Name, UNKNOWN};
+use super::volume::{Catalog, Facts, Name, Room, UNKNOWN};
 use super::{be16, be32, be64, field, Image, Parsed, Stop};
 
 /// The numbers of the folder that holds the top one, and of the top one.
@@ -176,11 +176,11 @@ pub(super) fn name(image: &mut Image, partition: usize) -> Parsed<String> {
         .ok_or(Stop::Invalid)
 }
 
-pub(super) fn catalog(image: &mut Image, partition: usize) -> Parsed<Catalog> {
+pub(super) fn catalog(image: &mut Image, partition: usize, room: &Room) -> Parsed<Catalog> {
     const FOLDER: u16 = 1;
     const FILE: u16 = 2;
     let mut leaves = Leaves::new(image, partition)?;
-    let mut catalog = Catalog::new(ROOT.into());
+    let mut catalog = Catalog::new(ROOT.into(), room);
     let mut linked_files = None;
     while let Some(leaf) = leaves.next()? {
         for index in 0..leaf.count {

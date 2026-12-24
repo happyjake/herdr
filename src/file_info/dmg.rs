@@ -33,10 +33,13 @@ pub(super) fn walk<S: Sink>(mut source: Source, sink: &mut S) -> Parsed<bool> {
     }
     let mut image = Image::open(&mut source)?;
     let mut catalogs = Vec::new();
+    let room = volume::Room::new();
     for partition in 0..image.partitions.len() {
         match file_system(&mut image, partition)? {
-            Some(FileSystem::Hfs) => catalogs.push(hfs::catalog(&mut image, partition)?),
-            Some(FileSystem::Apfs) => catalogs.extend(apfs::catalogs(&mut image, partition)?),
+            Some(FileSystem::Hfs) => catalogs.push(hfs::catalog(&mut image, partition, &room)?),
+            Some(FileSystem::Apfs) => {
+                catalogs.extend(apfs::catalogs(&mut image, partition, &room)?)
+            }
             None => {}
         }
     }

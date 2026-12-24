@@ -222,6 +222,32 @@ fn a_catalog_past_the_reading_budget_is_a_limit() {
     assert_eq!(names(&catalog(NODES + 8)), Err(Stop::Limit));
 }
 
+#[test]
+fn the_names_of_all_volumes_have_one_bound() {
+    // One folder told again and again. Every record counts, and the listing
+    // made from them stays small.
+    let record = folder(2, &"\u{4e00}".repeat(255), 20);
+    let mut leaves: Vec<_> = (0..770)
+        .map(|index| (index + 3, vec![record.clone(); 52]))
+        .collect();
+    leaves.insert(0, (2, vec![folder(1, "Disk", 2)]));
+    leaves.last_mut().unwrap().0 = 0;
+    let volume = hfs(&leaves);
+    let sectors = (volume.len() / SECTOR) as u64;
+    let list = |volumes: usize| {
+        let mut image = fixture::Image::new();
+        let place = (image.end(), volume.len() as u64);
+        image = image.raw("disk", &volume);
+        for _ in 1..volumes {
+            image.table_at("disk", sectors, &[(RAW, sectors, place)]);
+        }
+        names(&image.finish()).map(|names| names.len())
+    };
+    // 34 MiB of names each, of 64 for all.
+    assert_eq!(list(1), Ok(1));
+    assert_eq!(list(2), Err(Stop::Limit));
+}
+
 /// An APFS container whose map is a tree with these nodes from block 2 on: how
 /// many children each has, and the block of the first.
 fn container(block: usize, nodes: &[(usize, u64)]) -> Vec<u8> {

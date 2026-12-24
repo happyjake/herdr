@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::volume::{Catalog, Facts, Name, UNKNOWN};
+use super::volume::{Catalog, Facts, Name, Room, UNKNOWN};
 use super::{field, le16, le32, le64, Image, Parsed, Stop};
 
 /// What an object says it is.
@@ -220,14 +220,14 @@ pub(super) fn names(image: &mut Image, partition: usize) -> Parsed<Vec<String>> 
     Ok(volumes.into_iter().map(|volume| volume.name).collect())
 }
 
-pub(super) fn catalogs(image: &mut Image, partition: usize) -> Parsed<Vec<Catalog>> {
+pub(super) fn catalogs(image: &mut Image, partition: usize, room: &Room) -> Parsed<Vec<Catalog>> {
     let (mut container, volumes) = volumes(image, partition)?;
     volumes
         .into_iter()
         .map(|volume| {
             let places = container.map(volume.map)?;
             let place = |number: u64| places.get(&number).copied();
-            let mut catalog = Catalog::new(ROOT);
+            let mut catalog = Catalog::new(ROOT, room);
             let root = place(volume.root).ok_or(Stop::Invalid)?;
             container.walk(root, place, |key, value| {
                 record(&mut catalog, volume.plain_names, key, value)
