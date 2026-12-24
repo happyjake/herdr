@@ -2589,6 +2589,10 @@ the signer and hardened runtime its code signature states. It does not
 verify the signature. When it names a signer, the row `Verified` beside the
 name says `not checked`.
 
+It reads ELF executables, libraries and object files (`"elf"`): the type,
+CPU, interpreter, needed libraries, build id, and whether symbols were
+stripped.
+
 It reads binary and XML property lists, whatever the file's name, into one
 `tree`. An XML one stays a `text` file with its source, unless it is UTF-16;
 one that declares an encoding other than UTF-8 or UTF-16 has no `format`. A

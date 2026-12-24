@@ -1,0 +1,14 @@
+{
+  "format": "elf",
+  "title": "ELF executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "ELF 32-bit" },
+      { "label": "Type", "value": "executable" },
+      { "label": "CPU", "value": "mips" },
+      { "label": "Interpreter", "value": "none" },
+      { "label": "Links", "value": "none" },
+      { "label": "Stripped", "value": "no" }
+    ] }
+  ]
+}

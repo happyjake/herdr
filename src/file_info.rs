@@ -5,7 +5,9 @@
 //! Readers run only in the helper process (see [`helper`]), so a parser that
 //! crashes, loops or runs out of memory takes nothing else down.
 
+mod elf;
 pub(crate) mod helper;
+mod links;
 mod macho;
 mod plist;
 #[cfg(debug_assertions)]
@@ -50,6 +52,13 @@ const FORMATS: &[Format] = &[
         matches: macho::matches,
         info_first: false,
         read: macho::read,
+    },
+    Format {
+        name: "elf",
+        endings: &[],
+        matches: elf::matches,
+        info_first: false,
+        read: elf::read,
     },
     // Before any format that takes XML in general.
     Format {
@@ -111,6 +120,11 @@ impl Source {
             left: READ_BUDGET,
             overdrawn: false,
         })
+    }
+
+    /// Whether a range the file names lies inside it.
+    fn holds(&self, offset: u64, len: u64) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.size)
     }
 
     /// Exactly `len` bytes at `offset`. A range outside the file is malformed.

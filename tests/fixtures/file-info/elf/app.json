@@ -1,0 +1,20 @@
+{
+  "format": "elf",
+  "title": "ELF executable",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "ELF 64-bit" },
+      { "label": "Type", "value": "executable" },
+      { "label": "CPU", "value": "x86_64" },
+      { "label": "Interpreter", "value": "/lib64/ld-linux-x86-64.so.2" },
+      { "label": "Links", "value": "2 libraries", "to": "links" },
+      { "label": "Build ID", "value": "7f74971e333e5c33385e395a5c2627a125b4f42b", "mono": true },
+      { "label": "Stripped", "value": "no" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["libanswer.so.1", "libc.so.6"] }
+    ] }
+  }
+}

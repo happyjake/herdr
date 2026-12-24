@@ -456,9 +456,9 @@ fn uuid(bytes: &[u8]) -> String {
 
 /// Integers in a file's own byte order.
 #[derive(Clone, Copy)]
-struct Fields<'a> {
-    bytes: &'a [u8],
-    big: bool,
+pub(super) struct Fields<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) big: bool,
 }
 
 impl<'a> Fields<'a> {
@@ -472,7 +472,16 @@ impl<'a> Fields<'a> {
             .ok_or(Malformed)
     }
 
-    fn u32(self, at: usize) -> Result<u32, Malformed> {
+    pub(super) fn u16(self, at: usize) -> Result<u16, Malformed> {
+        let bytes = self.array(at)?;
+        Ok(if self.big {
+            u16::from_be_bytes(bytes)
+        } else {
+            u16::from_le_bytes(bytes)
+        })
+    }
+
+    pub(super) fn u32(self, at: usize) -> Result<u32, Malformed> {
         let bytes = self.array(at)?;
         Ok(if self.big {
             u32::from_be_bytes(bytes)
@@ -481,7 +490,7 @@ impl<'a> Fields<'a> {
         })
     }
 
-    fn u64(self, at: usize) -> Result<u64, Malformed> {
+    pub(super) fn u64(self, at: usize) -> Result<u64, Malformed> {
         let bytes = self.array(at)?;
         Ok(if self.big {
             u64::from_be_bytes(bytes)

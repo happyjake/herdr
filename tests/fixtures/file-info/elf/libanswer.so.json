@@ -1,0 +1,20 @@
+{
+  "format": "elf",
+  "title": "ELF library",
+  "parts": [
+    { "type": "rows", "rows": [
+      { "label": "Format", "value": "ELF 64-bit" },
+      { "label": "Type", "value": "library" },
+      { "label": "CPU", "value": "arm64" },
+      { "label": "Interpreter", "value": "none" },
+      { "label": "Links", "value": "1 library", "to": "links" },
+      { "label": "Build ID", "value": "f3a344ba15681a9cf7038ecbc0a2e763c291e17e", "mono": true },
+      { "label": "Stripped", "value": "yes" }
+    ] }
+  ],
+  "pages": {
+    "links": { "title": "Links", "parts": [
+      { "type": "list", "items": ["libc.so.6"] }
+    ] }
+  }
+}
