@@ -43,16 +43,21 @@ impl Manifest {
         }
         let mut manifest = Self::default();
         let mut permissions = HashSet::new();
-        let mut names = Pool::default();
+        let mut pool: Option<Pool> = None;
+        let mut ids: &[u8] = &[];
         let mut depth = 0_u32;
         let mut rest = document.body()?;
         while !rest.is_empty() {
             let chunk = Chunk::first(rest)?;
             rest = &rest[chunk.bytes.len()..];
             match chunk.kind {
-                STRING_POOL if names.pool.is_none() => names.pool = Some(chunk),
-                RESOURCE_IDS => names.ids = chunk.body()?,
+                STRING_POOL if pool.is_none() => pool = Some(Pool::new(chunk)?),
+                RESOURCE_IDS => ids = chunk.body()?,
                 START_ELEMENT => {
+                    let names = Pool {
+                        ids,
+                        ..pool.ok_or(Malformed)?
+                    };
                     let element = Element { chunk, names };
                     depth += 1;
                     match depth {
@@ -67,7 +72,7 @@ impl Manifest {
             }
         }
         // Cut short, it could lack any of what is told here.
-        if depth != 0 || names.pool.is_none() {
+        if depth != 0 || pool.is_none() {
             return Err(Malformed);
         }
         Ok(manifest)
@@ -158,31 +163,56 @@ impl<'a> Chunk<'a> {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+/// The document's texts.
+#[derive(Clone, Copy)]
 struct Pool<'a> {
-    pool: Option<Chunk<'a>>,
+    /// Where each text starts in `texts`.
+    offsets: &'a [u8],
+    /// The part of the pool that holds the texts and nothing else.
+    texts: &'a [u8],
+    utf8: bool,
     /// The attribute id of each of the pool's first texts.
     ids: &'a [u8],
 }
 
-impl Pool<'_> {
-    /// A text of the pool, cleaned for display and cut when it is very long.
-    fn text(self, index: u32) -> Result<String, Malformed> {
+impl<'a> Pool<'a> {
+    fn new(pool: Chunk<'a>) -> Result<Self, Malformed> {
+        const HEADER_BYTES: usize = 28;
         const IS_UTF8: u32 = 1 << 8;
 
-        let pool = self.pool.ok_or(Malformed)?;
-        let fields = Fields::little(pool.bytes);
-        if index >= fields.u32(8)? {
+        if pool.header < HEADER_BYTES {
             return Err(Malformed);
         }
-        let table = pool.header + index as usize * 4;
+        let fields = Fields::little(pool.bytes);
+        let (count, styles) = (fields.u32(8)? as usize, fields.u32(12)? as usize);
         let start = fields.u32(20)? as usize;
-        let at = start
-            .checked_add(fields.u32(table)? as usize)
-            .filter(|_| start >= pool.header)
-            .ok_or(Malformed)?;
-        let rest = pool.bytes.get(at..).ok_or(Malformed)?;
-        let (text, cut) = if fields.u32(16)? & IS_UTF8 != 0 {
+        // Without styles, where they start is not a place in the pool.
+        let end = match styles {
+            0 => pool.bytes.len(),
+            _ => fields.u32(24)? as usize,
+        };
+        // An offset for each text, then one for each style, then the texts.
+        let tables = pool.bytes.get(pool.header..start).ok_or(Malformed)?;
+        if count
+            .checked_add(styles)
+            .is_none_or(|entries| entries > tables.len() / 4)
+        {
+            return Err(Malformed);
+        }
+        Ok(Self {
+            offsets: &tables[..count * 4],
+            texts: pool.bytes.get(start..end).ok_or(Malformed)?,
+            utf8: fields.u32(16)? & IS_UTF8 != 0,
+            ids: &[],
+        })
+    }
+
+    /// A text of the pool, cleaned for display and cut when it is very long.
+    fn text(self, index: u32) -> Result<String, Malformed> {
+        let at = (index as usize).checked_mul(4).ok_or(Malformed)?;
+        let start = Fields::little(self.offsets).u32(at)? as usize;
+        let rest = self.texts.get(start..).ok_or(Malformed)?;
+        let (text, cut) = if self.utf8 {
             // The length in characters, then in bytes.
             let (_, rest) = short_length(rest)?;
             let (len, rest) = short_length(rest)?;
@@ -322,28 +352,35 @@ mod tests {
         [&bytes, header, body].concat()
     }
 
+    /// A text as a pool holds it.
+    fn stored(text: &str, utf8: bool) -> Vec<u8> {
+        let mut data = Vec::new();
+        if utf8 {
+            for len in [text.chars().count(), text.len()] {
+                if len > 0x7f {
+                    data.push((len >> 8) as u8 | 0x80);
+                }
+                data.push(len as u8);
+            }
+            data.extend(text.as_bytes());
+            data.push(0);
+        } else {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            if units.len() > 0x7fff {
+                data.extend(((units.len() >> 16) as u16 | 0x8000).to_le_bytes());
+            }
+            data.extend((units.len() as u16).to_le_bytes());
+            data.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
+            data.extend([0, 0]);
+        }
+        data
+    }
+
     fn pool(texts: &[&str], utf8: bool) -> Vec<u8> {
         let (mut table, mut data) = (Vec::new(), Vec::new());
         for text in texts {
             table.extend((data.len() as u32).to_le_bytes());
-            if utf8 {
-                for len in [text.chars().count(), text.len()] {
-                    if len > 0x7f {
-                        data.push((len >> 8) as u8 | 0x80);
-                    }
-                    data.push(len as u8);
-                }
-                data.extend(text.as_bytes());
-                data.push(0);
-            } else {
-                let units: Vec<u16> = text.encode_utf16().collect();
-                if units.len() > 0x7fff {
-                    data.extend(((units.len() >> 16) as u16 | 0x8000).to_le_bytes());
-                }
-                data.extend((units.len() as u16).to_le_bytes());
-                data.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
-                data.extend([0, 0]);
-            }
+            data.extend(stored(text, utf8));
         }
         let flags = if utf8 { 1 << 8 } else { 0 };
         let start = 28 + table.len() as u32;
@@ -440,6 +477,62 @@ mod tests {
             assert_eq!(manifest.target_sdk.as_deref(), Some("a.b.CAMERA"));
             assert_eq!(manifest.permissions.kept, ["a.b.CAMERA"]);
         }
+    }
+
+    #[test]
+    fn a_text_lies_whole_where_the_pool_keeps_its_texts() {
+        for utf8 in [false, true] {
+            let flags = if utf8 { 1 << 8 } else { 0 };
+            let texts = [stored("one", utf8), stored("two", utf8)].concat();
+            let len = texts.len() as u32;
+            // Two texts, then the styles, which hold what reads as a text.
+            let read = |header: [u32; 5], second: u32, texts: &[u8]| {
+                let header = header.map(u32::to_le_bytes).concat();
+                let table = [0, second, 0].map(u32::to_le_bytes).concat();
+                let styles = [stored("bad", utf8), vec![0; 8]].concat();
+                let bytes = chunk(STRING_POOL, &header, &[&table, texts, &styles].concat());
+                Pool::new(Chunk::first(&bytes)?)?.text(1)
+            };
+            let (start, end) = (40, 40 + len);
+            let styled = |start, end| [2, 1, flags, start, end];
+            let good = Ok("two".to_owned());
+            assert_eq!(read(styled(start, end), len / 2, &texts), good);
+            // Without styles, where they would start says nothing.
+            for ignored in [0, 41, u32::MAX] {
+                let header = [2, 0, flags, start, ignored];
+                assert_eq!(read(header, len / 2, &texts), good);
+            }
+
+            // It starts in the styles, or before them and ends in them.
+            assert_eq!(read(styled(start, end), len, &texts), Err(Malformed));
+            let mut long = texts.clone();
+            // Its terminator is one more than its length says.
+            long[texts.len() / 2..][..2].copy_from_slice(&[5, if utf8 { 5 } else { 0 }]);
+            assert_eq!(read(styled(start, end), len / 2, &long), Err(Malformed));
+            let short = styled(start, end - 3);
+            assert_eq!(read(short, len / 2, &texts), Err(Malformed));
+            // The table of the styles goes on where the texts are to start.
+            for early in [28, 36, 39] {
+                let second = start + len / 2 - early;
+                let header = styled(early, end);
+                assert_eq!(read(header, second, &texts), Err(Malformed), "{early}");
+            }
+            // The styles start before the texts, and after the pool.
+            for wrong in [start - 1, end + 100] {
+                let header = styled(start, wrong);
+                assert_eq!(read(header, len / 2, &texts), Err(Malformed), "{wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pool_has_a_header_with_every_field() {
+        // The last field of it is where the table would be.
+        let header = [1, 0, 1 << 8, 28].map(u32::to_le_bytes).concat();
+        let body = [&[0; 4][..], &stored("one", true)].concat();
+        let bytes = chunk(STRING_POOL, &header, &body);
+        let pool = Chunk::first(&bytes).and_then(Pool::new);
+        assert_eq!(pool.and_then(|pool| pool.text(0)), Err(Malformed));
     }
 
     #[test]
