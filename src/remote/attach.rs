@@ -4294,14 +4294,33 @@ mod tests {
         assert_disabled(&ssh.command());
         assert_disabled(&ssh.scp_command());
         assert_disabled(&ssh_transport_command("ssh"));
+    }
 
+    #[test]
+    fn production_ssh_launches_use_the_transport_builder() {
         // Also catch new launch sites that construct a transport directly.
-        let direct =
-            regex::Regex::new(r#"Command\s*::\s*new\s*\(\s*"(?:ssh|scp)(?:\.exe)?""#).unwrap();
-        assert!(
-            !direct.is_match(include_str!("attach.rs")),
-            "use ssh_transport_command for SSH and SCP"
-        );
+        let direct = regex::bytes::Regex::new(
+            r#"Command\s*::\s*new\s*\(\s*"(?:[^"\r\n]*[/\\])?(?:ssh|scp)(?:\.exe)?""#,
+        )
+        .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root.clone()];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !direct.is_match(&bytes),
+                    "use ssh_transport_command for SSH and SCP in {}",
+                    path.strip_prefix(&root).unwrap().display()
+                );
+            }
+        }
     }
 
     #[test]
