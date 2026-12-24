@@ -90,11 +90,6 @@ pub(crate) struct Judgment {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn helper_path() -> io::Result<std::path::PathBuf> {
-    std::path::absolute(crate::session::data_dir().join("herdr-askpass"))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn judge_requester(
     peer: ProcessIdentity,
     server: Option<crate::platform::ExecutableFileIdentity>,
@@ -104,11 +99,10 @@ pub(crate) fn judge_requester(
 
     #[cfg(debug_assertions)]
     hold_requester_probe();
-    let helper_path = helper_path().ok();
     let (caller, observed) = crate::platform::password_request::read_requester_facts(
         peer,
         server,
-        helper_path.as_deref(),
+        crate::askpass::helper_path(),
     )?;
     Some(Judgment {
         caller,

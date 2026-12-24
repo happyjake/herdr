@@ -129,9 +129,18 @@ impl Fixture {
         dir
     }
 
-    fn install_stand_in_helper(&self) {
-        let helper = server_log_path(&self.server().config_home).with_file_name("herdr-askpass");
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), helper).unwrap();
+    fn install_stand_in_helper(&self, session: Option<&str>) {
+        let base = server_log_path(&self.server().config_home);
+        let data = base.parent().unwrap();
+        let data = match session {
+            Some(name) => data.join("sessions").join(name),
+            None => data.to_owned(),
+        };
+        let helper = data.join("herdr-askpass");
+        assert!(fs::symlink_metadata(&helper).unwrap().is_symlink());
+        let replacement = helper.with_extension("replacement");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &replacement).unwrap();
+        fs::rename(replacement, helper).unwrap();
     }
 }
 
@@ -303,7 +312,7 @@ fn password_request_without_a_pane_is_refused() {
 fn a_fresh_helper_for_the_same_caller_and_answered_prompt_is_again() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
-    fixture.install_stand_in_helper();
+    fixture.install_stand_in_helper(None);
     let pane = fixture.pane();
     let mut ws = fixture.ws();
     let common_prefix = "q".repeat(400);
@@ -364,8 +373,15 @@ fn a_fresh_helper_for_the_same_caller_and_answered_prompt_is_again() {
 #[test]
 fn an_installed_stand_in_helper_projects_its_system_ssh_parent() {
     let _lock = test_lock();
-    let fixture = Fixture::start(&[]);
-    fixture.install_stand_in_helper();
+    assert_installed_stand_in_helper_projects_its_system_ssh_parent(None);
+    assert_installed_stand_in_helper_projects_its_system_ssh_parent(Some("request-fixture"));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_installed_stand_in_helper_projects_its_system_ssh_parent(session: Option<&str>) {
+    let env = session.map(|name| [("HERDR_SESSION", name)]);
+    let fixture = Fixture::start(env.as_ref().map_or(&[], |pairs| pairs.as_slice()));
+    fixture.install_stand_in_helper(session);
     let pane = fixture.pane();
     let (dir, id) = open_one(&fixture, &pane, "ssh-parent", "ssh");
 

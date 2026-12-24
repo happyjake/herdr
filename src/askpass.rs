@@ -23,15 +23,15 @@ const END_GRACE_SECONDS: u64 = 10;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 static INSTALLED_HELPER: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn helper_path() -> io::Result<PathBuf> {
-    std::path::absolute(crate::session::data_dir().join(NAME))
+pub(crate) fn helper_path() -> Option<&'static Path> {
+    INSTALLED_HELPER.get().map(PathBuf::as_path)
 }
 
 pub(crate) fn install() -> io::Result<()> {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    let path = helper_path()?;
+    let path = std::path::absolute(crate::session::data_dir().join(NAME))?;
     let executable = crate::platform::launch_executable()?;
     match fs::read_link(&path) {
         Ok(target) if target == executable => {}
@@ -64,7 +64,7 @@ pub(crate) fn install() -> io::Result<()> {
 }
 
 pub(crate) fn apply_pane_env(cmd: &mut portable_pty::CommandBuilder) {
-    let installed = INSTALLED_HELPER.get();
+    let installed = helper_path();
     for key in ["SSH_ASKPASS", "SUDO_ASKPASS"] {
         if cmd
             .get_env(key)
