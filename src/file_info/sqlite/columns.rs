@@ -180,19 +180,24 @@ impl<'t> Table<'t> {
     fn column(&mut self, body: &mut Cursor<'t>) -> Option<()> {
         let name = body.name()?;
         let mut words = Vec::new();
-        let mut is_quoted = false;
+        let mut quoted = Vec::new();
         while !body.is_next(COLUMN_CONSTRAINTS) {
             let is_word = body.0.first().is_some_and(|next| next.kind == Kind::Word);
             let Some(word) = body.name() else {
                 break;
             };
-            is_quoted |= !is_word;
+            quoted.push(!is_word);
             words.push(word.to_ascii_lowercase());
         }
+        // The two words SQLite drops from the end of a type are no part of
+        // it, and it drops them only when they are bare.
+        let is_generated = words.ends_with(&["generated".into(), "always".into()])
+            && !quoted[quoted.len() - 2..].contains(&true);
+        let named = words.len() - if is_generated { 2 } else { 0 };
         // SQLite takes the quotes off a type that is one quoted word. Among
         // others such a word is no keyword, and what the type means then
         // depends on where it stands.
-        if is_quoted && words.len() > 1 {
+        if named > 1 && quoted[..named].contains(&true) {
             return None;
         }
         if !words.is_empty() && body.is_next(&["("]) {
@@ -806,6 +811,14 @@ mod tests {
             (r#"CREATE TABLE t (a "integer" PRIMARY KEY)"#, true),
             ("CREATE TABLE t (a [text](3) DEFAULT 7)", true),
             ("CREATE TABLE t (a INTEGER generated always)", true),
+            (
+                r#"CREATE TABLE t (a INT, b "TEXT" GENERATED ALWAYS AS (a + 1) STORED)"#,
+                true,
+            ),
+            (
+                r#"CREATE TABLE t (a "text" int GENERATED ALWAYS AS (1) STORED)"#,
+                false,
+            ),
         ] {
             assert_eq!(Columns::parse(sql).is_some(), known, "{sql}");
         }

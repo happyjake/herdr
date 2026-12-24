@@ -378,7 +378,6 @@ fn a_long_table_gives_its_first_rows_and_its_total() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_long_row_whose_pages_turn_back_is_malformed() {
     let notes =
@@ -401,6 +400,7 @@ fn a_long_row_whose_pages_turn_back_is_malformed() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_database_locked_by_a_writer_is_read() {
     use std::os::fd::AsRawFd as _;
