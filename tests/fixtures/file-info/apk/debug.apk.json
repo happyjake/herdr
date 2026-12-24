@@ -47,7 +47,7 @@
       "rows": [
         {
           "label": "Signed by",
-          "value": "Android Debug"
+          "value": "CN=Android Debug, O=Android, C=US"
         },
         {
           "label": "Verified",

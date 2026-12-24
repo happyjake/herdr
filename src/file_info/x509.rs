@@ -291,7 +291,7 @@ fn fingerprint(digest: &[u8]) -> String {
 }
 
 /// A distinguished name, its most specific part first.
-fn name(name: Element) -> Result<String, Malformed> {
+pub(super) fn name(name: Element) -> Result<String, Malformed> {
     let mut parts = Vec::new();
     for part in fields(name)? {
         let attributes = part.children().ok_or(Malformed)?;

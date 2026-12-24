@@ -1,6 +1,6 @@
 //! Who a code signature says signed a slice. Nothing here checks the signature.
 
-use super::super::ber::Element;
+use super::super::{ber::Element, x509};
 use super::{Fields, Malformed};
 
 const SUPER_BLOB: u32 = 0xfade_0cc0;
@@ -83,15 +83,15 @@ impl Signature {
 
 /// The common name of the certificate a CMS message's first signer names.
 pub(in crate::file_info) fn signer(cms: &[u8]) -> Option<String> {
-    subject_part(signer_certificate(cms)?, COMMON_NAME)
+    common_name(signer_certificate(cms)?)
 }
 
-const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
-const ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
-
-/// Who a certificate is for: its common name, or its organization without one.
+/// Who a certificate is for, by its whole subject.
 pub(in crate::file_info) fn certificate_name(der: &[u8]) -> Option<String> {
-    subject_part(der, COMMON_NAME).or_else(|| subject_part(der, ORGANIZATION))
+    let subject = subject(der)?;
+    x509::name(subject)
+        .ok()
+        .filter(|_| !subject.body.is_empty())
 }
 
 /// The certificate a CMS message's first signer names, as it is in the message.
@@ -126,13 +126,15 @@ fn certificate_fields(certificate: Element) -> Option<Vec<Element>> {
     Some(fields)
 }
 
-/// The last value of this kind in the name of a certificate's subject.
-fn subject_part(der: &[u8], kind: &[u8]) -> Option<String> {
-    const SEQUENCE: u8 = 0x30;
+fn subject(der: &[u8]) -> Option<Element<'_>> {
+    certificate_fields(Element::first(der)?)?.get(4).copied()
+}
 
-    let names = certificate_fields(Element::first(der)?)?
-        .get(4)?
-        .children()?;
+fn common_name(der: &[u8]) -> Option<String> {
+    const SEQUENCE: u8 = 0x30;
+    const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+
+    let names = subject(der)?.children()?;
     names.iter().rev().find_map(|name| {
         let attributes = name.children()?;
         let attribute = attributes
@@ -140,7 +142,7 @@ fn subject_part(der: &[u8], kind: &[u8]) -> Option<String> {
             .filter(|attribute| attribute.tag == SEQUENCE)
             .find_map(|attribute| {
                 let fields = attribute.children()?;
-                (fields.first()?.body == kind).then(|| fields.get(1).copied())?
+                (fields.first()?.body == COMMON_NAME).then(|| fields.get(1).copied())?
             })?;
         Some(attribute.text())
     })

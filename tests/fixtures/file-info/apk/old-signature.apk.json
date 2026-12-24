@@ -47,7 +47,7 @@
       "rows": [
         {
           "label": "Signed by",
-          "value": "Example Release"
+          "value": "CN=Example Release, O=Example Corp, C=NL"
         },
         {
           "label": "Verified",
