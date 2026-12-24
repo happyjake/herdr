@@ -473,6 +473,125 @@ fn a_text_has_a_tree_up_to_a_size_and_a_long_tree_is_cut() {
     }
 }
 
+/// Anchored lists inside each other hold their items once for each of them.
+#[test]
+fn anchors_inside_each_other_are_too_large() {
+    let dir = TempDir::new("anchors");
+    let nested = |levels: usize, items: usize| {
+        let open: String = (0..levels).map(|level| format!("&a{level} [")).collect();
+        open + &"{a},".repeat(items) + &"]".repeat(levels) + "\n"
+    };
+    let bomb = dir.file("nested.yaml", nested(62, 88_000).as_bytes());
+    assert_eq!(refusal(&bomb), "info_too_large");
+    // One anchor around everything is as good as none.
+    let (status, reply) = info(&dir.file("one.yaml", nested(1, 80_000).as_bytes()));
+    assert_eq!(status, Some(0), "{reply}");
+    let items = reply["parts"][0]["value"].as_array().unwrap();
+    assert_eq!(items.len(), 80_000);
+}
+
+#[test]
+fn an_alias_ends_with_its_document() {
+    let dir = TempDir::new("documents");
+    let across = dir.file("across.yaml", b"a: &x 1\n---\nb: *x\n");
+    assert_eq!(refusal(&across), "info_malformed");
+    let each = dir.file("each.yaml", b"a: &x 1\nb: *x\n---\nb: &x 2\nc: *x\n");
+    assert_eq!(
+        info(&each).1["parts"][0]["value"],
+        json!([{"a":1,"b":1},{"b":2,"c":2}])
+    );
+}
+
+/// What other tools read, though the rules of indentation speak against it.
+#[test]
+fn a_bracket_or_a_quoted_text_may_go_on_at_its_keys_column() {
+    let dir = TempDir::new("layouts");
+    for (text, value) in [
+        (
+            "on:\n  push:\n    paths: [\n      'a',\n      'b'\n    ]\n",
+            json!({"on":{"push":{"paths":["a","b"]}}}),
+        ),
+        (
+            "on:\n  paths: [\n    a,\n    b,\n  ]\n  c: 1\n",
+            json!({"on":{"paths":["a","b"],"c":1}}),
+        ),
+        ("a: [\n  \"b\"\n]\nc: 1\n", json!({"a":["b"],"c":1})),
+        ("a: {\n  b: 'c'\n}\n", json!({"a":{"b":"c"}})),
+        (
+            "- a: \"one\ntwo\"\n  b: 1\n",
+            json!([{"a":"one two","b":1}]),
+        ),
+    ] {
+        let (status, reply) = info(&dir.file("layout.yml", text.as_bytes()));
+        assert_eq!(status, Some(0), "{text}: {reply}");
+        assert_eq!(reply["parts"][0]["value"], value, "{text}");
+    }
+}
+
+#[test]
+fn a_tag_that_is_not_yamls_own_is_a_key() {
+    let dir = TempDir::new("tags");
+    for (text, value) in [
+        (
+            "!!python/object/apply:os.system [\"id\"]",
+            json!({"!!python/object/apply:os.system":["id"]}),
+        ),
+        (
+            "!!python/name:os.system",
+            json!({"!!python/name:os.system":""}),
+        ),
+        ("!!integer 1", json!({"!!integer":"1"})),
+        (
+            "!<tag:example.com,2000:a> 1",
+            json!({"tag:example.com,2000:a":"1"}),
+        ),
+        ("!Ref a", json!({"!Ref":"a"})),
+        ("!<tag:yaml.org,2002:str> 12", json!("12")),
+        ("!<tag:yaml.org,2002:int> 12", json!(12)),
+        ("!!str 12", json!("12")),
+        ("! 12", json!("12")),
+        ("!!set {a, b}", json!({"a":null,"b":null})),
+        ("!!timestamp 2026-01-02", json!("2026-01-02")),
+    ] {
+        let (_, reply) = info(&dir.file("tag.yaml", format!("a: {text}\n").as_bytes()));
+        assert_eq!(reply["parts"][0]["value"]["a"], value, "{text}: {reply}");
+    }
+}
+
+#[test]
+fn an_xml_file_in_another_encoding_has_no_tree() {
+    let dir = TempDir::new("encodings");
+    let file = |encoding: &str| {
+        let text = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<a>é</a>\n");
+        dir.file("a.xml", text.as_bytes())
+    };
+    let (_, reply) = info(&file("utf-8"));
+    assert_eq!(reply["parts"][0]["value"], json!({"a":"é"}));
+    for encoding in ["ISO-8859-1", "windows-1252"] {
+        assert_eq!(refusal(&file(encoding)), "info_unavailable", "{encoding}");
+    }
+}
+
+#[test]
+fn an_attribute_keeps_only_the_documents_own_entities_as_written() {
+    let dir = TempDir::new("entities");
+    let of = |rest: &str| {
+        let text = format!("<!DOCTYPE a [<!ENTITY who \"it's > you\">]>\n<a {rest}</a>\n");
+        dir.file("a.xml", text.as_bytes())
+    };
+    let written = "1 &lt; 2 &who; &#65;&amp;lt;";
+    let shown = "1 < 2 &who; A&lt;";
+    let (_, reply) = info(&of(&format!("t=\"{written}\">{written}")));
+    assert_eq!(
+        reply["parts"][0]["value"],
+        json!({"a":{"@t":shown,"#text":shown}}),
+        "{reply}"
+    );
+    // A character there is none of is an error in both.
+    assert_eq!(refusal(&of("t=\"&who; &#0;\">")), "info_malformed");
+    assert_eq!(refusal(&of(">&who; &#0;")), "info_malformed");
+}
+
 #[test]
 fn a_text_is_judged_past_its_first_8192_bytes() {
     const HEAD: usize = 8192;
@@ -523,6 +642,17 @@ fn a_text_has_a_tree_only_under_its_own_ending_and_root() {
         ),
     ] {
         assert_eq!(refusal(&dir.file(name, text)), "info_unavailable", "{name}");
+    }
+    for start in [
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"a.dtd\">",
+        "<!DOCTYPE a [<!-- don't > ]> --><!ENTITY b \"]>\">]>",
+        "\u{feff}<!-- <a> --><?a <b> ?>\n",
+    ] {
+        let svg = format!("{start}<svg/>");
+        let path = dir.file("drawing.xml", svg.as_bytes());
+        assert_eq!(refusal(&path), "info_unavailable", "{start}");
+        let other = svg.replace("svg", "svgs");
+        assert_eq!(tree("drawing.xml", other.as_bytes()), "xml", "{start}");
     }
     // Its root lies past the first look, and it reads as any other XML.
     let late = format!("<!-- {} --><svg><a/></svg>", "x".repeat(8192));

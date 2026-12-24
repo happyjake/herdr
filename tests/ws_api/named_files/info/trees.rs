@@ -260,3 +260,25 @@ fn named_file_open_of_a_text_format_waits_for_no_helper() {
         }
     });
 }
+
+#[test]
+fn named_file_open_names_no_text_format_for_a_file_that_is_no_text() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let names = ["cut.yaml", "cut.toml", "cut.xml"];
+    for name in names {
+        // The whole file, and it ends inside a character.
+        fs::write(fixture.home.join(name), b"<a>\xe4\xbd\xa0\xe5\xa5").unwrap();
+    }
+    let marks = listed_here(&fixture, &pane, &names);
+    for name in names {
+        let id = &marks[name];
+        let reply = open(&fixture, &pane, id);
+        assert_eq!(result(&reply)["file"]["kind"], "other", "{name}");
+        assert_eq!(result(&reply)["file"].get("format"), None, "{name}");
+        let params = info_params(&pane, id, &version(&fixture, &pane, id));
+        let info = fixture.request("pane.file.info", params);
+        assert_eq!(code(&info), "info_unavailable", "{name}");
+    }
+}
