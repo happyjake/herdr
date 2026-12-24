@@ -48,7 +48,11 @@ use crate::api::server::{
     dispatch_to_app_with_timeout, error_response_json, MAX_INITIAL_REQUEST_BYTES,
 };
 use crate::api::ApiRequestSender;
-use crate::file_info::{compressed::Compressed, helper, package::has_manifest};
+use crate::file_info::{
+    compressed::{is_single, Compressed},
+    helper,
+    package::has_manifest,
+};
 use crate::platform::named_file::{self, Facts};
 
 use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
@@ -317,7 +321,13 @@ pub(in crate::api) fn handle_stat(
         let facts = file.disk.facts;
         let (size, modified_ms) = match &file.listed.entry {
             // What the archive says. Its copy is neither made nor kept for this.
-            Some(entry) => (entry.size, entry.modified_ms.unwrap_or(facts.modified_ms)),
+            Some(entry) => {
+                // Only a single compressed file may be of a size nobody knows.
+                if entry.size.is_none() && !is_single(entry.key.container()) {
+                    return Err(Failure::EntryTooLarge);
+                }
+                (entry.size, entry.modified_ms.unwrap_or(facts.modified_ms))
+            }
             None => (Some(facts.size), facts.modified_ms),
         };
         encode_result(

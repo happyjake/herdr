@@ -910,3 +910,20 @@ fn named_file_entry_copies_write_one_trace_line_each() {
         ]
     );
 }
+
+#[test]
+fn named_file_entry_whose_size_no_number_holds_is_too_large_for_a_stat() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let mut extra = b"\x01\0\x08\0".to_vec();
+    extra.extend(9_007_199_254_740_993_u64.to_le_bytes());
+    let mut zip = fixtures::zip_with_metadata(&[(b"large", 0, &extra)], 0);
+    let end = zip.len() - 22;
+    let index = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap()) as usize;
+    zip[index + 24..index + 28].fill(0xff);
+    let archive = Archive::new(&fixture, "large.zip", &zip);
+    let listing = archive.list(json!({}));
+    assert_eq!(entry(&listing, "large").get("size"), None, "{listing}");
+    let stat = archive.at("large").call("pane.file.stat", json!({}));
+    assert_eq!(code(&stat), "entry_too_large");
+}
