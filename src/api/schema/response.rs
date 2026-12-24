@@ -534,6 +534,11 @@ pub enum ResponseResult {
         #[schemars(!skip_serializing, with = "String", transform = omit_password_default)]
         password: (),
     },
+    PasswordRequestRecord {
+        entries: Vec<crate::password_request::RecordEntry>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
     Ok {},
 }
 

@@ -358,6 +358,7 @@ impl App {
             .collect::<Vec<_>>();
         let by = crate::api::schema::PaneCloseBy::Api;
         self.state.selected = index;
+        self.remember_password_request_panes();
         self.state
             .close_workspaces_with(close_indices, Some(by), None);
         self.shutdown_detached_terminal_runtimes();

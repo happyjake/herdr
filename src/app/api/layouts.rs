@@ -179,6 +179,7 @@ impl App {
             let closing_starters = self
                 .state
                 .closing_starters(target_ws_idx, plugin_pane_ids.iter().copied());
+            self.remember_password_request_panes();
             let Some(ws) = self.state.workspaces.get_mut(target_ws_idx) else {
                 return encode_error(id, "tab_not_found", "tab not found");
             };

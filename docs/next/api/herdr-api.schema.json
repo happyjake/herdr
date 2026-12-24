@@ -4891,6 +4891,32 @@
           ],
           "type": "object"
         },
+        "PasswordRequestRecordParams": {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint",
+              "maximum": 200,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "PasswordRequestTarget": {
           "properties": {
             "request_id": {
@@ -8718,6 +8744,22 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_request.record",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestRecordParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -9916,6 +9958,12 @@
           ],
           "type": "object"
         },
+        "AnswerMethod": {
+          "enum": [
+            "typed"
+          ],
+          "type": "string"
+        },
         "ArchiveEntriesCapability": {
           "properties": {
             "depth": {
@@ -10666,6 +10714,40 @@
             "close"
           ],
           "type": "string"
+        },
+        "EndedBy": {
+          "oneOf": [
+            {
+              "properties": {
+                "tier": {
+                  "const": "managing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tier"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "tier": {
+                  "const": "limited",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tier"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "EventData": {
           "oneOf": [
@@ -16526,6 +16608,106 @@
           ],
           "type": "string"
         },
+        "RecordEntry": {
+          "properties": {
+            "again": {
+              "type": "boolean"
+            },
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "type": "string"
+            },
+            "by": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/EndedBy"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ended_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "far": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/schemas/success_response/$defs/Outcome"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pane_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "requester": {
+              "$ref": "#/schemas/success_response/$defs/Requester"
+            },
+            "unknown": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "with": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AnswerMethod"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "prompt",
+            "asked_at",
+            "ended_at",
+            "pane_id",
+            "outcome"
+          ],
+          "type": "object"
+        },
         "RelatedHistoryFile": {
           "properties": {
             "count": {
@@ -18877,6 +19059,31 @@
                 "type",
                 "request_id",
                 "outcome"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "entries": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/RecordEntry"
+                  },
+                  "type": "array"
+                },
+                "next": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "password_request_record",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "entries"
               ],
               "type": "object"
             },

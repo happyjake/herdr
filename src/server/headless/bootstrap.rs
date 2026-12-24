@@ -61,6 +61,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         named_files: api::named_files::SharedNamedFiles::new(
             loaded_config.config.named_files.clone(),
         ),
+        password_request_record: crate::password_request::Record::for_server(),
     };
     live.named_files.start_policy_worker();
 
@@ -123,6 +124,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         )?;
         app.attach_auto_close_status(live.auto_close.clone());
         app.named_files = live.named_files;
+        app.password_requests.record = live.password_request_record;
         app.set_server_name(Some(server_name));
         app.set_server_reach(Some(server_reach));
         app.set_advertised_endpoint(Some(advertised_endpoint));
@@ -251,8 +253,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         let live = api::ApiLiveState {
             auto_close: app.auto_close.status.clone(),
             named_files: app.named_files.clone(),
+            password_request_record: crate::password_request::Record::for_server(),
         };
         live.named_files.start_policy_worker();
+        app.password_requests.record = live.password_request_record.clone();
         app.set_server_name(Some(server_name.clone()));
         app.set_server_reach(Some(server_reach.clone()));
         app.set_advertised_endpoint(Some(advertised_endpoint.clone()));

@@ -72,6 +72,7 @@ impl HeadlessServer {
 
         // The replacement replays this file before accepting new reports.
         self.app.drain_logbook();
+        self.app.password_requests.record.drain();
         let snapshot = crate::persist::capture(
             &self.app.state.workspaces,
             &self.app.state.terminals,
@@ -393,6 +394,7 @@ impl HeadlessServer {
             api::ApiLiveState {
                 auto_close: self.app.auto_close.status.clone(),
                 named_files: self.app.named_files.clone(),
+                password_request_record: self.app.password_requests.record.clone(),
             },
         )?;
         let websocket_server = api::start_websocket_server(
@@ -405,6 +407,7 @@ impl HeadlessServer {
             api::ApiLiveState {
                 auto_close: self.app.auto_close.status.clone(),
                 named_files: self.app.named_files.clone(),
+                password_request_record: self.app.password_requests.record.clone(),
             },
         )?;
 
@@ -497,6 +500,7 @@ impl HeadlessServer {
 
         // Reject only the requests already queued when shutdown reached cleanup.
         self.reject_queued_api_requests_for_shutdown();
+        self.app.password_requests.record.drain();
 
         // Close all client connections.
         let staged_files = self

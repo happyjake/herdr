@@ -11,8 +11,11 @@ use super::{
     ApiTransport, LocalStream, Method, Request,
 };
 use crate::api::credentials::CredentialContext;
-use crate::api::schema::{PasswordRequestAskParams, PasswordRequestTarget};
-use crate::password_request::{Password, Resolution, SecretBytes, Transfer};
+use crate::api::schema::{
+    PasswordRequestAskParams, PasswordRequestRecordParams, PasswordRequestTarget, ResponseResult,
+    SuccessResponse,
+};
+use crate::password_request::{Password, Record, Resolution, SecretBytes, Transfer};
 
 /// Inspect one complete JSON object without decoding or copying its params.
 /// This separates password-bearing messages before ordinary request parsing.
@@ -161,6 +164,7 @@ pub(super) fn parse_local_request(
         }
         "password_request.answer" | "password_request.decline" => unsupported(stream, envelope.id),
         "password_request.mark_read" => mark_read(stream, envelope),
+        "password_request.record" => parse_record(stream, envelope),
         method if method.starts_with("password_request.") => malformed(stream, text),
         _ => parse_api_request(stream, text),
     }
@@ -270,9 +274,49 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
             }))
         }
         "password_request.mark_read" => mark_read(transport, envelope),
+        "password_request.record" => parse_record(transport, envelope),
         method if method.starts_with("password_request.") => malformed(transport, text),
         _ => parse_api_request(transport, text),
     }
+}
+
+fn parse_record<T: ApiTransport>(
+    transport: &mut T,
+    envelope: Envelope<'_>,
+) -> io::Result<Option<Request>> {
+    let params = if envelope.params.is_none() {
+        PasswordRequestRecordParams::default()
+    } else {
+        let Some(params) = envelope.params() else {
+            return invalid_params(transport, envelope.id);
+        };
+        params
+    };
+    Ok(Some(Request {
+        id: envelope.id,
+        method: Method::PasswordRequestRecord(params),
+    }))
+}
+
+pub(super) fn read_record(
+    id: String,
+    params: PasswordRequestRecordParams,
+    record: &Record,
+) -> String {
+    let Some((entries, next)) = record.page(params) else {
+        return error_response_json(
+            id,
+            "invalid_params",
+            "invalid record limit or cursor".into(),
+        );
+    };
+    serde_json::to_string(&SuccessResponse {
+        id: id.clone(),
+        result: ResponseResult::PasswordRequestRecord { entries, next },
+    })
+    .unwrap_or_else(|_| {
+        error_response_json(id, "internal_error", "failed to encode response".into())
+    })
 }
 
 fn mark_read<T: ApiTransport>(

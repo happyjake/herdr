@@ -91,6 +91,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
 pub struct ApiLiveState {
     pub(crate) auto_close: crate::app::auto_close::SharedStatus,
     pub(crate) named_files: named_files::SharedNamedFiles,
+    pub(crate) password_request_record: crate::password_request::Record,
 }
 
 pub(crate) fn request_changes_ui(request: &Request) -> bool {

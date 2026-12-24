@@ -206,6 +206,7 @@ operations::define_operations! {
     PasswordRequestAnswer(PasswordRequestAnswerParams) => "password_request.answer", false, false;
     PasswordRequestDecline(PasswordRequestTarget) => "password_request.decline", false, false;
     PasswordRequestMarkRead(PasswordRequestTarget) => "password_request.mark_read", false, false;
+    PasswordRequestRecord(PasswordRequestRecordParams) => "password_request.record", false, false;
     @internal {
         InternalPasswordRequestAsk {
             ask: crate::password_request::Transfer<crate::password_request::Ask>,

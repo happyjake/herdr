@@ -1020,6 +1020,9 @@ fn handle_request(
         );
     }
     match request.method {
+        Method::PasswordRequestRecord(params) => {
+            password_requests::read_record(request.id, params, &live.password_request_record)
+        }
         Method::PaneRead(params)
             if (cfg!(unix) || params.named_files) && live.named_files.enabled() =>
         {

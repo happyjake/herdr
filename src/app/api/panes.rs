@@ -2695,6 +2695,7 @@ impl App {
             );
             self.state.retire_starter(ws_idx, pane_id);
         }
+        self.remember_password_request_panes();
         let should_close_workspace = {
             let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
                 return Err(pane_not_found(id, &params.pane_id));

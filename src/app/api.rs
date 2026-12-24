@@ -289,6 +289,9 @@ impl App {
             }
             ev => ev,
         };
+        if matches!(&ev, AppEvent::PaneDied { .. }) {
+            self.remember_password_request_panes();
+        }
         if matches!(
             &ev,
             AppEvent::TerminalBell { .. } | AppEvent::ClipboardWrite { .. }
@@ -1285,7 +1288,8 @@ impl App {
             }
             Method::PasswordRequestAsk(_)
             | Method::PasswordRequestAnswer(_)
-            | Method::PasswordRequestDecline(_) => {
+            | Method::PasswordRequestDecline(_)
+            | Method::PasswordRequestRecord(_) => {
                 return responses::encode_error(
                     request.id,
                     "unsupported_transport",

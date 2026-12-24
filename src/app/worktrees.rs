@@ -22,6 +22,7 @@ impl App {
             .map(|space| space.key.clone());
 
         self.state.selected = ws_idx;
+        self.remember_password_request_panes();
         self.state.close_selected_workspace_with(by, None);
 
         if !removed_workspace_was_active {

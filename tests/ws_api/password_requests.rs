@@ -68,6 +68,10 @@ impl Fixture {
         WsClient::connect(self.server().ws_addr, TEST_TOKEN)
     }
 
+    fn record_path(&self) -> PathBuf {
+        server_log_path(&self.server().config_home).with_file_name("password-requests.log")
+    }
+
     fn launch(&self, pane: &str, mode: &str, count: usize, tag: &str) -> PathBuf {
         self.launch_with_prompt(pane, mode, count, tag, FIXTURE_PROMPT)
     }
@@ -141,6 +145,15 @@ impl Drop for Fixture {
 
 fn call(id: &str, method: &str, params: Value) -> String {
     json!({"id": id, "method": method, "params": params}).to_string()
+}
+
+fn record_entries(ws: &mut WsClient) -> Vec<Value> {
+    let reply = ws.request(&call("record", "password_request.record", json!({})));
+    assert_eq!(
+        reply["result"]["type"], "password_request_record",
+        "{reply}"
+    );
+    reply["result"]["entries"].as_array().unwrap().clone()
 }
 
 fn wait_for<T>(timeout: Duration, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -283,6 +296,7 @@ fn password_request_without_a_pane_is_refused() {
     let fixture = Fixture::start(&[]);
     let reply = fixture.local("password_request.ask", json!({"prompt": "Test prompt"}));
     assert_eq!(reply["error"]["code"], "password_request_unplaced");
+    assert!(record_entries(&mut fixture.ws()).is_empty());
 }
 
 #[test]
@@ -375,7 +389,8 @@ fn an_installed_stand_in_helper_projects_its_system_ssh_parent() {
         .unwrap()
         .contains("ProxyCommand="));
 
-    let reply = fixture.ws().request(&call(
+    let mut ws = fixture.ws();
+    let reply = ws.request(&call(
         "decline",
         "password_request.decline",
         json!({"request_id": id}),
@@ -385,6 +400,12 @@ fn an_installed_stand_in_helper_projects_its_system_ssh_parent() {
         helper_reply(&dir, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
         "declined"
     );
+    let entries = record_entries(&mut ws);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], id);
+    for field in ["checked", "unknown", "requester", "prompt"] {
+        assert_eq!(entries[0][field], request[field], "record changed {field}");
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -713,6 +734,17 @@ fn open_read_and_end_publish_without_changing_pane_status() {
     assert_eq!(ended["result"]["outcome"], "declined");
     assert_eq!(ended["result"]["request_id"], request_id);
     assert!(ended["result"].get("password").is_none());
+    let record = record_entries(&mut ws);
+    let mut expected = read[0].clone();
+    let fields = expected.as_object_mut().unwrap();
+    fields.remove("read");
+    fields.remove("ends_at");
+    fields.insert("ended_at".into(), record[0]["ended_at"].clone());
+    fields.insert("pane_id".into(), json!(pane));
+    fields.insert("outcome".into(), json!("declined"));
+    fields.insert("by".into(), json!({"tier": "managing"}));
+    assert_eq!(record, [expected]);
+    assert!(record[0]["ended_at"].as_u64().unwrap() >= read[0]["asked_at"].as_u64().unwrap());
     unchanged(&next_update(&mut subscriber, &Value::Null));
     unchanged(&next_status(&mut subscriber, &Value::Null));
     assert!(fixture.get(&pane).get("password_requests").is_none());
@@ -788,6 +820,231 @@ fn a_limited_answer_races_a_managing_answer_and_only_one_password_is_delivered()
         helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
         "declined"
     );
+    let entries = record_entries(&mut limited);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["outcome"], "declined");
+    assert_eq!(entries[1]["outcome"], "answered");
+    for entry in &entries[..2] {
+        assert_eq!(
+            entry["by"],
+            json!({"tier": "limited", "label": "linked browser"})
+        );
+    }
+    assert_eq!(entries[1]["with"], "typed");
+
+    let (_, token) =
+        minted_credential(&managing.request(&call("mint", "credential.mint", json!({}))));
+    let mut unlabeled = WsClient::connect(fixture.server().ws_addr, &token);
+    let (_, request_id) = open_one(&fixture, &pane, "wait", "unlabeled");
+    let reply = unlabeled.request(&call(
+        "decline",
+        "password_request.decline",
+        json!({"request_id": request_id}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    let entries = record_entries(&mut unlabeled);
+    assert_eq!(entries[0]["id"], request_id);
+    assert_eq!(entries[0]["by"], json!({"tier": "limited"}));
+}
+
+#[test]
+fn request_record_is_readable_with_both_credential_tiers() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let mut managing = fixture.ws();
+    let (_, token) = minted_credential(&managing.request(&mint_request("mint", "linked browser")));
+    let mut limited = WsClient::connect(fixture.server().ws_addr, &token);
+    let list = call("list", "password_request.record", json!({}));
+    for client in [&mut managing, &mut limited] {
+        assert_eq!(
+            client.request(&list),
+            json!({"id": "list", "result": {"type": "password_request_record", "entries": []}})
+        );
+        for params in [
+            json!({"limit": 0}),
+            json!({"limit": 201}),
+            json!({"limit": "1"}),
+            json!({"before": "broken"}),
+        ] {
+            let invalid = client.request(&call("invalid", "password_request.record", params));
+            assert_eq!(invalid["error"]["code"], "invalid_params");
+        }
+    }
+}
+
+#[test]
+fn request_record_pages_through_rotation_and_skips_unreadable_lines() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let current = fixture.record_path();
+    let older = current.with_extension("log.1");
+    let line = |n, pane| {
+        json!({
+            "id": format!("pr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([n; 12])),
+            "pane_id": pane, "asks": "other", "checked": false, "unknown": ["caller"],
+            "requester": {"program": "fixture", "system": false}, "prompt": "fixture",
+            "asked_at": 1, "ended_at": 2, "outcome": "expired",
+        })
+    };
+    let lost = line(1, "w1:p1");
+    let second = line(2, "w1:p1");
+    let other = line(3, "w1:p2");
+    let anchor = line(4, "w1:p1");
+    let partial = line(5, "w1:p1");
+    fs::write(&older, format!("{lost}\n")).unwrap();
+    fs::write(
+        &current,
+        format!("{second}\n{{bad\n{other}\n{anchor}\n{partial}"),
+    )
+    .unwrap();
+
+    let mut ws = fixture.ws();
+    let mut list = |params| ws.request(&call("page", "password_request.record", params));
+    let first = list(json!({"pane_id": "w1:p1", "limit": 1}));
+    assert_eq!(first["result"]["entries"], json!([anchor]));
+    let next = first["result"]["next"].as_str().unwrap();
+    let across = list(json!({"pane_id": "w1:p1", "limit": 2, "before": next}));
+    assert_eq!(across["result"]["entries"], json!([second, lost]));
+    assert!(across["result"].get("next").is_none());
+
+    fs::rename(&current, &older).unwrap();
+    fs::write(&current, format!("{}\n", line(6, "w1:p1"))).unwrap();
+    let after = list(json!({"pane_id": "w1:p1", "limit": 1, "before": next}));
+    assert_eq!(after["result"]["entries"], json!([second]));
+    assert!(after["result"].get("next").is_none());
+
+    fs::rename(&current, &older).unwrap();
+    fs::write(&current, format!("{}\n", line(7, "w1:p1"))).unwrap();
+    let after = list(json!({"pane_id": "w1:p1", "before": next}));
+    assert_eq!(after["result"]["entries"], json!([]));
+    assert!(after["result"].get("next").is_none());
+}
+
+#[test]
+fn request_record_omits_passwords_and_lengths_from_both_generations() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let dir = fixture.launch(&pane, "wait", 2, "record-passwords");
+    let current = fixture.record_path();
+    let older = current.with_extension("log.1");
+    let mut ws = fixture.ws();
+    let prefix = format!("record-marker-{}-", std::process::id());
+    let opened = ["opened-0", "opened-1"].map(|name| helper_reply(&dir, name, ASK_TIMEOUT));
+
+    for (index, suffix) in ["a", "longer-throwaway-word"].into_iter().enumerate() {
+        let request_id = &opened[index]["result"]["request_id"];
+        let password = format!("{prefix}{suffix}");
+        let answer = ws.request(&call(
+            "answer",
+            "password_request.answer",
+            json!({
+                "request_id": request_id, "password": password,
+            }),
+        ));
+        assert_eq!(answer["result"]["type"], "ok");
+        let ended = helper_reply(&dir, &format!("ended-{index}"), Duration::from_secs(2));
+        assert!(ended["result"]["password"] == password);
+        let entries = record_entries(&mut ws);
+        assert_eq!(entries.len(), index + 1);
+        assert_eq!(&entries[0]["id"], request_id);
+        assert_eq!(entries[0]["with"], "typed");
+        assert_eq!(entries[0]["by"], json!({"tier": "managing"}));
+        if index == 0 {
+            fs::rename(&current, &older).unwrap();
+        }
+    }
+
+    let read_line = |path: &Path| {
+        let content = fs::read_to_string(path).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        assert!(!content.contains(&prefix));
+        let mut entry: Value = serde_json::from_str(&content).unwrap();
+        let fields = entry.as_object_mut().unwrap();
+        for field in ["id", "asked_at", "ended_at"] {
+            assert!(fields.remove(field).is_some());
+        }
+        entry
+    };
+    assert_eq!(read_line(&current), read_line(&older));
+    // The same scan finds a marker if either record contains it.
+    for path in [&older, &current] {
+        let marker = format!("{prefix}control");
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "{}", json!({"password": marker})).unwrap();
+        assert!(files_contain(path.parent().unwrap(), prefix.as_bytes()));
+        assert!(fs::read_to_string(path).unwrap().contains(&prefix));
+    }
+}
+
+#[test]
+fn request_record_write_failure_leaves_answers_working_and_warns_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestorePermissions<'a>(&'a Path, fs::Permissions);
+
+    impl Drop for RestorePermissions<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let dir = fixture.launch(&pane, "wait", 2, "read-only-record");
+    let opened = ["opened-0", "opened-1"].map(|name| helper_reply(&dir, name, ASK_TIMEOUT));
+    let command_marker = "password_requests::ask_child";
+    assert!(fixture.get(&pane)["password_requests"][0]["command"]
+        .as_str()
+        .is_some_and(|command| command.contains(command_marker)));
+    let current = fixture.record_path();
+    let data = current.parent().unwrap();
+    let permissions = RestorePermissions(data, fs::metadata(data).unwrap().permissions());
+    let mut ws = fixture.ws();
+    if unsafe { libc::geteuid() } == 0 {
+        // Root can still create a file in a read-only mode directory.
+        fs::create_dir(&current).unwrap();
+    } else {
+        fs::set_permissions(data, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    for (index, reply) in opened.iter().enumerate() {
+        let request_id = &reply["result"]["request_id"];
+        let password = format!("write-failure-{}-{index}", std::process::id());
+        let answer = ws.request(&call(
+            "answer",
+            "password_request.answer",
+            json!({
+                "request_id": request_id, "password": password,
+            }),
+        ));
+        assert_eq!(answer["result"]["type"], "ok");
+        let ended = helper_reply(&dir, &format!("ended-{index}"), Duration::from_secs(2));
+        assert!(ended["result"]["password"] == password);
+    }
+    assert!(record_entries(&mut ws).is_empty());
+    drop(permissions);
+    if current.is_dir() {
+        fs::remove_dir(&current).unwrap();
+    }
+    let (_, request_id) = open_one(&fixture, &pane, "wait", "record-restored");
+    let reply = ws.request(&call(
+        "decline",
+        "password_request.decline",
+        json!({"request_id": request_id}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok");
+    let restored = record_entries(&mut ws);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0]["id"], request_id);
+    let log = fs::read_to_string(server_log_path(&fixture.server().config_home)).unwrap();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("could not write password request record"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(!warnings[0].contains(command_marker));
+    assert!(!warnings[0].contains("write-failure-"));
 }
 
 #[test]
@@ -939,7 +1196,7 @@ fn requests_end_when_the_connection_or_caller_closes() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
-    let (dir, _) = open_one(&fixture, &pane, "disconnect", "disconnect");
+    let (dir, disconnected) = open_one(&fixture, &pane, "disconnect", "disconnect");
     fs::write(dir.join("release"), b"").unwrap();
     wait_for(Duration::from_secs(2), || {
         fixture
@@ -966,6 +1223,15 @@ fn requests_end_when_the_connection_or_caller_closes() {
     ));
     assert_eq!(answer["error"]["code"], "password_request_closed");
     assert!(ended["result"].get("password").is_none());
+    let entries = record_entries(&mut fixture.ws());
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["id"], request_id);
+    assert_eq!(entries[1]["id"], disconnected);
+    for entry in entries {
+        assert_eq!(entry["outcome"], "command_ended");
+        assert!(entry.get("by").is_none());
+        assert!(entry.get("with").is_none());
+    }
 }
 
 #[test]
@@ -991,6 +1257,13 @@ fn requests_expire_and_the_seventeenth_open_is_refused() {
         assert_eq!(ended["result"]["outcome"], "expired");
     }
     assert!(fixture.get(&pane).get("password_requests").is_none());
+    let entries = record_entries(&mut fixture.ws());
+    assert_eq!(entries.len(), 16);
+    for entry in entries {
+        assert_eq!(entry["outcome"], "expired");
+        assert!(entry.get("by").is_none());
+        assert!(requests.iter().any(|request| request["id"] == entry["id"]));
+    }
 }
 
 #[test]
@@ -1009,12 +1282,37 @@ fn requests_follow_the_terminal_through_a_move_and_end_when_it_closes() {
     let after = &moved["result"]["move_result"]["pane"];
     assert_ne!(after["pane_id"], pane);
     assert_eq!(after["password_requests"][0]["id"], request_id, "{moved}");
+    let label = "renamed after moving";
+    let renamed = fixture.local(
+        "pane.rename",
+        json!({"pane_id": after["pane_id"], "label": label}),
+    );
+    assert_eq!(renamed["result"]["pane"]["label"], label);
+    let reported = fixture.local("pane.report_agent", json!({
+        "pane_id": after["pane_id"], "source": "record-fixture", "agent": "codex", "state": "working",
+    }));
+    assert_eq!(reported["result"]["type"], "ok", "{reported}");
+    assert_eq!(
+        fixture.get(after["pane_id"].as_str().unwrap())["agent"],
+        "codex"
+    );
     let closed = fixture.local("pane.close", json!({"pane_id": after["pane_id"]}));
     assert_eq!(closed["result"]["type"], "ok");
     assert_eq!(
         helper_reply(&dir, "ended-0", Duration::from_secs(2))["result"]["outcome"],
         "command_ended"
     );
+    let mut ws = fixture.ws();
+    let entries = wait_for(ASK_TIMEOUT, || {
+        let entries = record_entries(&mut ws);
+        (!entries.is_empty()).then_some(entries)
+    });
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], request_id);
+    assert_eq!(entries[0]["pane_id"], after["pane_id"]);
+    assert_eq!(entries[0]["pane_label"], label);
+    assert_eq!(entries[0]["agent"], "codex");
+    assert_eq!(entries[0]["outcome"], "command_ended");
 }
 
 #[test]
@@ -1084,6 +1382,18 @@ command = ["/bin/sh", "-c", {}]
         "server_ended"
     );
     assert_eq!(fs::read_to_string(hooks).unwrap().lines().count(), 1);
+    wait_for(ASK_TIMEOUT, || {
+        (!fixture.server().socket_path.exists()).then_some(())
+    });
+    let record = fs::read_to_string(fixture.record_path()).unwrap();
+    let entries: Vec<Value> = record
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], id);
+    assert_eq!(entries[0]["outcome"], "server_ended");
+    assert_eq!(entries[0]["pane_label"], label);
 }
 
 #[test]
@@ -1091,7 +1401,7 @@ fn handoff_ends_the_held_request_and_the_replacement_has_no_request() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
-    let (dir, _) = open_one(&fixture, &pane, "detached", "handoff");
+    let (dir, id) = open_one(&fixture, &pane, "detached", "handoff");
     let mut handoff = JsonLineReader::connect(&fixture.server().socket_path);
     handoff.send_line(&call("handoff", "server.live_handoff", json!({})));
     assert_eq!(
@@ -1104,6 +1414,11 @@ fn handoff_ends_the_held_request_and_the_replacement_has_no_request() {
     let imported = fixture.get(&pane);
     assert_eq!(imported["pane_id"], pane);
     assert!(imported.get("password_requests").is_none());
+    let record = fixture.local("password_request.record", json!({}));
+    let entries = record["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], id);
+    assert_eq!(entries[0]["outcome"], "server_ended");
     assert_eq!(
         fixture.local("server.stop", json!({}))["result"]["type"],
         "ok"

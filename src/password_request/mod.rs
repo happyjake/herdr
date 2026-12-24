@@ -1,5 +1,6 @@
 //! Runtime-only requests tied to a local helper connection and a terminal.
 
+mod record;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod requester;
 mod secret;
@@ -16,6 +17,8 @@ use crate::ipc::{poll_local_stream_read, LocalStream, LocalStreamRead};
 use crate::platform::password_request::ProcessIdentity;
 use crate::terminal::TerminalId;
 
+pub use record::RecordEntry;
+pub(crate) use record::{Record, RecordPane};
 pub(crate) use secret::{wipe, Password, SecretBytes};
 
 pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
@@ -74,9 +77,9 @@ pub enum Outcome {
     ServerEnded,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "tier", rename_all = "snake_case")]
-pub(crate) enum EndedBy {
+pub enum EndedBy {
     Managing,
     Limited {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +191,7 @@ pub(crate) struct OpenRequest {
     pub(crate) terminal: TerminalId,
     pub(crate) shell_pid: u32,
     pub(crate) info: PasswordRequestInfo,
+    pub(crate) record_pane: RecordPane,
     peer: ProcessIdentity,
     caller: ProcessIdentity,
     deadline: Duration,
@@ -197,6 +201,7 @@ pub(crate) struct OpenRequest {
 #[derive(Default)]
 pub(crate) struct Requests {
     pub(crate) open: Vec<OpenRequest>,
+    pub(crate) record: Record,
     answered: std::collections::HashSet<(ProcessIdentity, [u8; 32])>,
     next_poll: Option<Instant>,
 }
@@ -219,6 +224,7 @@ impl Requests {
         envelope_id: &str,
         terminal: TerminalId,
         shell_pid: u32,
+        record_pane: RecordPane,
     ) -> Result<(), &'static str> {
         if self
             .open
@@ -253,6 +259,7 @@ impl Requests {
             envelope_id: envelope_id.into(),
             terminal,
             shell_pid,
+            record_pane,
             info: PasswordRequestInfo {
                 id: id.clone(),
                 facts,
@@ -295,15 +302,15 @@ impl Requests {
         true
     }
 
-    /// Every opened request leaves through this method. The record can use
-    /// the final outcome and actor here, after any helper write has finished.
+    /// Every opened request leaves through this method. Queue its metadata
+    /// after any helper write has finished.
     pub(crate) fn finish(
         &mut self,
         index: usize,
         outcome: Outcome,
         password: Option<Password>,
         by: Option<EndedBy>,
-    ) -> (TerminalId, Outcome) {
+    ) -> Outcome {
         let mut request = self.open.remove(index);
         let outcome = request.deliver(outcome, password);
         request.close_reply();
@@ -311,17 +318,13 @@ impl Requests {
             self.answered
                 .insert((request.caller, request.prompt_digest));
         }
-        self.request_ended(
-            &request,
+        self.record.append(RecordEntry::ended(
+            request.info,
+            request.record_pane,
             outcome,
-            by.filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined)),
-        );
-        (request.terminal, outcome)
-    }
-
-    fn request_ended(&self, _request: &OpenRequest, _outcome: Outcome, _by: Option<EndedBy>) {
-        // The live-data layer has no persistence. A record writer can
-        // consume this metadata without seeing the password.
+            by,
+        ));
+        outcome
     }
 }
 
@@ -458,6 +461,11 @@ mod tests {
                 "ask",
                 TerminalId::alloc(),
                 peer.pid,
+                RecordPane {
+                    pane_id: "w1:p1".into(),
+                    pane_label: None,
+                    agent: None,
+                },
             )
             .unwrap();
         let scheduler_now = Instant::now();
@@ -550,6 +558,11 @@ mod tests {
                 envelope_id: "ask".into(),
                 terminal: terminal.clone(),
                 shell_pid: peer.pid,
+                record_pane: RecordPane {
+                    pane_id: "w1:p1".into(),
+                    pane_label: None,
+                    agent: None,
+                },
                 info: PasswordRequestInfo {
                     id: id.into(),
                     facts: RequestFacts {

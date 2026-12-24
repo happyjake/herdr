@@ -224,8 +224,16 @@ pub(crate) fn open_read(_path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn open_log(path: &Path) -> io::Result<File> {
+    open_append_log(path, false)
+}
+
+pub(crate) fn open_readable_log(path: &Path) -> io::Result<File> {
+    open_append_log(path, true)
+}
+
+fn open_append_log(path: &Path, read: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.read(read).append(true).create(true);
     no_follow(&mut options);
     #[cfg(unix)]
     {

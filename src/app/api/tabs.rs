@@ -238,6 +238,7 @@ impl App {
             .unwrap_or_default();
 
         let by = crate::api::schema::PaneCloseBy::Api;
+        self.remember_password_request_panes();
         if closes_workspace {
             if let Err(response) = self.require_restored_group_close_ready(
                 &id,
