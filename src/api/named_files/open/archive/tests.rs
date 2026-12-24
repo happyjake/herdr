@@ -475,7 +475,7 @@ fn named_archive_distinguishes_truncated_data_from_broken_structure() {
         for len in 0..bytes.len() {
             let mut inflated = Vec::new();
             let available = if format == Format::TarGz {
-                let _ = flate2::read::MultiGzDecoder::new(&bytes[..len]).read_to_end(&mut inflated);
+                let _ = flate2::read::GzDecoder::new(&bytes[..len]).read_to_end(&mut inflated);
                 inflated.len()
             } else {
                 len

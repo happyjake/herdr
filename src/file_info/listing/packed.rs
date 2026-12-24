@@ -97,7 +97,7 @@ pub(super) fn walk_tar(ending: &str, mut file: File, tree: &mut Tree) -> Parsed<
 /// its level, zstd the window a frame states, at most 100 MiB, and xz and LZMA
 /// the dictionary they state, at most [`DECODER_KIB`]. Past that the error is
 /// [`io::ErrorKind::OutOfMemory`], a limit and not damage.
-pub(super) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<dyn Read + 'a>> {
+pub(crate) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<dyn Read + 'a>> {
     Ok(match ending {
         b"" => Box::new(BufReader::new(part)),
         b".gz" => Box::new(Streams {

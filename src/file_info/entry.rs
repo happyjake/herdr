@@ -63,7 +63,7 @@ const READERS: &[(&str, Reader)] = &[
     }),
     ("tar.gz", |file, path, most| {
         let file = archive::Source::new(file.inner, file.size, u64::MAX);
-        let stream = tar::Inflated::gzip(file, u64::MAX);
+        let stream = tar::Inflated::gzip(file, u64::MAX)?;
         untar(stream, path, most, &Cell::new(false))
     }),
     ("tar.zst", |file, path, most| {

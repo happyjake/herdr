@@ -7,7 +7,7 @@
 
 pub(crate) mod deb;
 mod fields;
-pub(super) mod packed;
+pub(crate) mod packed;
 pub(crate) mod pkg;
 pub(crate) mod rar;
 pub(crate) mod seven;
@@ -63,7 +63,7 @@ pub(super) const CONTAINERS: &[Container] = &[
         name: "tar.gz",
         walk: |file, tree| {
             let file = within(file, u64::MAX);
-            tar::walk(tar::Inflated::gzip(file, u64::MAX), tree)
+            tar::walk(tar::Inflated::gzip(file, u64::MAX)?, tree)
         },
     },
     Container {

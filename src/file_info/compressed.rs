@@ -7,9 +7,7 @@
 
 use std::io::Read as _;
 
-use flate2::bufread::MultiGzDecoder;
-
-use super::listing::Facts;
+use super::listing::{packed, Facts};
 use crate::api::named_files::archive::tar;
 
 pub(crate) struct Packing {
@@ -135,7 +133,7 @@ pub(super) fn starts_tar(block: &[u8]) -> bool {
 
 /// Whether a gzip holds a tar, when its first bytes tell.
 fn gzip_holds_tar(head: &[u8], size: u64) -> Option<bool> {
-    let mut content = MultiGzDecoder::new(head).take(tar::BLOCK);
+    let mut content = packed::by_ending(b".gz", head).ok()?.take(tar::BLOCK);
     let mut block = Vec::new();
     content.read_to_end(&mut block).ok()?;
     let ended = head.len() as u64 == size;

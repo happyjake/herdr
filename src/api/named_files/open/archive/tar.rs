@@ -1,6 +1,6 @@
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 
-use flate2::bufread::MultiGzDecoder;
+use crate::file_info::listing::packed;
 
 use super::{Entry, Parsed, Sink, Source, Stop};
 
@@ -50,12 +50,9 @@ pub(crate) struct Inflated<D> {
     left: u64,
 }
 
-impl<R: Read> Inflated<MultiGzDecoder<BufReader<R>>> {
-    pub(crate) fn gzip(source: R, limit: u64) -> Self {
-        Self {
-            decoder: MultiGzDecoder::new(BufReader::new(source)),
-            left: limit,
-        }
+impl<'a> Inflated<Box<dyn Read + 'a>> {
+    pub(crate) fn gzip(source: impl Read + 'a, limit: u64) -> Parsed<Self> {
+        Ok(Self::new(packed::by_ending(b".gz", source)?, limit))
     }
 }
 

@@ -533,6 +533,65 @@ fn named_file_of_several_streams_is_one_content() {
 }
 
 #[test]
+fn named_file_tar_gz_reads_members_separated_by_zeros() {
+    let whole = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    let (start, end) = whole.split_at(256);
+    let bytes = [fixtures::gzip(start), vec![0; 512], fixtures::gzip(end)].concat();
+    check_whole_tar_gz(&bytes);
+}
+
+#[test]
+fn named_file_tar_gz_ignores_bytes_after_its_last_member() {
+    let whole = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    let bytes = [fixtures::gzip(&whole).as_slice(), b"behind the last"].concat();
+    check_whole_tar_gz(&bytes);
+}
+
+#[test]
+fn named_file_tar_gz_with_trailing_zeros_is_whole() {
+    let whole = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    let bytes = [fixtures::gzip(&whole).as_slice(), &[0; 4]].concat();
+    check_whole_tar_gz(&bytes);
+}
+
+fn check_whole_tar_gz(bytes: &[u8]) {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let archive = Archive::new(&fixture, "bundle.tar.gz", bytes);
+    let file = archive.whole();
+    let open = file.open();
+    let listing = archive.ask(json!({}));
+    let legacy = file.call("pane.file.open", json!({"preview":2}));
+    let context = format!("open: {open}\nlisting: {listing}\nwithout accept: {legacy}");
+    assert_eq!(open["result"]["file"]["kind"], "archive", "{context}");
+    assert_eq!(open["result"]["listing"], "open", "{context}");
+    assert_eq!(listing["result"]["container"], "tar.gz", "{context}");
+    assert_eq!(names(&listing["result"]), ["a.txt", "b.txt"], "{context}");
+    assert_eq!(listing["result"].get("cut"), None, "{context}");
+    assert_eq!(legacy["result"]["file"]["kind"], "archive", "{context}");
+    assert_eq!(legacy["result"].get("listing"), None, "{context}");
+    assert_eq!(legacy["result"]["archive"]["format"], "tar.gz", "{context}");
+    assert_eq!(names(&legacy["result"]["archive"]), ["a.txt", "b.txt"]);
+    assert_eq!(legacy["result"]["archive"]["more"], false, "{context}");
+    assert_eq!(archive.at("b.txt").whole("pane.file.bytes"), b"two");
+}
+
+#[test]
+fn named_file_tar_gz_cut_inside_an_entry_lists_a_partial_archive() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let whole = tar(&[("a.txt", Some(b"one")), ("b.txt", Some(b"two"))]);
+    // One header and padded payload, then the second header and one byte of its file.
+    let cut = fixtures::gzip(&whole[..1537]);
+    let archive = Archive::new(&fixture, "cut.tar.gz", &cut);
+    let listing = archive.list(json!({}));
+    assert_eq!(names(&listing).first(), Some(&"a.txt"), "{listing}");
+    assert_eq!(listing["cut"], true, "{listing}");
+    assert_eq!(archive.at("a.txt").whole("pane.file.bytes"), b"one");
+    assert_eq!(code(&archive.at("b.txt").open()), "archive_malformed");
+}
+
+#[test]
 fn named_file_that_asks_for_too_much_memory_to_unpack_is_too_large() {
     let _lock = test_lock();
     let fixture = NamedFileServer::start();

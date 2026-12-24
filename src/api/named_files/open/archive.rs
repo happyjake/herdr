@@ -131,7 +131,8 @@ fn index(
     let more = match match format {
         Format::Zip => zip::walk(source, &mut index),
         Format::Tar => tar::walk(source, &mut index),
-        Format::TarGz => tar::walk(tar::Inflated::gzip(source, tar::INFLATED_BYTES), &mut index),
+        Format::TarGz => tar::Inflated::gzip(source, tar::INFLATED_BYTES)
+            .and_then(|stream| tar::walk(stream, &mut index)),
         Format::Unknown => return None,
     } {
         Ok(more) => more,
