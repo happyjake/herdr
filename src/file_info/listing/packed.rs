@@ -1,7 +1,7 @@
 //! Compressed files, and compressed parts inside an archive, read forward.
 
 use std::cell::Cell;
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Chain, Cursor, Read};
 
 use bzip2::bufread::BzDecoder;
 use flate2::bufread::{GzDecoder, MultiGzDecoder};
@@ -103,10 +103,10 @@ pub(super) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<d
         b".gz" => Box::new(Streams {
             open: |source| Ok(Some(GzDecoder::new(source))),
             close: GzDecoder::into_inner,
-            starts: |first| first == 0x1f,
-            now: Some(GzDecoder::new(BufReader::new(part))),
+            starts: |start| start.starts_with(b"\x1f\x8b"),
+            now: Some(GzDecoder::new(ahead(part))),
         }),
-        b".xz" => Box::new(xz(BufReader::new(part))),
+        b".xz" => Box::new(xz(part)),
         b".lzma" => Box::new(LzmaReader::new_mem_limit(
             BufReader::new(part),
             DECODER_KIB,
@@ -115,14 +115,14 @@ pub(super) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<d
         b".bz2" => Box::new(Streams {
             open: |source| Ok(Some(BzDecoder::new(source))),
             close: BzDecoder::into_inner,
-            starts: |first| first == b'B',
-            now: Some(BzDecoder::new(BufReader::new(part))),
+            starts: |start| matches!(start, [b'B', b'Z', b'h', b'1'..=b'9', ..]),
+            now: Some(BzDecoder::new(ahead(part))),
         }),
         b".zst" => Box::new(Streams {
             open: zstd,
             close: |frame| frame.source,
             starts: starts_frame,
-            now: zstd(BufReader::new(part))?,
+            now: zstd(ahead(part))?,
         }),
         _ => return Err(Stop::Invalid),
     })
@@ -134,14 +134,14 @@ pub(super) fn by_ending<'a>(ending: &[u8], part: impl Read + 'a) -> Parsed<Box<d
 struct Streams<R, D> {
     now: Option<D>,
     /// The decoder of the stream that starts here, if one does.
-    open: fn(R) -> io::Result<Option<D>>,
+    open: fn(Ahead<R>) -> io::Result<Option<D>>,
     /// Gives the source back, right behind the stream.
-    close: fn(D) -> R,
-    /// Whether a stream starts with this byte.
-    starts: fn(u8) -> bool,
+    close: fn(D) -> Ahead<R>,
+    /// Whether a stream starts with these [`SIGNATURE_BYTES`].
+    starts: fn(&[u8]) -> bool,
 }
 
-impl<R: BufRead, D: Read> Read for Streams<R, D> {
+impl<R: Read, D: Read> Read for Streams<R, D> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -151,8 +151,8 @@ impl<R: BufRead, D: Read> Read for Streams<R, D> {
             if count != 0 {
                 return Ok(count);
             }
-            if let Some(mut source) = self.now.take().map(self.close) {
-                if follows(&mut source, self.starts)? {
+            if let Some(source) = self.now.take().map(self.close) {
+                if let Some(source) = following(source, self.starts)? {
                     self.now = (self.open)(source)?;
                 }
             }
@@ -161,25 +161,42 @@ impl<R: BufRead, D: Read> Read for Streams<R, D> {
     }
 }
 
-/// Whether another stream starts here, behind any zeros.
-fn follows(source: &mut impl BufRead, starts: fn(u8) -> bool) -> io::Result<bool> {
+/// The longest signature of a packing, that of xz.
+const SIGNATURE_BYTES: usize = 6;
+
+/// A source with the bytes put back that were read to see what follows. Every
+/// stream is longer than those.
+type Ahead<R> = Chain<Cursor<Vec<u8>>, BufReader<R>>;
+
+fn ahead<R: Read>(source: R) -> Ahead<R> {
+    Cursor::new(Vec::new()).chain(BufReader::new(source))
+}
+
+/// The source at the stream that starts here, behind any zeros, if one does.
+fn following<R: Read>(
+    mut source: Ahead<R>,
+    starts: fn(&[u8]) -> bool,
+) -> io::Result<Option<Ahead<R>>> {
     loop {
         let bytes = source.fill_buf()?;
         let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
-        match bytes.get(zeros) {
-            Some(&first) => {
-                source.consume(zeros);
-                return Ok(starts(first));
-            }
-            None if zeros == 0 => return Ok(false),
-            None => source.consume(zeros),
+        let all = zeros == bytes.len();
+        source.consume(zeros);
+        if zeros == 0 || !all {
+            break;
         }
     }
+    let mut start = Vec::new();
+    (&mut source)
+        .take(SIGNATURE_BYTES as u64)
+        .read_to_end(&mut start)?;
+    let (_, rest) = source.into_inner();
+    Ok(starts(&start).then(|| Cursor::new(start).chain(rest)))
 }
 
 /// A frame, or one of the kind that a decoder has to skip.
-fn starts_frame(first: u8) -> bool {
-    first == 0x28 || first & 0xf0 == 0x50
+fn starts_frame(start: &[u8]) -> bool {
+    start.starts_with(b"\x28\xb5\x2f\xfd") || matches!(start, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..])
 }
 
 struct Frame<R> {
@@ -233,7 +250,7 @@ impl<R: Read> Read for Frame<R> {
 }
 
 /// The next zstd frame that holds content.
-fn zstd<R: BufRead>(mut source: R) -> io::Result<Option<Frame<R>>> {
+fn zstd<R: Read>(mut source: Ahead<R>) -> io::Result<Option<Frame<Ahead<R>>>> {
     // The decoder bounds the memory a frame asks for, 100 MiB, but not that of
     // its first frame. So its first is an empty one.
     const EMPTY: &[u8] = b"\x28\xb5\x2f\xfd\x20\0";
@@ -262,18 +279,19 @@ fn zstd<R: BufRead>(mut source: R) -> io::Result<Option<Frame<R>>> {
         if io::copy(&mut (&mut source).take(length), &mut io::sink())? != length {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if !follows(&mut source, starts_frame)? {
-            return Ok(None);
-        }
+        source = match following(source, starts_frame)? {
+            Some(source) => source,
+            None => return Ok(None),
+        };
     }
 }
 
-fn xz<R: BufRead>(source: R) -> Streams<R, XzReader<R>> {
+fn xz<R: Read>(part: R) -> Streams<R, XzReader<Ahead<R>>> {
     Streams {
-        now: Some(XzReader::new_mem_limit(source, false, DECODER_KIB)),
+        now: Some(XzReader::new_mem_limit(ahead(part), false, DECODER_KIB)),
         open: |source| Ok(Some(XzReader::new_mem_limit(source, false, DECODER_KIB))),
         close: XzReader::into_inner,
-        starts: |first| first == 0xfd,
+        starts: |start| start.starts_with(b"\xfd7zXZ\0"),
     }
 }
 

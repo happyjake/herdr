@@ -681,12 +681,16 @@ fn named_file_entries_of_a_package_come_from_every_frame_of_its_files() {
     let skipped = b"\x50\x2a\x4d\x18\x03\0\0\0abc";
     let (start, end) = data.split_at(1024);
     let packed = [&frame(start), &skipped[..], &frame(end)].concat();
+    // Bytes behind the last one that start no other are not content.
+    let behind = [&packed[..], b"PLUS"].concat();
     let start = ("debian-binary", &b"2.0\n"[..]);
-    let deb = ar(&[start, ("data.tar.zst", &packed)]);
-    let archive = Archive::new(&fixture, "frames.deb", &deb);
-    let listing = archive.list(json!({}));
-    assert_eq!(names(&listing), ["one.txt", "two.txt"]);
-    assert_eq!(listing.get("cut"), None);
+    for (name, packed) in [("frames.deb", packed), ("behind.deb", behind)] {
+        let deb = ar(&[start, ("data.tar.zst", &packed)]);
+        let archive = Archive::new(&fixture, name, &deb);
+        let listing = archive.list(json!({}));
+        assert_eq!(names(&listing), ["one.txt", "two.txt"], "{name}");
+        assert_eq!(listing.get("cut"), None, "{name}");
+    }
 }
 
 #[test]

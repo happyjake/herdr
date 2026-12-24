@@ -747,3 +747,25 @@ fn named_file_found_to_be_a_single_one_counts_like_any_other() {
     assert_eq!(last["result"]["text"]["content"], "words", "{last}");
     assert_eq!(wrapped(8).refusal(json!({})), "entry_too_deep");
 }
+
+#[test]
+fn named_file_with_other_bytes_behind_its_last_stream_opens() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    // They start as another stream does, and are none.
+    let behind: [&[u8]; 4] = [b"\x1f and more", b"PLUS", b"\xfd7zip", b"Behind"];
+    for ((name, _, content), behind) in contents().into_iter().zip(behind) {
+        let bytes = [&packed(name), behind].concat();
+        let file = Archive::new(&fixture, name, &bytes).single();
+        file.open();
+        assert_eq!(file.whole("pane.file.bytes"), content, "{name}");
+    }
+    // Wherever a block that is read ends, the next stream is still found.
+    let frame = zstd(b"next");
+    let start = zstd(b"first").len() + 8;
+    for len in 8192 - start - 7..=8192 - start {
+        let bytes = [zstd(b"first"), skipped(len), frame.clone()].concat();
+        let file = Archive::new(&fixture, "edge.txt.zst", &bytes).single();
+        assert_eq!(file.open()["result"]["text"]["content"], "firstnext");
+    }
+}
