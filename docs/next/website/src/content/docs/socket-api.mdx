@@ -2612,6 +2612,11 @@ version, and counts of fields and methods. For an Android dex file it gives
 the version and counts of classes, methods, and strings. A dex file's
 methods include those it calls in other files.
 
+It reads `.ttf`, `.otf`, `.ttc`, `.woff`, and `.woff2` fonts: the family,
+style, version, number of glyphs, the scripts whose letters it has, and a
+picture of a line of text. A collection lists its faces and describes the
+first. A font without outlines has no picture.
+
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server
