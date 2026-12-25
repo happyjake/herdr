@@ -1302,6 +1302,34 @@ fn search_sessions_request_round_trips_optional_filters_and_reserved_embedding()
 }
 
 #[test]
+fn pane_history_wire_round_trips() {
+    for params in [
+        serde_json::json!({}),
+        serde_json::json!({
+            "pane_id": "p1", "label": "build", "agent_session": "session-a", "limit": 10
+        }),
+    ] {
+        let wire = serde_json::json!({"id": "history", "method": "pane.history", "params": params});
+        let request: Request = serde_json::from_value(wire.clone()).expect("history request");
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let operation = request.method.operation();
+        assert_eq!(operation.name, "pane.history");
+        assert!(!operation.changes_ui);
+        assert!(!operation.client_shell);
+    }
+    let wire = serde_json::json!({
+        "id": "history",
+        "result": {"type": "pane_history", "events": [
+            {"type": "pane_closed", "pane": "p1", "session": {"agent": "claude", "id": "session-a"}, "at": 42},
+            {"type": "label_worn", "pane": "p2", "label": null,
+             "key": {"agent": "claude", "kind": "id", "value": "session-b"}, "source": "person", "at": 43}
+        ]}
+    });
+    let response: SuccessResponse = serde_json::from_value(wire.clone()).expect("history response");
+    assert_eq!(serde_json::to_value(response).unwrap(), wire);
+}
+
+#[test]
 fn search_sessions_response_round_trips_nulls_and_optional_fields() {
     let wire = serde_json::json!({
         "id": "req_search",

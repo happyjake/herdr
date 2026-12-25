@@ -1172,6 +1172,11 @@ fn handle_request(
         Method::ServerSearchSessions(params) => {
             crate::api::search_sessions::handle_search(request.id, &params, api_tx)
         }
+        Method::PaneHistory(params) => super::pane_history::handle_history(
+            request.id,
+            &params,
+            &crate::persist::logbook::path(),
+        ),
         Method::ServerAgentSettings(_) => crate::api::agent_settings::handle_settings(request.id),
         // A trail opens a session record, walks it and parses it. Served
         // here for the same reason, with the app asked only for the pane's

@@ -540,6 +540,10 @@ pub enum ResponseResult {
         next: Option<String>,
     },
     Ok {},
+    PaneHistory {
+        /// Raw session logbook objects, including fields added by the writer.
+        events: Vec<serde_json::Value>,
+    },
 }
 
 fn omit_password_default(schema: &mut schemars::Schema) {

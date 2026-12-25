@@ -151,7 +151,7 @@ herdr session delete <name> [--json]
 ## 工作区
 
 ```bash
-herdr workspace list
+herdr workspace list [--label TEXT] [--brief|--table] [--fields LIST]
 herdr workspace create [--cwd PATH] [--label TEXT] [--env KEY=VALUE] [--focus] [--no-focus]
 herdr workspace get <workspace_id>
 herdr workspace focus <workspace_id>
@@ -159,6 +159,16 @@ herdr workspace rename <workspace_id> <label>
 herdr workspace report-metadata <workspace_id> --source ID [--token NAME=VALUE] [--clear-token NAME] [--seq N] [--ttl-ms N]
 herdr workspace close <workspace_id> [--group]
 ```
+
+窗格、工作区和智能体列表默认返回 JSON。`--brief` 为每项输出一行以制表符分隔的数据，不含表头。`--table` 输出带表头的对齐表格。两种格式只能选择一种。没有匹配项时，简洁格式不输出内容，表格格式只输出表头。
+
+两种格式都可通过 `--fields` 指定以逗号分隔的字段及其顺序。点分路径可选择嵌套字段，例如 `agent_session.value` 或 `worktree.checkout_path`。缺失或为 null 的值显示为空。单元格内的制表符和换行符会被转义。未知字段会触发用法错误。默认列如下。
+
+- `pane list` — `pane_id,agent_status,agent,label,cwd`
+- `workspace list` — `workspace_id,number,label,pane_count,tab_count,agent_status`
+- `agent list` — `name,agent,agent_status,pane_id,workspace_id,cwd`
+
+`pane list` 和 `workspace list` 的 `--label` 按不区分大小写的子串匹配。`pane list` 和 `agent list` 的 `--cwd` 匹配指定目录及其子目录中的 `cwd` 或 `foreground_cwd`，开头的 `~/` 在客户端展开。`--agent-session` 按不区分大小写的子串匹配 `agent_session.value` 或 `agent_session.record_path`。所有过滤条件同时生效，包括 `pane list --workspace`，适用于 JSON 和文本格式。格式和过滤条件也可与 `--machine` 一起使用。
 
 不抢占焦点地创建工作区:
 
@@ -203,7 +213,8 @@ herdr tab close <tab_id>
 ## 窗格
 
 ```bash
-herdr pane list [--workspace <workspace_id>]
+herdr pane list [--workspace <workspace_id>] [--label TEXT] [--cwd PATH] [--agent-session TEXT] [--brief|--table] [--fields LIST]
+herdr pane history [PANE_ID] [--label TEXT] [--agent-session VALUE] [--limit N]
 herdr pane current [--pane ID|--current]
 herdr pane get <pane_id>
 herdr pane layout [--pane ID|--current]
@@ -222,6 +233,8 @@ herdr pane move <pane_id> --new-tab [--workspace ID] [--label TEXT] [--focus|--n
 herdr pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--focus|--no-focus]
 herdr pane close <pane_id>
 ```
+
+`pane history` 读取服务器的会话日志，包括已关闭窗格的事件。可以按窗格 ID、任意历史标签的子串、已记录的会话 ID 或键值的子串筛选。子串匹配不区分大小写。指定多个条件时，同一个窗格必须满足全部条件。省略所有条件时也包含父子关系事件。JSON 的 `.result.events` 数组按日志顺序返回最新的匹配事件。默认上限为 50，可指定 0 到 500。
 
 接受 `--current` 的窗格命令在 Herdr 窗格内运行时使用调用方的 `HERDR_PANE_ID`。对 `pane split` 而言，显式窗格 ID 或 `--pane ID` 拆分指定窗格。省略目标时，若存在 `HERDR_PANE_ID` 则拆分调用方窗格，否则使用当前聚焦的窗格。`--current` 必须有调用方窗格；缺少 `HERDR_PANE_ID` 时会报错。拆分响应中的新窗格 ID 位于 `.result.pane.pane_id`。
 
@@ -317,7 +330,7 @@ herdr pane report-metadata <pane_id> \
 窗格与智能体的模型和完整协调示例见[智能体自动化](/zh-cn/docs/agent-automation/)。
 
 ```bash
-herdr agent list
+herdr agent list [--cwd PATH] [--agent-session TEXT] [--brief|--table] [--fields LIST]
 herdr agent get <target>
 herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi] [--ansi]
 herdr agent send-keys <target> <key> [key ...]

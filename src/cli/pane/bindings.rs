@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
-use clap::{ArgMatches, Command};
+use clap::{Arg, ArgMatches, Command};
 
 use crate::api::schema::panes::*;
 use crate::api::schema::{
     Method, OutputMatch, PaneAgentState, PaneDirection, PaneTarget, PaneWaitForOutputParams,
     ReadFormat, ReadSource, Request, SplitDirection, READ_FORMATS, READ_SOURCES,
 };
+use crate::cli::list::{ListKind, ListOptions};
 pub(crate) use crate::cli::projection::parse_choice;
 use crate::cli::projection::{choices, choices_where, Choice};
 
@@ -435,7 +436,10 @@ impl Leaf {
         }
     }
 
-    pub(super) fn request(&self, args: &[String]) -> Result<Request, ParseError> {
+    pub(super) fn request(
+        &self,
+        args: &[String],
+    ) -> Result<(Request, Option<ListOptions>), ParseError> {
         // Hook assets already own a JSON report, including optional fields
         // newer than the flags. Keep that envelope intact through the CLI guard.
         if matches!(self.name, "report-agent" | "report-agent-session") {
@@ -454,14 +458,19 @@ impl Leaf {
                             "hook report method does not match command".into(),
                         ));
                     }
-                    return Ok(request);
+                    return Ok((request, None));
                 }
             }
         }
-        let mut method = projection::parse(
+        let (mut method, list) = projection::parse(
             self.command().bin_name(format!("herdr pane {}", self.name)),
             args,
-            self.method,
+            |matches| {
+                let method = (self.method)(matches)?;
+                let list = (self.name == "list")
+                    .then(|| ListOptions::from_matches(ListKind::Pane, matches));
+                Ok((method, list))
+            },
         )?;
         // Clap cannot distinguish an absent zero-arity last positional from an
         // explicit empty separator. This is presence metadata, not another parser.
@@ -476,10 +485,13 @@ impl Leaf {
                 _ => {}
             }
         }
-        Ok(Request {
-            id: self.id.into(),
-            method,
-        })
+        Ok((
+            Request {
+                id: self.id.into(),
+                method,
+            },
+            list,
+        ))
     }
 }
 
@@ -513,14 +525,52 @@ pub(super) const LEAVES: &[Leaf] = &[
         PaneTargetProjection,
         PaneClearFlag
     ),
-    leaf!(
-        "list",
-        "List panes",
-        "cli:pane:list",
-        Json,
-        PaneListProjection,
-        PaneList
-    ),
+    Leaf {
+        name: "list",
+        about: "List panes",
+        id: "cli:pane:list",
+        output: Output::Json,
+        arguments: || {
+            let mut arguments = PaneListProjection::arguments();
+            arguments.extend(ListKind::Pane.arguments());
+            arguments
+        },
+        method: |matches| PaneListProjection::from_matches(matches).map(Method::PaneList),
+    },
+    Leaf {
+        name: "history",
+        about: "Read pane events from the server's session logbook",
+        id: "cli:pane:history",
+        output: Output::Json,
+        arguments: || {
+            vec![
+                Arg::new("pane_id").value_name("PANE_ID"),
+                Arg::new("label")
+                    .long("label")
+                    .value_name("TEXT")
+                    .help("Match any recorded label for the pane"),
+                Arg::new("agent-session")
+                    .long("agent-session")
+                    .value_name("VALUE")
+                    .help("Match any recorded agent session for the pane"),
+                Arg::new("limit")
+                    .long("limit")
+                    .value_name("N")
+                    .value_parser(
+                        clap::value_parser!(u32).range(0..=i64::from(PaneHistoryParams::MAX_LIMIT)),
+                    )
+                    .help("Return the newest N matching events (default 50, maximum 500)"),
+            ]
+        },
+        method: |matches| {
+            Ok(Method::PaneHistory(PaneHistoryParams {
+                pane_id: matches.get_one::<String>("pane_id").cloned(),
+                label: matches.get_one::<String>("label").cloned(),
+                agent_session: matches.get_one::<String>("agent-session").cloned(),
+                limit: matches.get_one::<u32>("limit").copied(),
+            }))
+        },
+    },
     Leaf {
         name: "current",
         about: "Show the current pane",

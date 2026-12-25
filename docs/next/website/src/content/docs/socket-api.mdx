@@ -104,7 +104,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.entries`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.history`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.entries`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -329,6 +329,12 @@ abandoned upload is swept like any other scratch file. Refusals carry
 one `attachment.create` or `attachment.append` may carry; size chunks from it
 rather than from a hard-coded number. A server without the capability takes
 photos through `attachment.create` only.
+
+`pane.history` reads the server's session logbook. The optional parameters `pane_id`, `label`, and `agent_session` intersect on pane IDs. The latter two match case-insensitive substrings of historical labels and session keys or close-time session IDs. Omit all selectors to include parent relationships. The `pane_history` result includes raw logbook event objects in `events`, in file order after taking the newest `limit` matches. The limit defaults to 50 and accepts values from 0 to 500. An absent logbook returns an empty array.
+
+```json
+{"id":"req_history","method":"pane.history","params":{"label":"build","limit":10}}
+```
 
 `server.search_sessions` searches saved Claude, Codex, pi, and Antigravity CLI (`agy`) sessions on this
 server, including Claude, Codex, and Antigravity CLI prompt histories. All parameters are optional:

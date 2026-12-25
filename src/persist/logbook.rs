@@ -1,8 +1,8 @@
 //! Append-only session history, owned by the server and kept beside session.json.
 //!
 //! `logbook.jsonl` is never rotated or cleared by layout persistence. Each line
-//! is an [`Event`]. [`read`] supplies the typed file interface; no API method or
-//! harness record is involved. Repeated reports are deduplicated by pane and
+//! is an [`Event`]. [`read`] supplies the typed file interface.
+//! Repeated reports are deduplicated by pane and
 //! session key, while changes to label text or provenance remain separate events.
 
 use std::collections::{HashMap, HashSet};
@@ -148,6 +148,13 @@ pub fn read(path: &Path) -> io::Result<Vec<Event>> {
 }
 
 pub(crate) fn for_each_event(path: &Path, mut visit: impl FnMut(Event)) -> io::Result<()> {
+    for_each_event_with_line(path, |_, event, _| visit(event))
+}
+
+pub(crate) fn for_each_event_with_line(
+    path: &Path,
+    mut visit: impl FnMut(usize, Event, &[u8]),
+) -> io::Result<()> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -159,7 +166,7 @@ pub(crate) fn for_each_event(path: &Path, mut visit: impl FnMut(Event)) -> io::R
             continue;
         }
         match serde_json::from_slice(&line) {
-            Ok(event) => visit(event),
+            Ok(event) => visit(index, event, &line),
             Err(err) => {
                 tracing::warn!(line = index + 1, %err, "skipping incomplete or invalid logbook event")
             }

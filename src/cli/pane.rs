@@ -28,7 +28,7 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         }
         return Ok(2);
     };
-    let request = match leaf.request(&args[1..]) {
+    let (request, list) = match leaf.request(&args[1..]) {
         Ok(request) => request,
         Err(ParseError::Io(error)) => return Err(error),
         Err(ParseError::Usage(message)) => {
@@ -55,7 +55,18 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
     if matches!(leaf.output, bindings::Output::Quiet) {
         return super::send_ok_request(request.method);
     }
-    let response = super::send_request(&request)?;
+    let mut response = super::send_request(&request)?;
+    if let Some(list) = list {
+        return list.print(response);
+    }
+    if matches!(request.method, Method::PaneHistory(_)) {
+        if let Some(result) = response
+            .get_mut("result")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            result.remove("type");
+        }
+    }
     match leaf.output {
         bindings::Output::Json => super::print_response(&response),
         bindings::Output::Read => super::print_read_response(&response),
@@ -231,6 +242,45 @@ mod tests {
             .find(|leaf| leaf.name == name)
             .unwrap()
             .request(&args(values))
+            .map(|(request, _)| request)
+    }
+
+    #[test]
+    fn pane_history_parses_optional_selectors_and_bounds_the_limit() {
+        use serde_json::{json, to_value};
+
+        assert_eq!(
+            to_value(request("history", &[]).unwrap()).unwrap(),
+            json!({"id": "cli:pane:history", "method": "pane.history", "params": {}})
+        );
+        assert_eq!(
+            to_value(
+                request(
+                    "history",
+                    &[
+                        "--label",
+                        "Build",
+                        "p1",
+                        "--agent-session",
+                        "session-a",
+                        "--limit",
+                        "500",
+                    ]
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            json!({"id": "cli:pane:history", "method": "pane.history", "params": {
+                "pane_id": "p1", "label": "Build", "agent_session": "session-a", "limit": 500
+            }})
+        );
+        for limit in ["501", "-1", "invalid"] {
+            assert_eq!(
+                run_pane_command(&args(&["history", "--limit", limit])).unwrap(),
+                2
+            );
+        }
+        assert_eq!(run_pane_command(&args(&["history", "--table"])).unwrap(), 2);
     }
 
     #[test]
@@ -302,7 +352,28 @@ mod tests {
                 "pane.clear_flag",
                 json!({"pane_id": "pane"}),
             ),
-            ("list", vec![], "cli:pane:list", "pane.list", json!({})),
+            (
+                "list",
+                vec![
+                    "--workspace",
+                    "ws",
+                    "--brief",
+                    "--fields",
+                    "pane_id",
+                    "--label",
+                    "build",
+                ],
+                "cli:pane:list",
+                "pane.list",
+                json!({"workspace_id": "ws"}),
+            ),
+            (
+                "history",
+                vec![],
+                "cli:pane:history",
+                "pane.history",
+                json!({}),
+            ),
             (
                 "current",
                 vec!["--pane", "pane"],
@@ -564,7 +635,7 @@ mod tests {
             .find(|leaf| leaf.name == if clear { "unflag" } else { "flag" })
             .expect("flag command")
             .request(args)
-            .map(|request| request.method)
+            .map(|(request, _)| request.method)
     }
 
     #[test]

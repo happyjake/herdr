@@ -3833,6 +3833,38 @@
           ],
           "type": "object"
         },
+        "PaneHistoryParams": {
+          "properties": {
+            "agent_session": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "PaneInputSetParams": {
           "properties": {
             "pane_id": {
@@ -8973,6 +9005,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PasswordRequestRecordParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.history",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneHistoryParams"
             }
           },
           "required": [
@@ -19416,6 +19464,24 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "events": {
+                  "description": "Raw session logbook objects, including fields added by the writer.",
+                  "items": true,
+                  "type": "array"
+                },
+                "type": {
+                  "const": "pane_history",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "events"
               ],
               "type": "object"
             }

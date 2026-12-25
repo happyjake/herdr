@@ -7,6 +7,7 @@ pub(crate) mod credentials;
 mod event_hub;
 mod listing_cache;
 pub(crate) mod named_files;
+mod pane_history;
 mod pi_models;
 mod place_lookup;
 mod prompt_trail;

@@ -307,7 +307,7 @@ mod tests {
                 "agent_session_path": "/records/session.jsonl"
             }
         });
-        let request = leaf
+        let (request, _) = leaf
             .request(&[
                 "--hook-json".into(),
                 value.to_string(),
