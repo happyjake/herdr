@@ -58,7 +58,7 @@ struct Inventory {
     rigs: Vec<Rig>,
 }
 
-const MAX_LAUNCHER_JOBS: usize = 4;
+pub(super) const MAX_LAUNCHER_JOBS: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct SharedLauncher {

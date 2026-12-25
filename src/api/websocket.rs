@@ -983,6 +983,7 @@ fn ws_request_loop(
             return Ok(());
         }
 
+        transport.deliver_launchers()?;
         match transport.read_message(first_request_deadline) {
             Ok(Message::Text(text)) => {
                 transport.mark_inbound();
@@ -1231,6 +1232,7 @@ struct WsDispatch {
 }
 
 struct WsTransport {
+    launchers: Vec<PendingLauncher>,
     pending: std::collections::VecDeque<Message>,
     websocket: WebSocket<WsTcpStream>,
     peer: Option<SocketAddr>,
@@ -1247,18 +1249,72 @@ struct WsTransport {
     events_lost: bool,
 }
 
+struct PendingLauncher {
+    id: String,
+    method: &'static str,
+    changes_ui: bool,
+    result: LauncherReceiver,
+}
+
+enum LauncherReceiver {
+    Plan(std::sync::mpsc::Receiver<super::private_panes::LauncherOutcome>),
+    Spawn(std::sync::mpsc::Receiver<String>),
+}
+
 impl WsTransport {
-    fn read_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
+    fn deliver_launchers(&mut self) -> io::Result<()> {
+        use super::private_panes::{unavailable, LauncherOutcome};
+        use std::sync::mpsc::{channel, TryRecvError};
+        for index in (0..self.launchers.len()).rev() {
+            let result = match &self.launchers[index].result {
+                LauncherReceiver::Plan(rx) => rx.try_recv(),
+                LauncherReceiver::Spawn(rx) => rx.try_recv().map(LauncherOutcome::Reply),
+            };
+            if matches!(result, Err(TryRecvError::Empty)) {
+                continue;
+            }
+            let response = if let Some(refusal) = self
+                .dispatch
+                .credentials
+                .revocation_refusal(&self.launchers[index].id)
+            {
+                refusal
+            } else {
+                match result {
+                    Ok(LauncherOutcome::Reply(reply)) => reply,
+                    Ok(LauncherOutcome::Spawn(request)) if self.can_publish_private_spawn()? => {
+                        let (respond_to, reply) = channel();
+                        let message = super::ApiRequestMessage {
+                            request: *request,
+                            respond_to,
+                            response_write_complete: None,
+                        };
+                        if self.dispatch.api_tx.send(message).is_ok() {
+                            self.launchers[index].result = LauncherReceiver::Spawn(reply);
+                            continue;
+                        }
+                        unavailable(self.launchers[index].id.clone())
+                    }
+                    _ => unavailable(self.launchers[index].id.clone()),
+                }
+            };
+            let job = self.launchers.swap_remove(index);
+            super::server::write_and_log_response(
+                self,
+                &response,
+                &job.id,
+                job.method,
+                job.changes_ui,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Message, tungstenite::Error> {
         if let Some(frame) = self.pending.pop_front() {
             return Ok(frame);
         }
-        self.read_socket_unlogged()
-    }
-
-    fn read_socket_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
-        // Tungstenite's frame trace formats the payload before method
-        // dispatch. Suppress it even when the server log is set to trace.
-        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || self.websocket.read())
+        self.websocket.read()
     }
 
     fn parse_text(
@@ -1291,6 +1347,7 @@ impl WsTransport {
     ) -> Self {
         Self {
             websocket,
+            launchers: Vec::new(),
             peer,
             pending: Default::default(),
             liveness: WsLiveness::new(ws_liveness_timing()),
@@ -1329,7 +1386,7 @@ impl WsTransport {
             .read_budget(first_request_deadline)
             .map_err(tungstenite::Error::Io)?;
         self.websocket.get_mut().begin_read_budget(budget);
-        let result = self.read_unlogged();
+        let result = self.read_frame();
         let restore = configure_established_ws_stream(self.websocket.get_mut());
         restore_tungstenite_result(result, restore)
     }
@@ -1454,6 +1511,39 @@ impl WsTransport {
 }
 
 impl ApiTransport for WsTransport {
+    fn serve_launcher(
+        &mut self,
+        request: super::schema::Request,
+        launcher: &super::private_panes::SharedLauncher,
+        _: &ApiRequestSender,
+        _: &super::credentials::CredentialContext,
+        _: Option<&crate::server::shutdown::ServerStop>,
+    ) -> io::Result<()> {
+        let id = request.id.clone();
+        let method = super::server::api_method_name(&request.method);
+        let changes_ui = super::request_changes_ui(&request);
+        if self.launchers.len() < super::private_panes::MAX_LAUNCHER_JOBS {
+            if let Some(job) = launcher.reserve() {
+                let (done, result) = std::sync::mpsc::channel();
+                if crate::thread_spawn::spawn_named("private-launch", move || {
+                    let _ = done.send(job.run(Box::new(request)));
+                })
+                .is_ok()
+                {
+                    self.launchers.push(PendingLauncher {
+                        id,
+                        method,
+                        changes_ui,
+                        result: LauncherReceiver::Plan(result),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        let response = super::private_panes::unavailable(id.clone());
+        super::server::write_and_log_response(self, &response, &id, method, changes_ui)
+    }
+
     fn can_publish_private_spawn(&mut self) -> io::Result<bool> {
         // A Close can follow a queued request. Keep application frames in order
         // while checking for it, without dispatching them ahead of this spawn.
@@ -1465,7 +1555,7 @@ impl ApiTransport for WsTransport {
             if bytes >= MAX_INITIAL_REQUEST_BYTES || self.pending.len() >= 64 {
                 break Ok(false);
             }
-            match self.read_socket_unlogged() {
+            match self.websocket.read() {
                 Ok(Message::Close(_)) => break Err(io::ErrorKind::ConnectionAborted.into()),
                 Ok(Message::Ping(_) | Message::Pong(_)) => self.mark_inbound(),
                 Ok(frame) => {
@@ -1532,7 +1622,10 @@ impl ApiTransport for WsTransport {
             let message = restore_io_result(message, restore)?;
 
             match message {
-                InboundFrame::Idle => return Ok(PeerState::Alive),
+                InboundFrame::Idle => {
+                    self.deliver_launchers()?;
+                    return Ok(PeerState::Alive);
+                }
                 InboundFrame::Closed => return Ok(PeerState::Gone),
                 // A websocket is a message channel, so a client that
                 // subscribed and then sent a request gets that request served
@@ -1619,7 +1712,7 @@ impl WsTransport {
     /// One non-blocking read, with control frames handled in place.
     fn read_nonblocking(&mut self) -> io::Result<InboundFrame> {
         loop {
-            match self.read_unlogged() {
+            match self.read_frame() {
                 Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
                     self.mark_inbound();
                     self.flush_ignore_would_block()?;
@@ -3233,7 +3326,7 @@ mod tests {
         let mut transport = WsTransport::new(socket, Some(peer), dispatch);
         for _ in 0..3 {
             assert!(matches!(
-                classify_ws_error(transport.read_unlogged().unwrap_err()),
+                classify_ws_error(transport.read_frame().unwrap_err()),
                 WsErrorClass::WouldBlock
             ));
         }

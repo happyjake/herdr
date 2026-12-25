@@ -293,6 +293,47 @@ impl Connection {
 }
 
 #[test]
+fn slow_private_inventory_allows_input_reads_and_events_on_one_websocket() {
+    let fixture = Fixture::new();
+    let mut connection = fixture.connect(Lane::WebSocket);
+    connection.send(
+        "events.subscribe",
+        json!({"live_only":true,"subscriptions":[{"type":"workspace.created"}]}),
+    );
+    assert!(connection.reply().get("result").is_some());
+    connection.send("server.private_rigs", json!({}));
+    fixture.wait_for_runs(1);
+    connection.send(
+        "pane.send_input",
+        json!({"pane_id":fixture.pane,"text":"printf '%s%s\\n' live -output","keys":["Enter"]}),
+    );
+    connection.send(
+        "workspace.create",
+        json!({"cwd":fixture.home,"focus":false}),
+    );
+    let mut saw_output = false;
+    let mut saw_event = false;
+    while !(saw_output && saw_event) {
+        connection.send(
+            "pane.read",
+            json!({"pane_id":fixture.pane,"source":"recent"}),
+        );
+        loop {
+            let frame = connection.reply();
+            assert_ne!(frame["result"]["type"], "private_rigs", "inventory finished before ordinary traffic: output={saw_output}, event={saw_event}");
+            if frame["event"] == "workspace_created" {
+                saw_event = true;
+            }
+            if let Some(text) = frame["result"]["read"]["text"].as_str() {
+                saw_output |= text.contains("live-output");
+                break;
+            }
+        }
+    }
+    while connection.reply()["result"]["type"] != "private_rigs" {}
+}
+
+#[test]
 fn slow_private_launcher_keeps_ordinary_input_and_output_responsive() {
     let f = Fixture::new();
     f.input_to_output(f.connect(Lane::Local), Lane::Local, 0);
@@ -356,7 +397,14 @@ fn private_plans_are_bounded_and_cancelled_on_disconnect_or_reconfiguration() {
     let mut good = f.start(Lane::WebSocket, "pane.spawn_private");
     f.wait_for_runs(5);
     good.send("pane.list", json!({}));
+    let before = good.reply();
+    assert!(before["result"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|pane| pane["private"] != true));
     let first = good.reply();
+    good.send("pane.list", json!({}));
     let list = good.reply();
     assert!(list["result"]["panes"]
         .as_array()

@@ -30,6 +30,7 @@ fn private_spawn_requires_a_launcher() {
         &socket,
         &ws_config,
         &[
+            ("HERDR_LOG", "trace,tungstenite::protocol::frame=trace"),
             ("HOME", home),
             ("TMPDIR", home),
             ("PATH", "/usr/bin:/bin"),
@@ -106,6 +107,12 @@ fn private_spawn_requires_a_launcher() {
         &mut ws,
         "pane.spawn_private",
         json!({"key":"test","cwd":base,"focus":true}),
+    );
+    let server_log = fs::read_to_string(base.join("config/herdr-dev/herdr-server.log")).unwrap();
+    assert!(server_log.contains("api.request"));
+    assert!(
+        !server_log.contains("tungstenite::"),
+        "WebSocket library emitted a log record"
     );
     let id = spawned["result"]["pane_id"].as_str().unwrap();
     let instance = spawned["result"]["private_instance"].as_str().unwrap();
