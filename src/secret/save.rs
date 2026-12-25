@@ -437,8 +437,8 @@ fn find_edit(content: &str, name: &str) -> Result<Edit, Refusal> {
             {
                 return Err(invalid());
             }
-            let (value_len, comment) = simple_value(value).ok_or_else(invalid)?;
             if key == name {
+                let (value_len, comment) = simple_value(value).ok_or_else(invalid)?;
                 if replacement.is_some() {
                     return Err(Refusal::Duplicate);
                 }
@@ -448,6 +448,8 @@ fn find_edit(content: &str, name: &str) -> Result<Edit, Refusal> {
                     end: start + value_len,
                     crlf: crlf && !comment,
                 });
+            } else if !simple_other_value(value, name) {
+                return Err(invalid());
             }
         }
         position += physical.len();
@@ -485,6 +487,25 @@ fn simple_value(value: &str) -> Option<(usize, bool)> {
     let comment = suffix.trim_start_matches([' ', '\t']);
     (comment.is_empty() || (comment.len() < suffix.len() && comment.starts_with('#')))
         .then_some((end, !comment.is_empty()))
+}
+
+fn simple_other_value(value: &str, name: &str) -> bool {
+    if value.starts_with(['\'', '"']) {
+        return simple_value(value).is_some();
+    }
+    let bare = value
+        .match_indices([' ', '\t'])
+        .find(|&(index, _)| value[index + 1..].starts_with('#'))
+        .map_or(value, |(index, _)| &value[..index])
+        .trim_end_matches([' ', '\t']);
+    !bare.contains(['\'', '"', '`'])
+        && !bare.ends_with('\\')
+        && !bare
+            .split(|c: char| c.is_whitespace() || ";&|<>()".contains(c))
+            .any(|word| {
+                word.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('='))
+            })
 }
 
 pub(crate) fn commit(plan: &Plan, name: &str, value: &Password) -> Result<(), SaveError> {
@@ -738,6 +759,10 @@ mod tests {
             (b"# header\nrun command\n", 2),
             (b"# header\nKEY='one' 'two'\n", 2),
             (b"# header\nKEY=one; run\n", 2),
+            (b"# header\nexport OTHER=keep KEY=old\n", 2),
+            (b"# header\nOTHER=1;KEY=old\n", 2),
+            (b"# header\nOTHER=wide words `thing`\n", 2),
+            (b"# header\nOTHER=wide words \\\n", 2),
         ]
         .into_iter()
         .enumerate()
@@ -951,6 +976,7 @@ mod tests {
     #[test]
     fn both_consumers_get_the_same_value_or_the_save_is_refused() {
         const NAME: &str = "HERDR_SAVE_FIXTURE";
+        const NEIGHBORS: &str = "URL=https://example.invalid/?a=1&b=2\nTITLE=My shop\n";
         let dir = TestDir::new();
         let path = dir.0.join(".env");
         let has_node = match Command::new("node")
@@ -977,14 +1003,16 @@ mod tests {
         for (index, ending) in ["\n", "\r\n", ""].into_iter().enumerate() {
             for (slot, part) in safe.iter().enumerate() {
                 let value = format!("case{index}{slot}:{part}");
-                fs::write(&path, format!("export {NAME}=old{ending}")).unwrap();
+                fs::write(&path, format!("{NEIGHBORS}export {NAME}=old{ending}")).unwrap();
                 let planned = plan(&path, NAME, &dir.0).unwrap();
                 commit(&planned, NAME, &password(&value)).unwrap();
+                // The shell treats the final word of the bare title as a
+                // command. Give that fixture command a no-op body.
                 let shell = Command::new("/bin/sh")
                     .env_remove(NAME)
                     .args([
                         "-c",
-                        ". \"$1\" && printf '%s' \"$HERDR_SAVE_FIXTURE\"",
+                        "shop() { :; }; . \"$1\" && printf '%s' \"$HERDR_SAVE_FIXTURE\"",
                         "sh",
                     ])
                     .arg(&path)
@@ -1137,9 +1165,12 @@ mod tests {
 
         let dir = TestDir::new();
         let path = dir.0.join(".env");
+        let before_key = "# header\n\r\nNOTE.other='one # two'\r\nURL=https://example.invalid/?a=1&b=2\r\nTITLE=My shop\n";
+        let after_key =
+            "PUNCT=one; two | three < four > (five)\nOTHER=prefixKEY=stay # KEY=comment";
         fs::write(
             &path,
-            "# header\n\r\nNOTE.other='one # two'\r\n export KEY='old # text'  # keep this note\r\nOTHER=stay",
+            format!("{before_key} export KEY='old # text'  # keep this note\r\n{after_key}"),
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -1150,8 +1181,7 @@ mod tests {
         commit(&observed, "KEY", &password(&value)).unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),
-            format!("# header\n\r\nNOTE.other='one # two'\r\n export KEY={value}  # keep this note\r\nOTHER=stay")
-                .as_bytes()
+            format!("{before_key} export KEY={value}  # keep this note\r\n{after_key}").as_bytes()
         );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1163,7 +1193,7 @@ mod tests {
         commit(&observed, "ADDED", &password(&value)).unwrap();
         assert!(fs::read(&path)
             .unwrap()
-            .ends_with(format!("OTHER=stay\r\nADDED={value}").as_bytes()));
+            .ends_with(format!("{after_key}\nADDED={value}").as_bytes()));
 
         let new_path = dir.0.join(".dev.vars");
         let observed = plan(&new_path, "KEY", &dir.0).unwrap();
