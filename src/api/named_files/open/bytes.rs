@@ -22,9 +22,10 @@ pub(in crate::api) fn handle_bytes(
 ) -> String {
     let state = &shared.access;
     let mut facts = OpenFacts::default();
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
     let response = state.with_file(
         shared,
-        || lookup(api_tx, &params.pane_id, &params.file_id),
+        || listed,
         Some(&params.version),
         &mut facts,
         |_, _, opened, _, _| state.bytes(&id, &params, &opened),
@@ -133,7 +134,7 @@ mod tests {
                     context: None,
                     entry: None,
                 };
-                assert!(found.set(listed).is_ok());
+                assert!(found.set((false, Some(listed))).is_ok());
                 received
                     .respond_to
                     .send(encode_result("", ResponseResult::Ok {}).unwrap())

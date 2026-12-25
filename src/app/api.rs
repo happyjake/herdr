@@ -1580,24 +1580,12 @@ impl App {
             Method::InternalPaneChanges { pane_id, capture } => {
                 return self.handle_pane_changes_lookup(request.id, &pane_id, &capture);
             }
-            Method::InternalRecordablePane {
-                pane_id,
-                recordable,
-            } => {
-                let allowed = self
-                    .parse_pane_id(&pane_id)
-                    .is_some_and(|(idx, _)| !self.state.is_private(idx));
-                let _ = recordable.set(allowed);
-                return responses::encode_success(request.id, ResponseResult::Ok {});
-            }
             Method::InternalNamedFile {
                 pane_id,
                 file_id,
                 found,
             } => {
-                if let Some(file) = self.lookup_named_file(&pane_id, &file_id) {
-                    let _ = found.set(file);
-                }
+                let _ = found.set(self.lookup_named_file(&pane_id, &file_id));
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
             Method::PaneFiles(_)

@@ -320,11 +320,12 @@ pub(in crate::api) fn handle_entries(
     let started = Instant::now();
     let state = &shared.access;
     let mut facts = OpenFacts::default();
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
     let response = state.entries(
         &id,
         &params,
         shared,
-        || lookup(api_tx, &params.pane_id, &params.file_id),
+        || listed,
         started + helper::TIME_LIMIT,
         &mut facts,
     );

@@ -638,16 +638,21 @@ pub(super) fn lookup_link_source(
     pane_id: &str,
     file_id: &str,
     api_tx: &ApiRequestSender,
+    private: &mut Option<bool>,
 ) -> Result<Option<super::FileLookup>, super::open::Failure> {
     use super::open::Failure;
     let context = match lookup_pane(String::new(), pane_id.to_owned(), api_tx) {
         Ok(context) => context,
-        Err(PrepareError::Api(_)) => return Ok(None),
+        Err(PrepareError::Api(_)) => {
+            *private = Some(false);
+            return Ok(None);
+        }
         Err(_) => return Err(Failure::Busy),
     };
     let Some(table) = context.table.upgrade().filter(|table| !table.is_retired()) else {
         return Ok(None);
     };
+    *private = Some(table.private);
     Ok(table.lookup_for_open(file_id).map(|mut file| {
         file.context = Some(context);
         file

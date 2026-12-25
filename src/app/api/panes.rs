@@ -1911,9 +1911,14 @@ impl App {
         &self,
         pane: &str,
         file: &str,
-    ) -> Option<crate::api::named_files::FileLookup> {
-        let pane = self.unique_terminal_pane(pane)?;
-        self.named_file_panes.get(&pane)?.lookup_for_open(file)
+    ) -> (bool, Option<crate::api::named_files::FileLookup>) {
+        let table = self
+            .unique_terminal_pane(pane)
+            .and_then(|pane| self.named_file_panes.get(&pane));
+        (
+            table.is_some_and(|table| table.private),
+            table.and_then(|table| table.lookup_for_open(file)),
+        )
     }
 
     pub(super) fn handle_pane_changes_lookup(

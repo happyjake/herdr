@@ -19,9 +19,10 @@ pub(in crate::api) fn handle_chunk(
 ) -> String {
     let state = &shared.access;
     let mut facts = OpenFacts::default();
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
     let response = state.with_file(
         shared,
-        || lookup(api_tx, &params.pane_id, &params.file_id),
+        || listed,
         Some(&params.version),
         &mut facts,
         |_, _, opened, _, _| state.chunk(&id, &params, opened),

@@ -74,7 +74,7 @@ impl Binding {
             return Ok(None);
         };
         if let Some(api_tx) = &self.link_api {
-            return Ok(lookup(api_tx, &self.pane_id, &self.file_id)?
+            return Ok(lookup(api_tx, &self.pane_id, &self.file_id, &mut None)?
                 .filter(|found| found.pane.ptr_eq(&self.pane)));
         }
         match pane.lookup_for_open(&self.file_id) {
@@ -246,11 +246,16 @@ pub(in crate::api) fn handle_ticket(
     let state = &shared.access;
     let mut trace = OpenFacts::default();
     let generation = state.tickets.generation();
+    let listed = if params.ticket.is_none() || super::super::links::is_link(&params.file_id) {
+        lookup(api_tx, &params.pane_id, &params.file_id, &mut trace.private)
+    } else {
+        Ok(None)
+    };
     let result = match (shared.ticket_ttl_ms(), &params.version, &params.ticket) {
         (None, _, _) => Err(Failure::TicketRefused),
         (Some(_), Some(version), None) => state.with_file(
             shared,
-            || lookup(api_tx, &params.pane_id, &params.file_id),
+            || listed,
             Some(version),
             &mut trace,
             |path, policy, mut opened, trace, listed| {
@@ -449,7 +454,7 @@ fn open_ticket_with_admission<'a>(
         .map_err(|_| TicketReadError::Busy)?;
     let mut trace = OpenFacts {
         kind: Some(binding.kind),
-        private: binding.pane.upgrade().is_none_or(|pane| pane.private),
+        private: binding.pane.upgrade().map(|pane| pane.private),
         ..OpenFacts::default()
     };
     let file = (|| {
@@ -712,7 +717,7 @@ mod tests {
             });
             shared.apply_reloaded_config(&crate::config::NamedFilesConfig::default());
             shared.wait_for_reloaded_policy();
-            found.set(pane.lookup_for_open(&id).unwrap()).unwrap();
+            found.set((false, pane.lookup_for_open(&id))).unwrap();
             received
                 .respond_to
                 .send(encode_result("", ResponseResult::Ok {}).unwrap())

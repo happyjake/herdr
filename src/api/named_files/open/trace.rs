@@ -14,17 +14,10 @@ use crate::api::schema::PaneFileKind;
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Trace {
-    authority: TraceAuthority,
     path: PathBuf,
     max_bytes: u64,
     write_lock: Mutex<()>,
     warned: AtomicBool,
-}
-
-enum TraceAuthority {
-    Server(std::sync::OnceLock<crate::api::ApiRequestSender>),
-    #[cfg(test)]
-    Fixture,
 }
 
 #[derive(Serialize)]
@@ -44,7 +37,7 @@ enum Actor<'a> {
 
 #[derive(Default)]
 pub(super) struct OpenFacts {
-    pub(super) private: bool,
+    pub(super) private: Option<bool>,
     pub(super) path: Option<PathBuf>,
     pub(super) size: Option<u64>,
     pub(super) kind: Option<PaneFileKind>,
@@ -96,31 +89,11 @@ struct Line<'a> {
 
 impl Trace {
     pub(super) fn for_server() -> Self {
-        Self::at(
-            &crate::session::data_dir(),
-            MAX_TRACE_BYTES,
-            TraceAuthority::Server(Default::default()),
-        )
+        Self::new(&crate::session::data_dir(), MAX_TRACE_BYTES)
     }
 
-    pub(super) fn bind(&self, app: crate::api::ApiRequestSender) {
-        match &self.authority {
-            TraceAuthority::Server(slot) => {
-                let _ = slot.set(app);
-            }
-            #[cfg(test)]
-            TraceAuthority::Fixture => {}
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn new(dir: &Path, max_bytes: u64) -> Self {
-        Self::at(dir, max_bytes, TraceAuthority::Fixture)
-    }
-
-    fn at(dir: &Path, max_bytes: u64, authority: TraceAuthority) -> Self {
         Self {
-            authority,
             path: dir.join("named-files.log"),
             max_bytes,
             write_lock: Mutex::new(()),
@@ -148,34 +121,8 @@ impl Trace {
         credential: &CredentialContext,
         facts: OpenFacts,
     ) {
-        if facts.private {
+        if facts.private != Some(false) {
             return;
-        }
-        let app = match &self.authority {
-            TraceAuthority::Server(slot) => match slot.get() {
-                Some(app) => Some(app),
-                None => return,
-            },
-            #[cfg(test)]
-            TraceAuthority::Fixture => None,
-        };
-        if let Some(app) = app {
-            let recordable = std::sync::Arc::new(std::sync::OnceLock::new());
-            let request = crate::api::schema::Request {
-                id: String::new(),
-                method: crate::api::schema::Method::InternalRecordablePane {
-                    pane_id: pane_id.to_owned(),
-                    recordable: recordable.clone(),
-                },
-            };
-            crate::api::server::dispatch_to_app_with_timeout(
-                request,
-                app,
-                Some(std::time::Duration::from_secs(2)),
-            );
-            if recordable.get() != Some(&true) {
-                return;
-            }
         }
         let actor = match credential.credential_id() {
             Some(credential_id) => Actor::Remote {

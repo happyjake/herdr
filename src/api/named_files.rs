@@ -105,9 +105,6 @@ pub(crate) struct SharedNamedFiles {
 }
 
 impl SharedNamedFiles {
-    pub(crate) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
-        self.access.bind_trace(tx)
-    }
     pub(crate) fn new(config: NamedFilesConfig) -> Self {
         Self {
             listing: Arc::new(RwLock::new(Arc::new(Listing {
@@ -876,7 +873,7 @@ impl DiskAnswers {
 
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
-    private: bool,
+    pub(crate) private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,
     entry_ids: Mutex<open::EntryIds>,

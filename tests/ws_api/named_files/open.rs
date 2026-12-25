@@ -376,7 +376,8 @@ fn named_file_open_preserves_crlf_at_the_end_of_a_window() {
 #[test]
 fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
     let _lock = test_lock();
-    let fixture = NamedFileServer::start();
+    let base = std::env::temp_dir().join(format!("audit-{}", std::process::id()));
+    let fixture = NamedFileServer::start_with(base, "", &[]);
     let pane = fixture.pane();
     let other = fixture.pane();
     let names = [

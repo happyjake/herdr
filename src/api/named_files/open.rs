@@ -77,12 +77,6 @@ pub(super) struct OpenState {
     copies: copies::Copies,
 }
 
-impl OpenState {
-    pub(super) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
-        self.trace.get_or_init(Trace::for_server).bind(tx);
-    }
-}
-
 impl Default for OpenState {
     fn default() -> Self {
         #[cfg(debug_assertions)]
@@ -235,13 +229,8 @@ pub(in crate::api) fn handle_open(
     }
     let state = &shared.access;
     let mut facts = OpenFacts::default();
-    let response = state.open(
-        &id,
-        &params,
-        shared,
-        || lookup(api_tx, &params.pane_id, &params.file_id),
-        &mut facts,
-    );
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
+    let response = state.open(&id, &params, shared, || listed, &mut facts);
     state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     let outcome = response
         .as_ref()
@@ -264,9 +253,10 @@ fn lookup(
     api_tx: &ApiRequestSender,
     pane_id: &str,
     file_id: &str,
+    private: &mut Option<bool>,
 ) -> Result<Option<FileLookup>, Failure> {
     if super::links::is_link(file_id) {
-        return super::changes::lookup_link_source(pane_id, file_id, api_tx);
+        return super::changes::lookup_link_source(pane_id, file_id, api_tx, private);
     }
     let found = Arc::new(OnceLock::new());
     let response = dispatch_to_app_with_timeout(
@@ -289,7 +279,8 @@ fn lookup(
         }) => {}
         _ => return Err(Failure::Busy),
     }
-    let found = found.get().cloned();
+    let (is_private, found) = found.get().cloned().ok_or(Failure::Busy)?;
+    *private = Some(is_private);
     if !is_entry(file_id) {
         return Ok(found);
     }
@@ -298,10 +289,12 @@ fn lookup(
     match archive.filter(|id| super::links::is_link(id)) {
         // An archive a file link led to is judged by where the pane is now.
         Some(link) => Ok(
-            super::changes::lookup_link_source(pane_id, link, api_tx)?.map(|link| FileLookup {
-                entry: found.entry.clone(),
-                ..link
-            }),
+            super::changes::lookup_link_source(pane_id, link, api_tx, &mut None)?
+                .filter(|link| link.pane.ptr_eq(&found.pane))
+                .map(|link| FileLookup {
+                    entry: found.entry.clone(),
+                    ..link
+                }),
         ),
         None => Ok(Some(found)),
     }
@@ -316,9 +309,10 @@ pub(in crate::api) fn handle_stat(
 ) -> String {
     let state = &shared.access;
     let mut trace = OpenFacts::default();
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut trace.private);
     let admitted = state.admit_file(
         shared,
-        || lookup(api_tx, &params.pane_id, &params.file_id),
+        || listed,
         || state.admit(),
         Content::Unread,
         &mut trace,
@@ -555,7 +549,6 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let listed = lookup()?.ok_or(Failure::Unknown)?;
-        trace.private = listed.pane.upgrade().is_none_or(|p| p.private);
         trace.archive_id = listed
             .entry
             .as_ref()
@@ -1407,21 +1400,7 @@ mod tests {
             let failure: ErrorResponse = serde_json::from_str(&raw).unwrap();
             assert_eq!(failure.error.code, "file_busy");
         }
-        let log = std::fs::read_to_string(dir.join("named-files.log")).unwrap();
-        let lines: Vec<serde_json::Value> = log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines.iter().any(|line| line["event"] == "open"));
-        assert!(lines.iter().any(|line| line["event"] == "export"));
-        for line in lines {
-            assert_eq!(line["outcome"], "file_busy");
-            assert_eq!(line["pane_id"], "w1:p1");
-            assert_eq!(line["local"], true);
-            assert!(line.get("path").is_none());
-            assert!(line.get("file_id").is_none());
-        }
+        assert!(!dir.join("named-files.log").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
