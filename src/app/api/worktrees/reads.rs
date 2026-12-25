@@ -98,27 +98,19 @@ impl App {
             });
         }
         let ws_idx = if let Some(workspace_id) = workspace_id {
-            self.parse_workspace_id(workspace_id).ok_or_else(|| {
+            self.worktree_workspace_idx(workspace_id).ok_or_else(|| {
                 ApiFailure::new(
                     "workspace_not_found",
                     format!("workspace {workspace_id} not found"),
                 )
             })?
         } else {
-            self.state
-                .active
-                .or_else(|| {
-                    self.state
-                        .workspaces
-                        .get(self.state.selected)
-                        .map(|_| self.state.selected)
-                })
-                .ok_or_else(|| {
-                    ApiFailure::new(
-                        "invalid_request",
-                        "workspace_id or cwd is required when no workspace is active",
-                    )
-                })?
+            self.current_worktree_workspace().ok_or_else(|| {
+                ApiFailure::new(
+                    "invalid_request",
+                    "workspace_id or cwd is required when no workspace is active",
+                )
+            })?
         };
         let ws = &self.state.workspaces[ws_idx];
         self.require_restored_worktree_ready(ws_idx)?;
@@ -249,7 +241,12 @@ impl App {
                 source.workspace_idx = result
                     .source_workspace_id
                     .as_ref()
-                    .and_then(|id| self.state.workspaces.iter().position(|ws| &ws.id == id))
+                    .and_then(|id| {
+                        self.state
+                            .workspaces
+                            .iter()
+                            .position(|ws| &ws.id == id && !ws.is_private())
+                    })
                     .filter(|&idx| {
                         let ws = &self.state.workspaces[idx];
                         if let Some(current) = ws.worktree_space() {

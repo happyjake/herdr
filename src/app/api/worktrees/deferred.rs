@@ -54,7 +54,7 @@ impl App {
             .state
             .workspaces
             .iter()
-            .position(|ws| &ws.id == source_workspace_id)
+            .position(|ws| &ws.id == source_workspace_id && !ws.is_private())
         else {
             return self.find_parent_workspace_by_key(&api.repo_key);
         };
@@ -253,7 +253,7 @@ impl App {
         params: WorktreeRemoveParams,
         respond_to: std::sync::mpsc::Sender<String>,
     ) {
-        let Some(ws_idx) = self.parse_workspace_id(&params.workspace_id) else {
+        let Some(ws_idx) = self.worktree_workspace_idx(&params.workspace_id) else {
             Self::send_api_response(
                 respond_to,
                 encode_error(
@@ -590,7 +590,7 @@ impl App {
             .state
             .workspaces
             .iter()
-            .position(|ws| ws.id == result.workspace_id)
+            .position(|ws| ws.id == result.workspace_id && !ws.is_private())
         {
             let current_matches =
                 self.state.workspaces[ws_idx]
@@ -669,6 +669,7 @@ impl App {
         for &pane_id in shutdown_panes {
             let Some((ws_idx, terminal_id)) = self
                 .find_pane(pane_id)
+                .filter(|(ws_idx, _)| !self.state.is_private(*ws_idx))
                 .map(|(ws_idx, pane)| (ws_idx, pane.attached_terminal_id.clone()))
             else {
                 self.pending_worktree_remove_runtime_exits.remove(&pane_id);

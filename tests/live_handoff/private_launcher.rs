@@ -357,6 +357,18 @@ fn private_close_does_not_run_the_ordinary_session_shutdown() {
 }
 
 #[test]
+fn private_pane_refuses_agent_start() {
+    let f = Fixture::new();
+    let reply = f.start(Lane::Local, "pane.spawn_private").reply();
+    let pane = reply["result"]["pane_id"].as_str().unwrap();
+    let reply = request(
+        &f.socket,
+        json!({"id":"start","method":"agent.start","params":{"name":"fixture","kind":"pi","pane_id":pane}}),
+    );
+    assert_eq!(reply["error"]["code"], "private_pane", "{reply}");
+}
+
+#[test]
 fn private_leader_exit_ends_the_remaining_group() {
     let fixture = Fixture::new();
     let body =
