@@ -9,6 +9,32 @@ fn display_prompt(prompt: &str) -> String {
 }
 
 #[test]
+fn terminal_requesters_share_sudo_identity_but_never_keep_ssh() {
+    let mut facts = sudo();
+    let helper_keep = super::judge(&facts, "Password:").1;
+    facts.own_helper = false;
+    let (request, keep, prompt) = judge_terminal(&facts);
+    assert!(request.checked);
+    assert_eq!(request.asks, "password");
+    assert_eq!(keep, helper_keep);
+    assert_eq!(prompt, "");
+
+    let mut facts = ssh(&["operator@host"]);
+    facts.own_helper = false;
+    facts.ssh_mark = false;
+    let (request, keep, _) = judge_terminal(&facts);
+    assert!(request.checked);
+    assert_eq!(request.requester.host.as_deref(), Some("host"));
+    assert_eq!(request.requester.account.as_deref(), Some("operator"));
+    assert_eq!(request.asks, "other");
+    assert!(keep.is_none());
+
+    let (request, keep, _) = judge_terminal(&ssh(&["-p", "2222", "host"]));
+    assert_eq!(request.unknown, ["options"]);
+    assert!(keep.is_none());
+}
+
+#[test]
 fn kept_ids_use_the_full_requester_identity() {
     let id = |facts: &RequesterFacts, prompt: &str| super::judge(facts, prompt).1.unwrap().id;
     let mut facts = sudo();

@@ -688,6 +688,20 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    pub(crate) fn observe_password_terminal(
+        &self,
+    ) -> Option<crate::platform::password_request::TerminalObservation> {
+        self.0.observe_password_terminal()
+    }
+
+    pub(crate) fn write_password_line(
+        &self,
+        destination: crate::platform::password_request::PasswordDestination,
+        password: &crate::password_request::Password,
+    ) -> bool {
+        self.0.write_password_line(destination, password)
+    }
+
     pub(crate) fn process_probe(&self) -> crate::pane::PaneProcessProbe {
         self.0.process_probe()
     }

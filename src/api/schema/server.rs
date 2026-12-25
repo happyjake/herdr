@@ -285,6 +285,9 @@ pub struct ServerCapabilities {
     /// Supports keeping and reusing answers to eligible password requests.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub password_keep: bool,
+    /// Supports password requests detected at the pane PTY and SSH password entry.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub password_prompts: bool,
     /// Pane input timestamps and `preserve_activity` on agent.prompt, pane.send_text
     /// and pane.send_input. Clients must omit the flag without this capability.
     #[serde(default)]

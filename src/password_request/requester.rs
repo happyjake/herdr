@@ -8,14 +8,25 @@ pub(crate) fn judge(
     facts: &RequesterFacts,
     prompt: &str,
 ) -> (RequestFacts, Option<PasswordKeepInfo>, String) {
+    judge_for(facts, prompt, false)
+}
+
+pub(super) fn judge_terminal(
+    facts: &RequesterFacts,
+) -> (RequestFacts, Option<PasswordKeepInfo>, String) {
+    judge_for(facts, "", true)
+}
+
+fn judge_for(
+    facts: &RequesterFacts,
+    prompt: &str,
+    terminal: bool,
+) -> (RequestFacts, Option<PasswordKeepInfo>, String) {
     let path = facts.path.as_deref();
     let sudo = (facts.root_owned && path == Some(Path::new(SYSTEM_SUDO)))
         || (path.is_none() && facts.root_sudo_without_path && facts.name == "sudo");
     let ssh = facts.root_owned && path == Some(Path::new(SYSTEM_SSH));
-    let command = facts.command.as_ref().map(|line| match line {
-        CommandLine::Words(words) => words.join(" "),
-        CommandLine::Display(display) => display.clone(),
-    });
+    let command = facts.command.as_ref().map(command_text);
     let mut judgment = RequestFacts {
         checked: true,
         unknown: Vec::new(),
@@ -37,13 +48,14 @@ pub(crate) fn judge(
         secret: None,
     };
     let mut key_path = None;
-    if !facts.own_helper {
+    if !terminal && !facts.own_helper {
         judgment.unknown.push("caller".into());
     } else if sudo {
         if command.is_none() {
             judgment.unknown.push("command".into());
         } else if let Some(user) = &facts.helper_user {
-            if matches!(prompt, "Password:" | "Password: ")
+            if terminal
+                || matches!(prompt, "Password:" | "Password: ")
                 || prompt == format!("[sudo] password for {}: ", user.name)
             {
                 judgment.asks = "password".into();
@@ -63,11 +75,16 @@ pub(crate) fn judge(
         if facts.command.is_none() {
             judgment.unknown.push("command".into());
         }
-        if !facts.ssh_mark {
+        if !terminal && !facts.ssh_mark {
             judgment.unknown.push("mark".into());
         }
         if let Some((user, host)) = destination.filter(|_| judgment.unknown.is_empty()) {
-            key_path = judge_ssh_prompt(&mut judgment, user, host, prompt);
+            if terminal {
+                judgment.requester.host = Some(host.into());
+                judgment.requester.account = user.map(str::to_owned);
+            } else {
+                key_path = judge_ssh_prompt(&mut judgment, user, host, prompt);
+            }
         }
     } else {
         judgment.unknown.push("program".into());
@@ -101,6 +118,13 @@ pub(crate) fn judge(
     let (prompt, prompt_cut) = display_prompt(prompt);
     let keep = keep.filter(|_| !judgment.command_cut && !prompt_cut);
     (judgment, keep, prompt)
+}
+
+pub(super) fn command_text(line: &CommandLine) -> String {
+    match line {
+        CommandLine::Words(words) => words.join(" "),
+        CommandLine::Display(display) => display.clone(),
+    }
 }
 
 fn plain_ssh_destination(argv: &[String]) -> Option<(Option<&str>, &str)> {

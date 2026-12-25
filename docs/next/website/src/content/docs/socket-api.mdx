@@ -1229,9 +1229,11 @@ Servers advertise this API with `pong.capabilities.password_requests: true`.
   returns `internal_error`.
 
 `PaneInfo.password_requests` and both forms of `pane.agent_status_changed`
-carry open requests by earliest expiry, oldest first on a tie. The field is
+carry open requests by earliest expiry, with no-expiry requests last and
+oldest first on a tie. The field is
 omitted when no requests are open. Each entry has an `id`, `asks`, `checked`,
-`requester`, `prompt`, and Unix-second `asked_at` and `ends_at` fields.
+`requester`, `prompt`, and a Unix-second `asked_at` field. Helper requests
+carry a Unix-second `ends_at` field.
 Entries can also carry `unknown`, `command`, `command_cut`, `far`, `again`,
 and `read`. The server checks the requester using local process information.
 An unchecked request asks `other` and omits `account`, `host`, and `key`.
@@ -1249,7 +1251,7 @@ Opening, reading, or ending a request publishes `pane.updated`
 and `pane.agent_status_changed` with the existing status, status date,
 completion sequence, and state labels. Requests follow the terminal when its
 pane moves. Saved sessions, handoff manifests, and plugin hooks carry no
-requests. Passwords travel only in answer calls and replies to helpers.
+requests. Helper answers travel in the answer call and the reply to the helper.
 
 Record entries carry the request fields except `ends_at`, `read`, and `keep`, plus `ended_at`
 in Unix seconds, `pane_id`, and `outcome`. They include `pane_label` and `agent`
@@ -1298,6 +1300,33 @@ Servers advertise these fields and calls with
   grace. Automatic answers carry `with: "grace"` and `grace_of`, the ID
   of that answer's request. They have their own request IDs and times,
   and omit `by`.
+
+#### Prompts in panes
+
+Servers on macOS and Linux advertise these features with
+`pong.capabilities.password_prompts: true`.
+
+- When the foreground process reads a hidden canonical line, the server
+  opens a request with `at: "prompt"` and an empty `prompt`. It omits
+  `ends_at` and closes the request as `command_ended` when the read ends.
+  A prompt in the front pane of a focused desktop client waits ten seconds.
+- A checked sudo password at a prompt uses the same keep ID and grace as
+  its helper request. SSH prompts ask `other` and carry no `keep`.
+- An answer checks the foreground process and terminal mode again at the
+  write. If the prompt has gone away, it returns `password_request_closed`.
+  Declining leaves the reader waiting without reopening the same prompt.
+  If the same process keeps asking after an answer, the new request carries
+  `again: true`. The request record carries `at: "prompt"`.
+- When a pane's foreground program is SSH in local noncanonical mode with
+  echo off, the pane can carry `far_shell: { command }`. The
+  escaped command is limited to 4,096 bytes. Changes publish `pane.updated`.
+- With a managing or limited WebSocket credential, call
+  `password_entry.type` with `pane_id` and `password` to type a line into
+  that SSH session. It accepts the same password limits as
+  `password_request.answer` and returns `password_entry_refused` if the pane
+  has no eligible SSH foreground process. The call creates no request or
+  request record. Software on the remote side can echo the text onto the
+  pane's screen.
 
 #### Requests from `herdr secret`
 

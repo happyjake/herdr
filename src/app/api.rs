@@ -1288,6 +1288,9 @@ impl App {
             Method::InternalPasswordGraceEnd { grace_id } => {
                 return self.end_password_grace(request.id, &grace_id);
             }
+            Method::InternalPasswordEntryType { pane_id, password } => {
+                return self.type_ssh_password(request.id, &pane_id, password);
+            }
             Method::PasswordRequestMarkRead(target) => {
                 return self.mark_password_request_read(request.id, &target.request_id);
             }
@@ -1295,7 +1298,8 @@ impl App {
             | Method::PasswordRequestAnswer(_)
             | Method::PasswordRequestDecline(_)
             | Method::PasswordRequestRecord(_)
-            | Method::PasswordGraceEnd(_) => {
+            | Method::PasswordGraceEnd(_)
+            | Method::PasswordEntryType(_) => {
                 return responses::encode_error(
                     request.id,
                     "unsupported_transport",

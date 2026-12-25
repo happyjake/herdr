@@ -844,6 +844,9 @@ pub struct PaneInfo {
     /// Active password graces, soonest expiry first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub password_graces: Vec<crate::password_request::PasswordGraceInfo>,
+    /// The local SSH command when this pane is available for manual password entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_shell: Option<crate::password_prompt::FarShell>,
     /// Who wrote the standing `label`, when it was not a person.
     ///
     /// Always serialized, like `pinned` and for the same reason: a client

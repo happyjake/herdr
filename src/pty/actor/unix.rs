@@ -104,6 +104,8 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    password_master: std::sync::Weak<std::fs::File>,
 }
 
 #[derive(Debug)]
@@ -112,6 +114,51 @@ struct UserWriteGate {
 }
 
 impl PtyIoActorHandle {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn observe_password_terminal(
+        &self,
+    ) -> Option<crate::platform::password_request::TerminalObservation> {
+        let master = self.password_master.upgrade()?;
+        crate::platform::password_request::observe_terminal(master.as_raw_fd())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn write_password_line(
+        &self,
+        destination: crate::platform::password_request::PasswordDestination,
+        password: &crate::password_request::Password,
+    ) -> bool {
+        use crate::platform::password_request::observe_terminal;
+
+        let Some(master) = self.password_master.upgrade() else {
+            return false;
+        };
+        let mut line =
+            crate::password_request::SecretBytes::with_capacity(password.bytes().len() + 1);
+        if line
+            .write_all(password.bytes())
+            .and_then(|()| line.write_all(b"\n"))
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(gate) = self.user_writes.lock() else {
+            return false;
+        };
+        // Check after preparing the wiping buffer. Write once on the same
+        // nonblocking master, with no input queue, terminal encoding, or log.
+        if !gate.accepting
+            || !destination.shell.is_live()
+            || !observe_terminal(master.as_raw_fd())
+                .is_some_and(|sample| destination.matches(sample))
+        {
+            return false;
+        }
+        (&*master)
+            .write(line.bytes())
+            .is_ok_and(|written| written == line.bytes().len())
+    }
+
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         self.input_guard.validate(bytes)
     }
@@ -444,6 +491,8 @@ impl PtyIoActor {
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            password_master: Arc::downgrade(&file),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -2467,6 +2516,8 @@ mod tests {
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            password_master: Default::default(),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -2538,6 +2589,8 @@ mod tests {
             controls,
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            password_master: Arc::downgrade(&runner.file),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -2610,6 +2663,8 @@ mod tests {
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            password_master: Default::default(),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));

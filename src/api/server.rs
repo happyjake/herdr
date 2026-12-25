@@ -1857,6 +1857,7 @@ mod tests {
         crate::api::schema::PaneInfo {
             password_requests: Vec::new(),
             password_graces: Vec::new(),
+            far_shell: None,
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
@@ -2177,6 +2178,7 @@ mod tests {
                 password_requests: false,
                 secret_requests: false,
                 password_keep: false,
+                password_prompts: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,

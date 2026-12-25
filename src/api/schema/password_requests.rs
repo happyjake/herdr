@@ -149,6 +149,15 @@ pub struct PasswordRequestAnswerParams {
     pub grace: bool,
 }
 
+/// Catalog shape only. The connection parses the password into wiping storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordEntryTypeParams {
+    pub pane_id: String,
+    #[serde(skip_serializing, deserialize_with = "discard_value")]
+    #[schemars(with = "String")]
+    password: (),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordRequestRecordParams {
     #[serde(skip_serializing_if = "Option::is_none")]

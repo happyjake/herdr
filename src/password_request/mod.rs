@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::schema::{PasswordAnswerSource, ResponseResult, SuccessResponse};
 use crate::ipc::{poll_local_stream_read, LocalStream, LocalStreamRead};
-use crate::platform::password_request::ProcessIdentity;
+use crate::password_prompt::Watcher;
+use crate::platform::password_request::{PasswordDestination, ProcessIdentity};
 use crate::terminal::TerminalId;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -36,6 +37,39 @@ pub(crate) use secret::{wipe, Password, SecretBytes};
 
 pub(crate) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 pub(crate) const MAX_PER_PANE: usize = 16;
+
+pub(crate) fn terminal_ssh_command(process: ProcessIdentity) -> Option<String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let command = crate::platform::password_request::read_terminal_command(process)?;
+        Some(requester::escape_text(&requester::command_text(&command), 4096, str::len).0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = process;
+        None
+    }
+}
+
+pub(crate) fn judge_terminal_prompt(process: ProcessIdentity) -> Option<Judgment> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let observed = crate::platform::password_request::read_terminal_requester(process)?;
+        let (facts, keep, prompt) = requester::judge_terminal(&observed);
+        Some(Judgment {
+            caller: process,
+            facts,
+            keep,
+            prompt,
+            prompt_digest: None,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = process;
+        None
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Requester {
@@ -79,11 +113,20 @@ pub struct PasswordRequestInfo {
     pub keep: Option<PasswordKeepInfo>,
     pub prompt: String,
     pub asked_at: u64,
-    pub ends_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<RequestAt>,
     #[serde(default, skip_serializing_if = "super::api::schema::is_false")]
     pub again: bool,
     #[serde(default, skip_serializing_if = "super::api::schema::is_false")]
     pub read: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAt {
+    Prompt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -210,17 +253,27 @@ pub(crate) struct Answer {
 }
 
 pub(crate) struct OpenRequest {
-    stream: LocalStream,
-    envelope_id: String,
+    helper: Option<HelperConnection>,
     pub(crate) terminal: TerminalId,
     pub(crate) shell_pid: u32,
     shell_identity: Option<ProcessIdentity>,
     pub(crate) info: PasswordRequestInfo,
     pub(crate) record_pane: RecordPane,
-    peer: ProcessIdentity,
     caller: ProcessIdentity,
+    retry_key: Option<RetryKey>,
+}
+
+struct HelperConnection {
+    stream: LocalStream,
+    envelope_id: String,
+    peer: ProcessIdentity,
     deadline: Duration,
-    prompt_digest: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RetryKey {
+    Helper([u8; 32]),
+    Prompt,
 }
 
 pub(crate) enum AskDisposition {
@@ -232,12 +285,86 @@ pub(crate) enum AskDisposition {
 pub(crate) struct Requests {
     pub(crate) open: Vec<OpenRequest>,
     pub(crate) record: Record,
-    answered: HashMap<(ProcessIdentity, [u8; 32]), Option<String>>,
+    answered: HashMap<(ProcessIdentity, RetryKey), Option<String>>,
+    pub(crate) prompts: Watcher,
     graces: Graces,
     next_poll: Option<Instant>,
 }
 
 impl Requests {
+    pub(crate) fn prompt_index(&self, terminal: &TerminalId) -> Option<usize> {
+        self.open
+            .iter()
+            .position(|request| request.terminal == *terminal && request.info.at.is_some())
+    }
+
+    pub(crate) fn helper_waits(&self, terminal: &TerminalId, caller: ProcessIdentity) -> bool {
+        self.open.iter().any(|request| {
+            request.terminal == *terminal && request.caller == caller && request.helper.is_some()
+        })
+    }
+
+    pub(crate) fn open_prompt(
+        &mut self,
+        terminal: TerminalId,
+        shell: ProcessIdentity,
+        judgment: Judgment,
+        record_pane: RecordPane,
+        write: impl FnOnce(PasswordDestination, &Password) -> bool,
+    ) -> Result<AskDisposition, &'static str> {
+        let caller = judgment.caller;
+        let retry = (caller, RetryKey::Prompt);
+        let previous = self.answered.get(&retry);
+        let request = OpenRequest {
+            helper: None,
+            terminal,
+            shell_pid: shell.pid,
+            shell_identity: Some(shell),
+            info: PasswordRequestInfo {
+                id: new_id("pr")?,
+                facts: judgment.facts,
+                keep: judgment.keep,
+                prompt: String::new(),
+                asked_at: crate::pane::unix_now_secs(),
+                ends_at: None,
+                at: Some(RequestAt::Prompt),
+                again: previous.is_some(),
+                read: false,
+            },
+            record_pane,
+            caller,
+            retry_key: Some(RetryKey::Prompt),
+        };
+        self.prompts.opened(&request.terminal);
+        self.graces.prune(&request.terminal, shell.pid);
+        if let Some(previous) = previous {
+            self.graces.end_retry(
+                &request.terminal,
+                previous.as_deref(),
+                request.info.keep.as_ref().map(|keep| keep.id.as_str()),
+            );
+        } else if let Some((grace, grace_shell)) = self.graces.matching(&request) {
+            if grace_shell == shell && request_time().is_ok_and(|now| grace.is_current(now)) {
+                let destination = PasswordDestination {
+                    shell,
+                    foreground: caller,
+                    hidden: true,
+                };
+                let outcome = if write(destination, &grace.password) {
+                    self.prompts.answered(&request.terminal, Instant::now());
+                    Outcome::Answered
+                } else {
+                    Outcome::CommandEnded
+                };
+                let with = RecordAnswer::Grace(grace.source_request.clone());
+                self.record_ended(request, outcome, None, Some(with));
+                return Ok(AskDisposition::Replied);
+            }
+        }
+        self.open.push(request);
+        Ok(AskDisposition::Pending)
+    }
+
     pub(crate) fn for_terminal(&self, terminal: &str) -> Vec<PasswordRequestInfo> {
         let mut requests: Vec<_> = self
             .open
@@ -245,7 +372,8 @@ impl Requests {
             .filter(|request| request.terminal.as_str() == terminal)
             .map(|request| request.info.clone())
             .collect();
-        requests.sort_by_key(|request| request.ends_at);
+        requests
+            .sort_by_key(|request| (request.ends_at.is_none(), request.ends_at, request.asked_at));
         requests
     }
 
@@ -272,14 +400,19 @@ impl Requests {
             .and_then(|now| now.checked_add(lifetime))
             .ok_or("server_unavailable")?;
         let asked_at = crate::pane::unix_now_secs();
-        let previous = prompt_digest.and_then(|digest| self.answered.get(&(caller, digest)));
+        let retry_key = prompt_digest.map(RetryKey::Helper);
+        let previous = retry_key.and_then(|key| self.answered.get(&(caller, key)));
         let shell_identity = keep
             .as_ref()
             .filter(|keep| keep.grace)
             .and_then(|_| ProcessIdentity::read(shell_pid));
         let mut request = OpenRequest {
-            stream: ask.stream,
-            envelope_id: envelope_id.into(),
+            helper: Some(HelperConnection {
+                stream: ask.stream,
+                envelope_id: envelope_id.into(),
+                peer: ask.peer,
+                deadline,
+            }),
             terminal,
             shell_pid,
             shell_identity,
@@ -290,14 +423,13 @@ impl Requests {
                 keep,
                 prompt,
                 asked_at,
-                ends_at: asked_at + lifetime.as_secs(),
+                ends_at: Some(asked_at + lifetime.as_secs()),
+                at: None,
                 again: previous.is_some(),
                 read: false,
             },
-            peer: ask.peer,
             caller,
-            deadline,
-            prompt_digest,
+            retry_key,
         };
         let response = ResponseResult::PasswordRequestOpened {
             request_id: id,
@@ -305,7 +437,12 @@ impl Requests {
         };
         // Even the opened line must precede publication, so an immediate answer
         // cannot reach the helper ahead of it.
-        if !request.connection_live() || !request.caller.is_live() || !request.peer.is_live() {
+        if !request
+            .helper
+            .as_mut()
+            .is_some_and(|helper| helper.connection_live() && helper.peer.is_live())
+            || !request.caller.is_live()
+        {
             return Err("password_request_unplaced");
         }
         self.graces.prune(&request.terminal, shell_pid);
@@ -354,7 +491,8 @@ impl Requests {
     }
 
     pub(crate) fn poll_due(&mut self, now: Instant) -> bool {
-        if self.open.is_empty() && self.answered.is_empty() && self.graces.is_empty() {
+        if !SUPPORTED && self.open.is_empty() && self.answered.is_empty() && self.graces.is_empty()
+        {
             return false;
         }
         if self.next_poll.is_some_and(|next| now < next) {
@@ -373,9 +511,23 @@ impl Requests {
         outcome: Outcome,
         answer: Option<Answer>,
         by: Option<EndedBy>,
+        deliver_prompt: impl FnOnce(PasswordDestination, &Password) -> bool,
     ) -> Outcome {
         let mut request = self.open.remove(index);
-        let outcome = request.deliver(outcome, answer.as_ref().map(|answer| &answer.password));
+        let outcome = if let Some(destination) = request.prompt_destination() {
+            if let Some(answer) = answer.as_ref().filter(|_| outcome == Outcome::Answered) {
+                if deliver_prompt(destination, &answer.password) {
+                    self.prompts.answered(&request.terminal, Instant::now());
+                    outcome
+                } else {
+                    Outcome::CommandEnded
+                }
+            } else {
+                outcome
+            }
+        } else {
+            request.deliver(outcome, answer.as_ref().map(|answer| &answer.password))
+        };
         request.close_reply();
         let with = answer.map(|answer| RecordAnswer::Person {
             source: answer.with,
@@ -394,9 +546,9 @@ impl Requests {
         by: Option<EndedBy>,
         with: Option<RecordAnswer>,
     ) {
-        if let (Outcome::Answered, Some(digest)) = (outcome, request.prompt_digest) {
+        if let (Outcome::Answered, Some(key)) = (outcome, request.retry_key) {
             self.answered.insert(
-                (request.caller, digest),
+                (request.caller, key),
                 request.info.keep.as_ref().map(|keep| keep.id.clone()),
             );
         }
@@ -445,11 +597,21 @@ fn new_id(prefix: &str) -> Result<String, &'static str> {
 }
 
 impl OpenRequest {
+    pub(crate) fn prompt_destination(&self) -> Option<PasswordDestination> {
+        (self.info.at == Some(RequestAt::Prompt)).then_some(PasswordDestination {
+            shell: self.shell_identity?,
+            foreground: self.caller,
+            hidden: true,
+        })
+    }
+
     fn close_reply(&self) {
         #[cfg(unix)]
         {
-            let LocalStream::UdSocket(stream) = &self.stream;
-            let _ = stream.inner().shutdown(std::net::Shutdown::Write);
+            if let Some(helper) = &self.helper {
+                let LocalStream::UdSocket(stream) = &helper.stream;
+                let _ = stream.inner().shutdown(std::net::Shutdown::Write);
+            }
         }
     }
 
@@ -458,38 +620,30 @@ impl OpenRequest {
     }
 
     fn checked_time(&mut self, terminal_live: bool) -> Result<Duration, Outcome> {
+        let helper = self.helper.as_mut().ok_or(Outcome::CommandEnded)?;
         if !terminal_live
-            || !self.connection_live()
-            || !self.peer.is_live()
+            || !helper.connection_live()
+            || !helper.peer.is_live()
             || !self.caller.is_live()
         {
             return Err(Outcome::CommandEnded);
         }
         let now = request_time().map_err(|_| Outcome::Expired)?;
-        if now < self.deadline {
+        if now < helper.deadline {
             Ok(now)
         } else {
             Err(Outcome::Expired)
         }
     }
 
-    fn connection_live(&mut self) -> bool {
-        let mut probe = [0];
-        let live = matches!(
-            poll_local_stream_read(&mut self.stream, &mut probe),
-            Ok(LocalStreamRead::Pending)
-        );
-        wipe(&mut probe);
-        live
-    }
-
     fn write_response(&mut self, result: &ResponseResult) -> io::Result<()> {
+        let helper = self.helper.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut line = serde_json::to_vec(&SuccessResponse {
-            id: self.envelope_id.clone(),
+            id: helper.envelope_id.clone(),
             result: result.clone(),
         })?;
         line.push(b'\n');
-        self.stream.write_all(&line)
+        helper.stream.write_all(&line)
     }
 
     fn deliver(&mut self, outcome: Outcome, password: Option<&Password>) -> Outcome {
@@ -520,7 +674,8 @@ impl OpenRequest {
         grace: Option<(ProcessIdentity, Duration)>,
     ) -> Option<Outcome> {
         let result = self.end_result(Outcome::Answered);
-        let Ok(output) = password.encode_reply(&self.envelope_id, &result) else {
+        let helper = self.helper.as_ref()?;
+        let Ok(output) = password.encode_reply(&helper.envelope_id, &result) else {
             let _ = self.write_response(&self.end_result(Outcome::CommandEnded));
             return Some(Outcome::CommandEnded);
         };
@@ -538,11 +693,29 @@ impl OpenRequest {
         if !shell_live || grace.is_some_and(|(_, deadline)| now >= deadline) {
             return None;
         }
-        if self.stream.write_all(output.bytes()).is_ok() {
+        if self
+            .helper
+            .as_mut()?
+            .stream
+            .write_all(output.bytes())
+            .is_ok()
+        {
             Some(Outcome::Answered)
         } else {
             Some(Outcome::CommandEnded)
         }
+    }
+}
+
+impl HelperConnection {
+    fn connection_live(&mut self) -> bool {
+        let mut probe = [0];
+        let live = matches!(
+            poll_local_stream_read(&mut self.stream, &mut probe),
+            Ok(LocalStreamRead::Pending)
+        );
+        wipe(&mut probe);
+        live
     }
 }
 
@@ -689,8 +862,12 @@ mod tests {
         for (id, program) in [("first", "sudo"), ("second", "ssh"), ("third", "ssh")] {
             let (stream, _helper) = UnixStream::pair().unwrap();
             requests.open.push(OpenRequest {
-                stream: LocalStream::UdSocket(stream.into()),
-                envelope_id: "ask".into(),
+                helper: Some(HelperConnection {
+                    stream: LocalStream::UdSocket(stream.into()),
+                    envelope_id: "ask".into(),
+                    peer,
+                    deadline: request_time().unwrap() + request_lifetime(program),
+                }),
                 terminal: terminal.clone(),
                 shell_pid: peer.pid,
                 shell_identity: None,
@@ -721,14 +898,13 @@ mod tests {
                     keep: None,
                     prompt: String::new(),
                     asked_at: 1,
-                    ends_at: 1 + request_lifetime(program).as_secs(),
+                    ends_at: Some(1 + request_lifetime(program).as_secs()),
+                    at: None,
                     again: false,
                     read: false,
                 },
-                peer,
                 caller: peer,
-                deadline: request_time().unwrap() + request_lifetime(program),
-                prompt_digest: Some([0; 32]),
+                retry_key: Some(RetryKey::Helper([0; 32])),
             });
         }
         let projected = requests.for_terminal(terminal.as_str());

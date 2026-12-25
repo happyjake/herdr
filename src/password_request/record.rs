@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{EndedBy, Outcome, PasswordRequestInfo, RequestFacts};
+use super::{EndedBy, Outcome, PasswordRequestInfo, RequestAt, RequestFacts};
 use crate::api::schema::{PasswordAnswerSource, PasswordRequestRecordParams};
 use crate::platform::named_file::{open_read, open_readable_log, read_exact_at};
 
@@ -34,6 +34,8 @@ pub struct RecordEntry {
     facts: RequestFacts,
     prompt: String,
     asked_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<RequestAt>,
     #[serde(default, skip_serializing_if = "crate::api::schema::is_false")]
     again: bool,
     ended_at: u64,
@@ -105,6 +107,7 @@ impl RecordEntry {
             facts: info.facts,
             prompt: info.prompt,
             asked_at: info.asked_at,
+            at: info.at,
             again: info.again,
             ended_at: crate::pane::unix_now_secs(),
             pane,

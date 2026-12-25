@@ -330,6 +330,11 @@ impl App {
         pane.password_graces = self
             .password_requests
             .graces_for_terminal(&pane.terminal_id);
+        pane.far_shell = self
+            .password_requests
+            .prompts
+            .far_shell(&pane.terminal_id)
+            .cloned();
         let runtime =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id);
@@ -413,6 +418,7 @@ impl App {
             flag: terminal.flag.clone(),
             password_requests: Vec::new(),
             password_graces: Vec::new(),
+            far_shell: None,
             label_source: terminal.label_source,
             label_at: terminal.label_at,
             name_kept_through: terminal.name_kept_through.clone(),

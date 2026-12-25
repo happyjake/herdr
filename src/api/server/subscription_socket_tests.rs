@@ -226,6 +226,7 @@ fn reply_to_probe_with_flag(
             pane: PaneInfo {
                 password_requests: Vec::new(),
                 password_graces: Vec::new(),
+                far_shell: None,
                 ended_agent: None,
                 input_or_command_at: None,
                 started_by: None,

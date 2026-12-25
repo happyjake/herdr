@@ -209,6 +209,7 @@ operations::define_operations! {
     PasswordRequestRecord(PasswordRequestRecordParams) => "password_request.record", false, false;
     PaneHistory(PaneHistoryParams) => "pane.history", false, false;
     PasswordGraceEnd(PasswordGraceTarget) => "password_grace.end", false, false;
+    PasswordEntryType(PasswordEntryTypeParams) => "password_entry.type", false, false;
     @internal {
         InternalPasswordRequestAsk {
             ask: crate::password_request::Transfer<crate::password_request::Ask>,
@@ -217,6 +218,10 @@ operations::define_operations! {
             resolution: crate::password_request::Transfer<crate::password_request::Resolution>,
         } => "internal.password_request_resolve";
         InternalPasswordGraceEnd { grace_id: String } => "internal.password_grace_end";
+        InternalPasswordEntryType {
+            pane_id: String,
+            password: crate::password_request::Transfer<crate::password_request::Password>,
+        } => "internal.password_entry_type";
         // In-process only; absent from wire schemas and advertised operations.
         InternalActiveSessions { deadline: std::time::Instant } => "internal.active_sessions";
         InternalPaneFiles {

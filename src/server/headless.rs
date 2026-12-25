@@ -3367,7 +3367,18 @@ impl HeadlessServer {
 
         // Flags publish runtime metadata only; they do not request a TUI render.
         self.app.announce_due_flags(now);
-        self.app.poll_password_requests(now);
+        if self.app.password_request_poll_due(now) {
+            let focused: Vec<_> = self
+                .clients
+                .iter()
+                .filter(|(_, client)| {
+                    client.is_active_shell_client() && client.outer_terminal_focus == Some(true)
+                })
+                .filter_map(|(&id, _)| self.shell_focus_target(id))
+                .map(|target| (target.workspace_index, target.pane_id))
+                .collect();
+            self.app.poll_password_requests(now, &focused);
+        }
         changed |= self.app.resolve_due_agent_status_windows(now);
         changed |= self.app.flush_due_pane_cwd_updates(now);
 

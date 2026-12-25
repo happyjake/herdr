@@ -64,6 +64,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
         password_requests: crate::password_request::SUPPORTED,
         secret_requests: crate::password_request::SUPPORTED,
         password_keep: crate::password_request::SUPPORTED,
+        password_prompts: crate::password_request::SUPPORTED,
         detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
         endpoint_protocol_generation: Some(crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION),
         surface_interest: true,

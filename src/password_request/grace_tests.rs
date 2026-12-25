@@ -73,6 +73,7 @@ fn answer(requests: &mut Requests, id: &str, marker: &str) {
                 grace: true,
             }),
             Some(EndedBy::Managing),
+            |_, _| false,
         ),
         Outcome::Answered
     );
@@ -85,6 +86,80 @@ fn assert_delivered(mut helper: BufReader<UnixStream>, id: &str, marker: &str) {
     assert_eq!(reply["result"]["outcome"], json!("answered"));
     assert!(reply["result"]["password"] == marker);
     assert_eq!(helper.read_line(&mut String::new()).unwrap(), 0);
+}
+
+#[test]
+fn a_grace_crosses_the_helper_and_terminal_and_stops_on_repeat() {
+    let shell = ProcessIdentity::read(std::process::id()).unwrap();
+    let terminal = TerminalId::alloc();
+    let mut requests = Requests::default();
+    let original = new_id("fixture").unwrap();
+    let replacement = new_id("fixture").unwrap();
+    let keep_id = "match";
+    let (helper, helper_id) = ask(&mut requests, &terminal, shell, shell, keep_id, None);
+    answer(&mut requests, &helper_id, &original);
+    assert_delivered(helper, &helper_id, &original);
+
+    let terminal_judgment = || {
+        let mut judgment = judge_requester(shell, None, "").unwrap();
+        judgment.keep = Some(PasswordKeepInfo {
+            id: keep_id.into(),
+            grace: true,
+        });
+        judgment
+    };
+    let record = || RecordPane {
+        pane_id: "w1:p1".into(),
+        pane_label: None,
+        agent: None,
+    };
+    let mut delivered = false;
+    let disposition = requests
+        .open_prompt(
+            terminal.clone(),
+            shell,
+            terminal_judgment(),
+            record(),
+            |target, password| {
+                assert_eq!(target.foreground, shell);
+                assert!(target.hidden && password.bytes() == original.as_bytes());
+                delivered = true;
+                true
+            },
+        )
+        .unwrap();
+    assert!(matches!(disposition, AskDisposition::Replied));
+    assert!(delivered && requests.open.is_empty());
+
+    let disposition = requests
+        .open_prompt(
+            terminal.clone(),
+            shell,
+            terminal_judgment(),
+            record(),
+            |_, _| panic!("a repeated prompt must never use a grace"),
+        )
+        .unwrap();
+    assert!(matches!(disposition, AskDisposition::Pending));
+    assert!(requests.open[0].info.again);
+    assert_eq!(requests.grace_count(&terminal), 0);
+
+    let json = serde_json::value::to_raw_value(&replacement).unwrap();
+    let outcome = requests.finish(
+        0,
+        Outcome::Answered,
+        Some(Answer {
+            password: Password::from_json(&json).unwrap(),
+            with: PasswordAnswerSource::Typed,
+            grace: true,
+        }),
+        Some(EndedBy::Managing),
+        |_, password| password.bytes() == replacement.as_bytes(),
+    );
+    assert_eq!(outcome, Outcome::Answered);
+    assert_eq!(requests.grace_count(&terminal), 1);
+    let (helper, id) = ask(&mut requests, &terminal, shell, shell, keep_id, None);
+    assert_delivered(helper, &id, &replacement);
 }
 
 #[test]

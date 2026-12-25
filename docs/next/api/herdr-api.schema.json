@@ -887,6 +887,17 @@
           ],
           "type": "string"
         },
+        "FarShell": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
         "GraceSecretInfo": {
           "properties": {
             "name": {
@@ -1012,6 +1023,17 @@
                 "string",
                 "null"
               ]
+            },
+            "far_shell": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/FarShell"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The local SSH command when this pane is available for manual password entry."
             },
             "flag": {
               "anyOf": [
@@ -1435,6 +1457,16 @@
             "asks": {
               "type": "string"
             },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "checked": {
               "type": "boolean"
             },
@@ -1451,7 +1483,10 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
@@ -1501,10 +1536,15 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
         },
         "Requester": {
           "properties": {
@@ -5101,6 +5141,23 @@
             "kept"
           ],
           "type": "string"
+        },
+        "PasswordEntryTypeParams": {
+          "description": "Catalog shape only. The connection parses the password into wiping storage.",
+          "properties": {
+            "pane_id": {
+              "type": "string"
+            },
+            "password": {
+              "type": "string",
+              "writeOnly": true
+            }
+          },
+          "required": [
+            "pane_id",
+            "password"
+          ],
+          "type": "object"
         },
         "PasswordGraceTarget": {
           "properties": {
@@ -9165,6 +9222,22 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_entry.type",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordEntryTypeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -9805,6 +9878,16 @@
             "asks": {
               "type": "string"
             },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "checked": {
               "type": "boolean"
             },
@@ -9821,7 +9904,10 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
@@ -9871,8 +9957,7 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
         },
@@ -9966,6 +10051,12 @@
             "recent",
             "recent_unwrapped",
             "detection"
+          ],
+          "type": "string"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
           ],
           "type": "string"
         },
@@ -12062,6 +12153,17 @@
             "col",
             "cols",
             "rows"
+          ],
+          "type": "object"
+        },
+        "FarShell": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
           ],
           "type": "object"
         },
@@ -14582,6 +14684,17 @@
                 "null"
               ]
             },
+            "far_shell": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FarShell"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The local SSH command when this pane is available for manual password entry."
+            },
             "flag": {
               "anyOf": [
                 {
@@ -16128,6 +16241,16 @@
             "asks": {
               "type": "string"
             },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "checked": {
               "type": "boolean"
             },
@@ -16144,7 +16267,10 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
@@ -16194,8 +16320,7 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
         },
@@ -17246,6 +17371,16 @@
             "asks": {
               "type": "string"
             },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "by": {
               "anyOf": [
                 {
@@ -17368,6 +17503,12 @@
             "count"
           ],
           "type": "object"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
         },
         "Requester": {
           "properties": {
@@ -19964,6 +20105,10 @@
             },
             "password_keep": {
               "description": "Supports keeping and reusing answers to eligible password requests.",
+              "type": "boolean"
+            },
+            "password_prompts": {
+              "description": "Supports password requests detected at the pane PTY and SSH password entry.",
               "type": "boolean"
             },
             "password_requests": {

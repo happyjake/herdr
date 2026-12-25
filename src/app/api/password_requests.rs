@@ -3,8 +3,10 @@ use crate::api::schema::{EventData, EventEnvelope, EventKind, ResponseResult};
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::password_request::{
-    Answer, Ask, AskDisposition, EndedBy, Outcome, RecordPane, Resolution, Transfer,
+    judge_terminal_prompt, terminal_ssh_command, Answer, Ask, AskDisposition, EndedBy, Outcome,
+    Password, RecordPane, Resolution, Transfer,
 };
+use crate::platform::password_request::{PasswordDestination, ProcessIdentity};
 use crate::terminal::TerminalId;
 use std::time::Instant;
 
@@ -49,11 +51,27 @@ impl App {
             );
         };
         let graces_before = self.password_requests.grace_count(&terminal);
+        let caller = ask.judgment.caller;
         let result =
             self.password_requests
                 .open(ask, &id, terminal.clone(), shell_pid, record_pane);
         if matches!(result, Ok(AskDisposition::Pending)) {
-            self.publish_password_requests(ws_idx, pane_id);
+            let duplicate = self
+                .password_requests
+                .prompt_index(&terminal)
+                .filter(|&index| {
+                    self.password_requests.open[index]
+                        .prompt_destination()
+                        .is_some_and(|destination| destination.foreground == caller)
+                });
+            if let Some(index) = duplicate {
+                self.password_requests
+                    .prompts
+                    .reconsider(&terminal, Instant::now());
+                self.finish_password_request(index, Outcome::CommandEnded, None, None);
+            } else {
+                self.publish_password_requests(ws_idx, pane_id);
+            }
         } else if self.password_requests.grace_count(&terminal) != graces_before {
             self.publish_password_pane_update(ws_idx, pane_id);
         }
@@ -126,16 +144,153 @@ impl App {
         responses::encode_success(id, ResponseResult::Ok {})
     }
 
-    pub(crate) fn poll_password_requests(&mut self, now: Instant) {
-        if !self.password_requests.poll_due(now) {
-            return;
-        }
+    pub(crate) fn password_request_poll_due(&mut self, now: Instant) -> bool {
+        self.password_requests.poll_due(now)
+    }
+
+    pub(crate) fn poll_password_requests(&mut self, now: Instant, focused: &[(usize, PaneId)]) {
         self.reap_password_graces();
         for index in (0..self.password_requests.open.len()).rev() {
+            let request = &self.password_requests.open[index];
+            if request.info.at.is_some() && self.terminal_runtimes.get(&request.terminal).is_some()
+            {
+                // Pane prompts are sampled together below.
+                continue;
+            }
             if let Some(outcome) = self.password_request_ended(index) {
                 self.finish_password_request(index, outcome, None, None);
             }
         }
+        self.poll_password_prompts(now, focused);
+    }
+
+    fn poll_password_prompts(&mut self, now: Instant, focused: &[(usize, PaneId)]) {
+        self.password_requests
+            .prompts
+            .retain_live(|terminal| self.terminal_runtimes.get(terminal).is_some());
+        let mut changes = Vec::new();
+        for (ws, workspace) in self.state.workspaces.iter().enumerate() {
+            for (&pane, state) in workspace.tabs.iter().flat_map(|tab| &tab.panes) {
+                let terminal = &state.attached_terminal_id;
+                let observation = self
+                    .terminal_runtimes
+                    .get(terminal)
+                    .and_then(|runtime| runtime.observe_password_terminal());
+                let transition = self.password_requests.prompts.observe(
+                    terminal,
+                    observation,
+                    focused.contains(&(ws, pane)),
+                    now,
+                    terminal_ssh_command,
+                );
+                if transition.ended || transition.ready.is_some() || transition.far_shell_changed {
+                    changes.push((ws, pane, terminal.clone(), transition));
+                }
+            }
+        }
+        for (ws, pane, terminal, transition) in changes {
+            let withdrawn = transition.ended
+                && self
+                    .password_requests
+                    .prompt_index(&terminal)
+                    .is_some_and(|index| {
+                        self.finish_password_request(index, Outcome::CommandEnded, None, None);
+                        true
+                    });
+            if let Some(caller) = transition.ready {
+                self.open_terminal_password_prompt(ws, pane, terminal, caller);
+            } else if transition.far_shell_changed && !withdrawn {
+                self.publish_password_pane_update(ws, pane);
+            }
+        }
+    }
+
+    fn open_terminal_password_prompt(
+        &mut self,
+        ws: usize,
+        pane: PaneId,
+        terminal: TerminalId,
+        caller: ProcessIdentity,
+    ) {
+        if self.password_requests.helper_waits(&terminal, caller)
+            || self.password_requests.prompt_index(&terminal).is_some()
+        {
+            return;
+        }
+        let Some(runtime) = self.terminal_runtimes.get(&terminal) else {
+            return;
+        };
+        let Some(shell) = runtime.child_pid().and_then(ProcessIdentity::read) else {
+            return;
+        };
+        let Some(judgment) = judge_terminal_prompt(caller) else {
+            return;
+        };
+        let target = PasswordDestination {
+            shell,
+            foreground: caller,
+            hidden: true,
+        };
+        if !runtime
+            .observe_password_terminal()
+            .is_some_and(|sample| target.matches(sample))
+        {
+            return;
+        }
+        let Some(record) = self.password_request_record_pane(ws, pane) else {
+            return;
+        };
+        let before = self.password_requests.grace_count(&terminal);
+        match self.password_requests.open_prompt(
+            terminal.clone(),
+            shell,
+            judgment,
+            record,
+            |destination, password| runtime.write_password_line(destination, password),
+        ) {
+            Ok(AskDisposition::Pending) => self.publish_password_requests(ws, pane),
+            _ if before != self.password_requests.grace_count(&terminal) => {
+                self.publish_password_pane_update(ws, pane);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn type_ssh_password(
+        &self,
+        id: String,
+        pane_id: &str,
+        password: Transfer<Password>,
+    ) -> String {
+        let delivered = password.take().is_some_and(|password| {
+            self.type_ssh_password_in_pane(pane_id, &password)
+                .unwrap_or(false)
+        });
+        if delivered {
+            responses::encode_success(id, ResponseResult::Ok {})
+        } else {
+            responses::encode_error(
+                id,
+                "password_entry_refused",
+                "pane is not ready for SSH password entry",
+            )
+        }
+    }
+
+    fn type_ssh_password_in_pane(&self, pane_id: &str, password: &Password) -> Option<bool> {
+        let (ws, pane) = self.parse_pane_id(pane_id)?;
+        let terminal = self.state.workspaces.get(ws)?.terminal_id(pane)?;
+        let foreground = self.password_requests.prompts.far_shell_process(terminal)?;
+        let runtime = self.terminal_runtimes.get(terminal)?;
+        let shell = ProcessIdentity::read(runtime.child_pid()?)?;
+        Some(runtime.write_password_line(
+            PasswordDestination {
+                shell,
+                foreground,
+                hidden: false,
+            },
+            password,
+        ))
     }
 
     pub(crate) fn end_password_requests_for_shutdown(&mut self) {
@@ -190,7 +345,18 @@ impl App {
                 .get(&request.terminal)
                 .and_then(|runtime| runtime.child_pid())
                 == Some(request.shell_pid);
-        self.password_requests.open[index].ended(terminal_live)
+        if let Some(destination) = request.prompt_destination() {
+            let live = terminal_live
+                && destination.shell.is_live()
+                && self
+                    .terminal_runtimes
+                    .get(&request.terminal)
+                    .and_then(|runtime| runtime.observe_password_terminal())
+                    .is_some_and(|sample| destination.matches(sample));
+            (!live).then_some(Outcome::CommandEnded)
+        } else {
+            self.password_requests.open[index].ended(terminal_live)
+        }
     }
 
     fn finish_password_request(
@@ -206,7 +372,14 @@ impl App {
         {
             self.password_requests.open[index].record_pane = record_pane;
         }
-        let outcome = self.password_requests.finish(index, outcome, answer, by);
+        let terminal = &self.password_requests.open[index].terminal;
+        let runtime = self.terminal_runtimes.get(terminal);
+        let outcome =
+            self.password_requests
+                .finish(index, outcome, answer, by, |destination, password| {
+                    runtime
+                        .is_some_and(|runtime| runtime.write_password_line(destination, password))
+                });
         if let Some((ws_idx, pane)) = pane {
             self.publish_password_requests(ws_idx, pane);
         }

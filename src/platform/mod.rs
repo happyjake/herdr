@@ -39,6 +39,57 @@ pub(crate) mod password_request {
         Display(String),
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct TerminalObservation {
+        pub foreground: ProcessIdentity,
+        pub mode: TerminalInputMode,
+        pub ssh: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TerminalInputMode {
+        #[cfg(any(target_os = "macos", target_os = "linux", test))]
+        Echoing,
+        HiddenLine,
+        Noncanonical,
+    }
+
+    impl TerminalObservation {
+        pub(crate) fn far_shell(self) -> bool {
+            self.ssh && self.mode == TerminalInputMode::Noncanonical
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct PasswordDestination {
+        pub shell: ProcessIdentity,
+        pub foreground: ProcessIdentity,
+        pub hidden: bool,
+    }
+
+    impl PasswordDestination {
+        pub(crate) fn matches(self, sample: TerminalObservation) -> bool {
+            self.foreground == sample.foreground
+                && if self.hidden {
+                    sample.mode == TerminalInputMode::HiddenLine
+                } else {
+                    sample.far_shell()
+                }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn observe_terminal(fd: std::os::fd::RawFd) -> Option<TerminalObservation> {
+        let pid = super::foreground_process_group_id_for_tty_fd(fd)?;
+        let (foreground, ssh) = native::os::terminal_leader(pid)?;
+        let mode = super::unix_common::terminal_password_input_mode(fd)?;
+        Some(TerminalObservation {
+            foreground,
+            mode,
+            ssh,
+        })
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) struct HelperUser {
         pub(crate) name: String,
@@ -183,6 +234,36 @@ pub(crate) mod password_request {
             } else {
                 (peer, peer_exe)
             };
+            let identity = caller.identity;
+            let facts = read_process_facts(caller, executable, own_helper, helper_user)?;
+            (!own_helper || peer_identity.is_live()).then_some((identity, facts))
+        }
+
+        pub(crate) fn read_terminal_requester(identity: ProcessIdentity) -> Option<RequesterFacts> {
+            let caller = os::process(identity.pid)?;
+            if caller.identity != identity {
+                return None;
+            }
+            // The real uid belongs to the invoking user of setuid sudo.
+            let user = (caller.name == "sudo")
+                .then(|| lookup_user(caller.real_uid))
+                .flatten();
+            read_process_facts(caller, os::executable(identity.pid), false, user)
+        }
+
+        pub(crate) fn read_terminal_command(
+            identity: ProcessIdentity,
+        ) -> Option<super::CommandLine> {
+            let command = os::command(identity.pid, "ssh")?;
+            (os::terminal_leader(identity.pid) == Some((identity, true))).then_some(command)
+        }
+
+        fn read_process_facts(
+            caller: Process,
+            executable: std::io::Result<Executable>,
+            own_helper: bool,
+            helper_user: Option<HelperUser>,
+        ) -> Option<RequesterFacts> {
             let pid = caller.identity.pid;
             let command = os::command(pid, &caller.name);
             #[cfg(target_os = "linux")]
@@ -196,7 +277,7 @@ pub(crate) mod password_request {
                 && executable
                     .as_ref()
                     .is_some_and(|exe| exe.path == Path::new(SYSTEM_SSH) && cached_ssh_mark(exe));
-            if !caller.identity.is_live() || (own_helper && !peer_identity.is_live()) {
+            if !caller.identity.is_live() {
                 return None;
             }
             let facts = RequesterFacts {
@@ -209,7 +290,7 @@ pub(crate) mod password_request {
                 helper_user,
                 ssh_mark,
             };
-            Some((caller.identity, facts))
+            Some(facts)
         }
 
         fn lookup_user(uid: libc::uid_t) -> Option<HelperUser> {
@@ -317,7 +398,10 @@ pub(crate) mod password_request {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::platform) use native::executable_path;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) use native::{read_own_peer_executable, read_requester_facts};
+    pub(crate) use native::{
+        read_own_peer_executable, read_requester_facts, read_terminal_command,
+        read_terminal_requester,
+    };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::platform) use native::{Executable, Process};
 

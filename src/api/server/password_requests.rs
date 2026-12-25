@@ -57,6 +57,13 @@ struct AnswerParams<'a> {
     grace: bool,
 }
 
+#[derive(Deserialize)]
+struct EntryParams<'a> {
+    pane_id: String,
+    #[serde(borrow)]
+    password: &'a RawValue,
+}
+
 fn refuse<T: ApiTransport>(
     transport: &mut T,
     id: String,
@@ -130,7 +137,9 @@ fn malformed<T: ApiTransport>(transport: &mut T, text: &str) -> io::Result<Optio
     if text.is_empty() {
         return Ok(None);
     }
-    if readable_method(text).is_some_and(|method| !method.starts_with("password_request.")) {
+    if readable_method(text).is_some_and(|method| {
+        !method.starts_with("password_request.") && !method.starts_with("password_entry.")
+    }) {
         return parse_api_request(transport, text);
     }
     let id = if text.starts_with('{') {
@@ -168,12 +177,17 @@ pub(super) fn parse_local_request(
             drop(line);
             serve_ask(stream, id, params, api_tx)
         }
-        "password_request.answer" | "password_request.decline" | "password_grace.end" => {
-            unsupported(stream, envelope.id)
-        }
+        "password_request.answer"
+        | "password_request.decline"
+        | "password_grace.end"
+        | "password_entry.type" => unsupported(stream, envelope.id),
         "password_request.mark_read" => mark_read(stream, envelope),
         "password_request.record" => parse_record(stream, envelope),
-        method if method.starts_with("password_request.") => malformed(stream, text),
+        method
+            if method.starts_with("password_request.") || method.starts_with("password_entry.") =>
+        {
+            malformed(stream, text)
+        }
         _ => parse_api_request(stream, text),
     }
 }
@@ -273,7 +287,10 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
     };
     match envelope.method.as_str() {
         "password_request.ask" => unsupported(transport, envelope.id),
-        "password_request.answer" | "password_request.decline" | "password_grace.end" => {
+        "password_request.answer"
+        | "password_request.decline"
+        | "password_grace.end"
+        | "password_entry.type" => {
             if let Some(refusal) = credentials.revocation_refusal(&envelope.id) {
                 write_message_allow_disconnect(transport, &refusal)?;
                 // The verdict is terminal. End this transport before it can
@@ -283,6 +300,24 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
             let Some(by) = credentials.password_request_actor() else {
                 return unsupported(transport, envelope.id);
             };
+            if envelope.method == "password_entry.type" {
+                if !crate::password_request::SUPPORTED {
+                    return unsupported(transport, envelope.id);
+                }
+                let Some(EntryParams { pane_id, password }) = envelope.params() else {
+                    return invalid_params(transport, envelope.id);
+                };
+                let Some(password) = Password::from_json(password) else {
+                    return invalid_params(transport, envelope.id);
+                };
+                return Ok(Some(Request {
+                    id: envelope.id,
+                    method: Method::InternalPasswordEntryType {
+                        pane_id,
+                        password: Transfer::new(password),
+                    },
+                }));
+            }
             if envelope.method == "password_grace.end" {
                 let Some(target) = envelope.params::<PasswordGraceTarget>() else {
                     return invalid_params(transport, envelope.id);
@@ -328,7 +363,11 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
         }
         "password_request.mark_read" => mark_read(transport, envelope),
         "password_request.record" => parse_record(transport, envelope),
-        method if method.starts_with("password_request.") => malformed(transport, text),
+        method
+            if method.starts_with("password_request.") || method.starts_with("password_entry.") =>
+        {
+            malformed(transport, text)
+        }
         _ => parse_api_request(transport, text),
     }
 }
