@@ -130,30 +130,34 @@ esac
             Lane::Local => Connection::Local(UnixStream::connect(&self.socket).unwrap()),
             Lane::WebSocket => Connection::WebSocket(websocket_connect(self.ws, "test-launch")),
             Lane::Desk => {
-                let mut stream =
-                    UnixStream::connect(self.socket.with_file_name("s-client.sock")).unwrap();
-                assert_eq!(
-                    client_shell_handshake(&mut stream, 1, 80, 24).unwrap().1,
-                    None
-                );
-                loop {
-                    let (tag, bytes) = support::read_server_message(&mut stream).unwrap();
-                    if tag != support::SERVER_MESSAGE_ENDPOINT_CONTROL {
-                        continue;
-                    }
-                    let ((kind, text), _): ((String, String), _) =
-                        bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-                    if kind == "shell.snapshot.v1" {
-                        let boot = serde_json::from_str::<Value>(&text).unwrap()["boot_id"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned();
-                        break Connection::Desk {
-                            stream,
-                            boot,
-                            screen: Screen::default(),
-                        };
-                    }
+                let (stream, snapshot) = self.desk_snapshot();
+                Connection::Desk {
+                    stream,
+                    boot: snapshot["boot_id"].as_str().unwrap().to_owned(),
+                    screen: Screen::default(),
+                }
+            }
+        }
+    }
+
+    fn desk_snapshot(&self) -> (UnixStream, Value) {
+        let socket = self.socket.with_file_name("s-client.sock");
+        wait_for_socket(&socket, Duration::from_secs(5));
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            client_shell_handshake(&mut stream, 1, 80, 24).unwrap().1,
+            None
+        );
+        loop {
+            let (tag, bytes) = support::read_server_message(&mut stream).unwrap();
+            if tag == support::SERVER_MESSAGE_ENDPOINT_CONTROL {
+                let ((kind, text), _): ((String, String), _) =
+                    bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+                if kind == "shell.snapshot.v1" {
+                    return (stream, serde_json::from_str(&text).unwrap());
                 }
             }
         }
@@ -441,23 +445,29 @@ fn handoff_retires_uploads_when_the_exiting_leader_removed_its_directory() {
     check_private_leader_exit(ExitDuring::DirectoryRemoved);
 }
 
+#[test]
+fn stopped_observer_leaves_the_folder_for_cold_start_without_restoring_the_pane() {
+    check_private_leader_exit(ExitDuring::ColdRestart);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExitDuring {
     FirstHandoff,
     LaterHandoff,
     ImportedSession,
     DirectoryRemoved,
+    ColdRestart,
 }
 
 fn check_private_leader_exit(phase: ExitDuring) {
-    let f = Fixture::new_at(std::env::temp_dir().join(format!(
+    let mut f = Fixture::new_at(std::env::temp_dir().join(format!(
         "q{:x}{}",
         std::process::id(),
         phase as u8
     )));
     let already_imported = matches!(
         phase,
-        ExitDuring::LaterHandoff | ExitDuring::ImportedSession
+        ExitDuring::LaterHandoff | ExitDuring::ImportedSession | ExitDuring::ColdRestart
     );
     let job = if already_imported {
         "set -m; (trap '' HUP; : > job-ready; for i in $(seq 1 800); do [ -f release-job ] && break; [ -d \"$HOME\" ] || exit; sleep 0.05; done; : > job-finished) </dev/null & while [ ! -f job-ready ]; do sleep 0.02; done;"
@@ -490,7 +500,21 @@ fn check_private_leader_exit(phase: ExitDuring) {
         ));
         wait_for_api(&f.socket, Duration::from_secs(10));
     }
+    let mut api = test_websocket(f.ws, true);
+    api.send("pane.get", json!({"pane_id":pane}));
+    let pane_info = api.reply()["result"]["pane"].clone();
+    assert_eq!(pane_info["pane_id"], pane);
+    api.send(
+        "attachment.begin",
+        json!({"for_pane":pane,"name":"partial","size":1}),
+    );
+    let partial = api.reply()["result"]["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(api);
     if phase == ExitDuring::ImportedSession {
+        let mut exits = subscribe_to_lifecycle(&f, &["pane.exited"]);
         fs::write(f.home.join("finish"), b"").unwrap();
         assert!(
             support::wait_until(
@@ -504,6 +528,9 @@ fn check_private_leader_exit(phase: ExitDuring) {
             ),
             "the imported pane waited on the job's PTY"
         );
+        let event = exits.reply();
+        assert_eq!(event["event"], "pane_exited");
+        assert_eq!(event["data"]["pane_id"], pane);
     } else {
         let importer = f.home.join("import");
         fs::write(&importer, format!("#!/bin/sh\necho $$ > \"$HOME/import-pid\"\ntouch \"$HOME/finish\"\npid=$(cat \"$HOME/leader-pid\")\nfor i in $(seq 1 120); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.02; done\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_herdr").replace('\'', "'\\''"))).unwrap();
@@ -529,6 +556,7 @@ fn check_private_leader_exit(phase: ExitDuring) {
         )["error"]["code"],
         "pane_not_found"
     );
+    let mut cleanup_events = None;
     if already_imported {
         assert!(
             !path.exists(),
@@ -538,6 +566,63 @@ fn check_private_leader_exit(phase: ExitDuring) {
             folder.is_dir(),
             "the surviving job still owns the directory"
         );
+        if phase == ExitDuring::ColdRestart {
+            assert_retired_views(&f, &pane_info, &partial);
+            let mut closes = subscribe_to_lifecycle(&f, &["pane.closed"]);
+            let mut api = test_websocket(f.ws, true);
+            api.send("pane.close", json!({"pane_id":survivor}));
+            assert_ok(api.reply());
+            let closed = closes.reply();
+            assert_eq!(closed["event"], "pane_closed");
+            assert_eq!(closed["data"]["pane_id"], survivor);
+            drop((closes, api));
+            let owner: i32 = fs::read_to_string(f.home.join("import-pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_ok(request(
+                &f.socket,
+                json!({"id":"stop","method":"server.stop","params":{}}),
+            ));
+            assert!(support::wait_until(
+                Duration::from_secs(4),
+                Duration::from_millis(20),
+                || unsafe { libc::kill(owner, 0) } != 0
+            ));
+            assert!(folder.is_dir());
+            assert!(!f.home.join("job-finished").exists());
+            let h = f.home.to_str().unwrap();
+            f.server = spawn_server_process(
+                &f.home,
+                &f.home.join("r"),
+                &f.socket,
+                &[
+                    ("HOME", h),
+                    ("TMPDIR", h),
+                    ("PATH", "/usr/bin:/bin"),
+                    ("XDG_STATE_HOME", h),
+                    ("XDG_DATA_HOME", h),
+                    ("XDG_CACHE_HOME", h),
+                ],
+            );
+            wait_for_api(&f.socket, Duration::from_secs(10));
+            assert_retired_views(&f, &pane_info, &partial);
+            assert!(folder.is_dir());
+            cleanup_events = Some(subscribe_to_lifecycle(
+                &f,
+                &[
+                    "pane.exited",
+                    "pane.closed",
+                    "pane.created",
+                    "pane.updated",
+                    "tab.closed",
+                    "workspace.closed",
+                    "workspace.updated",
+                    "workspace.created",
+                ],
+            ));
+        }
         if phase == ExitDuring::LaterHandoff {
             assert_ok(request(
                 &f.socket,
@@ -568,10 +653,28 @@ fn check_private_leader_exit(phase: ExitDuring) {
         ));
     }
     assert!(support::wait_until(
-        Duration::from_secs(3),
+        Duration::from_secs(if already_imported { 12 } else { 3 }),
         Duration::from_millis(10),
         || !folder.exists() && !path.exists()
     ));
+    if let Some(mut events) = cleanup_events {
+        let marker = request(
+            &f.socket,
+            json!({"id":"marker","method":"workspace.create","params":{"cwd":f.home}}),
+        );
+        let ordinary = marker["result"]["workspace"]["workspace_id"]
+            .as_str()
+            .unwrap();
+        loop {
+            let event = events.reply();
+            assert_no_retired_ids(&event, &pane_info);
+            if event["event"] == "workspace_created"
+                && event["data"]["workspace"]["workspace_id"] == ordinary
+            {
+                break;
+            }
+        }
+    }
     assert_ok(request(
         &f.socket,
         json!({"id":"stop","method":"server.stop","params":{}}),
@@ -581,6 +684,119 @@ fn check_private_leader_exit(phase: ExitDuring) {
         Duration::from_millis(10),
         || !f.socket.exists()
     ));
+}
+
+fn subscribe_to_lifecycle(f: &Fixture, kinds: &[&str]) -> Connection {
+    let mut ws = test_websocket(f.ws, true);
+    let subscriptions: Vec<_> = kinds.iter().map(|kind| json!({"type":kind})).collect();
+    ws.send(
+        "events.subscribe",
+        json!({"live_only":true,"subscriptions":subscriptions}),
+    );
+    assert_eq!(ws.reply()["result"]["type"], "subscription_started");
+    ws
+}
+
+fn assert_no_retired_ids(value: &Value, pane: &Value) {
+    let text = value.to_string();
+    for key in [
+        "workspace_id",
+        "tab_id",
+        "pane_id",
+        "terminal_id",
+        "private_instance",
+    ] {
+        assert!(
+            !text.contains(pane[key].as_str().unwrap()),
+            "retired {key} in {value}"
+        );
+    }
+}
+
+fn assert_retired_views(f: &Fixture, pane: &Value, upload: &str) {
+    let (_, desk) = f.desk_snapshot();
+    assert!(desk["workspaces"].is_array());
+    assert_no_retired_ids(&desk, pane);
+    let check = |call: &mut dyn FnMut(&str, Value) -> Value| {
+        let ids = [
+            "workspace_id",
+            "tab_id",
+            "pane_id",
+            "terminal_id",
+            "private_instance",
+        ]
+        .map(|key| pane[key].as_str().unwrap());
+        for method in [
+            "workspace.list",
+            "tab.list",
+            "pane.list",
+            "session.snapshot",
+        ] {
+            let reply = call(method, json!({}));
+            assert!(reply["result"].is_object(), "{method}: {reply}");
+            assert_no_retired_ids(&reply["result"], pane);
+        }
+        for (method, params, code) in [
+            (
+                "workspace.get",
+                json!({"workspace_id":ids[0]}),
+                "workspace_not_found",
+            ),
+            ("tab.get", json!({"tab_id":ids[1]}), "tab_not_found"),
+            ("pane.get", json!({"pane_id":ids[2]}), "pane_not_found"),
+            (
+                "pane.read",
+                json!({"pane_id":ids[3],"source":"recent"}),
+                "pane_not_found",
+            ),
+            (
+                "attachment.create",
+                json!({"for_pane":ids[2],"name":"late","bytes_b64":"eA=="}),
+                "pane_not_found",
+            ),
+            (
+                "attachment.begin",
+                json!({"for_pane":ids[2],"name":"late","size":1}),
+                "pane_not_found",
+            ),
+            (
+                "attachment.append",
+                json!({"upload_id":upload,"offset":0,"bytes_b64":"eA=="}),
+                "attachment_unknown_upload",
+            ),
+            (
+                "attachment.commit",
+                json!({"upload_id":upload,"size":1}),
+                "attachment_unknown_upload",
+            ),
+        ] {
+            let reply = call(method, params);
+            assert_eq!(reply["error"]["code"], code, "{method}: {reply}");
+        }
+    };
+    check(&mut |method, params| {
+        request(
+            &f.socket,
+            json!({"id":"local","method":method,"params":params}),
+        )
+    });
+    for opted_in in [false, true] {
+        let mut ws = test_websocket(f.ws, opted_in);
+        check(&mut |method, params| {
+            ws.send(method, params);
+            ws.reply()
+        });
+    }
+}
+
+fn test_websocket(addr: SocketAddr, opted_in: bool) -> Connection {
+    let mut req = websocket_request(addr, "test-launch");
+    if opted_in {
+        *req.uri_mut() = format!("ws://{addr}/?private=1").parse().unwrap();
+    }
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    Connection::WebSocket(tungstenite::client::client(req, tcp).unwrap().0)
 }
 
 #[test]

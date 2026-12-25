@@ -586,7 +586,14 @@ impl HeadlessServer {
             for (_, folder) in self.app.private_folders.drain() {
                 self.app.private_cleanups.push(folder.receipt());
             }
-            self.app.wait_for_private_cleanups().await;
+            for cleanup in &self.app.private_cleanups {
+                cleanup.stop_observing();
+            }
+            // Release directory locks before the next startup sweep. A passive
+            // observer wakes on Stop even if the session is still populated.
+            for mut cleanup in self.app.private_cleanups.drain(..) {
+                while cleanup.done.changed().await.is_ok() {}
+            }
         }
         info!("completing server shutdown");
         self.reject_late_client_connections().await;

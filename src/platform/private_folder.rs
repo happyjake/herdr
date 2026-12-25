@@ -36,7 +36,7 @@ pub(crate) struct Folder {
     pub(crate) uploads: crate::api::attachment::scoped::Scope,
     pub(crate) path: PathBuf,
     lock: Arc<File>,
-    cleanup: mpsc::Sender<Retired>,
+    cleanup: mpsc::Sender<CleanupCommand>,
     pub(crate) done: watch::Receiver<bool>,
     leader: Option<ProcessIdentity>,
     imported_session: Option<u32>,
@@ -51,6 +51,14 @@ struct Retired {
     session: Option<u32>,
     remove_uploads: bool,
 }
+
+enum CleanupCommand {
+    Retire(Retired),
+    PaneGone,
+    Stop,
+}
+
+const PASSIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A replacement may observe this session and remove this inode when empty.
 /// This record conveys no authority to signal processes.
@@ -71,6 +79,7 @@ impl RetiredDirectory {
 #[derive(Clone)]
 pub(crate) struct PendingCleanup {
     pub(crate) done: watch::Receiver<bool>,
+    control: mpsc::Sender<CleanupCommand>,
     held: std::sync::Weak<File>,
     instance: String,
     session: Option<u32>,
@@ -78,6 +87,10 @@ pub(crate) struct PendingCleanup {
 }
 
 impl PendingCleanup {
+    pub(crate) fn stop_observing(&self) {
+        let _ = self.control.send(CleanupCommand::Stop);
+    }
+
     pub(crate) fn ongoing(&self) -> bool {
         self.held.strong_count() != 0
     }
@@ -133,6 +146,7 @@ impl Folder {
     pub(crate) fn receipt(&self) -> PendingCleanup {
         PendingCleanup {
             done: self.done.clone(),
+            control: self.cleanup.clone(),
             held: Arc::downgrade(&self.lock),
             instance: self.name.clone(),
             session: self
@@ -232,12 +246,12 @@ impl Folder {
         }
         self.armed = false;
         self.uploads.retire();
-        let _ = self.cleanup.send(Retired {
+        let _ = self.cleanup.send(CleanupCommand::Retire(Retired {
             child: self.child.clone(),
             leader: self.leader,
             session: self.imported_session,
             remove_uploads: self.remove_uploads,
-        });
+        }));
         true
     }
 
@@ -258,11 +272,13 @@ impl Folder {
         let held = lock.clone();
         let gate = directory(root)?;
         let uploads = crate::api::attachment::scoped::Scope::new(name);
-        let (cleanup, retired) = mpsc::channel::<Retired>();
+        let (cleanup, commands) = mpsc::channel();
         let (finished, done) = watch::channel(false);
         let (instance, dir, scope) = (name.to_owned(), path.clone(), uploads.clone());
         crate::thread_spawn::spawn_named("private-pane-cleanup", move || {
-            let Ok(retired) = retired.recv() else { return };
+            let Ok(CleanupCommand::Retire(retired)) = commands.recv() else {
+                return;
+            };
             scope.close();
             let waiting = if let Some(child) = retired.child {
                 child
@@ -282,7 +298,9 @@ impl Folder {
                 // The pane and uploads are retired. No further signal is
                 // authorized while waiting for the last writer to disappear.
                 finished.send_replace(true);
-                wait_for_empty_session(sid);
+                if !wait_for_empty_session(sid, &commands) {
+                    return;
+                }
             }
             if gate.lock().is_ok() {
                 remove_if_same_directory(&held, &dir);
@@ -358,10 +376,21 @@ fn leader_ended(id: ProcessIdentity) -> bool {
     }
 }
 
-fn wait_for_empty_session(sid: u32) {
-    while !super::live_session_members(sid).is_ok_and(|jobs| jobs.is_empty()) {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+fn wait_for_empty_session(sid: u32, commands: &mpsc::Receiver<CleanupCommand>) -> bool {
+    // Retirement can finish while the app still has to publish the normal exit.
+    // The folder handle drops once the pane is removed. Only then start polling.
+    if !matches!(commands.recv(), Ok(CleanupCommand::PaneGone)) {
+        return false;
     }
+    while matches!(
+        commands.recv_timeout(PASSIVE_POLL_INTERVAL),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ) {
+        if super::live_session_members(sid).is_ok_and(|jobs| jobs.is_empty()) {
+            return matches!(commands.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+    }
+    false
 }
 
 fn end_imported_session(sid: u32, identity: Option<ProcessIdentity>) -> bool {
@@ -369,28 +398,28 @@ fn end_imported_session(sid: u32, identity: Option<ProcessIdentity>) -> bool {
         identity
             .is_some_and(|id| id.pid == sid && sid > 1 && sid <= i32::MAX as u32 && id.is_live())
     };
-    loop {
-        let jobs = super::live_session_members(sid);
-        if !authorized() {
-            return jobs.is_ok_and(|jobs| jobs.is_empty());
-        }
-        if let Ok(jobs) = jobs {
+    while authorized() {
+        if let Ok(jobs) = super::live_session_members(sid) {
             super::private_process::kill_jobs(sid, &jobs, authorized);
             if authorized() {
                 if unsafe { libc::killpg(sid as _, libc::SIGKILL) } < 0
                     && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
                 {
-                    return false;
+                    break;
                 }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // Closing the PTY can end the leader during enumeration or killpg. Decide
+    // whether to defer cleanup from the writers that remain after that race.
+    super::live_session_members(sid).is_ok_and(|jobs| jobs.is_empty())
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
         self.begin_retirement();
+        let _ = self.cleanup.send(CleanupCommand::PaneGone);
     }
 }
 
@@ -479,6 +508,81 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    fn passive_observer_with_live_job() -> (Folder, PendingCleanup, Group) {
+        let mut source = Folder::create().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let mut job = Group(command.spawn().unwrap());
+        let record = RetiredDirectory {
+            instance: source.name.clone(),
+            directory_id: source.directory_id().unwrap(),
+            session: job.0.id(),
+            remove_uploads: false,
+        };
+        let mut observer = Folder::prepare_retired(&record).unwrap().unwrap();
+        commit_handoff(std::iter::once(&mut source), || Ok(())).unwrap();
+        observer.assume_ownership();
+        let receipt = observer.receipt();
+        drop(source);
+        assert!(observer.begin_retirement());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !*receipt.done.borrow() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(job.0.try_wait().unwrap().is_none());
+        (observer, receipt, job)
+    }
+
+    #[test]
+    fn passive_cleanup_waits_for_a_slow_tick_before_rescanning() {
+        let (observer, receipt, mut job) = passive_observer_with_live_job();
+        let path = observer.path.clone();
+        drop(job.0.stdin.take());
+        job.0.wait().unwrap();
+        let gone = Instant::now();
+        drop(observer);
+        let deadline = gone + Duration::from_secs(12);
+        while path.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            gone.elapsed() >= Duration::from_secs(1),
+            "passive cleanup polled again in under one second"
+        );
+        drop(receipt);
+    }
+
+    #[test]
+    fn stopping_a_passive_observer_releases_its_lock_while_the_job_lives() {
+        let (observer, receipt, mut job) = passive_observer_with_live_job();
+        let path = observer.path.clone();
+        drop(observer);
+        receipt.stop_observing();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while receipt.ongoing() {
+            assert!(Instant::now() < deadline, "stop waited for the next scan");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(job.0.try_wait().unwrap().is_none());
+        drop(job.0.stdin.take());
+        job.0.wait().unwrap();
+        assert!(path.is_dir());
+        fs::remove_dir(path).unwrap();
     }
 
     #[test]
