@@ -60,7 +60,7 @@ impl App {
             }
         }
         if private_retired {
-            self.event_hub.sync_private_order(&self.state.workspaces);
+            self.event_hub.retain_private(&self.state.workspaces);
         }
     }
 

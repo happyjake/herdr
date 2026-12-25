@@ -1,10 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::api::schema::{
-    EventData, EventEnvelope, EventKind, Request, ResponseResult, WorktreeCreateParams,
-    WorktreeRemoveParams,
-};
+use crate::api::schema::{Request, ResponseResult, WorktreeCreateParams, WorktreeRemoveParams};
 use crate::app::App;
 use crate::events::{ApiWorktreeAddRequest, ApiWorktreeRemoveRequest, AppEvent};
 
@@ -361,7 +358,7 @@ impl App {
             .insert(workspace_internal_id.clone(), operation_id);
         self.pending_api_worktree_remove_paths
             .insert(checkout_key.clone(), operation_id);
-        let workspace_snapshot = self.workspace_info(ws_idx);
+        let workspace_snapshot = self.dual_workspace_info(ws_idx);
         let worktree = self.worktree_info_for_membership(&space, None);
         let command = crate::worktree::build_worktree_remove_command(
             &space.repo_root,
@@ -383,7 +380,8 @@ impl App {
         let finished = crate::events::WorktreeRemoveResult {
             workspace_id: workspace_internal_id,
             path: space.checkout_path,
-            workspace: Some(Box::new(workspace_snapshot)),
+            workspace: Some(Box::new(workspace_snapshot.desk)),
+            public_workspace: Some(Box::new(workspace_snapshot.public)),
             worktree: Some(Box::new(worktree)),
             forced: params.force,
             api_request: Some(api_request),
@@ -607,6 +605,11 @@ impl App {
 
         let mut workspace_id = result.workspace_id.clone();
         let mut workspace_snapshot = result.workspace.as_deref().cloned();
+        let mut public_workspace_snapshot = result
+            .public_workspace
+            .as_deref()
+            .cloned()
+            .or_else(|| workspace_snapshot.clone());
         let mut worktree = result.worktree.as_deref().cloned();
         if let Some(ws_idx) = self
             .state
@@ -622,7 +625,9 @@ impl App {
                     });
             if current_matches {
                 workspace_id = self.public_workspace_id(ws_idx);
-                workspace_snapshot.get_or_insert_with(|| self.workspace_info(ws_idx));
+                let live_snapshot = self.dual_workspace_info(ws_idx);
+                workspace_snapshot = Some(live_snapshot.desk.clone());
+                public_workspace_snapshot = Some(live_snapshot.public.clone());
                 if worktree.is_none() {
                     worktree = self.state.workspaces[ws_idx]
                         .worktree_space()
@@ -632,17 +637,7 @@ impl App {
                 let by = crate::api::schema::PaneCloseBy::Api;
                 self.close_removed_linked_worktree_workspace(ws_idx, Some(by));
                 self.shutdown_detached_terminal_runtimes();
-                self.emit_event(EventEnvelope {
-                    event: EventKind::WorkspaceClosed,
-                    data: EventData::WorkspaceClosed {
-                        privacy: crate::api::schema::EventPrivacy {
-                            private: workspace_snapshot.as_ref().is_some_and(|ws| ws.private),
-                            private_instance: None,
-                        },
-                        workspace_id: workspace_id.clone(),
-                        workspace: workspace_snapshot.clone(),
-                    },
-                });
+                self.emit_workspace_closed(workspace_id.clone(), live_snapshot);
             } else if let Some(snapshot) = workspace_snapshot.as_ref() {
                 workspace_id = snapshot.workspace_id.clone();
             }
@@ -666,9 +661,10 @@ impl App {
             );
             return pane_updates;
         };
-        self.emit_worktree_removed_event(
+        self.emit_worktree_removed_with_public(
             workspace_id.clone(),
             workspace_snapshot,
+            public_workspace_snapshot,
             worktree,
             result.forced,
         );

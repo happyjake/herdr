@@ -119,7 +119,7 @@ struct Client {
 #[test]
 fn scoped_upload_admission_precedes_local_dispatch() {
     let mut test = SocketTest::new();
-    test.hub.register_private("w2", "instance", 2);
+    test.hub.register_private("w2", "instance");
     test.api_rx.close();
     for method in ["attachment.begin", "attachment.create"] {
         for (pane, expected) in [("w2:p1", "pane_not_found"), ("w1:p1", "server_unavailable")] {

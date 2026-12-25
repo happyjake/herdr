@@ -1070,7 +1070,72 @@ impl App {
         self.publish_event(event, true);
     }
 
-    fn publish_event(&mut self, mut event: crate::api::schema::EventEnvelope, run_hooks: bool) {
+    pub(super) fn emit_desk_only_event(&mut self, mut event: crate::api::schema::EventEnvelope) {
+        if !self.private_folders.is_empty()
+            && event.data.has_snapshot_subject()
+            && self.public_request
+        {
+            self.with_public_view(false, |app| app.project_event_subjects(&mut event.data));
+        }
+        self.record_published_facts(&event.data);
+        self.mark_label_sources_changed(&event.data);
+        let completion = self.public_event_completion(&event.data);
+        self.event_hub.push_desk_only(event, completion);
+    }
+
+    pub(super) fn emit_workspace_closed(
+        &mut self,
+        workspace_id: String,
+        snapshot: super::creation::DualWorkspaceInfo,
+    ) {
+        let event = crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::WorkspaceClosed,
+            data: crate::api::schema::EventData::WorkspaceClosed {
+                privacy: crate::api::schema::EventPrivacy {
+                    private: snapshot.desk.private,
+                    private_instance: None,
+                },
+                workspace_id,
+                workspace: Some(snapshot.desk),
+            },
+        };
+        self.publish_event_with_public_workspace(event, true, Some(snapshot.public));
+    }
+
+    pub(super) fn emit_worktree_removed_with_public(
+        &mut self,
+        workspace_id: String,
+        desk: Option<crate::api::schema::WorkspaceInfo>,
+        public: Option<crate::api::schema::WorkspaceInfo>,
+        worktree: crate::api::schema::WorktreeInfo,
+        forced: bool,
+    ) {
+        let event = crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::WorktreeRemoved,
+            data: crate::api::schema::EventData::WorktreeRemoved {
+                privacy: crate::api::schema::EventPrivacy {
+                    private: desk.as_ref().is_some_and(|w| w.private),
+                    private_instance: None,
+                },
+                workspace_id,
+                workspace: desk,
+                worktree,
+                forced,
+            },
+        };
+        self.publish_event_with_public_workspace(event, true, public);
+    }
+
+    fn publish_event(&mut self, event: crate::api::schema::EventEnvelope, run_hooks: bool) {
+        self.publish_event_with_public_workspace(event, run_hooks, None);
+    }
+
+    fn publish_event_with_public_workspace(
+        &mut self,
+        mut event: crate::api::schema::EventEnvelope,
+        run_hooks: bool,
+        public_workspace: Option<crate::api::schema::WorkspaceInfo>,
+    ) {
         let has_views = !self.private_folders.is_empty() && event.data.has_snapshot_subject();
         if has_views && self.public_request {
             self.with_public_view(false, |app| app.project_event_subjects(&mut event.data));
@@ -1078,10 +1143,16 @@ impl App {
         self.record_published_facts(&event.data);
         self.mark_label_sources_changed(&event.data);
         if run_hooks {
-            self.run_plugin_event_hooks(&event);
+            self.run_plugin_event_hooks_with_public(&event, public_workspace.as_ref());
         }
         let completion = self.public_event_completion(&event.data);
-        if has_views {
+        if let Some(public_ws) = public_workspace {
+            self.event_hub.push_projected(
+                event,
+                completion,
+                Some(&|data| Self::replace_event_workspace(data, &public_ws)),
+            );
+        } else if has_views {
             self.with_public_view(true, |app| {
                 app.event_hub.push_projected(
                     event,
@@ -1089,10 +1160,27 @@ impl App {
                     Some(&|data| app.project_event_subjects(data)),
                 )
             });
-        } else if self.private_folders.is_empty() && completion.is_none() {
-            self.event_hub.push(event);
         } else {
             self.event_hub.push_projected(event, completion, None);
+        }
+    }
+
+    pub(super) fn replace_event_workspace(
+        data: &mut crate::api::schema::EventData,
+        public_ws: &crate::api::schema::WorkspaceInfo,
+    ) {
+        match data {
+            crate::api::schema::EventData::WorkspaceClosed {
+                workspace: Some(ws),
+                ..
+            }
+            | crate::api::schema::EventData::WorktreeRemoved {
+                workspace: Some(ws),
+                ..
+            } => {
+                *ws = public_ws.clone();
+            }
+            _ => {}
         }
     }
 

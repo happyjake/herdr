@@ -460,6 +460,34 @@ impl App {
         self.workspace_info_with_status(index, AgentStatusProjection::Reported)
     }
 
+    pub(super) fn dual_workspace_info(&mut self, index: usize) -> DualWorkspaceInfo {
+        let label = self.state.workspaces[index]
+            .display_name_from(&self.state.terminals, &self.terminal_runtimes);
+        self.dual_workspace_info_with_label(index, AgentStatusProjection::Reported, label)
+    }
+
+    pub(super) fn dual_workspace_info_with_label(
+        &mut self,
+        index: usize,
+        projection: AgentStatusProjection,
+        label: String,
+    ) -> DualWorkspaceInfo {
+        if self.private_folders.is_empty() {
+            let info = self.workspace_info_with_label(index, projection, label);
+            return DualWorkspaceInfo {
+                desk: info.clone(),
+                public: info,
+            };
+        }
+        let desk = self.with_public_view(false, |app| {
+            app.workspace_info_with_label(index, projection, label.clone())
+        });
+        let public = self.with_public_view(true, |app| {
+            app.workspace_info_with_label(index, projection, label)
+        });
+        DualWorkspaceInfo { desk, public }
+    }
+
     pub(super) fn workspace_info_with_status(
         &self,
         index: usize,
@@ -509,6 +537,11 @@ impl App {
                 }),
         }
     }
+}
+
+pub(super) struct DualWorkspaceInfo {
+    pub(super) desk: crate::api::schema::WorkspaceInfo,
+    pub(super) public: crate::api::schema::WorkspaceInfo,
 }
 
 pub(crate) fn terminal_agent_session_info(

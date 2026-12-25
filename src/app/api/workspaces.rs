@@ -180,15 +180,20 @@ impl App {
                 .count();
             params.insert_index == position || params.insert_index == position + 1
         };
+        let public_order_before =
+            (!self.private_folders.is_empty()).then(|| self.public_workspace_order());
         let moved = !already_in_place && self.state.move_workspace(index, insert_index);
         let workspaces = self.workspace_list_info();
         if moved {
+            let public_order_changed = public_order_before
+                .as_deref()
+                .is_none_or(|before| self.public_workspace_order_changed(before));
             let event_workspaces = if self.has_hidden_workspaces() {
                 self.with_public_view(false, |app| app.workspace_list_info())
             } else {
                 workspaces.clone()
             };
-            self.emit_event(EventEnvelope {
+            let event = EventEnvelope {
                 event: EventKind::WorkspaceMoved,
                 data: EventData::WorkspaceMoved {
                     privacy: Default::default(),
@@ -196,7 +201,12 @@ impl App {
                     insert_index,
                     workspaces: event_workspaces,
                 },
-            });
+            };
+            if public_order_changed {
+                self.emit_event(event);
+            } else {
+                self.emit_desk_only_event(event);
+            }
         }
 
         encode_success(id, ResponseResult::WorkspaceList { workspaces })
@@ -262,18 +272,23 @@ impl App {
             workspace_ids.iter().all(|id| current.next() == Some(id))
                 && current.next() == before_workspace_id.as_ref()
         };
+        let public_order_before =
+            (!self.private_folders.is_empty()).then(|| self.public_workspace_order());
         let moved = !already_in_place
             && self
                 .state
                 .move_workspace_block(&workspace_ids, before_workspace_id.as_deref());
         let workspaces = self.workspace_list_info();
         if moved {
+            let public_order_changed = public_order_before
+                .as_deref()
+                .is_none_or(|before| self.public_workspace_order_changed(before));
             let event_workspaces = if self.has_hidden_workspaces() {
                 self.with_public_view(false, |app| app.workspace_list_info())
             } else {
                 workspaces.clone()
             };
-            self.emit_event(EventEnvelope {
+            let event = EventEnvelope {
                 event: EventKind::WorkspaceReordered,
                 data: EventData::WorkspaceReordered {
                     privacy: Default::default(),
@@ -281,7 +296,12 @@ impl App {
                     before_workspace_id,
                     workspaces: event_workspaces,
                 },
-            });
+            };
+            if public_order_changed {
+                self.emit_event(event);
+            } else {
+                self.emit_desk_only_event(event);
+            }
         }
 
         encode_success(id, ResponseResult::WorkspaceList { workspaces })
@@ -388,7 +408,7 @@ impl App {
             .map(|index| {
                 (
                     self.public_workspace_id(*index),
-                    self.workspace_info(*index),
+                    self.dual_workspace_info(*index),
                 )
             })
             .collect::<Vec<_>>();
@@ -399,17 +419,7 @@ impl App {
             .close_workspaces_with(close_indices, Some(by), None);
         self.shutdown_detached_terminal_runtimes();
         for (workspace_id, workspace) in closed_workspaces {
-            self.emit_event(EventEnvelope {
-                event: EventKind::WorkspaceClosed,
-                data: EventData::WorkspaceClosed {
-                    privacy: crate::api::schema::EventPrivacy {
-                        private: workspace.private,
-                        private_instance: None,
-                    },
-                    workspace_id,
-                    workspace: Some(workspace),
-                },
-            });
+            self.emit_workspace_closed(workspace_id, workspace);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -419,6 +429,24 @@ impl App {
         self.visible_workspaces()
             .map(|(idx, _)| self.workspace_info(idx))
             .collect()
+    }
+
+    fn public_workspace_order(&self) -> Vec<String> {
+        self.state
+            .workspaces
+            .iter()
+            .filter(|ws| !ws.is_private())
+            .map(|ws| ws.id.clone())
+            .collect()
+    }
+
+    fn public_workspace_order_changed(&self, before: &[String]) -> bool {
+        self.state
+            .workspaces
+            .iter()
+            .filter(|ws| !ws.is_private())
+            .map(|ws| ws.id.as_str())
+            .ne(before.iter().map(String::as_str))
     }
 }
 

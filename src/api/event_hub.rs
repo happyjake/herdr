@@ -29,7 +29,7 @@ impl History {
 struct EventHubState {
     all: History,
     public: Option<PublicHistory>,
-    private_workspaces: HashMap<String, (String, usize)>,
+    private_workspaces: HashMap<String, String>,
 }
 
 // The public ring shares the ordinary tail of the complete ring. A private
@@ -54,20 +54,20 @@ impl EventHubState {
                 .saturating_sub(EventHub::MAX_EVENTS as u64),
         );
         if let Some(view) = self.public.as_ref().filter(|_| public) {
-            let offset = view.tail_start - view.prefix.sequence;
             return view
                 .prefix
                 .events
                 .iter()
                 .filter(|(s, _)| *s > oldest)
                 .cloned()
-                .chain(
-                    self.all
-                        .events
-                        .iter()
-                        .filter(|(s, _)| *s > view.tail_start && *s - offset > oldest)
-                        .map(|(s, e)| (*s - offset, e.clone())),
-                )
+                .chain(self.all.events.iter().filter_map(|(s, e)| {
+                    (*s > view.tail_start)
+                        .then(|| {
+                            let seq = view.prefix.sequence + (*s - view.tail_start);
+                            (seq, e.clone())
+                        })
+                        .filter(|(seq, _)| *seq > oldest)
+                }))
                 .collect();
         }
         self.all
@@ -79,6 +79,10 @@ impl EventHubState {
     }
 
     fn fork_public_tail(&mut self) -> &mut History {
+        self.fork_public_tail_with_advance(true)
+    }
+
+    fn fork_public_tail_with_advance(&mut self, advance_all: bool) -> &mut History {
         let view = self.public.get_or_insert_with(|| PublicHistory {
             prefix: self.all.clone(),
             tail_start: self.all.sequence,
@@ -98,7 +102,7 @@ impl EventHubState {
         {
             view.prefix.push(event.clone());
         }
-        view.tail_start = self.all.sequence + 1;
+        view.tail_start = self.all.sequence + u64::from(advance_all);
         &mut view.prefix
     }
 }
@@ -146,32 +150,28 @@ impl EventHub {
         if let Some((_, seq)) = completion {
             set_completion(&mut event.data, seq);
         }
-        match public_event(&event, &state.private_workspaces) {
+        match public_event(&event) {
             PublicEvent::Same => Some(event),
             PublicEvent::Projected(event) => Some(*event),
             PublicEvent::Hidden => None,
         }
     }
 
-    pub(crate) fn register_private(&self, workspace: &str, instance: &str, number: usize) {
+    pub(crate) fn register_private(&self, workspace: &str, instance: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state
             .private_workspaces
-            .insert(workspace.to_owned(), (instance.to_owned(), number));
+            .insert(workspace.to_owned(), instance.to_owned());
     }
 
-    pub(crate) fn sync_private_order(&self, workspaces: &[crate::workspace::Workspace]) {
+    pub(crate) fn retain_private(&self, workspaces: &[crate::workspace::Workspace]) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.private_workspaces.retain(|id, (_, number)| {
-            if let Some(index) = workspaces.iter().position(|ws| ws.id == *id) {
-                *number = index + 1;
-                true
-            } else {
-                false
-            }
-        });
+        state
+            .private_workspaces
+            .retain(|id, _| workspaces.iter().any(|ws| ws.id == *id));
     }
 
+    #[cfg(test)]
     pub fn push(&self, event: EventEnvelope) {
         self.enqueue(event, None, None, false);
     }
@@ -183,6 +183,29 @@ impl EventHub {
         public_facts: Option<&dyn Fn(&mut EventData)>,
     ) {
         self.enqueue(event, completion, public_facts, true);
+    }
+
+    pub(crate) fn push_desk_only(&self, mut event: EventEnvelope, completion: Option<(u64, u64)>) {
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if !state.private_workspaces.is_empty() {
+            stamp(&mut event.data, &state.private_workspaces);
+        }
+        if let Some((all, _)) = completion {
+            set_completion(&mut event.data, all);
+        }
+        state.fork_public_tail();
+        if let EventData::WorkspaceClosed { workspace_id, .. } = &event.data {
+            state.private_workspaces.remove(workspace_id);
+        }
+        state.all.push(event);
+        let sequence = state.all.sequence;
+        if let Some(view) = &mut state.public {
+            if sequence - view.tail_start == Self::MAX_EVENTS as u64 {
+                view.prefix.events = VecDeque::new();
+            }
+        }
     }
 
     fn enqueue(
@@ -201,13 +224,7 @@ impl EventHub {
         if let Some((all, _)) = completion {
             set_completion(&mut event.data, all);
         }
-        let mut public = if local {
-            public_event(&event, &state.private_workspaces)
-        } else {
-            static EMPTY: std::sync::LazyLock<HashMap<String, (String, usize)>> =
-                std::sync::LazyLock::new(HashMap::new);
-            public_event(&event, &EMPTY)
-        };
+        let mut public = public_event(&event);
         if completion.is_some() || public_facts.is_some() {
             if matches!(public, PublicEvent::Same) {
                 public = PublicEvent::Projected(Box::new(event.clone()));
@@ -229,32 +246,8 @@ impl EventHub {
             PublicEvent::Projected(copy) => state.fork_public_tail().push(*copy),
         }
         if local {
-            match &event.data {
-                EventData::WorkspaceMoved { workspaces, .. }
-                | EventData::WorkspaceReordered { workspaces, .. } => {
-                    for ws in workspaces {
-                        if let Some((_, number)) =
-                            state.private_workspaces.get_mut(&ws.workspace_id)
-                        {
-                            *number = ws.number;
-                        }
-                    }
-                }
-                EventData::WorkspaceClosed {
-                    workspace_id,
-                    workspace,
-                    ..
-                } => {
-                    state.private_workspaces.remove(workspace_id);
-                    if let Some(ws) = workspace.as_ref().filter(|ws| !ws.private) {
-                        for (_, number) in state.private_workspaces.values_mut() {
-                            if *number > ws.number {
-                                *number -= 1;
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            if let EventData::WorkspaceClosed { workspace_id, .. } = &event.data {
+                state.private_workspaces.remove(workspace_id);
             }
         }
         state.all.push(event);
@@ -312,7 +305,7 @@ fn set_completion(data: &mut EventData, sequence: u64) {
     }
 }
 
-fn stamp(data: &mut EventData, private: &HashMap<String, (String, usize)>) {
+fn stamp(data: &mut EventData, private: &HashMap<String, String>) {
     use EventData::*;
     if let WorkspaceReordered {
         workspace_ids,
@@ -401,7 +394,7 @@ fn stamp(data: &mut EventData, private: &HashMap<String, (String, usize)>) {
         } => (workspace_id, privacy, true),
         _ => return,
     };
-    if let Some((instance, _)) = private.get(ws) {
+    if let Some(instance) = private.get(ws) {
         *privacy = EventPrivacy {
             private: true,
             private_instance: pane.then(|| instance.clone()),
@@ -415,7 +408,7 @@ enum PublicEvent {
     Projected(Box<EventEnvelope>),
 }
 
-fn public_event(event: &EventEnvelope, private: &HashMap<String, (String, usize)>) -> PublicEvent {
+fn public_event(event: &EventEnvelope) -> PublicEvent {
     use EventData::*;
     let hidden = match &event.data {
         WorkspaceCreated { workspace }
@@ -465,41 +458,11 @@ fn public_event(event: &EventEnvelope, private: &HashMap<String, (String, usize)
         return PublicEvent::Hidden;
     }
     let mixed = matches!(&event.data, WorkspaceReordered{workspaces,..}|WorkspaceMoved{workspaces,..} if workspaces.iter().any(|ws|ws.private));
-    if private.is_empty() && !mixed {
+    if !mixed {
         return PublicEvent::Same;
     }
-    let renumber = |ws: &mut WorkspaceInfo| {
-        ws.number = ws
-            .number
-            .saturating_sub(private.values().filter(|(_, n)| *n < ws.number).count());
-    };
-    let mut copy;
-    match &event.data {
-        WorkspaceCreated { .. }
-        | WorkspaceUpdated { .. }
-        | WorkspaceMetadataUpdated { .. }
-        | WorkspaceClosed { .. }
-        | WorktreeCreated { .. }
-        | WorktreeOpened { .. }
-        | WorktreeRemoved { .. }
-        | WorkspaceReordered { .. }
-        | WorkspaceMoved { .. } => copy = event.clone(),
-        _ => return PublicEvent::Same,
-    }
+    let mut copy = event.clone();
     match &mut copy.data {
-        WorkspaceCreated { workspace }
-        | WorkspaceUpdated { workspace }
-        | WorkspaceMetadataUpdated { workspace }
-        | WorktreeCreated { workspace, .. }
-        | WorktreeOpened { workspace, .. } => renumber(workspace),
-        WorkspaceClosed {
-            workspace: Some(ws),
-            ..
-        }
-        | WorktreeRemoved {
-            workspace: Some(ws),
-            ..
-        } => renumber(ws),
         WorkspaceMoved {
             workspace_id,
             workspaces,
@@ -594,7 +557,7 @@ mod tests {
         let source = EventHub::default();
         let public = source.for_caller(&super::super::Caller::Local(None));
         source.push(event());
-        source.register_private("hidden", "instance", 2);
+        source.register_private("hidden", "instance");
         let initial = public.current_sequence();
         let close = || EventEnvelope {
             event: EventKind::PaneClosed,
@@ -626,7 +589,7 @@ mod tests {
         );
         assert_eq!(public.events_after(0).len(), 2);
         let relay = EventHub::default();
-        relay.register_private("hidden", "different-origin", 1);
+        relay.register_private("hidden", "different-origin");
         for (_, original) in source.events_after(0) {
             let json = serde_json::to_value(&original).unwrap();
             if original.event == EventKind::PaneClosed {
@@ -648,7 +611,7 @@ mod tests {
         for _ in 0..EventHub::MAX_EVENTS + 4 {
             source.push(event());
         }
-        source.register_private("hidden", "next-instance", 2);
+        source.register_private("hidden", "next-instance");
         source.push_projected(close(), None, None);
         assert_eq!(
             public.events_after_checked(before),

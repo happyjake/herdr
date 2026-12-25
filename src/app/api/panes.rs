@@ -2702,13 +2702,13 @@ impl App {
         let workspace_snapshot = if age_secs.is_some() {
             let label =
                 self.state.workspaces[ws_idx].display_name_from_terminals(&self.state.terminals);
-            self.workspace_info_with_label(
+            self.dual_workspace_info_with_label(
                 ws_idx,
                 crate::pane::AgentStatusProjection::Reported,
                 label,
             )
         } else {
-            self.workspace_info(ws_idx)
+            self.dual_workspace_info(ws_idx)
         };
         let terminal_id = self.state.terminal_id_for_pane(ws_idx, pane_id);
         if !self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
@@ -2757,17 +2757,7 @@ impl App {
                     workspace_id: workspace_id.clone(),
                 },
             });
-            self.emit_event(EventEnvelope {
-                event: EventKind::WorkspaceClosed,
-                data: EventData::WorkspaceClosed {
-                    privacy: crate::api::schema::EventPrivacy {
-                        private: privacy.private,
-                        private_instance: None,
-                    },
-                    workspace_id,
-                    workspace: Some(workspace_snapshot),
-                },
-            });
+            self.emit_workspace_closed(workspace_id, workspace_snapshot);
         } else {
             self.annotate_auto_close(&public_pane_id, auto_close);
             self.state.remove_unattached_terminal_ids(terminal_id);

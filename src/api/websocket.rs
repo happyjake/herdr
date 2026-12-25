@@ -2450,7 +2450,7 @@ mod tests {
     #[test]
     fn scoped_upload_admission_precedes_websocket_dispatch() {
         let mut server = start_test_server();
-        server.event_hub.register_private("w2", "instance", 2);
+        server.event_hub.register_private("w2", "instance");
         server.api_rx.close();
         for private in [false, true] {
             let query = if private { "&private=1" } else { "" };

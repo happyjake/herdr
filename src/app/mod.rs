@@ -840,10 +840,10 @@ impl App {
 
         app.state.pane_id_aliases = pane_id_aliases;
         app.state.workspaces = workspaces;
-        for (idx, ws) in app.state.workspaces.iter().enumerate() {
+        for ws in &app.state.workspaces {
             if let Some(private) = ws.private_pane() {
                 app.event_hub
-                    .register_private(&ws.id, &private.public_instance, idx + 1);
+                    .register_private(&ws.id, &private.public_instance);
             }
         }
         app.state.terminals = terminals;

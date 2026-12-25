@@ -48,6 +48,7 @@ pub struct WorktreeRemoveResult {
     pub workspace_id: String,
     pub path: std::path::PathBuf,
     pub workspace: Option<Box<crate::api::schema::WorkspaceInfo>>,
+    pub public_workspace: Option<Box<crate::api::schema::WorkspaceInfo>>,
     pub worktree: Option<Box<crate::api::schema::WorktreeInfo>>,
     pub forced: bool,
     pub api_request: Option<ApiWorktreeRemoveRequest>,

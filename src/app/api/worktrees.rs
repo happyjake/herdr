@@ -520,28 +520,6 @@ impl App {
         });
     }
 
-    pub(crate) fn emit_worktree_removed_event(
-        &mut self,
-        workspace_id: String,
-        workspace: Option<crate::api::schema::WorkspaceInfo>,
-        worktree: WorktreeInfo,
-        forced: bool,
-    ) {
-        self.emit_event(EventEnvelope {
-            event: EventKind::WorktreeRemoved,
-            data: EventData::WorktreeRemoved {
-                privacy: crate::api::schema::EventPrivacy {
-                    private: workspace.as_ref().is_some_and(|w| w.private),
-                    private_instance: None,
-                },
-                workspace_id,
-                workspace,
-                worktree,
-                forced,
-            },
-        });
-    }
-
     pub(crate) fn emit_workspace_updated(&mut self, ws_idx: usize) {
         self.emit_event(EventEnvelope {
             event: EventKind::WorkspaceUpdated,
@@ -2610,6 +2588,7 @@ mod tests {
             workspace_id,
             path: checkout.clone(),
             workspace: Some(Box::new(workspace_snapshot)),
+            public_workspace: None,
             worktree: Some(Box::new(worktree_snapshot)),
             forced: false,
             api_request: Some(ApiWorktreeRemoveRequest {
@@ -2698,6 +2677,7 @@ mod tests {
             workspace_id: child_id,
             path: checkout.clone(),
             workspace: Some(Box::new(workspace_snapshot)),
+            public_workspace: None,
             worktree: Some(Box::new(worktree_snapshot)),
             forced: false,
             api_request: Some(ApiWorktreeRemoveRequest {
@@ -2769,6 +2749,7 @@ mod tests {
             workspace_id: child_id,
             path: checkout.clone(),
             workspace: Some(Box::new(workspace_snapshot)),
+            public_workspace: None,
             worktree: Some(Box::new(worktree_snapshot)),
             forced: true,
             api_request: Some(ApiWorktreeRemoveRequest {

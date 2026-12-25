@@ -5504,6 +5504,7 @@ fn terminal_attach_client_exits_when_worktree_remove_succeeds() {
                 workspace_id,
                 path: checkout,
                 workspace: None,
+                public_workspace: None,
                 worktree: None,
                 forced: true,
                 api_request: Some(crate::events::ApiWorktreeRemoveRequest {

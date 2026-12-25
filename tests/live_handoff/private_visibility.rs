@@ -41,6 +41,90 @@ fn a_noop_in_visible_workspace_order_preserves_the_desk_order() {
 }
 
 #[test]
+fn noop_order_change_across_private_workspace_emits_no_public_event() {
+    let home = std::env::temp_dir().join(format!("order-ev{}", std::process::id()));
+    let mut f = Fixture::start(&home, unused_local_port());
+    let mut owner = device(f.address, TOKEN, true);
+    let mut legacy = device(f.address, TOKEN, false);
+    let mut opted = device(f.address, TOKEN, true);
+    let sub = json!({"subscriptions":[
+        {"type":"workspace.moved"},
+        {"type":"workspace.reordered"},
+        {"type":"workspace.renamed"}
+    ]});
+    assert_ok(device_call(&mut legacy, "events.subscribe", sub.clone()));
+    assert_ok(device_call(&mut opted, "events.subscribe", sub));
+
+    let w1 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    let w2 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    let w_priv = device_call(
+        &mut owner,
+        "pane.spawn_private",
+        json!({"key":"fixture","cwd":home}),
+    )["result"]["workspace_id"]
+        .clone();
+
+    // Desk: [w_priv, w1, w2]; public: [w1, w2]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w_priv,"insert_index":0}),
+    ));
+    // Move w1 across w_priv: Desk [w1, w_priv, w2], public still [w1, w2]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w1,"insert_index":0}),
+    ));
+    // Move mixed block [w_priv, w1] before w2: Desk [w_priv, w1, w2], public still [w1, w2]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move_block",
+        json!({"workspace_ids":[w_priv,w1],"before_workspace_id":w2}),
+    ));
+    // Real public order change: move w2 to front -> Desk [w2, w_priv, w1], public [w2, w1]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w2,"insert_index":0}),
+    ));
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.rename",
+        json!({"workspace_id":w1,"label":"done"}),
+    ));
+
+    let collect_until_rename = |ws: &mut WebSocket<TcpStream>| {
+        let mut events = Vec::new();
+        loop {
+            if let Message::Text(text) = ws.read().unwrap() {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["event"] == "workspace_renamed" {
+                    break events;
+                }
+                events.push(v);
+            }
+        }
+    };
+
+    let opted_events = collect_until_rename(&mut opted);
+    let legacy_events = collect_until_rename(&mut legacy);
+    assert_eq!(opted_events.len(), 4, "{opted_events:?}");
+    assert_eq!(legacy_events.len(), 1, "{legacy_events:?}");
+    assert_eq!(legacy_events[0]["event"], "workspace_moved");
+    assert_eq!(legacy_events[0]["data"]["workspace_id"], w2);
+
+    assert_ok(f.local("server.stop", json!({})));
+    f.server.child.wait().unwrap();
+    drop(f);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn only_the_placed_sender_can_report_for_its_private_pane() {
     const NAME: &str = "private_visibility::only_the_placed_sender_can_report_for_its_private_pane";
     if let Some(dir) = std::env::var_os("HERDR_TEST_REPORT_DIRECTORY") {
@@ -735,4 +819,216 @@ fn every_method_answers_as_on_a_server_without_the_private_pane() {
         }
         panic!("different encoded replies for {observer:?}");
     }
+}
+
+#[test]
+fn workspace_close_events_keep_visible_numbers_and_focus() {
+    let home = std::env::temp_dir().join(format!("wsclose{}", std::process::id()));
+    let mut f = Fixture::start(&home, unused_local_port());
+    let mut owner = device(f.address, TOKEN, true);
+    let mut legacy = device(f.address, TOKEN, false);
+    let mut opted = device(f.address, TOKEN, true);
+    let sub = json!({"subscriptions":[{"type":"workspace.closed"},{"type":"worktree.removed"}]});
+    assert_ok(device_call(&mut legacy, "events.subscribe", sub.clone()));
+    assert_ok(device_call(&mut opted, "events.subscribe", sub));
+
+    let next_ws_event = |ws: &mut WebSocket<TcpStream>, kind: &str, id: &Value| loop {
+        if let Message::Text(text) = ws.read().unwrap() {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["event"] == kind && v["data"]["workspace_id"] == *id {
+                return v;
+            }
+        }
+    };
+
+    // 1. Public caller closes ordinary workspace behind a focused private workspace.
+    let w1 = device_call(
+        &mut owner,
+        "workspace.create",
+        json!({"cwd":home,"focus":true}),
+    )["result"]["workspace"]["workspace_id"]
+        .clone();
+    let w2 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    let w_priv = device_call(
+        &mut owner,
+        "pane.spawn_private",
+        json!({"key":"fixture","cwd":home,"focus":true}),
+    )["result"]["workspace_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w_priv,"insert_index":0}),
+    ));
+    // Desk: [w_priv (#1, focused), w1 (#2, public #1, focused), w2 (#3, public #2)]
+    assert_ok(f.local("workspace.close", json!({"workspace_id":w2})));
+    let leg_w2 = next_ws_event(&mut legacy, "workspace_closed", &w2);
+    let opt_w2 = next_ws_event(&mut opted, "workspace_closed", &w2);
+    assert_eq!(leg_w2["data"]["workspace"]["number"], 2, "{leg_w2}");
+    assert_eq!(leg_w2["data"]["workspace"]["focused"], false, "{leg_w2}");
+    assert_eq!(opt_w2["data"]["workspace"]["number"], 3, "{opt_w2}");
+    assert_eq!(opt_w2["data"]["workspace"]["focused"], false, "{opt_w2}");
+
+    // Closing the public-focused workspace (unfocused on Desk) via last tab close.
+    let t1 = device_call(&mut owner, "tab.list", json!({"workspace_id":w1}))["result"]["tabs"][0]
+        ["tab_id"]
+        .clone();
+    assert_ok(f.local("tab.close", json!({"tab_id":t1})));
+    let leg_w1 = next_ws_event(&mut legacy, "workspace_closed", &w1);
+    let opt_w1 = next_ws_event(&mut opted, "workspace_closed", &w1);
+    assert_eq!(leg_w1["data"]["workspace"]["number"], 1, "{leg_w1}");
+    assert_eq!(leg_w1["data"]["workspace"]["focused"], true, "{leg_w1}");
+    assert_eq!(opt_w1["data"]["workspace"]["number"], 2, "{opt_w1}");
+    assert_eq!(opt_w1["data"]["workspace"]["focused"], false, "{opt_w1}");
+
+    // 2. Last process exits naturally before w_priv, then Desk closes ordinary workspace after w_priv.
+    let w3 = device_call(
+        &mut owner,
+        "workspace.create",
+        json!({"cwd":home,"focus":true}),
+    )["result"]["workspace"]["workspace_id"]
+        .clone();
+    let w4 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w_priv,"insert_index":1}),
+    ));
+    // Desk: [w3 (#1), w_priv (#2), w4 (#3)]
+    let p3 = device_call(&mut owner, "pane.list", json!({"workspace_id":w3}))["result"]["panes"][0]
+        ["pane_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "pane.send_input",
+        json!({"pane_id":p3,"text":"exit","keys":["Enter"]}),
+    ));
+    assert!(support::wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || f.local("workspace.list", json!({}))["result"]["workspaces"]
+            .as_array()
+            .is_some_and(|list| list.len() == 1)
+    ));
+    // Desk: [w_priv (#1), w4 (#2)]; public: [w4 (#1)]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.close",
+        json!({"workspace_id":w4}),
+    ));
+    let leg_w4 = next_ws_event(&mut legacy, "workspace_closed", &w4);
+    let opt_w4 = next_ws_event(&mut opted, "workspace_closed", &w4);
+    assert_eq!(leg_w4["data"]["workspace"]["number"], 1, "{leg_w4}");
+    assert_eq!(opt_w4["data"]["workspace"]["number"], 2, "{opt_w4}");
+
+    // 3. Last pane moves out of w5 before w_priv, then Desk closes w6 via last pane.close.
+    let w5 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    let w6 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.move",
+        json!({"workspace_id":w_priv,"insert_index":1}),
+    ));
+    // Desk: [w5 (#1), w_priv (#2), w6 (#3)]
+    let p5 = device_call(&mut owner, "pane.list", json!({"workspace_id":w5}))["result"]["panes"][0]
+        ["pane_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "pane.move",
+        json!({"pane_id":p5,"destination":{"type":"new_tab","workspace_id":w6}}),
+    ));
+    let _ = next_ws_event(&mut legacy, "workspace_closed", &w5);
+    let _ = next_ws_event(&mut opted, "workspace_closed", &w5);
+    // Desk: [w_priv (#1), w6 (#2)]; public: [w6 (#1)]
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.close",
+        json!({"workspace_id":w6}),
+    ));
+    let leg_w6 = next_ws_event(&mut legacy, "workspace_closed", &w6);
+    let opt_w6 = next_ws_event(&mut opted, "workspace_closed", &w6);
+    assert_eq!(leg_w6["data"]["workspace"]["number"], 1, "{leg_w6}");
+    assert_eq!(opt_w6["data"]["workspace"]["number"], 2, "{opt_w6}");
+
+    // 4. Last pane closes via pane.close behind w_priv.
+    let w7 = device_call(&mut owner, "workspace.create", json!({"cwd":home}))["result"]
+        ["workspace"]["workspace_id"]
+        .clone();
+    let p7 = device_call(&mut owner, "pane.list", json!({"workspace_id":w7}))["result"]["panes"][0]
+        ["pane_id"]
+        .clone();
+    assert_ok(f.local("pane.close", json!({"pane_id":p7})));
+    let leg_w7 = next_ws_event(&mut legacy, "workspace_closed", &w7);
+    let opt_w7 = next_ws_event(&mut opted, "workspace_closed", &w7);
+    assert_eq!(leg_w7["data"]["workspace"]["number"], 1, "{leg_w7}");
+    assert_eq!(opt_w7["data"]["workspace"]["number"], 2, "{opt_w7}");
+
+    // 5. Worktree removal after w_priv emits public vs Desk numbers.
+    let repo = home.join("repo");
+    fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["commit", "--allow-empty", "-m", "init"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let parent_ws = device_call(
+        &mut owner,
+        "workspace.create",
+        json!({"cwd":repo,"focus":true}),
+    )["result"]["workspace"]["workspace_id"]
+        .clone();
+    let wt_path = home.join("repo-wt");
+    let wt_ws = device_call(
+        &mut owner,
+        "worktree.create",
+        json!({"workspace_id":parent_ws,"branch":"wt-branch","path":wt_path}),
+    )["result"]["workspace"]["workspace_id"]
+        .clone();
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.focus",
+        json!({"workspace_id":w_priv}),
+    ));
+    // Desk: [w_priv (#1, focused), parent_ws (#2, public #1, focused), wt_ws (#3, public #2)]
+    assert_ok(f.local(
+        "worktree.remove",
+        json!({"workspace_id":wt_ws,"force":true}),
+    ));
+    let leg_wt_closed = next_ws_event(&mut legacy, "workspace_closed", &wt_ws);
+    let opt_wt_closed = next_ws_event(&mut opted, "workspace_closed", &wt_ws);
+    assert_eq!(
+        leg_wt_closed["data"]["workspace"]["number"], 2,
+        "{leg_wt_closed}"
+    );
+    assert_eq!(
+        opt_wt_closed["data"]["workspace"]["number"], 3,
+        "{opt_wt_closed}"
+    );
+    let leg_wt_rem = next_ws_event(&mut legacy, "worktree_removed", &wt_ws);
+    let opt_wt_rem = next_ws_event(&mut opted, "worktree_removed", &wt_ws);
+    assert_eq!(leg_wt_rem["data"]["workspace"]["number"], 2, "{leg_wt_rem}");
+    assert_eq!(opt_wt_rem["data"]["workspace"]["number"], 3, "{opt_wt_rem}");
+
+    assert_ok(f.local("server.stop", json!({})));
+    f.server.child.wait().unwrap();
+    drop(f);
+    fs::remove_dir_all(home).unwrap();
 }

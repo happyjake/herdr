@@ -201,6 +201,14 @@ impl App {
     }
 
     pub(crate) fn run_plugin_event_hooks(&mut self, event: &crate::api::schema::EventEnvelope) {
+        self.run_plugin_event_hooks_with_public(event, None);
+    }
+
+    pub(crate) fn run_plugin_event_hooks_with_public(
+        &mut self,
+        event: &crate::api::schema::EventEnvelope,
+        public_workspace: Option<&crate::api::schema::WorkspaceInfo>,
+    ) {
         let event_name = event.event.dot_name();
         if !crate::api::schema::PLUGIN_HOOK_EVENT_KINDS.contains(&event.event) {
             return;
@@ -231,7 +239,9 @@ impl App {
         else {
             return;
         };
-        if !self.private_folders.is_empty() && hook_event.data.has_snapshot_subject() {
+        if let Some(public_ws) = public_workspace {
+            Self::replace_event_workspace(&mut hook_event.data, public_ws);
+        } else if !self.private_folders.is_empty() && hook_event.data.has_snapshot_subject() {
             self.with_public_view(true, |app| app.project_event_subjects(&mut hook_event.data));
         }
         match &mut hook_event.data {

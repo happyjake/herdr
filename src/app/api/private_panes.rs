@@ -231,7 +231,7 @@ impl App {
         self.state.workspaces.push(ws);
         let index = self.state.workspaces.len() - 1;
         self.event_hub
-            .register_private(&workspace_id, &private_instance, index + 1);
+            .register_private(&workspace_id, &private_instance);
         if params.focus {
             self.state.switch_workspace(index);
             self.state.mode = Mode::Terminal;

@@ -258,7 +258,7 @@ impl App {
                     "closing this tab would close a worktree group",
                 );
             }
-            let workspace = self.workspace_info(ws_idx);
+            let workspace = self.dual_workspace_info(ws_idx);
             self.state.selected = ws_idx;
             self.state.close_selected_workspace_with(Some(by), None);
             self.state.retire_pane_records(pane_ids);
@@ -267,24 +267,14 @@ impl App {
                 event: EventKind::TabClosed,
                 data: EventData::TabClosed {
                     privacy: crate::api::schema::EventPrivacy {
-                        private: workspace.private,
+                        private: workspace.desk.private,
                         private_instance: None,
                     },
                     tab_id,
                     workspace_id: workspace_id.clone(),
                 },
             });
-            self.emit_event(EventEnvelope {
-                event: EventKind::WorkspaceClosed,
-                data: EventData::WorkspaceClosed {
-                    privacy: crate::api::schema::EventPrivacy {
-                        private: workspace.private,
-                        private_instance: None,
-                    },
-                    workspace_id,
-                    workspace: Some(workspace),
-                },
-            });
+            self.emit_workspace_closed(workspace_id, workspace);
             return encode_success(id, ResponseResult::Ok {});
         }
 
