@@ -105,6 +105,9 @@ pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Ref
     let checkout = git_root(&working_dir)?;
     let project = checkout.as_deref().unwrap_or(&working_dir);
     let (file, metadata) = resolve_destination(working_dir.join(requested), project)?;
+    if file.to_str().is_none() {
+        return Err(Refusal::NotUtf8);
+    }
     if metadata.as_ref().is_some_and(|seen| !seen.is_file()) {
         return Err(Refusal::NotRegular);
     }

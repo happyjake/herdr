@@ -57,8 +57,6 @@ mod release_notes;
 mod remote;
 mod render_prof;
 mod render_signal;
-// The command that uses it is wired last.
-#[cfg_attr(not(test), allow(dead_code))]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod secret;
 mod selection;
@@ -592,14 +590,27 @@ fn main() -> io::Result<()> {
     }
     api::initialize_server_executable();
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let local_secret = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "secret");
     let raw_args: Vec<String> = match args_as_utf8(std::env::args_os()) {
         Ok(args) => args,
         Err(err) => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if local_secret {
+                std::process::exit(cli::secret::usage_error("an argument is not UTF-8"));
+            }
             eprintln!("error: {err}");
             eprintln!("run 'herdr --help' for usage");
             std::process::exit(2);
         }
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if local_secret {
+        // The arguments and socket must stay as supplied by the local caller.
+        return finish_cli(cli::maybe_run(&raw_args));
+    }
     // A child that reads one file for its parent, before any launch setup.
     if raw_args.get(1).map(String::as_str) == Some(file_info::helper::COMMAND) {
         return file_info::helper::run_child(&raw_args[2..]);
@@ -706,6 +717,8 @@ fn main() -> io::Result<()> {
         println!("       herdr server stop");
         println!("       herdr server reload-config");
         println!("       herdr api <subcommand> ...");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        println!("       herdr secret <run|save> ...");
         println!("       herdr file info <path> [--json]");
         println!("       herdr completion <shell>");
         println!("       herdr config <subcommand> ...");
@@ -750,6 +763,8 @@ fn main() -> io::Result<()> {
                 "Manage the stable or preview update channel",
             ),
             ("herdr machine <subcommand>", "Manage saved SSH machines"),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ("herdr secret <run|save>", "Request a value from a person"),
             (
                 "herdr api <subcommand>",
                 "Inspect socket API metadata and live runtime state",
