@@ -2884,6 +2884,12 @@ async fn focused_private_spawn_moves_the_attached_client_to_its_tab() {
     let tab = reply["result"]["tab_id"].as_str().unwrap();
     fs::remove_file(program).unwrap();
     assert_eq!(server.shell_tab_id_for_client(9).as_deref(), Some(tab));
+    let (env, _) = server.app.custom_command_env();
+    let env: std::collections::HashMap<_, _> = env.into_iter().collect();
+    assert_eq!(env.get("HERDR_PRIVATE").map(String::as_str), Some("1"));
+    assert!(std::path::Path::new(&env["TMPDIR"]).is_dir());
+    assert_eq!(env["TMP"], env["TMPDIR"]);
+    assert_eq!(env["TEMP"], env["TMPDIR"]);
     shutdown_test_runtimes(&mut server);
 }
 

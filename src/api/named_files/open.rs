@@ -79,9 +79,7 @@ pub(super) struct OpenState {
 
 impl OpenState {
     pub(super) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
-        let mut trace = Trace::for_server();
-        trace.app = Some(tx);
-        let _ = self.trace.set(trace);
+        self.trace.get_or_init(Trace::for_server).bind(tx);
     }
 }
 

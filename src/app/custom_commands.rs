@@ -265,6 +265,7 @@ impl App {
                     env.push(("HERDR_ACTIVE_TAB_ID".to_string(), tab_id));
                 }
                 if let Some(pane_id) = workspace.focused_pane_id() {
+                    self.mark_private_command_env(pane_id, &mut env);
                     if let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) {
                         env.push(("HERDR_ACTIVE_PANE_ID".to_string(), public_pane_id));
                     }
@@ -283,6 +284,16 @@ impl App {
             }
         }
         (env, cwd)
+    }
+
+    pub(super) fn mark_private_command_env(
+        &self,
+        pane: crate::layout::PaneId,
+        env: &mut Vec<(String, String)>,
+    ) {
+        if let Some(folder) = self.private_folders.get(&pane) {
+            crate::api::private_panes::mark_environment(env, &folder.path.to_string_lossy());
+        }
     }
 
     fn spawn_custom_command(

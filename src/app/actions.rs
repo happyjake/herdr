@@ -1258,6 +1258,7 @@ impl AppState {
     pub(crate) fn workspace_group_close_indices(&self, ws_idx: usize) -> Vec<usize> {
         self.workspaces
             .get(ws_idx)
+            .filter(|workspace| !workspace.is_private())
             .and_then(|ws| ws.worktree_space())
             .filter(|space| !space.is_linked_worktree)
             .map(|space| {
@@ -1265,9 +1266,11 @@ impl AppState {
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, ws)| {
-                        ws.worktree_space()
-                            .is_some_and(|member| member.key == space.key)
-                            .then_some(idx)
+                        (!ws.is_private()
+                            && ws
+                                .worktree_space()
+                                .is_some_and(|member| member.key == space.key))
+                        .then_some(idx)
                     })
                     .collect::<Vec<_>>()
             })

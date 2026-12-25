@@ -14,11 +14,17 @@ use crate::api::schema::PaneFileKind;
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Trace {
-    pub(super) app: Option<crate::api::ApiRequestSender>,
+    authority: TraceAuthority,
     path: PathBuf,
     max_bytes: u64,
     write_lock: Mutex<()>,
     warned: AtomicBool,
+}
+
+enum TraceAuthority {
+    Server(std::sync::OnceLock<crate::api::ApiRequestSender>),
+    #[cfg(test)]
+    Fixture,
 }
 
 #[derive(Serialize)]
@@ -90,12 +96,31 @@ struct Line<'a> {
 
 impl Trace {
     pub(super) fn for_server() -> Self {
-        Self::new(&crate::session::data_dir(), MAX_TRACE_BYTES)
+        Self::at(
+            &crate::session::data_dir(),
+            MAX_TRACE_BYTES,
+            TraceAuthority::Server(Default::default()),
+        )
     }
 
+    pub(super) fn bind(&self, app: crate::api::ApiRequestSender) {
+        match &self.authority {
+            TraceAuthority::Server(slot) => {
+                let _ = slot.set(app);
+            }
+            #[cfg(test)]
+            TraceAuthority::Fixture => {}
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(dir: &Path, max_bytes: u64) -> Self {
+        Self::at(dir, max_bytes, TraceAuthority::Fixture)
+    }
+
+    fn at(dir: &Path, max_bytes: u64, authority: TraceAuthority) -> Self {
         Self {
-            app: None,
+            authority,
             path: dir.join("named-files.log"),
             max_bytes,
             write_lock: Mutex::new(()),
@@ -126,7 +151,15 @@ impl Trace {
         if facts.private {
             return;
         }
-        if let Some(app) = &self.app {
+        let app = match &self.authority {
+            TraceAuthority::Server(slot) => match slot.get() {
+                Some(app) => Some(app),
+                None => return,
+            },
+            #[cfg(test)]
+            TraceAuthority::Fixture => None,
+        };
+        if let Some(app) = app {
             let recordable = std::sync::Arc::new(std::sync::OnceLock::new());
             let request = crate::api::schema::Request {
                 id: String::new(),
@@ -238,6 +271,22 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_file_trace_requires_pane_state_before_recording() {
+        let dir = std::env::temp_dir().join(format!("unbound-trace-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let trace = Trace {
+            path: dir.join("opened"),
+            ..Trace::for_server()
+        };
+        let credential = CredentialContext::local_socket(
+            crate::api::SharedCredentialRegistry::open(dir.join("registry.json")),
+        );
+        trace.open("pane", "file", "ok", &credential, OpenFacts::default());
+        assert!(!trace.path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn named_file_trace_rotates_complete_lines_and_keeps_one_earlier_file() {

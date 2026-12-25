@@ -405,7 +405,9 @@ impl CommandBuilder {
 
     /// Require the specified working directory to be usable when starting the process.
     #[cfg(unix)]
-    pub fn require_cwd(&mut self) { self.require_cwd = true; }
+    pub fn require_cwd(&mut self) {
+        self.require_cwd = true;
+    }
 
     pub fn clear_cwd(&mut self) {
         self.cwd.take();

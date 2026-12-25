@@ -86,6 +86,14 @@ pub(crate) struct Plan {
     pub(crate) stays: Vec<Stay>,
 }
 
+pub(crate) fn mark_environment(env: &mut Vec<(String, String)>, temp_dir: &str) {
+    env.retain(|(key, _)| !matches!(key.as_str(), "TMPDIR" | "TMP" | "TEMP" | "HERDR_PRIVATE"));
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        env.push((key.to_owned(), temp_dir.to_owned()));
+    }
+    env.push(("HERDR_PRIVATE".to_owned(), "1".to_owned()));
+}
+
 impl Reason {
     pub(crate) fn word(&self) -> &'static str {
         match self {

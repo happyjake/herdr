@@ -85,6 +85,17 @@ fn private_spawn_requires_a_launcher() {
         ws_call(&mut ws, "server.private_rigs", json!({}))["result"],
         inventory["result"]
     );
+    let rig = json!({"key":"test","agent":"fixture","model":null,"permissions":["plan"],"ready":false,"reason":"no_pass","stays":[{"who":"provider","keeps":"counts","level":"warn"}]});
+    let current = json!({"version":1,"rigs":[rig],"extension":true});
+    fs::write(
+        &launcher,
+        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", current),
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&socket, "server.private_rigs", json!({}))["rigs"],
+        json!([rig])
+    );
     let plan = json!({"argv":["/bin/cat"],"env":{},"stays":[]});
     fs::write(
         &launcher,
@@ -149,13 +160,22 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
             "cat >/dev/null; printf '%s\\n' '{}'",
             json!({"argv":[place.join("missing-program")],"env":{},"stays":[]})
         ),
-        "cat >/dev/null; exec /bin/sleep 30".to_string(),
+        format!(
+            "cat >/dev/null; printf '%s\\n' \"$$\" > '{}'; exec /bin/sleep 30",
+            base.join("timed-pid").display()
+        ),
     ] {
         fs::write(launcher, format!("#!/bin/sh\n{body}\n")).unwrap();
         let failure = call(socket, "pane.spawn_private", request.clone());
         assert_eq!(failure["error"]["code"], "private_unavailable");
         assert!(!failure.to_string().contains("rejected-place-mark"));
     }
+    let timed_pid = fs::read_to_string(base.join("timed-pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert_ne!(unsafe { libc::kill(timed_pid, 0) }, 0);
     fs::remove_dir(&place).unwrap();
     assert_eq!(
         call(socket, "pane.spawn_private", request)["error"]["code"],
@@ -750,7 +770,21 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     .is_some());
     assert!(folder.is_dir());
     assert_eq!(fs::read(&file).unwrap(), b"works");
-    ok(&socket, "server.live_handoff", json!({}));
+    let replacement_pid = base.join("replacement-pid");
+    fs::write(
+        &importer,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec '{}' \"$@\"\n",
+            replacement_pid.display(),
+            env!("CARGO_BIN_EXE_herdr").replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    ok(
+        &socket,
+        "server.live_handoff",
+        json!({"import_exe":importer}),
+    );
     server.child.wait().unwrap();
     wait_for_api(&socket, Duration::from_secs(10));
     assert_eq!(
@@ -837,7 +871,16 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     }
     assert!(!folder.exists());
     ok(&socket, "server.stop", json!({}));
-    server.child.wait().unwrap();
+    let replacement = fs::read_to_string(replacement_pid)
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(replacement, 0) } == 0 {
+        assert!(Instant::now() < until, "replacement server did not exit");
+        thread::sleep(Duration::from_millis(30));
+    }
     drop(server);
     fs::remove_dir_all(base).unwrap();
 }

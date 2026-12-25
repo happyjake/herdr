@@ -69,6 +69,9 @@ impl Folder {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let path = root().canonicalize()?.join(name);
+        if path.to_str().is_none() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let lock = directory(&path)?;
         lock.try_lock_shared().map_err(io::Error::from)?;
         Ok(Self {
