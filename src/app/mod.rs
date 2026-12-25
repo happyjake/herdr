@@ -895,6 +895,20 @@ impl App {
             folder.assume_ownership();
             if folder.leader_ended() {
                 ended.push(pane);
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(exit) = folder.imported_leader_exit() {
+                let events = self.event_tx.clone();
+                tokio::spawn(async move {
+                    exit.await;
+                    let _ = events
+                        .send(AppEvent::PaneDied {
+                            pane_id: pane,
+                            exit_reason: crate::platform::ChildExitReason::Handoff,
+                        })
+                        .await;
+                });
             }
         }
         self.terminal_runtimes.assume_handoff_ownership();

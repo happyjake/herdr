@@ -59,6 +59,8 @@ enum CleanupCommand {
 }
 
 const PASSIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const LEADER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A replacement may observe this session and remove this inode when empty.
 /// This record conveys no authority to signal processes.
@@ -199,6 +201,23 @@ impl Folder {
                 .leader
                 .or_else(|| self.child.as_ref()?.identity())
                 .is_none_or(leader_ended)
+    }
+
+    /// Waits for the leader of an imported session to end.
+    ///
+    /// An imported leader is not a child of this server. Linux keeps its PTY
+    /// open while a background job still holds it, so neither a wait status
+    /// nor a hangup reports the exit.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn imported_leader_exit(
+        &self,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let leader = self.leader.filter(|_| self.imported_session.is_some())?;
+        Some(async move {
+            while !leader_ended(leader) {
+                tokio::time::sleep(LEADER_POLL_INTERVAL).await;
+            }
+        })
     }
 
     pub(crate) fn adopt(
