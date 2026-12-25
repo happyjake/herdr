@@ -405,7 +405,7 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
         },
         |password| {
             let mut stdout = io::stdout().lock();
-            stdout.write_all(password.as_bytes())?;
+            stdout.write_all(password.bytes())?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
             Ok(())

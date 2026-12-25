@@ -305,7 +305,7 @@ mod tests {
         } else {
             let value = result.unwrap_or_else(|failure| panic!("ask failed: {failure:?}"));
             let socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).unwrap();
-            assert!(value.as_bytes() == marker(Path::new(&socket)).as_bytes());
+            assert!(value.bytes() == marker(Path::new(&socket)).as_bytes());
         }
     }
 }

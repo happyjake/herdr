@@ -60,7 +60,7 @@ pub(crate) struct Password(SecretBytes);
 const MAX_PASSWORD_BYTES: usize = 1000;
 
 impl Password {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         self.0.bytes()
     }
 
@@ -112,7 +112,7 @@ impl Password {
             password: &'a str,
         }
 
-        let text = std::str::from_utf8(self.as_bytes()).map_err(io::Error::other)?;
+        let text = std::str::from_utf8(self.bytes()).map_err(io::Error::other)?;
         let mut output = SecretBytes::with_capacity(id.len() + 128 + 6 * text.len());
         serde_json::to_writer(
             &mut output,

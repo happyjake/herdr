@@ -1,0 +1,365 @@
+//! Process and descriptor operations for a command that receives password values.
+
+use crate::password_request::{Password, SecretBytes};
+use std::{
+    env,
+    ffi::{CString, OsStr, OsString},
+    fs::File,
+    io::{self, IsTerminal as _, Write as _},
+    os::{
+        fd::{AsRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::OsStrExt as _,
+            process::{CommandExt as _, ExitStatusExt as _},
+        },
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+pub(crate) fn is_executable(path: &Path) -> io::Result<()> {
+    if !path.metadata()?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is a valid C string.
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+struct Exec {
+    path: CString,
+    _args: Vec<CString>,
+    _env: Vec<SecretBytes>,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+}
+
+// SAFETY: The vectors point into owned allocations whose addresses stay stable
+// when Exec moves. The allocation contents and pointers are immutable until drop.
+unsafe impl Send for Exec {}
+unsafe impl Sync for Exec {}
+
+impl Exec {
+    fn new(path: &Path, argv: &[OsString], values: &[(String, Password)]) -> io::Result<Self> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        let args = argv
+            .iter()
+            .map(|arg| CString::new(arg.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if args.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+
+        let inherited = env::vars_os()
+            .filter(|(key, _)| !values.iter().any(|(name, _)| key == OsStr::new(name)))
+            .map(|(key, value)| env_entry(key.as_bytes(), value.as_bytes()));
+        let overrides = values
+            .iter()
+            .map(|(name, value)| env_entry(name.as_bytes(), value.bytes()));
+        let environment = inherited.chain(overrides).collect::<io::Result<Vec<_>>>()?;
+        let argv = args
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain([ptr::null()])
+            .collect();
+        let envp = environment
+            .iter()
+            .map(|entry| entry.bytes().as_ptr().cast())
+            .chain([ptr::null()])
+            .collect();
+        Ok(Self {
+            path,
+            _args: args,
+            _env: environment,
+            argv,
+            envp,
+        })
+    }
+
+    fn start(&self) -> io::Result<()> {
+        // SAFETY: pre_exec runs in the child. Both calls are async-signal-safe,
+        // and Exec owns every string in both NUL-terminated pointer arrays.
+        unsafe {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::execve(self.path.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr());
+        }
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn env_entry(name: &[u8], value: &[u8]) -> io::Result<SecretBytes> {
+    if name.is_empty() || name.contains(&b'=') || name.contains(&0) || value.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut entry = SecretBytes::with_capacity(name.len() + value.len() + 2);
+    entry.write_all(name)?;
+    entry.write_all(b"=")?;
+    entry.write_all(value)?;
+    entry.write_all(b"\0")?;
+    Ok(entry)
+}
+
+pub(crate) struct Session {
+    child: Child,
+    signals: Signals,
+    reaped: bool,
+}
+
+impl Session {
+    pub(crate) fn spawn(
+        path: &Path,
+        argv: &[OsString],
+        cwd: &Path,
+        values: &[(String, Password)],
+    ) -> io::Result<(Self, [File; 2])> {
+        let exec = Exec::new(path, argv, values)?;
+        let signals = Signals::install()?;
+        // Keep credentials out of Command, which keeps its own unwiped
+        // environment copies. It still sets up the standard descriptors,
+        // working directory and exec error reporting.
+        let mut command = Command::new(path);
+        command
+            .current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if io::stdin().is_terminal() {
+            command.stdin(Stdio::null());
+        }
+        // SAFETY: Exec::start only executes async-signal-safe calls in the child.
+        unsafe { command.pre_exec(move || exec.start()) };
+        let child = command.spawn()?;
+        drop(command);
+        let mut session = Self {
+            child,
+            signals,
+            reaped: false,
+        };
+        let stdout = session
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stdout"))?;
+        let stderr = session
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stderr"))?;
+        Ok((
+            session,
+            [
+                File::from(OwnedFd::from(stdout)),
+                File::from(OwnedFd::from(stderr)),
+            ],
+        ))
+    }
+
+    pub(crate) fn forward_signals(&self) {
+        self.signals.forward(self.child.id() as libc::pid_t);
+    }
+
+    pub(crate) fn exited(&self) -> io::Result<bool> {
+        loop {
+            // SAFETY: Zero is a valid initial siginfo_t. waitid writes the
+            // result for our child and WNOWAIT keeps its PID reserved.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.child.id() as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: For an exit notification si_pid is populated. With
+                // no notification it is zero (we initialized the structure).
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    pub(crate) fn wait(mut self) -> io::Result<i32> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // SAFETY: The unreaped child still owns this group ID.
+            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
+const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+static PENDING_SIGNALS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn record_signal(signal: libc::c_int) {
+    PENDING_SIGNALS.fetch_or(1 << signal, Ordering::Relaxed);
+}
+
+struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+
+impl Signals {
+    fn install() -> io::Result<Self> {
+        PENDING_SIGNALS.store(0, Ordering::Relaxed);
+        let mut installed = Self(Vec::with_capacity(SIGNALS.len()));
+        for signal in SIGNALS {
+            // SAFETY: Both action structures are initialized, with a handler
+            // that only sets a bit in a lock-free atomic.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction =
+                    record_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, &mut previous) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                installed.0.push((signal, previous));
+            }
+        }
+        Ok(installed)
+    }
+
+    fn forward(&self, group: libc::pid_t) {
+        let pending = PENDING_SIGNALS.swap(0, Ordering::Relaxed);
+        for signal in SIGNALS {
+            if pending & (1 << signal) != 0 {
+                // SAFETY: The session leader owns this group ID until reaped.
+                unsafe { libc::kill(-group, signal) };
+            }
+        }
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.0 {
+            // SAFETY: Restores a disposition returned earlier by sigaction.
+            unsafe { libc::sigaction(*signal, previous, ptr::null_mut()) };
+        }
+    }
+}
+
+const OUTPUT_FDS: [RawFd; 2] = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Ready {
+    Idle,
+    Read,
+    Write,
+    Closed,
+}
+
+pub(crate) fn pipe_has_writer(pipe: &File) -> io::Result<bool> {
+    let mut fd = [libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        match poll(&mut fd, Duration::ZERO) {
+            Ok(()) => return Ok(fd[0].revents & libc::POLLHUP == 0),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn poll_output(
+    streams: [(Option<&File>, bool); 2],
+    timeout: Duration,
+) -> io::Result<[Ready; 2]> {
+    let pair = |(input, pending_output): (Option<&File>, bool), sink| {
+        [
+            libc::pollfd {
+                fd: input
+                    .filter(|_| !pending_output)
+                    .map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if pending_output || input.is_some() {
+                    sink
+                } else {
+                    -1
+                },
+                events: if pending_output { libc::POLLOUT } else { 0 },
+                revents: 0,
+            },
+        ]
+    };
+    let [stdout, stderr] = streams;
+    let [read_out, write_out] = pair(stdout, OUTPUT_FDS[0]);
+    let [read_err, write_err] = pair(stderr, OUTPUT_FDS[1]);
+    let mut fds = [read_out, write_out, read_err, write_err];
+    if let Err(error) = poll(&mut fds, timeout) {
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        return Ok([Ready::Idle; 2]);
+    }
+    Ok(std::array::from_fn(|index| {
+        let input = fds[2 * index].revents;
+        let output = fds[2 * index + 1].revents;
+        if output & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            Ready::Closed
+        } else if output & libc::POLLOUT != 0 {
+            Ready::Write
+        } else if input != 0 {
+            Ready::Read
+        } else {
+            Ready::Idle
+        }
+    }))
+}
+
+fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
+    // SAFETY: poll borrows the descriptor array for this call only.
+    let ready = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            fds.len() as libc::nfds_t,
+            timeout.as_millis() as i32,
+        )
+    };
+    if ready < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn write_output(stream: usize, output: &[u8]) -> io::Result<usize> {
+    // Keep writes at or below the atomic pipe write limit after poll reports
+    // space. Changing O_NONBLOCK would also change the caller's descriptor.
+    let count = output.len().min(libc::PIPE_BUF);
+    // SAFETY: output has at least count initialized bytes.
+    let written = unsafe { libc::write(OUTPUT_FDS[stream], output.as_ptr().cast(), count) };
+    if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(written as usize)
+    }
+}

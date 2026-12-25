@@ -7,6 +7,11 @@
 pub(crate) mod askpass;
 pub(crate) mod named_file;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+// The command that uses this module is wired last.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod secret_run;
+
 pub(crate) mod password_request {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::path::PathBuf;
