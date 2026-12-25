@@ -81,7 +81,7 @@ pub(crate) fn run(
     ];
     let mut exited = false;
     let mut drain_until = None;
-    'drain: loop {
+    loop {
         session.forward_signals();
         if !exited && session.exited()? {
             exited = true;
@@ -95,15 +95,9 @@ pub(crate) fn run(
         if let Some(deadline) = drain_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                // A slow consumer can leave data in pipes whose writers
-                // have all closed. Let the consumer drain that data.
-                for pipe in streams.iter().filter_map(|stream| stream.pipe.as_ref()) {
-                    if secret_run::pipe_has_writer(pipe)? {
-                        finish_ready_output(&mut streams)?;
-                        break 'drain;
-                    }
-                }
+                finish_ready_output(&mut streams)?;
                 drain_until = None;
+                continue;
             } else {
                 timeout = interval.min(remaining);
             }
@@ -129,28 +123,43 @@ pub(crate) fn run(
 }
 
 fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
-    for stream in streams.iter_mut().filter(|stream| stream.pipe.is_some()) {
-        stream.finish();
+    let mut cutoff = [false; 2];
+    for (stream, cutoff) in streams.iter_mut().zip(&mut cutoff) {
+        if let Some(pipe) = &stream.pipe {
+            if secret_run::pipe_has_writer(pipe)? {
+                stream.finish();
+                *cutoff = true;
+            }
+        }
     }
     loop {
         let ready = secret_run::poll_output(
-            streams
-                .each_ref()
-                .map(|stream| (None, !stream.output.is_empty())),
+            std::array::from_fn(|index| (None, cutoff[index] && !streams[index].output.is_empty())),
             Duration::ZERO,
         )?;
-        let mut wrote = false;
+        let mut tried_write = false;
         for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
             match ready {
-                Ready::Write => wrote |= stream.write(index),
+                Ready::Write => {
+                    tried_write = true;
+                    if !stream.write(index) {
+                        stream.close();
+                    }
+                }
                 Ready::Closed => stream.close(),
                 _ => {}
             }
         }
-        if !wrote {
-            return Ok(());
+        if !tried_write {
+            break;
         }
     }
+    for (stream, cutoff) in streams.iter_mut().zip(cutoff) {
+        if cutoff {
+            stream.close();
+        }
+    }
+    Ok(())
 }
 
 struct Stream {
@@ -828,12 +837,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn preserves_output_under_backpressure_after_the_program_exits() {
-        let (mut sink, mut writer) = io::pipe().unwrap();
+    fn fill_pipe(writer: &mut io::PipeWriter) -> usize {
         let fd = writer.as_raw_fd();
-        // SAFETY: This fixture owns both ends of the pipe. Fill its writer
-        // without blocking, then return it to blocking mode before spawning.
+        // SAFETY: No other writer is active while this fixture fills the pipe.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert!(flags >= 0);
         assert_eq!(
@@ -841,15 +847,137 @@ mod tests {
             0
         );
         let fill = vec![b'x'; libc::PIPE_BUF];
+        let mut filled = 0;
         loop {
             match writer.write(&fill) {
-                Ok(count) => assert_eq!(count, fill.len()),
+                Ok(count) => {
+                    assert_eq!(count, fill.len());
+                    filled += count;
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => panic!("filling pipe: {error}"),
             }
         }
         assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
-        sink.read_exact(&mut vec![0; fill.len()]).unwrap();
+        filled
+    }
+
+    fn pipe_bytes(fd: libc::c_int) -> usize {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one integer for this pipe descriptor.
+        assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) }, 0);
+        bytes as usize
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn forwards_stop_when_joined_outputs_fill_the_last_writable_pipe_slot() {
+        let scratch = Scratch::new();
+        let (sink, mut writer) = io::pipe().unwrap();
+        let mut command = wrapper(
+            r#"
+                trap ': > forwarded; exit 31' TERM
+                IFS= read -r begin || exit 11
+                printf '%04096d' 0
+                printf '%04096d' 0 >&2
+                : > queued
+                IFS= read -r unused
+                exit 32
+            "#,
+            &scratch.0,
+        );
+        let mut running = Running(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(writer.try_clone().unwrap()))
+                .stderr(Stdio::from(writer.try_clone().unwrap()))
+                .spawn()
+                .unwrap(),
+        );
+        drop(command);
+        let mut sink = BufReader::new(sink);
+        expect_harness_start(&mut sink);
+        let filled = fill_pipe(&mut writer);
+        drop(writer);
+        writeln!(running.0.stdin.as_mut().unwrap(), "begin").unwrap();
+        assert!(wait_for(|| scratch.0.join("queued").exists()));
+        // Let the wrapper read the two chunks before opening one slot in
+        // their shared downstream pipe.
+        thread::sleep(Duration::from_millis(50));
+        assert!(sink.buffer().is_empty());
+        sink.get_mut()
+            .read_exact(&mut vec![0; libc::PIPE_BUF])
+            .unwrap();
+        assert!(wait_for(|| pipe_bytes(sink.get_ref().as_raw_fd()) == filled));
+        // SAFETY: This PID belongs to the wrapper just spawned above.
+        assert_eq!(
+            unsafe { libc::kill(running.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let forwarded = wait_for(|| scratch.0.join("forwarded").exists());
+        // Release the writer even when the assertion is about to fail.
+        drop(running.0.stdin.take());
+        io::copy(&mut sink, &mut io::sink()).unwrap();
+        running.wait();
+        assert!(
+            forwarded,
+            "wrapper did not forward SIGTERM while output was blocked"
+        );
+    }
+
+    #[test]
+    fn drains_a_closed_stream_even_if_a_grandchild_keeps_the_other_open() {
+        let (mut sink, mut writer) = io::pipe().unwrap();
+        fill_pipe(&mut writer);
+        sink.read_exact(&mut vec![0; libc::PIPE_BUF]).unwrap();
+        let mut command = wrapper(
+            r#"
+                exec 3<&0
+                ( exec >/dev/null; printf 'holding stderr\n' >&2; IFS= read -r unused <&3 ) &
+                printf '%04096d\n' 0
+                printf 'leader finished\n' >&2
+                exit 31
+            "#,
+            Path::new("/"),
+        );
+        let mut running = Running(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(writer))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        drop(command);
+        let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+        let mut seen = [next_line(&mut stderr), next_line(&mut stderr)];
+        seen.sort_unstable();
+        assert_eq!(seen, ["holding stderr\n", "leader finished\n"]);
+        thread::sleep(Duration::from_millis(2300));
+        let still_draining = running.0.try_wait().unwrap().is_none();
+        let mut output = String::new();
+        sink.read_to_string(&mut output).unwrap();
+        assert_eq!(running.wait(), 31);
+        drop(running.0.stdin.take());
+        assert!(still_draining, "wrapper stopped draining the closed stream");
+        assert!(output.ends_with(&format!("{}\n", "0".repeat(4096))));
+    }
+
+    #[test]
+    fn preserves_output_under_backpressure_after_the_program_exits() {
+        let (mut sink, mut writer) = io::pipe().unwrap();
+        fill_pipe(&mut writer);
+        sink.read_exact(&mut vec![0; libc::PIPE_BUF]).unwrap();
 
         let mut command = wrapper(
             "printf '%04096d\n' 0; printf 'wrote output\n' >&2; exit 31",

@@ -374,6 +374,9 @@ pub(crate) fn poll_output(
         }
         return Ok([Ready::Idle; 2]);
     }
+    // A write can invalidate another descriptor's readiness when stdout
+    // and stderr refer to the same pipe.
+    let mut write_ready = false;
     Ok(std::array::from_fn(|index| {
         let input = fds[2 * index].revents;
         let output = fds[2 * index + 1];
@@ -384,9 +387,11 @@ pub(crate) fn poll_output(
         let invalid = unpollable && unsafe { libc::fcntl(output.fd, libc::F_GETFD) } == -1;
         if invalid || output.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
             Ready::Closed
-        } else if output.revents & libc::POLLOUT != 0
-            || (unpollable && output.events & libc::POLLOUT != 0)
+        } else if !write_ready
+            && (output.revents & libc::POLLOUT != 0
+                || (unpollable && output.events & libc::POLLOUT != 0))
         {
+            write_ready = true;
             Ready::Write
         } else if input != 0 {
             Ready::Read
