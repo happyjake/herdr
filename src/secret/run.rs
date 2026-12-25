@@ -440,6 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn runs_an_executable_script_without_a_shebang_with_its_own_arguments() {
+        let scratch = Scratch::new();
+        let script = scratch.0.join("runner");
+        write_executable(
+            &script,
+            r#"
+                [ "$#" = 2 ] && [ "$1" = 'an argument' ] && [ "$2" = '-n' ] || exit 11
+                [ "$(pwd -P)" = "$SECRET_RUN_TEST_CWD" ] || exit 12
+                printf '%s=%s\n' "$0" "$FIRST_VALUE"
+                exit 43
+            "#,
+        );
+        let output = wrapper_program(OsStr::new("./runner"), &["an argument", "-n"], &scratch.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(43), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!("{}=••••\n", script.display())),
+            "{stdout}"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    #[test]
     fn streams_both_outputs_before_exit_and_passes_pipe_stdin() {
         let mut running = Running::spawn(&mut wrapper(
             r#"
