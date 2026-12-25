@@ -38,6 +38,7 @@ struct Exec {
     _args: Vec<CString>,
     _env: Vec<SecretBytes>,
     argv: Vec<*const libc::c_char>,
+    shell_argv: Vec<*const libc::c_char>,
     envp: Vec<*const libc::c_char>,
 }
 
@@ -64,10 +65,14 @@ impl Exec {
             .iter()
             .map(|(name, value)| env_entry(name.as_bytes(), value.bytes()));
         let environment = inherited.chain(overrides).collect::<io::Result<Vec<_>>>()?;
-        let argv = args
+        let argv: Vec<_> = args
             .iter()
             .map(|arg| arg.as_ptr())
             .chain([ptr::null()])
+            .collect();
+        let shell_argv = [c"/bin/sh".as_ptr(), path.as_ptr()]
+            .into_iter()
+            .chain(argv[1..].iter().copied())
             .collect();
         let envp = environment
             .iter()
@@ -79,18 +84,30 @@ impl Exec {
             _args: args,
             _env: environment,
             argv,
+            shell_argv,
             envp,
         })
     }
 
     fn start(&self) -> io::Result<()> {
         // SAFETY: pre_exec runs in the child. Both calls are async-signal-safe,
-        // and Exec owns every string in both NUL-terminated pointer arrays.
+        // and Exec owns the dynamic strings in the NUL-terminated arrays.
         unsafe {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
             libc::execve(self.path.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOEXEC) {
+                return Err(error);
+            }
+            // As with execvp, an executable without a recognized format is
+            // passed to the shell with its path and the remaining arguments.
+            libc::execve(
+                c"/bin/sh".as_ptr(),
+                self.shell_argv.as_ptr(),
+                self.envp.as_ptr(),
+            );
         }
         Err(io::Error::last_os_error())
     }
@@ -322,10 +339,17 @@ pub(crate) fn poll_output(
     }
     Ok(std::array::from_fn(|index| {
         let input = fds[2 * index].revents;
-        let output = fds[2 * index + 1].revents;
-        if output & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        let output = fds[2 * index + 1];
+        // macOS also reports POLLNVAL for valid descriptors it cannot
+        // poll, such as /dev/null. Let write decide whether these work.
+        let unpollable = output.revents & libc::POLLNVAL != 0;
+        // SAFETY: F_GETFD only queries this descriptor's flags.
+        let invalid = unpollable && unsafe { libc::fcntl(output.fd, libc::F_GETFD) } == -1;
+        if invalid || output.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
             Ready::Closed
-        } else if output & libc::POLLOUT != 0 {
+        } else if output.revents & libc::POLLOUT != 0
+            || (unpollable && output.events & libc::POLLOUT != 0)
+        {
             Ready::Write
         } else if input != 0 {
             Ready::Read

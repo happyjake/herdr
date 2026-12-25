@@ -8,15 +8,34 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     let candidate = |path: PathBuf| {
-        let path = path.canonicalize()?;
         secret_run::is_executable(&path)?;
-        Ok(path)
+        let absolute = std::path::absolute(path)?;
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            if component == Component::ParentDir {
+                if normalized.parent().is_none() {
+                    continue;
+                }
+                // A link's target can have a different parent. Remove '..'
+                // only after a directory whose final component is not a link.
+                if normalized.file_name().is_some()
+                    && normalized
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_dir())
+                {
+                    normalized.pop();
+                    continue;
+                }
+            }
+            normalized.push(component);
+        }
+        Ok(normalized)
     };
     if program.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -74,6 +93,7 @@ pub(crate) fn run(
                 // have all closed. Let the consumer drain that data.
                 for pipe in streams.iter().filter_map(|stream| stream.pipe.as_ref()) {
                     if secret_run::pipe_has_writer(pipe)? {
+                        finish_ready_output(&mut streams)?;
                         break 'drain;
                     }
                 }
@@ -90,7 +110,9 @@ pub(crate) fn run(
         for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
             match ready {
                 Ready::Read => stream.read()?,
-                Ready::Write => stream.write(index),
+                Ready::Write => {
+                    stream.write(index);
+                }
                 Ready::Closed => stream.close(),
                 Ready::Idle => {}
             }
@@ -98,6 +120,31 @@ pub(crate) fn run(
     }
     drop(streams);
     session.wait()
+}
+
+fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
+    for stream in streams.iter_mut().filter(|stream| stream.pipe.is_some()) {
+        stream.finish();
+    }
+    loop {
+        let ready = secret_run::poll_output(
+            streams
+                .each_ref()
+                .map(|stream| (None, !stream.output.is_empty())),
+            Duration::ZERO,
+        )?;
+        let mut wrote = false;
+        for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
+            match ready {
+                Ready::Write => wrote |= stream.write(index),
+                Ready::Closed => stream.close(),
+                _ => {}
+            }
+        }
+        if !wrote {
+            return Ok(());
+        }
+    }
 }
 
 struct Stream {
@@ -127,10 +174,7 @@ impl Stream {
         };
         let mut buffer = [0; 4096];
         match pipe.read(&mut buffer) {
-            Ok(0) => {
-                self.pipe = None;
-                self.mask.finish(&mut self.output);
-            }
+            Ok(0) => self.finish(),
             Ok(count) => {
                 self.mask.push(&buffer[..count], &mut self.output);
                 wipe(&mut buffer[..count]);
@@ -141,24 +185,35 @@ impl Stream {
         Ok(())
     }
 
-    fn write(&mut self, index: usize) {
+    fn finish(&mut self) {
+        self.pipe = None;
+        self.mask.finish(&mut self.output);
+    }
+
+    fn write(&mut self, index: usize) -> bool {
         match secret_run::write_output(index, &self.output[self.written..]) {
-            Ok(0) => self.close(),
-            Ok(count) => {
+            Ok(count) if count > 0 => {
                 self.written += count;
                 if self.written == self.output.len() {
                     self.output.clear();
                     self.written = 0;
                 }
+                true
             }
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) => {}
+                ) =>
+            {
+                false
+            }
             // Closing only this pipe lets the program see an ordinary EPIPE
             // (or SIGPIPE) and handle it as it normally would.
-            Err(_) => self.close(),
+            _ => {
+                self.close();
+                false
+            }
         }
     }
 
@@ -173,13 +228,35 @@ impl Stream {
 mod tests {
     use super::*;
     use std::{
-        env,
+        env, fs,
         io::{BufRead as _, BufReader, Write as _},
-        os::fd::AsRawFd,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{symlink, PermissionsExt as _},
+        },
         process::{Child, Command, Stdio},
         sync::atomic::{AtomicI32, Ordering},
         thread,
     };
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("secret-run-{:016x}", getrandom::u64().unwrap()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     struct Running(Child);
 
@@ -257,6 +334,19 @@ mod tests {
         command
     }
 
+    fn wrapper_program(program: &OsStr, args: &[&str], cwd: &Path) -> Command {
+        let mut command = wrapper("", cwd);
+        command
+            .env("SECRET_RUN_TEST_PROGRAM", program)
+            .env("SECRET_RUN_TEST_ARGS", serde_json::to_string(args).unwrap());
+        command
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn run_in_subprocess() {
         let Some(script) = env::var_os("SECRET_RUN_TEST_SCRIPT") else {
@@ -275,14 +365,26 @@ mod tests {
                 (name.to_owned(), Password::from_json(&raw).unwrap())
             })
             .collect();
-        let argv = [
-            "sh".into(),
-            "-c".into(),
-            script,
-            "script".into(),
-            "an argument".into(),
-        ];
-        let path = resolve(OsStr::new("./sh"), Path::new("/bin")).unwrap();
+        let (program, argv) = if let Some(program) = env::var_os("SECRET_RUN_TEST_PROGRAM") {
+            let args: Vec<String> =
+                serde_json::from_str(&env::var("SECRET_RUN_TEST_ARGS").unwrap()).unwrap();
+            let argv = std::iter::once(program.clone())
+                .chain(args.into_iter().map(OsString::from))
+                .collect::<Vec<_>>();
+            (program, argv)
+        } else {
+            (
+                "/bin/sh".into(),
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    script,
+                    "script".into(),
+                    "an argument".into(),
+                ],
+            )
+        };
+        let path = resolve(&program, &cwd).unwrap();
         std::process::exit(run(&path, &argv, &cwd, values).unwrap());
     }
 
@@ -312,6 +414,93 @@ mod tests {
     }
 
     #[test]
+    fn starts_the_path_found_on_path_and_preserves_parent_components_after_links() {
+        let scratch = Scratch::new();
+        let target = scratch.0.join("target");
+        write_executable(&target, "#!/bin/sh\nprintf '%s\\n' \"$0\"\n");
+        let commands = scratch.0.join("commands");
+        fs::create_dir(&commands).unwrap();
+        symlink(&target, commands.join("runner")).unwrap();
+
+        let output = wrapper_program(OsStr::new("runner"), &[], &scratch.0)
+            .env("PATH", "./commands/../commands")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().last(), commands.join("runner").to_str());
+
+        let child_dir = commands.join("child");
+        fs::create_dir(&child_dir).unwrap();
+        symlink(&child_dir, scratch.0.join("hop")).unwrap();
+        let through_link = OsStr::new("./hop/../runner");
+        let expected = scratch.0.join("hop/../runner");
+        assert_eq!(resolve(through_link, &scratch.0).unwrap(), expected);
+        let output = wrapper_program(through_link, &[], &scratch.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().last(), expected.to_str());
+    }
+
+    #[test]
+    fn runs_python_with_its_virtual_environment_prefix() {
+        let scratch = Scratch::new();
+        let python = match resolve(OsStr::new("python3"), &scratch.0) {
+            Ok(python) => python,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => panic!("resolving python3: {error}"),
+        };
+        let setup = Command::new(python)
+            .current_dir(&scratch.0)
+            .args(["-m", "venv", "--without-pip", "--symlinks", "environment"])
+            .env_remove("PYTHONHOME")
+            .output()
+            .unwrap();
+        assert!(setup.status.success(), "{setup:?}");
+        let output = wrapper_program(
+            OsStr::new("./environment/bin/python"),
+            &["-c", "import sys; print(sys.prefix)"],
+            &scratch.0,
+        )
+        .env_remove("PYTHONHOME")
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().last(),
+            scratch.0.join("environment").to_str()
+        );
+    }
+
+    #[test]
+    fn runs_an_executable_script_without_a_shebang_with_its_own_arguments() {
+        let scratch = Scratch::new();
+        let script = scratch.0.join("runner");
+        write_executable(
+            &script,
+            r#"
+                [ "$#" = 2 ] && [ "$1" = 'an argument' ] && [ "$2" = '-n' ] || exit 11
+                [ "$(pwd -P)" = "$SECRET_RUN_TEST_CWD" ] || exit 12
+                printf '%s=%s\n' "$0" "$FIRST_VALUE"
+                exit 43
+            "#,
+        );
+        let output = wrapper_program(OsStr::new("./runner"), &["an argument", "-n"], &scratch.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(43), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.ends_with(&format!("{}=••••\n", script.display())),
+            "{stdout}"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    #[test]
     fn streams_both_outputs_before_exit_and_passes_pipe_stdin() {
         let mut running = Running::spawn(&mut wrapper(
             r#"
@@ -335,6 +524,64 @@ mod tests {
         assert!(running.0.try_wait().unwrap().is_none());
         writeln!(stdin, "finish").unwrap();
         assert_eq!(running.wait(), 19);
+    }
+
+    #[test]
+    fn redirects_large_output_to_null_and_regular_files() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("output");
+        let mut statuses = Vec::new();
+        for (stdout_null, stderr_null) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            let mut command = wrapper(
+                r#"
+                    i=0
+                    while [ "$i" -lt 128 ]; do
+                        printf 'out=%01024d:%s\n' 0 "$FIRST_VALUE"
+                        printf 'err=%01024d:%s\n' 0 "$SECOND_VALUE" >&2
+                        i=$((i+1))
+                    done
+                    exit 37
+                "#,
+                &scratch.0,
+            );
+            if stdout_null {
+                command.stdout(Stdio::null());
+            } else if !stderr_null {
+                command.stdout(File::create(&file).unwrap());
+            }
+            if stderr_null {
+                command.stderr(Stdio::null());
+            }
+            let output = command.output().unwrap();
+            statuses.push(output.status.code());
+            if output.status.code() == Some(37) {
+                if !stdout_null {
+                    let stdout = if stderr_null {
+                        String::from_utf8(output.stdout).unwrap()
+                    } else {
+                        fs::read_to_string(&file).unwrap()
+                    };
+                    assert_eq!(
+                        stdout
+                            .matches(&format!("out={}:••••\n", "0".repeat(1024)))
+                            .count(),
+                        128
+                    );
+                }
+                if !stderr_null {
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    assert_eq!(
+                        stderr
+                            .matches(&format!("err={}:••••\n", "0".repeat(1024)))
+                            .count(),
+                        128
+                    );
+                }
+            }
+        }
+        assert_eq!(statuses, [Some(37); 4]);
     }
 
     #[test]
@@ -429,6 +676,36 @@ mod tests {
         assert!(before.elapsed() >= Duration::from_secs(2));
         // The grandchild exits when its input writer goes away.
         drop(running.0.stdin.take());
+    }
+
+    #[test]
+    fn finishes_both_masks_when_inherited_pipes_outlast_the_drain() {
+        let mut running = Running::spawn(&mut wrapper(
+            r#"
+                exec 3<&0
+                ( IFS= read -r line <&3 ) &
+                printf 'stdout ready\nout=test'
+                printf 'stderr ready\nerr=test' >&2
+                exit 29
+            "#,
+            Path::new("/"),
+        ));
+        let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+        let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+        expect_harness_start(&mut stdout);
+        assert_eq!(next_line(&mut stdout), "stdout ready\n");
+        assert_eq!(next_line(&mut stderr), "stderr ready\n");
+        assert_eq!(running.wait(), 29);
+        drop(running.0.stdin.take());
+
+        let mut tail_out = String::new();
+        let mut tail_err = String::new();
+        stdout.read_to_string(&mut tail_out).unwrap();
+        stderr.read_to_string(&mut tail_err).unwrap();
+        assert_eq!(
+            (tail_out.as_str(), tail_err.as_str()),
+            ("out=test", "err=test")
+        );
     }
 
     #[test]
