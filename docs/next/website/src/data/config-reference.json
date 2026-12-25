@@ -1683,6 +1683,18 @@
       ]
     },
     {
+      "id": "private-panes",
+      "title": "Private panes",
+      "keys": [
+        {
+          "key": "private_panes",
+          "type": "table",
+          "default": "{}",
+          "description": "Settings for private panes. Its one key, `launcher`, is the absolute path of the program that lists the agents a private pane can run and prepares their start. Unset (the default) keeps private panes off. Picked up live by server.reload_config."
+        }
+      ]
+    },
+    {
       "id": "advanced",
       "title": "Advanced",
       "keys": [

@@ -209,3 +209,35 @@ verification:
 ```sh
 python3 -m unittest scripts.test_vendor_portable_pty
 ```
+
+## 0006 let a caller require the working directory
+
+status: active
+
+patch: `vendor/patches/portable-pty/0006-require-working-directory.patch`
+
+herdr issue: none
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `portable-pty 0.9.0`
+
+local files:
+
+- `vendor/portable-pty/src/cmdbuilder.rs`
+
+reason: on Unix, `CommandBuilder` silently starts a process in the home folder
+when its working directory is missing. A private pane must not run anywhere but
+the folder it was asked for, so its start has to fail instead. `require_cwd()`
+asks for that; every other caller keeps the fallback.
+
+remove when: upstream `portable-pty` can report a missing working directory
+instead of falling back, or Herdr replaces the Unix PTY backend.
+
+verification:
+
+```sh
+python3 -m unittest scripts.test_vendor_portable_pty
+```

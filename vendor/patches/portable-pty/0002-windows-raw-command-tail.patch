@@ -18,7 +18,7 @@ diff --git a/vendor/portable-pty/src/cmdbuilder.rs b/vendor/portable-pty/src/cmd
 index 0000000..0000000 100644
 --- a/vendor/portable-pty/src/cmdbuilder.rs
 +++ b/vendor/portable-pty/src/cmdbuilder.rs
-@@ -202,6 +202,8 @@ fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
+@@ -202,5 +202,7 @@ fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
  #[cfg_attr(feature = "serde_support", derive(Serialize, Deserialize))]
  pub struct CommandBuilder {
      args: Vec<OsString>,
@@ -26,8 +26,7 @@ index 0000000..0000000 100644
 +    raw_args: Vec<OsString>,
      envs: BTreeMap<OsString, EnvEntry>,
      cwd: Option<OsString>,
-     #[cfg(unix)]
-@@ -215,6 +217,8 @@ impl CommandBuilder {
+@@ -215,5 +217,7 @@ impl CommandBuilder {
      pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
          Self {
              args: vec![program.as_ref().to_owned()],
@@ -35,8 +34,7 @@ index 0000000..0000000 100644
 +            raw_args: Vec::new(),
              envs: get_base_env(),
              cwd: None,
-             #[cfg(unix)]
-@@ -227,6 +231,8 @@ impl CommandBuilder {
+@@ -227,5 +231,7 @@ impl CommandBuilder {
      pub fn from_argv(args: Vec<OsString>) -> Self {
          Self {
              args,
@@ -44,8 +42,7 @@ index 0000000..0000000 100644
 +            raw_args: Vec::new(),
              envs: get_base_env(),
              cwd: None,
-             #[cfg(unix)]
-@@ -254,6 +260,8 @@ impl CommandBuilder {
+@@ -254,5 +260,7 @@ impl CommandBuilder {
      pub fn new_default_prog() -> Self {
          Self {
              args: vec![],
@@ -53,7 +50,6 @@ index 0000000..0000000 100644
 +            raw_args: Vec::new(),
              envs: get_base_env(),
              cwd: None,
-             #[cfg(unix)]
 @@ -287,6 +295,15 @@ impl CommandBuilder {
          }
      }
