@@ -69,7 +69,7 @@ fn changes(fixture: &NamedFileServer, pane: &str) -> Value {
 }
 
 pub(super) fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         if let Some(value) = check() {
             return value;

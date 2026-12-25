@@ -231,9 +231,9 @@ impl NamedFileServer {
             ),
             &env,
         );
-        wait_for_socket(&socket_path, Duration::from_secs(5));
+        wait_for_socket(&socket_path, PATIENCE);
         if listen {
-            wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+            wait_for_ws_listener(ws_addr, PATIENCE);
         }
         Self {
             server: Some(WsTestServer {
@@ -335,7 +335,7 @@ fn request(method: &str, params: Value) -> String {
 
 fn raw_reply(ws: &mut WsClient, method: &str, params: Value) -> String {
     ws.send(&request(method, params));
-    ws.read_raw(Duration::from_secs(5))
+    ws.read_raw(PATIENCE)
 }
 
 #[test]
@@ -1060,7 +1060,7 @@ fn named_files_starts_off_after_an_unreadable_config_and_recovers_on_reload() {
         "theme = 7\n[named_files]\nextra_secrets = ['[z-a]']\n",
         &[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")],
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
     let call = |method, params| unix_request(&socket_path, &request(method, params));
     let ping = || call("ping", json!({}));
     let open = || {

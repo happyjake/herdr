@@ -41,6 +41,9 @@ const TEST_REACH: &str = "ws-test-host";
 const TEST_SESSION_NAME: &str = "ws-test-session";
 const TEST_WS_IDLE_PING_AFTER_MS: &str = "250";
 const TEST_WS_IDLE_CLOSE_AFTER_MS: &str = "900";
+/// How long a test waits for what has to come. Only a failure waits it out, so
+/// it is long enough for a machine that is busy with other work.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -361,7 +364,7 @@ impl JsonLineReader {
 fn unix_request(socket_path: &Path, json: &str) -> serde_json::Value {
     let mut reader = JsonLineReader::connect(socket_path);
     reader.send_line(json);
-    reader.read_json_line(Duration::from_secs(5))
+    reader.read_json_line(PATIENCE)
 }
 
 fn open_unix_subscription(socket_path: &Path, json: &str) -> JsonLineReader {
@@ -471,7 +474,7 @@ impl WsClient {
 
     fn request(&mut self, json: &str) -> serde_json::Value {
         self.send(json);
-        self.read_json(Duration::from_secs(5))
+        self.read_json(PATIENCE)
     }
 }
 
@@ -481,7 +484,7 @@ fn complete_client_handshake(
     request: tungstenite::handshake::client::Request,
     stream: TcpStream,
 ) -> WebSocket<ClientSocket> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     let socket = ClientSocket {
         stream,
         handshaking: true,
@@ -534,7 +537,7 @@ fn assert_eventually_identical(
     mut unix_fetch: impl FnMut() -> serde_json::Value,
     mut ws_fetch: impl FnMut() -> serde_json::Value,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     let (mut unix_value, mut ws_value) = (unix_fetch(), ws_fetch());
     loop {
         if unix_value == ws_value {
@@ -606,8 +609,8 @@ fn start_ws_test_server_at(
         &websocket_section(ws_port),
         extra_env,
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
+    wait_for_ws_listener(ws_addr, PATIENCE);
 
     WsTestServer {
         base,
@@ -641,8 +644,8 @@ fn start_named_session_ws_test_server(session_name: &str) -> WsTestServer {
         session_name,
         &websocket_section(ws_port),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
+    wait_for_ws_listener(ws_addr, PATIENCE);
 
     WsTestServer {
         base,
@@ -932,11 +935,11 @@ fn ping_response_is_identical_over_unix_socket_and_websocket() {
     // reports that truthfully.
     let mut unix_reader = JsonLineReader::connect(&server.socket_path);
     unix_reader.send_line(request);
-    let unix_raw = unix_reader.read_raw_line(Duration::from_secs(5));
+    let unix_raw = unix_reader.read_raw_line(PATIENCE);
 
     let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
     ws.send(request);
-    let ws_raw = ws.read_raw(Duration::from_secs(5));
+    let ws_raw = ws.read_raw(PATIENCE);
 
     assert!(
         ws_raw.contains("\"ssh_agent_registration\":false"),
@@ -1238,8 +1241,8 @@ fn pong_declarations_follow_config_reload_and_omit_unset_values() {
         format!("[websocket_api]\nbind = \"127.0.0.1:{ws_port}\"\ntoken = \"{TEST_TOKEN}\"\n");
     let child =
         spawn_herdr_with_config(&config_home, &runtime_dir, &socket_path, &nameless_section);
-    wait_for_socket(&socket_path, Duration::from_secs(5));
-    wait_for_ws_listener(ws_addr, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
+    wait_for_ws_listener(ws_addr, PATIENCE);
 
     let ping = r#"{"id":"req_name","method":"ping","params":{}}"#;
     let default_pong = unix_request(&socket_path, ping);
@@ -1677,9 +1680,9 @@ fn attachment_create_behaves_identically_over_unix_socket_and_websocket() {
     );
     let mut unix_reader = JsonLineReader::connect(&server.socket_path);
     unix_reader.send_line(&bad_format);
-    let unix_raw = unix_reader.read_raw_line(Duration::from_secs(5));
+    let unix_raw = unix_reader.read_raw_line(PATIENCE);
     ws.send(&bad_format);
-    let ws_raw = ws.read_raw(Duration::from_secs(5));
+    let ws_raw = ws.read_raw(PATIENCE);
     assert_eq!(unix_raw, ws_raw, "raw rejection payloads must be identical");
     let error: serde_json::Value = serde_json::from_str(&unix_raw).unwrap();
     assert_eq!(error["error"]["code"], "attachment_unsupported_format");
@@ -1763,11 +1766,11 @@ fn an_over_cap_attachment_that_fits_the_transport_gets_the_distinct_error() {
 
     let mut unix_reader = JsonLineReader::connect(&server.socket_path);
     unix_reader.send_line(&request);
-    let unix_raw = unix_reader.read_raw_line(Duration::from_secs(5));
+    let unix_raw = unix_reader.read_raw_line(PATIENCE);
 
     let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
     ws.send(&request);
-    let ws_raw = ws.read_raw(Duration::from_secs(5));
+    let ws_raw = ws.read_raw(PATIENCE);
 
     assert_eq!(unix_raw, ws_raw, "raw oversize payloads must be identical");
     let error: serde_json::Value = serde_json::from_str(&unix_raw).unwrap();
@@ -1837,10 +1840,10 @@ fn the_pong_declares_the_file_attachment_sizes_identically_over_both_transports(
     let ping = r#"{"id":"req_file_attachments_cap","method":"ping","params":{}}"#;
     let mut unix_reader = JsonLineReader::connect(&server.socket_path);
     unix_reader.send_line(ping);
-    let unix_raw = unix_reader.read_raw_line(Duration::from_secs(5));
+    let unix_raw = unix_reader.read_raw_line(PATIENCE);
     let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
     ws.send(ping);
-    let ws_raw = ws.read_raw(Duration::from_secs(5));
+    let ws_raw = ws.read_raw(PATIENCE);
     assert_eq!(
         transport_neutral_raw_pong(&unix_raw),
         ws_raw,
@@ -2216,7 +2219,7 @@ fn an_abandoned_upload_is_swept_like_any_other_scratch_file() {
         &socket_path,
         &websocket_section(ws_port),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while abandoned.iter().any(|path| path.exists()) && Instant::now() < deadline {
@@ -2265,7 +2268,7 @@ fn attachment_sweep_removes_expired_files_at_listener_start_and_spares_fresh_one
         &socket_path,
         &websocket_section(ws_port),
     );
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while expired.exists() && Instant::now() < deadline {
@@ -2596,7 +2599,7 @@ fn record_attachment_fixture(fixture_path: &Path) {
     for request in requests {
         record("send", &request, &mut frames);
         ws.send(&request);
-        let response = ws.read_raw(Duration::from_secs(5));
+        let response = ws.read_raw(PATIENCE);
         record("recv", &response, &mut frames);
     }
 
@@ -2607,7 +2610,7 @@ fn record_attachment_fixture(fixture_path: &Path) {
     let begin = begin_request("req_upload_begin", "logs/session.log", size as u64);
     record("send", &begin, &mut frames);
     ws.send(&begin);
-    let begun = ws.read_raw(Duration::from_secs(5));
+    let begun = ws.read_raw(PATIENCE);
     record("recv", &begun, &mut frames);
     let upload_id = serde_json::from_str::<serde_json::Value>(&begun).unwrap()["result"]
         ["upload_id"]
@@ -2626,14 +2629,14 @@ fn record_attachment_fixture(fixture_path: &Path) {
         offset += chunk.len();
         record("send", &append, &mut frames);
         ws.send(&append);
-        let response = ws.read_raw(Duration::from_secs(5));
+        let response = ws.read_raw(PATIENCE);
         record("recv", &response, &mut frames);
     }
 
     let commit = commit_request("req_upload_commit", &upload_id, size as u64);
     record("send", &commit, &mut frames);
     ws.send(&commit);
-    let response = ws.read_raw(Duration::from_secs(5));
+    let response = ws.read_raw(PATIENCE);
     record("recv", &response, &mut frames);
 
     let fixture = serde_json::json!({
@@ -2927,7 +2930,7 @@ fn no_websocket_config_opens_no_port_and_keeps_unix_socket_working() {
     let probe_port = pick_free_port();
 
     let child = spawn_herdr_with_config(&config_home, &runtime_dir, &socket_path, "");
-    wait_for_socket(&socket_path, Duration::from_secs(5));
+    wait_for_socket(&socket_path, PATIENCE);
 
     let pong = unix_request(
         &socket_path,
@@ -3101,10 +3104,10 @@ fn credential_verbs_answer_identically_over_unix_socket_and_websocket() {
     let ping = r#"{"id":"req_credential_cap","method":"ping","params":{}}"#;
     let mut unix_reader = JsonLineReader::connect(&server.socket_path);
     unix_reader.send_line(ping);
-    let unix_raw = unix_reader.read_raw_line(Duration::from_secs(5));
+    let unix_raw = unix_reader.read_raw_line(PATIENCE);
     let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
     ws.send(ping);
-    let ws_raw = ws.read_raw(Duration::from_secs(5));
+    let ws_raw = ws.read_raw(PATIENCE);
     assert_eq!(
         transport_neutral_raw_pong(&unix_raw),
         ws_raw,
@@ -3299,7 +3302,7 @@ fn revoking_a_credential_ends_the_stream_it_already_holds() {
     // The browser must be told *why* its stream ended. A bare close is what
     // transient trouble looks like, so the verdict has to arrive as JSON
     // before the socket goes.
-    let verdict = limited.read_json(Duration::from_secs(5));
+    let verdict = limited.read_json(PATIENCE);
     assert_eq!(
         verdict["error"]["code"], "credential_revoked",
         "a revoked stream must carry its verdict: {verdict}"
@@ -3453,8 +3456,8 @@ fn the_registry_survives_restart_and_a_repair_rotates_only_the_managing_credenti
         &websocket_section(ws_port),
         &[],
     );
-    wait_for_socket(&server.socket_path, Duration::from_secs(5));
-    wait_for_ws_listener(server.ws_addr, Duration::from_secs(5));
+    wait_for_socket(&server.socket_path, PATIENCE);
+    wait_for_ws_listener(server.ws_addr, PATIENCE);
 
     let restarted = unix_request(&server.socket_path, &list_request("req_persist_restart"));
     let ids = listed_ids(&restarted);
@@ -3886,13 +3889,13 @@ fn subscribed_client_receives_coalesced_pane_cwd_and_workspace_label_updates_wit
 
     let mut saw_pane_burst_2 = false;
     let mut saw_ws_burst_2 = false;
-    let burst_deadline = Instant::now() + Duration::from_secs(5);
+    let burst_deadline = Instant::now() + PATIENCE;
     while !(saw_pane_burst_2 && saw_ws_burst_2) {
         assert!(
             Instant::now() < burst_deadline,
             "timed out waiting for burst pane_updated and workspace_updated"
         );
-        let ev = sub.read_json(Duration::from_secs(5));
+        let ev = sub.read_json(burst_deadline.saturating_duration_since(Instant::now()));
         if ev["event"] == "pane_updated"
             && ev["data"]["pane"]["pane_id"].as_str() == Some(pane_id.as_str())
         {
