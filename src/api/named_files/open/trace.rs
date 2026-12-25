@@ -152,6 +152,7 @@ impl Trace {
             return;
         }
         let app = match &self.authority {
+            TraceAuthority::Server(_) if !crate::api::private_panes::held() => None,
             TraceAuthority::Server(slot) => match slot.get() {
                 Some(app) => Some(app),
                 None => return,
@@ -273,7 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn named_file_trace_requires_pane_state_before_recording() {
+    fn named_file_trace_asks_for_pane_state_once_a_private_pane_was_held() {
         let dir = std::env::temp_dir().join(format!("unbound-trace-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let trace = Trace {
@@ -284,7 +285,18 @@ mod tests {
             crate::api::SharedCredentialRegistry::open(dir.join("registry.json")),
         );
         trace.open("pane", "file", "ok", &credential, OpenFacts::default());
-        assert!(!trace.path.exists());
+        let before = std::fs::read(&trace.path).unwrap();
+        assert!(!before.is_empty());
+
+        crate::api::private_panes::PrivatePane::new(
+            crate::api::private_panes::PrivateRig {
+                key: "rig".into(),
+                stays: vec![],
+            },
+            "instance",
+        );
+        trace.open("pane", "file", "ok", &credential, OpenFacts::default());
+        assert_eq!(std::fs::read(&trace.path).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
