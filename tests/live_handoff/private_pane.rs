@@ -365,8 +365,12 @@ fn private_spawn_requires_a_launcher() {
         device_call(&mut ws, "server.private_rigs", json!({}))["result"],
         inventory["result"]
     );
-    let rig = json!({"key":"test","agent":"fixture","model":null,"permissions":["plan"],"ready":false,"reason":"no_pass","stays":[{"who":"provider","keeps":"counts","level":"warn"}]});
-    let current = json!({"version":1,"rigs":[rig],"extension":true});
+    let rig = json!({"key":"test","agent":"fixture","model":null,"permissions":["plan"],"efforts":["low","high"],"ready":false,"reason":"no_pass","stays":[{"who":"provider","keeps":"counts","level":"warn"}]});
+    // A launcher that does not name efforts offers none.
+    let plain = json!({"key":"plain","agent":"fixture","model":"plain","permissions":[],"ready":true,"reason":null,"stays":[]});
+    let current = json!({"version":1,"rigs":[rig, plain],"extension":true});
+    let mut plain = plain;
+    plain["efforts"] = json!([]);
     fs::write(
         &launcher,
         format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", current),
@@ -374,7 +378,7 @@ fn private_spawn_requires_a_launcher() {
     .unwrap();
     assert_eq!(
         ok(address, "server.private_rigs", json!({}))["rigs"],
-        json!([rig])
+        json!([rig, plain])
     );
     let plan = json!({"argv":["/bin/cat"],"env":{},"stays":[]});
     fs::write(
@@ -436,7 +440,7 @@ fn check_rejected_launches(address: SocketAddr, launcher: &Path, base: &Path) {
     };
     let place = base.join("rejected-place-mark");
     fs::create_dir(&place).unwrap();
-    let request = json!({"cwd":place,"permissions":"plan","key":"test"});
+    let request = json!({"cwd":place,"permissions":"plan","effort":"high","key":"test"});
     let malformed = call(
         address,
         "pane.spawn_private",
@@ -459,10 +463,9 @@ fn check_rejected_launches(address: SocketAddr, launcher: &Path, base: &Path) {
     let refusal = call(address, "pane.spawn_private", request.clone());
     assert_eq!(refusal["error"]["code"], "private_rig_not_ready");
     assert_eq!(refusal["error"]["message"], "stale_verdict");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(stdin).unwrap()).unwrap()["permissions"],
-        "plan"
-    );
+    let input = serde_json::from_slice::<Value>(&fs::read(stdin).unwrap()).unwrap();
+    assert_eq!(input["permissions"], "plan");
+    assert_eq!(input["effort"], "high");
     assert_eq!(
         call(address, "server.private_rigs", json!({}))["error"]["code"],
         "private_unavailable"
@@ -1056,7 +1059,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     let input: Value = serde_json::from_slice(&fs::read(base.join("stdin")).unwrap()).unwrap();
     assert_eq!(
         input,
-        json!({"key":"rig","permissions":null,"cwd":cwd.canonicalize().unwrap()})
+        json!({"key":"rig","permissions":null,"effort":null,"cwd":cwd.canonicalize().unwrap()})
     );
     let pane = &spawned["pane_id"];
     let info = ok(address, "pane.get", json!({"pane_id":pane}));

@@ -42,6 +42,11 @@ connections a private target has the same result as a missing target, and
 `server.private_rigs` and `pane.spawn_private` return `private_unavailable`.
 The `private_panes` capability in `ping` describes the server for all callers.
 
+`server.private_rigs` lists the launcher's rigs. Each names the
+`permissions` and the `efforts` it takes, and `pane.spawn_private` accepts one
+word of each list as `permissions` and `effort`. A field that is left out or
+null leaves the agent at its own default.
+
 Private event subjects carry `private: true`. Pane events also carry the
 `private_instance` returned at spawn, including when a close is delivered
 from retained history. A local process positively identified inside the pane

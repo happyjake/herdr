@@ -2724,6 +2724,8 @@ pub struct PrivateSpawnParams {
     pub key: String,
     pub cwd: String,
     pub permissions: Option<String>,
+    /// One of the rig's `efforts`. Left out or null, the agent starts at its own default.
+    pub effort: Option<String>,
     #[serde(default)]
     pub focus: bool,
 }

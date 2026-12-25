@@ -6015,6 +6015,13 @@
             "cwd": {
               "type": "string"
             },
+            "effort": {
+              "description": "One of the rig's `efforts`. Left out or null, the agent starts at its own default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "focus": {
               "default": false,
               "type": "boolean"
@@ -20514,6 +20521,14 @@
           "properties": {
             "agent": {
               "type": "string"
+            },
+            "efforts": {
+              "default": [],
+              "description": "The efforts a start may name, weakest first. Empty means the rig offers no choice.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "key": {
               "type": "string"

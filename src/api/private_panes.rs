@@ -45,6 +45,9 @@ pub struct Rig {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub model: Option<String>,
     pub permissions: Vec<String>,
+    /// The efforts a start may name, weakest first. Empty means the rig offers no choice.
+    #[serde(default)]
+    pub efforts: Vec<String>,
     pub ready: bool,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub reason: Option<Reason>,
@@ -228,10 +231,7 @@ impl LauncherJob {
                         "The working directory was not found.".into(),
                     ));
                 };
-                match self
-                    .config
-                    .plan(&params.key, params.permissions.as_deref(), &cwd)
-                {
+                match self.config.plan(params, &cwd) {
                     Ok(plan) => {
                         params.prepared = Some(Box::new(PreparedSpawn {
                             config: self.config.clone(),
@@ -340,8 +340,7 @@ pub(crate) fn invalid_request_message(method: &str) -> Option<&'static str> {
 impl LauncherConfig {
     fn plan(
         &self,
-        key: &str,
-        permissions: Option<&str>,
+        start: &super::schema::PrivateSpawnParams,
         cwd: &Path,
     ) -> Result<Plan, Option<Reason>> {
         #[derive(Deserialize)]
@@ -350,7 +349,13 @@ impl LauncherConfig {
         }
         let mut command = Command::new(self.program().ok_or(None)?);
         command.arg("plan");
-        let input = serde_json::to_vec(&serde_json::json!({"key":key,"permissions":permissions,"cwd":cwd.to_str().ok_or(None)?})).map_err(|_|None)?;
+        let input = serde_json::to_vec(&serde_json::json!({
+            "key": start.key,
+            "permissions": start.permissions,
+            "effort": start.effort,
+            "cwd": cwd.to_str().ok_or(None)?,
+        }))
+        .map_err(|_| None)?;
         let (status, bytes) =
             super::listing_cache::run_launcher(command, Some(input)).ok_or(None)?;
         if status.code() == Some(3) {
