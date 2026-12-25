@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::named_files::archive_fixtures as fixtures;
 use crate::api::named_files::policy_cache::REFRESH_INTERVAL;
 
 struct TestDir(PathBuf);
@@ -85,6 +86,8 @@ fn named_files_secret_shapes_follow_the_file_through_symlinks() {
         "project/.env.local",
         "project/.env.production",
         "project/certs/server.key",
+        "project/certs/AuthKey_7X2.p8",
+        "project/certs/platform.pk8",
         "project/certs/.pem",
         "project/deploy/prod.pem",
         "project/app.p12",
@@ -824,6 +827,8 @@ fn archive_entries_are_judged_by_their_path_alone() {
         ("app/.env/readme.txt", false, true),
         ("app/env", false, false),
         ("cert.pem", false, true),
+        ("talk.key", false, true),
+        ("push.p8", false, true),
         ("Library/Containers", true, true),
         ("Library/Containers/a/b.txt", false, true),
         ("app/Library/Containers/a/b.txt", false, false),
@@ -879,6 +884,83 @@ fn a_pem_is_judged_by_its_content_only_where_a_pane_named_it() {
         spelling: home.join("certs/../certs/chain.pem"),
     };
     assert!(!policy.allows_file_alias(&file));
+}
+
+#[test]
+fn a_file_is_read_once_for_each_test_its_two_names_ask_for() {
+    let tests = |spelling: &str, canonical: &str| {
+        content_tests(Path::new(spelling), Path::new(canonical)).count()
+    };
+    assert_eq!(tests("/a/chain.pem", "/a/chain.pem"), 1);
+    assert_eq!(tests("/a/talk.key", "/b/other.KEY"), 1);
+    assert_eq!(tests("/a/chain.pem", "/a/talk.key"), 2);
+    assert_eq!(tests("/a/link", "/a/chain.pem"), 1);
+    assert_eq!(tests("/a/notes.txt", "/a/notes.txt"), 0);
+}
+
+#[test]
+fn a_key_is_let_through_only_as_the_keynote_deck_a_pane_named() {
+    let temp = TestDir::new();
+    let home = temp.path();
+    let policy = Policy::new(Some(home.to_owned()), [], &[], &[], []);
+    let write = |name: &str, content: &[u8]| {
+        let path = plant(home, name);
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    let deck = fixtures::zip(&[b"Data/photo.jpg", b"Index/Document.iwa"], 0);
+    let talk = write("talks/Talk.KEY", &deck);
+    for folders in [false, true] {
+        assert!(policy.check_named(&talk, folders).is_ok());
+    }
+    assert!(policy.judge_named_open(&talk).is_ok());
+
+    let key = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    let other_zip = fixtures::zip(&[b"server.key"], 0);
+    for (name, content) in [
+        ("talks/server.key", &key[..]),
+        ("talks/der.key", b"\x30\x82\x04\xa4\x02\x01\x00"),
+        ("talks/empty.key", b""),
+        ("talks/other.key", &other_zip),
+        ("talks/cut.key", &deck[..deck.len() - 30]),
+        // A backup, and names that are secret whatever their ending.
+        ("talks/talk.key.bak", &deck),
+        ("talks/secrets.key", &deck),
+        ("talks/id_rsa.key", &deck),
+        (".ssh/talk.key", &deck),
+        // A `.pem` holds certificates, and no other secret ending is asked.
+        ("talks/talk.pem", &deck),
+        ("talks/talk.p8", &deck),
+        ("talks/talk.p12", &deck),
+    ] {
+        let path = write(name, content);
+        for folders in [false, true] {
+            assert!(policy.check_named(&path, folders).is_err(), "{name}");
+        }
+    }
+
+    // Each name of a link asks for what its own ending does.
+    #[cfg(unix)]
+    for (link, target, allowed) in [
+        ("talks/latest.key", "Talk.KEY", true),
+        ("talks/latest.zip", "Talk.KEY", true),
+        ("talks/latest.pem", "Talk.KEY", false),
+        ("talks/notes.txt", "server.key", false),
+    ] {
+        let link = home.join(link);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert_eq!(
+            policy.check_named(&link, false).is_ok(),
+            allowed,
+            "{link:?}"
+        );
+    }
+
+    // Whatever lists or reads without that judgment refuses a deck too.
+    assert!(policy.check_absolute(&talk).is_err());
+    assert!(policy.judge_open(&talk).is_err());
+    assert!(policy.judge_listing(&talk).is_err());
+    assert!(!policy.allows_canonical(&talk));
 }
 
 #[tokio::test]

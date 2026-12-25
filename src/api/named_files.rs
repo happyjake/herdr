@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../tests/support/named_file_archives.rs"]
+mod archive_fixtures;
 mod changes;
 mod files;
 mod finder;

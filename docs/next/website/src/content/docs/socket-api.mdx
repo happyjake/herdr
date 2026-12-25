@@ -1862,10 +1862,12 @@ The server confirms regular files in its home and temporary directories,
 plus any configured roots. It checks the printed path's resolved spelling
 and the symlink target against the secret list. The list refuses a `.pem`
 unless it is at most 1 MiB, is text to its last byte, and every PEM block in
-it is a `CERTIFICATE`, a `TRUSTED CERTIFICATE`, or an `X509 CRL`. Each request that reads the file
+it is a `CERTIFICATE`, a `TRUSTED CERTIFICATE`, or an `X509 CRL`. It refuses a
+`.key` unless it is a Keynote deck: a zip whose index names
+`Index/Document.iwa`, found within 1 MiB of reading. Each request that reads the file
 checks that again. This holds only for a path the pane printed: file links,
 the tree, the file search, `pane.files`, and `pane.changes` leave every
-`.pem` out without opening it. A relative path is tried
+`.pem` and `.key` out without opening it. A relative path is tried
 in the foreground process's folder first, then the pane's folder. With
 `capabilities.named_files.tree: true`, it can then try up to eight checkout
 roots from the pane's latest reach judgment. It tries the pane's own checkout
@@ -3014,7 +3016,7 @@ whose names are not valid text can show the same `name` with an `id` each.
 An entry whose path inside the archive has a secret's shape has `secret:
 true` and no `id`, and so has everything in a secret folder. Shapes that
 belong to the home folder are tried at the archive's top, and
-`extra_secrets` applies too. Every `.pem` entry is secret. A stored path with `..` is judged as stored,
+`extra_secrets` applies too. Every `.pem` and `.key` entry is secret. A stored path with `..` is judged as stored,
 too: `.ssh/../notes.txt` is secret. So is a path with its backslashes read as
 separators, whatever wrote the archive: `app\.ssh\config` is secret.
 

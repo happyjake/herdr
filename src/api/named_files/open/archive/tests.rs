@@ -1,9 +1,7 @@
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use super::*;
-
-#[path = "../../../../../tests/support/named_file_archives.rs"]
-mod fixtures;
+use crate::api::named_files::archive_fixtures as fixtures;
 
 struct Meter<'a> {
     bytes: Cursor<&'a [u8]>,
