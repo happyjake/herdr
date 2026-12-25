@@ -1152,3 +1152,45 @@ fn named_file_entries_find_a_name_however_its_accents_are_stored() {
     let searched = archive.list(json!({"query":"r\u{e9}sum\u{e9}"}));
     assert_eq!(entry(&top, apart)["id"], entry(&searched, apart)["id"]);
 }
+
+#[test]
+fn folders_and_files_with_chinese_names_are_told_apart_by_their_stored_bytes() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let long =
+        |ending: &[u8]| [&b"\xd6\xd0"[..], &b"\x81\x39\xee\x39".repeat(1000), ending].concat();
+    let (first, second) = (long(b".csv"), long(b".txt"));
+    let stored: [&[u8]; 8] = [
+        // Two folders of which only the second name says that it is Chinese:
+        // the bytes of the first are other letters in UTF-8, and the
+        // characters of the second folder are rare and hold a backslash.
+        b"\xc4\xbf\xc2\xbc/book.txt",
+        b"\xc4\xbf\xc2\xbc/\xd6\xd0\xce\xc4.txt",
+        b"\xdf\\\x84\xd3/book.txt",
+        b"\xdf\\\x84\xd3/\xd6\xd0\xce\xc4.txt",
+        b"\xb1\xb1\x81\\.txt",
+        b"\xb1\xb1\x81\0.txt",
+        &first,
+        &second,
+    ];
+    let archive = Archive::new(&fixture, "names.zip", &fixtures::zip(&stored, 0));
+    let top = archive.list(json!({}));
+    let folders: Vec<_> = top["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["dir"] == true)
+        .collect();
+    assert_eq!(folders.len(), 2, "{top}");
+    for folder in folders {
+        let inside = archive.list(json!({"dir":folder["id"]}));
+        assert_eq!(names(&inside), ["book.txt", "中文.txt"], "{inside}");
+    }
+    // Two of the four differ past what is shown of a name.
+    let files = names(&top).len() - 2;
+    assert_eq!(
+        (files, names(&top).contains(&"北乗.txt")),
+        (4, true),
+        "{top}"
+    );
+}

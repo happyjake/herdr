@@ -265,6 +265,8 @@ pub(crate) fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> 
         String::from_utf8_lossy(&name[..name.len().min(most)])
     } else if let Ok(name) = std::str::from_utf8(name) {
         Cow::Borrowed(name)
+    } else if let Some(text) = chinese(name, most) {
+        Cow::Owned(text)
     } else {
         Cow::Owned(
             name.iter()
@@ -278,6 +280,55 @@ pub(crate) fn decode_name(name: &[u8], flags: u16, most: usize) -> Cow<'_, str> 
                 })
                 .collect(),
         )
+    }
+}
+
+/// A name in GB18030, which Windows writes in China without a word about it, up
+/// to the character that reaches `most` bytes. At least one character has to be
+/// a common Chinese one. In code page 437 its two bytes are lines, Greek letters,
+/// or signs side by side, which no name is made of.
+fn chinese(name: &[u8], most: usize) -> Option<String> {
+    let (mut rest, mut common) = (name, false);
+    while let [lead, others @ ..] = rest {
+        common |= (0xb0..=0xf7).contains(lead) && others.first() >= Some(&0xa1);
+        rest = rest.get(gb18030_len(rest)..)?;
+    }
+    if !common {
+        return None;
+    }
+    let mut text = encoding_rs::GB18030
+        .decode_without_bom_handling_and_without_replacement(name)?
+        .into_owned();
+    text.truncate(text.ceil_char_boundary(most));
+    Some(text)
+}
+
+/// How many bytes the first character of these takes, if they are GB18030.
+fn gb18030_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [..=0x80, ..] | [_] | [] => 1,
+        [_, b'0'..=b'9', ..] => 4,
+        _ => 2,
+    }
+}
+
+/// Turn the backslashes that divide a stored path into slashes. In Chinese a
+/// character can hold the byte of one, and `text`, the path read from these
+/// bytes, then has fewer.
+pub(crate) fn divide_at_backslashes(stored: &mut [u8], text: &str) {
+    let backslashes = |bytes: &[u8]| bytes.iter().filter(|&&byte| byte == b'\\').count();
+    let chinese = backslashes(stored) != backslashes(text.as_bytes());
+    let mut at = 0;
+    while at < stored.len() {
+        let len = if chinese {
+            gb18030_len(&stored[at..])
+        } else {
+            1
+        };
+        if stored[at] == b'\\' {
+            stored[at] = b'/';
+        }
+        at += len;
     }
 }
 

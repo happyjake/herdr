@@ -346,12 +346,8 @@ pub(super) fn entry_path(entry: &Entry<'_>) -> Parsed<EntryPath> {
 fn resolve_entry(entry: &Entry<'_>) -> Parsed<Resolved> {
     let (mut name, mut stored) = (Cow::Borrowed(entry.name), Cow::Borrowed(entry.stored));
     if entry.backslashes {
+        zip::divide_at_backslashes(stored.to_mut(), entry.name);
         name = Cow::Owned(name.replace('\\', "/"));
-        for byte in stored.to_mut() {
-            if *byte == b'\\' {
-                *byte = b'/';
-            }
-        }
     }
     if name.len().max(stored.len()) > MAX_PATH_BYTES {
         return Err(Stop::Limit);

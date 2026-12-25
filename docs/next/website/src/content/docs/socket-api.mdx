@@ -2655,7 +2655,8 @@ available, `size` gives the uncompressed size in bytes and `modified_ms`
 gives Unix milliseconds. Values with magnitude above 2^53 − 1 are omitted.
 ZIP's DOS timestamps are interpreted as UTC. ZIP names use a valid
 Unicode Path extra field when present, then UTF-8 when flagged or valid,
-and code page 437 otherwise. Entry names are display text. Invalid
+then GB18030 when the name is valid in it and holds a common Chinese
+character, and code page 437 otherwise. Entry names are display text. Invalid
 UTF-8, control characters, and bidi controls are replaced with U+FFFD.
 Names are capped at 1,024 UTF-8 bytes. The server reads at
 most 16 MiB of archive bytes and walks at most 16 MiB of inflated tar
