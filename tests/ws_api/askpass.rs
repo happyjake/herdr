@@ -464,7 +464,12 @@ fn open_pane_keeps_working_askpass_after_replacement_and_relocation() {
     let bin = fixture.dir.join("bin");
     fs::create_dir(&bin).unwrap();
     let fake_ssh = bin.join("ssh");
-    fs::write(&fake_ssh, "#!/bin/sh\nprintf '%s\\n' \"$1\"\n").unwrap();
+    let fake_script = if cfg!(target_os = "linux") {
+        "#!/bin/sh\nprintf '%s\\n' \"${DISPLAY-unset}\"\n"
+    } else {
+        "#!/bin/sh\nprintf '%s\\n' \"$1\"\n"
+    };
+    fs::write(&fake_ssh, fake_script).unwrap();
     fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o700)).unwrap();
     let (server, socket) = isolated_server(&fixture, &install, "ask");
     let _stop = StopServer(socket.clone());
@@ -473,21 +478,41 @@ fn open_pane_keeps_working_askpass_after_replacement_and_relocation() {
     let helper = Path::new(&first[0]);
     let call_from_pane = |name: &str| {
         let notice = fixture.dir.join(name);
-        let launched = notice.with_extension("ssh");
         let finished = notice.with_extension("ready");
+        let (ssh_command, launched, expected) = if cfg!(target_os = "linux") {
+            let command_dir = notice.with_extension("command");
+            fs::create_dir(&command_dir).unwrap();
+            fs::write(
+                command_dir.join("argv"),
+                serde_json::to_vec(&("ssh", ["launcher probe"])).unwrap(),
+            )
+            .unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let quote =
+                |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
+            let command = format!(
+                "unset DISPLAY; set +m; FIXTURE_COMMAND={} {} --ignored --exact askpass::real::exec_pane_command",
+                quote(&command_dir),
+                quote(&exe),
+            );
+            (command, command_dir.join("stdout"), "herdr\n")
+        } else {
+            let launched = notice.with_extension("ssh");
+            let command = format!("ssh 'launcher probe' > '{}'", launched.display());
+            (command, launched, "launcher probe\n")
+        };
         pane_command(
             &socket,
             &pane,
             &format!(
-                r#"SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'fixture notice' 2> '{}'; ssh 'launcher probe' > '{}'; : > '{}'"#,
+                r#"SSH_ASKPASS_PROMPT=none "$SSH_ASKPASS" 'fixture notice' 2> '{}'; {ssh_command}; : > '{}'"#,
                 notice.display(),
-                launched.display(),
                 finished.display(),
             ),
         );
         support::wait_for_file(&finished, Duration::from_secs(5));
         assert_eq!(fs::read_to_string(notice).unwrap(), "fixture notice\n");
-        assert_eq!(fs::read_to_string(launched).unwrap(), "launcher probe\n");
+        assert_eq!(fs::read_to_string(launched).unwrap(), expected);
     };
 
     let inode = fs::metadata(&replacement).unwrap().ino();
@@ -952,7 +977,13 @@ fn askpass_launcher_uses_the_controlling_terminal_even_with_redirected_streams()
     symlink(&fixture.helper, &launcher).unwrap();
     let bin = fixture.dir.join("bin");
     fs::create_dir(&bin).unwrap();
-    symlink("/usr/bin/env", bin.join("ssh")).unwrap();
+    let fake = bin.join("ssh");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"${DISPLAY+set}\" ]; then echo set; else echo unset; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let output = fixture.dir.join("output");
     let mut cmd = Command::new("/bin/sh");
     isolate(&mut cmd, &fixture.dir);
@@ -962,8 +993,7 @@ fn askpass_launcher_uses_the_controlling_terminal_even_with_redirected_streams()
         .env("PATH", bin);
     let (status, terminal) = Terminal::spawn(&cmd).finish();
     assert_eq!(status, 0, "{}", String::from_utf8_lossy(&terminal));
-    let env = fs::read_to_string(output).unwrap();
-    assert!(!env.lines().any(|line| line.starts_with("DISPLAY=")));
+    assert_eq!(fs::read_to_string(output).unwrap(), "unset\n");
 }
 
 #[test]

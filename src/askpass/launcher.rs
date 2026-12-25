@@ -28,7 +28,9 @@ pub(crate) fn apply_pane_path(cmd: &mut portable_pty::CommandBuilder) {
     let Some(dir) = INSTALLED.get() else {
         return;
     };
-    let path = cmd.get_env("PATH").unwrap_or(OsStr::new(DEFAULT_PATH));
+    let Some(path) = cmd.get_env("PATH") else {
+        return;
+    };
     if let Ok(path) = env::join_paths(std::iter::once(dir.clone()).chain(env::split_paths(path))) {
         cmd.env("PATH", path);
     }
