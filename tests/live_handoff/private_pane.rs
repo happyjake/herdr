@@ -2,15 +2,112 @@ use super::*;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 
-fn call(socket: &Path, method: &str, params: Value) -> Value {
-    request(
-        socket,
-        json!({"id":"request","method":method,"params":params}),
-    )
+pub(super) fn device(address: SocketAddr, token: &str, private: bool) -> WebSocket<TcpStream> {
+    let mut request = websocket_request(address, token);
+    if private {
+        *request.uri_mut() = format!("ws://{address}/?private=1").parse().unwrap();
+    }
+    let stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    tungstenite::client(request, stream).unwrap().0
 }
 
-fn ok(socket: &Path, method: &str, params: Value) -> Value {
-    let response = call(socket, method, params);
+pub(super) fn device_call(ws: &mut WebSocket<TcpStream>, method: &str, params: Value) -> Value {
+    ws.send(Message::text(
+        json!({"id":"request","method":method,"params":params}).to_string(),
+    ))
+    .unwrap();
+    loop {
+        if let Message::Text(reply) = ws.read().unwrap() {
+            let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+            if reply["id"] == "request" {
+                return reply;
+            }
+        }
+    }
+}
+
+#[test]
+fn private_launcher_access_belongs_to_the_connection() {
+    let home = std::env::temp_dir().join(format!("device-{}", std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let launcher = home.join("launcher");
+    fs::write(&launcher, "#!/bin/sh\necho '{\"version\":1,\"rigs\":[]}'\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let port = unused_local_port();
+    let runtime = home.join("r");
+    let socket = runtime.join("s");
+    let config = format!(
+        "{}\n[private_panes]\nlauncher={launcher:?}\n",
+        websocket_config(port, "test-device")
+    );
+    let h = home.to_str().unwrap();
+    let server = spawn_server_with_config_and_env(
+        &home,
+        &runtime,
+        &socket,
+        &config,
+        &[
+            ("HOME", h),
+            ("TMPDIR", h),
+            ("PATH", "/usr/bin:/bin"),
+            ("XDG_STATE_HOME", h),
+            ("XDG_DATA_HOME", h),
+            ("XDG_CACHE_HOME", h),
+        ],
+    );
+    wait_for_api(&socket, Duration::from_secs(10));
+    let address = ([127, 0, 0, 1], port).into();
+    wait_for_websocket_listener(address, Duration::from_secs(5));
+    let mut old = device(address, "test-device", false);
+    let mut opted_in = device(address, "test-device", true);
+    let inventory = "server.private_rigs";
+    for ws in [&mut old, &mut opted_in] {
+        assert_ok(device_call(
+            ws,
+            "events.subscribe",
+            json!({"subscriptions":[]}),
+        ));
+    }
+    assert_eq!(
+        device_call(&mut opted_in, inventory, json!({}))["result"]["rigs"],
+        json!([])
+    );
+    assert_eq!(
+        device_call(&mut old, inventory, json!({"private":true}))["error"]["code"],
+        "private_unavailable"
+    );
+    assert_eq!(
+        request(
+            &socket,
+            json!({"id":"request","method":inventory,"params":{"private":true}})
+        )["error"]["code"],
+        "private_unavailable"
+    );
+    for mut ws in [old, opted_in] {
+        assert_eq!(
+            device_call(&mut ws, "ping", json!({}))["result"]["capabilities"]["private_panes"],
+            true
+        );
+        ws.close(None).unwrap();
+    }
+    drop(server);
+    fs::remove_dir_all(home).unwrap();
+}
+
+const TOKEN: &str = "local-test-token";
+
+fn call(address: SocketAddr, method: &str, params: Value) -> Value {
+    let mut ws = device(address, TOKEN, true);
+    let response = device_call(&mut ws, method, params);
+    let _ = ws.close(None);
+    response
+}
+
+fn ok(address: SocketAddr, method: &str, params: Value) -> Value {
+    let response = call(address, method, params);
     assert!(response.get("result").is_some(), "{method}: {response}");
     response["result"].clone()
 }
@@ -23,6 +120,7 @@ fn private_spawn_requires_a_launcher() {
     let socket = runtime.join("s");
     let home = base.to_str().unwrap();
     let port = unused_local_port();
+    let address = ([127, 0, 0, 1], port).into();
     let ws_config = websocket_config(port, "local-test-token");
     let mut server = spawn_server_with_config_and_env(
         &base.join("config"),
@@ -39,9 +137,11 @@ fn private_spawn_requires_a_launcher() {
         ],
     );
     wait_for_api(&socket, Duration::from_secs(10));
-    let response = request(
-        &socket,
-        serde_json::json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"test","cwd":home}}),
+    wait_for_websocket_listener(address, Duration::from_secs(5));
+    let response = call(
+        address,
+        "pane.spawn_private",
+        json!({"key":"test","cwd":home}),
     );
     assert_eq!(response["error"]["code"], "private_unavailable");
     let launcher = base.join("launcher");
@@ -60,29 +160,15 @@ fn private_spawn_requires_a_launcher() {
         &socket,
         serde_json::json!({"id":"reload","method":"server.reload_config","params":{}}),
     ));
-    let inventory = request(
-        &socket,
-        serde_json::json!({"id":"rigs","method":"server.private_rigs","params":{}}),
-    );
+    let inventory = call(address, "server.private_rigs", json!({}));
     let ping = request(
         &socket,
         serde_json::json!({"id":"ping","method":"ping","params":{}}),
     );
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
     wait_for_websocket_listener(address, Duration::from_secs(5));
-    let mut ws = websocket_connect(address, "local-test-token");
-    let ws_call = |ws: &mut WebSocket<TcpStream>, method: &str, params: Value| {
-        ws.send(Message::text(
-            json!({"id":"ws","method":method,"params":params}).to_string(),
-        ))
-        .unwrap();
-        let Message::Text(reply) = ws.read().unwrap() else {
-            panic!("missing reply")
-        };
-        serde_json::from_str::<Value>(reply.as_str()).unwrap()
-    };
+    let mut ws = device(address, TOKEN, true);
     assert_eq!(
-        ws_call(&mut ws, "server.private_rigs", json!({}))["result"],
+        device_call(&mut ws, "server.private_rigs", json!({}))["result"],
         inventory["result"]
     );
     let rig = json!({"key":"test","agent":"fixture","model":null,"permissions":["plan"],"ready":false,"reason":"no_pass","stays":[{"who":"provider","keeps":"counts","level":"warn"}]});
@@ -93,7 +179,7 @@ fn private_spawn_requires_a_launcher() {
     )
     .unwrap();
     assert_eq!(
-        ok(&socket, "server.private_rigs", json!({}))["rigs"],
+        ok(address, "server.private_rigs", json!({}))["rigs"],
         json!([rig])
     );
     let plan = json!({"argv":["/bin/cat"],"env":{},"stays":[]});
@@ -102,24 +188,29 @@ fn private_spawn_requires_a_launcher() {
         format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", plan),
     )
     .unwrap();
-    let spawned = ws_call(
+    let spawned = device_call(
         &mut ws,
         "pane.spawn_private",
         json!({"key":"test","cwd":base,"focus":true}),
     );
     let id = spawned["result"]["pane_id"].as_str().unwrap();
     let instance = spawned["result"]["private_instance"].as_str().unwrap();
+    let current = request(
+        &socket,
+        json!({"id":"current","method":"pane.current","params":{}}),
+    );
+    assert_eq!(current["error"]["code"], "pane_not_found");
     assert_eq!(
-        ok(&socket, "pane.get", json!({"pane_id":id}))["pane"]["private_instance"],
+        ok(address, "pane.get", json!({"pane_id":id}))["pane"]["private_instance"],
         instance
     );
     assert_eq!(
-        ok(&socket, "session.snapshot", json!({}))["snapshot"]["focused_pane_id"],
+        ok(address, "session.snapshot", json!({}))["snapshot"]["focused_pane_id"],
         id
     );
-    ok(&socket, "pane.close", json!({"pane_id":id}));
+    ok(address, "pane.close", json!({"pane_id":id}));
     ws.close(None).unwrap();
-    check_rejected_launches(&socket, &launcher, &base);
+    check_rejected_launches(address, &launcher, &base);
     assert_ok(request(
         &socket,
         serde_json::json!({"id":"stop","method":"server.stop","params":{}}),
@@ -134,22 +225,20 @@ fn private_spawn_requires_a_launcher() {
     assert_eq!(ping["result"]["capabilities"]["private_panes"], true);
 }
 
-fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
-    let before = ok(socket, "session.snapshot", json!({}))["snapshot"].clone();
-    let mut events = UnixStream::connect(socket).unwrap();
-    events
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    writeln!(events,"{}",json!({"id":"events","method":"events.subscribe","params":{"live_only":true,"subscriptions":[{"type":"workspace.created"},{"type":"tab.created"},{"type":"pane.created"}]}})).unwrap();
-    let mut events = BufReader::new(events).lines();
-    let mut next_event =
-        || serde_json::from_str::<Value>(&events.next().unwrap().unwrap()).unwrap();
-    assert!(next_event().get("result").is_some());
+fn check_rejected_launches(address: SocketAddr, launcher: &Path, base: &Path) {
+    let before = ok(address, "session.snapshot", json!({}))["snapshot"].clone();
+    let mut events = device(address, TOKEN, true);
+    assert!(device_call(&mut events, "events.subscribe", json!({"live_only":true,"subscriptions":[{"type":"workspace.created"},{"type":"tab.created"},{"type":"pane.created"}]})).get("result").is_some());
+    let mut next_event = || loop {
+        if let Message::Text(text) = events.read().unwrap() {
+            break serde_json::from_str::<Value>(&text).unwrap();
+        }
+    };
     let place = base.join("rejected-place-mark");
     fs::create_dir(&place).unwrap();
     let request = json!({"cwd":place,"permissions":"plan","key":"test"});
     let malformed = call(
-        socket,
+        address,
         "pane.spawn_private",
         json!({"key":"test","cwd":place,"focus":"rejected-place-mark"}),
     );
@@ -167,7 +256,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
         ),
     )
     .unwrap();
-    let refusal = call(socket, "pane.spawn_private", request.clone());
+    let refusal = call(address, "pane.spawn_private", request.clone());
     assert_eq!(refusal["error"]["code"], "private_rig_not_ready");
     assert_eq!(refusal["error"]["message"], "stale_verdict");
     assert_eq!(
@@ -175,7 +264,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
         "plan"
     );
     assert_eq!(
-        call(socket, "server.private_rigs", json!({}))["error"]["code"],
+        call(address, "server.private_rigs", json!({}))["error"]["code"],
         "private_unavailable"
     );
     for body in [
@@ -190,7 +279,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
         ),
     ] {
         fs::write(launcher, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let failure = call(socket, "pane.spawn_private", request.clone());
+        let failure = call(address, "pane.spawn_private", request.clone());
         assert_eq!(failure["error"]["code"], "private_unavailable");
         assert!(!failure.to_string().contains("rejected-place-mark"));
     }
@@ -202,10 +291,10 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
     assert_ne!(unsafe { libc::kill(timed_pid, 0) }, 0);
     fs::remove_dir(&place).unwrap();
     assert_eq!(
-        call(socket, "pane.spawn_private", request)["error"]["code"],
+        call(address, "pane.spawn_private", request)["error"]["code"],
         "cwd_not_found"
     );
-    let after = ok(socket, "session.snapshot", json!({}))["snapshot"].clone();
+    let after = ok(address, "session.snapshot", json!({}))["snapshot"].clone();
     for field in [
         "panes",
         "tabs",
@@ -234,7 +323,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
     )
     .unwrap();
     let spawned = ok(
-        socket,
+        address,
         "pane.spawn_private",
         json!({"key":"control","cwd":base}),
     );
@@ -250,7 +339,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
             assert_eq!(object["private_instance"], spawned["private_instance"]);
         }
     }
-    ok(socket, "pane.close", json!({"pane_id":spawned["pane_id"]}));
+    ok(address, "pane.close", json!({"pane_id":spawned["pane_id"]}));
 }
 
 fn disk_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -265,6 +354,66 @@ fn disk_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         }
     }
     files
+}
+
+fn media_ticket(address: SocketAddr, pane: &Value, directory: &Path, name: &str) -> (Value, Value) {
+    let mut track = fs::File::create(directory.join(name)).unwrap();
+    track
+        .write_all(include_bytes!("../ws_api/named_files/fixtures/id3.mp3"))
+        .unwrap();
+    track.set_len(64 * 1024 * 1024).unwrap();
+    drop(track);
+    ok(
+        address,
+        "pane.send_input",
+        json!({"pane_id":pane,"text":format!("printf '%s\\n' ./{name}"),"keys":["Enter"]}),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    let file = loop {
+        ok(
+            address,
+            "pane.read",
+            json!({"pane_id":pane,"source":"recent","named_files":true}),
+        );
+        let files = ok(address, "pane.files", json!({"pane_id":pane}));
+        if let Some(file) = files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+        {
+            break file["id"].clone();
+        }
+        assert!(Instant::now() < until, "{files}");
+        thread::sleep(Duration::from_millis(25));
+    };
+    let version = ok(
+        address,
+        "pane.file.stat",
+        json!({"pane_id":pane,"file_id":file}),
+    )["version"]
+        .clone();
+    let params = json!({"pane_id":pane,"file_id":file,"version":version});
+    (ok(address, "pane.file.ticket", params.clone()), params)
+}
+
+fn fetch_ticket(address: SocketAddr, ticket: &Value, verb: &str) -> (String, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "{verb} {} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ticket["path"].as_str().unwrap()
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut headers).unwrap() > 0);
+    }
+    (headers, reader)
 }
 
 #[test]
@@ -284,7 +433,10 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let runtime = base.join("r");
     let socket = runtime.join("s");
-    let config = format!("onboarding=false\n[private_panes]\nlauncher={launcher:?}\n");
+    let port = unused_local_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let ws_config = websocket_config(port, TOKEN);
+    let config = format!("{ws_config}\n[private_panes]\nlauncher={launcher:?}\n");
     let home = base.to_str().unwrap();
     let start = || {
         let server = spawn_server_with_config_and_env(
@@ -306,7 +458,7 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
     };
     let mut old = start();
     let pane = ok(
-        &socket,
+        address,
         "pane.spawn_private",
         json!({"key":"test","cwd":base}),
     )["pane_id"]
@@ -314,7 +466,7 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         let read = ok(
-            &socket,
+            address,
             "pane.read",
             json!({"pane_id":pane,"source":"recent"}),
         );
@@ -343,13 +495,13 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
         .parse::<i32>()
         .unwrap();
     let upload = ok(
-        &socket,
+        address,
         "attachment.create",
         json!({"for_pane":pane,"name":"file","bytes_b64":"eA=="}),
     );
     let file = PathBuf::from(upload["path"].as_str().unwrap());
     let partial = ok(
-        &socket,
+        address,
         "attachment.begin",
         json!({"for_pane":pane,"name":"unfinished","size":2}),
     );
@@ -368,14 +520,14 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
         thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(fs::read(&file).unwrap(), b"x");
-    assert!(ok(&socket, "pane.list", json!({}))["panes"]
+    assert!(ok(address, "pane.list", json!({}))["panes"]
         .as_array()
         .unwrap()
         .is_empty());
-    ok(&socket, "workspace.create", json!({"cwd":base}));
+    ok(address, "workspace.create", json!({"cwd":base}));
     assert_eq!(
         call(
-            &socket,
+            address,
             "attachment.create",
             json!({"for_pane":pane,"name":"old-target","bytes_b64":"eA=="})
         )["error"]["code"],
@@ -383,13 +535,16 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
     );
     assert_eq!(
         call(
-            &socket,
+            address,
             "attachment.commit",
             json!({"upload_id":partial["upload_id"],"size":0})
         )["error"]["code"],
         "attachment_unknown_upload"
     );
-    ok(&socket, "server.stop", json!({}));
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
     replacement.child.wait().unwrap();
     drop(replacement);
     fs::File::open(&file)
@@ -402,7 +557,10 @@ fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
         assert!(Instant::now() < until, "expired attachment survived");
         thread::sleep(Duration::from_millis(30));
     }
-    ok(&socket, "server.stop", json!({}));
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
     sweeping.child.wait().unwrap();
     drop(sweeping);
     fs::remove_dir_all(base).unwrap();
@@ -440,7 +598,10 @@ fn trace_arm(private: bool) {
     )
     .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let config=format!("onboarding=false\n[private_panes]\nlauncher={launcher:?}\n[experimental]\npane_history=true\n[named_files]\nextra_roots=[{base:?}]\n");
+    let port = unused_local_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let ws_config = websocket_config(port, TOKEN);
+    let config=format!("{ws_config}\n[private_panes]\nlauncher={launcher:?}\n[experimental]\npane_history=true\n[named_files]\nextra_roots=[{base:?}]\n");
     let runtime = home.join("r");
     let socket = runtime.join("s");
     let root = home.to_str().unwrap();
@@ -460,24 +621,24 @@ fn trace_arm(private: bool) {
     );
     wait_for_api(&socket, Duration::from_secs(10));
     let ordinary = ok(
-        &socket,
+        address,
         "workspace.create",
         json!({"cwd":base,"focus":true}),
     );
     let pane = if private {
         ok(
-            &socket,
+            address,
             "pane.spawn_private",
             json!({"key":"test","cwd":work}),
         )["pane_id"]
             .clone()
     } else {
-        ok(&socket,"layout.apply",json!({"workspace_id":ordinary["workspace"]["workspace_id"],"root":{"type":"pane","cwd":work,"command":argv}}))["layout"]["focused_pane_id"].clone()
+        ok(address,"layout.apply",json!({"workspace_id":ordinary["workspace"]["workspace_id"],"root":{"type":"pane","cwd":work,"command":argv}}))["layout"]["focused_pane_id"].clone()
     };
     let target = pane.as_str().unwrap();
     reporter.wait_until_started(Duration::from_secs(10));
     let until = Instant::now() + Duration::from_secs(10);
-    while ok(&socket, "pane.get", json!({"pane_id":pane}))["pane"]["agent"] != "claude" {
+    while ok(address, "pane.get", json!({"pane_id":pane}))["pane"]["agent"] != "claude" {
         assert!(
             Instant::now() < until,
             "stand-in did not register in the pane"
@@ -497,11 +658,11 @@ fn trace_arm(private: bool) {
     let deadline = Instant::now() + Duration::from_secs(12);
     let file_id = loop {
         let read = ok(
-            &socket,
+            address,
             "pane.read",
             json!({"pane_id":pane,"source":"recent","format":"text","named_files":true}),
         );
-        let files = ok(&socket, "pane.files", json!({"pane_id":pane}));
+        let files = ok(address, "pane.files", json!({"pane_id":pane}));
         if let Some(entry) = files["files"]
             .as_array()
             .unwrap()
@@ -518,31 +679,31 @@ fn trace_arm(private: bool) {
         thread::sleep(Duration::from_millis(60));
     };
     ok(
-        &socket,
+        address,
         "pane.file.open",
         json!({"pane_id":pane,"file_id":file_id}),
     );
     assert_eq!(
-        ok(&socket, "pane.get", json!({"pane_id":pane}))["pane"]["agent_session"]["value"],
+        ok(address, "pane.get", json!({"pane_id":pane}))["pane"]["agent_session"]["value"],
         "session-mark-491"
     );
     ok(
-        &socket,
+        address,
         "pane.rename",
         json!({"pane_id":pane,"label":"label-mark-403"}),
     );
     ok(
-        &socket,
+        address,
         "pane.set_pinned",
         json!({"pane_id":pane,"pinned":true}),
     );
     ok(
-        &socket,
+        address,
         "pane.set_flag",
         json!({"pane_id":pane,"note":"note-mark-973"}),
     );
     let file = ok(
-        &socket,
+        address,
         "attachment.create",
         json!({"for_pane":pane,"name":"upload-mark-721","bytes_b64":"dXBsb2FkLW1hcmstNzIx"}),
     );
@@ -583,8 +744,11 @@ fn trace_arm(private: bool) {
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
     }
-    ok(&socket, "pane.close", json!({"pane_id":pane}));
-    ok(&socket, "server.stop", json!({}));
+    ok(address, "pane.close", json!({"pane_id":pane}));
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
     server.child.wait().unwrap();
     drop(server);
     let opened = fs::read_to_string(config_dir.join("named-files.log")).unwrap_or_default();
@@ -654,12 +818,15 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let runtime = base.join("r");
     let socket = runtime.join("s");
+    let port = unused_local_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let ws_config = websocket_config(port, TOKEN);
     let home = base.to_str().unwrap();
     let mut server = spawn_server_with_config_and_env(
         &base,
         &runtime,
         &socket,
-        &format!("onboarding = false\n[private_panes]\nlauncher = {launcher:?}\n"),
+        &format!("{ws_config}\n[private_panes]\nlauncher = {launcher:?}\n"),
         &[
             ("HOME", home),
             ("TMPDIR", home),
@@ -671,7 +838,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     );
     wait_for_api(&socket, Duration::from_secs(10));
     let spawned = ok(
-        &socket,
+        address,
         "pane.spawn_private",
         json!({"key":"rig","cwd":cwd}),
     );
@@ -686,7 +853,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         json!({"key":"rig","permissions":null,"cwd":cwd.canonicalize().unwrap()})
     );
     let pane = &spawned["pane_id"];
-    let info = ok(&socket, "pane.get", json!({"pane_id":pane}));
+    let info = ok(address, "pane.get", json!({"pane_id":pane}));
     assert_eq!(info["pane"]["private"], true);
     assert_eq!(info["pane"]["private_instance"], instance);
     assert_eq!(
@@ -698,14 +865,14 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         ("tab.get", "tab_id", "tab"),
     ] {
         assert_eq!(
-            ok(&socket, method, json!({(key):spawned[key]}))[kind]["private"],
+            ok(address, method, json!({(key):spawned[key]}))[kind]["private"],
             true
         );
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     let folder = loop {
         let read = ok(
-            &socket,
+            address,
             "pane.read",
             json!({"pane_id":pane,"source":"recent_unwrapped","format":"text"}),
         );
@@ -731,26 +898,51 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     );
     assert_ne!(folder.file_name().unwrap().to_str().unwrap(), instance);
     let upload = ok(
-        &socket,
+        address,
         "attachment.create",
         json!({"for_pane":pane,"name":"attached","bytes_b64":"d29ya3M="}),
     );
     let file = PathBuf::from(upload["path"].as_str().unwrap());
     let begin = ok(
-        &socket,
+        address,
         "attachment.begin",
         json!({"for_pane":pane,"name":"partial","size":6}),
     );
     let handle = &begin["upload_id"];
-    ok(
+    assert_ok(request(
         &socket,
-        "attachment.append",
-        json!({"upload_id":handle,"offset":0,"bytes_b64":"YWJj"}),
-    );
+        json!({"id":"append","method":"attachment.append","params":{"upload_id":handle,"offset":0,"bytes_b64":"YWJj"}}),
+    ));
     assert_eq!(fs::read(&file).unwrap(), b"works");
-    let ordinary = ok(&socket, "workspace.create", json!({"cwd":base}));
+    let ordinary = ok(address, "workspace.create", json!({"cwd":base}));
     assert!(ordinary["root_pane"].get("private_instance").is_none());
     let other = &ordinary["root_pane"]["pane_id"];
+    let (ordinary_ticket, _) = media_ticket(address, other, &base, "ordinary-sample.mp3");
+    let (private_ticket, params) = media_ticket(address, pane, &cwd, "private-sample.mp3");
+    let mut legacy = device(address, TOKEN, false);
+    let mut absent = params.clone();
+    absent["pane_id"] = json!("absent");
+    let missing = device_call(&mut legacy, "pane.file.ticket", absent);
+    assert!(missing.get("error").is_some());
+    assert_eq!(
+        device_call(&mut legacy, "pane.file.ticket", params.clone()),
+        missing
+    );
+    let renew =
+        json!({"pane_id":pane,"file_id":params["file_id"],"ticket":private_ticket["ticket"]});
+    let mut absent_renew = renew.clone();
+    absent_renew["pane_id"] = json!("absent");
+    let missing = device_call(&mut legacy, "pane.file.ticket", absent_renew);
+    assert!(missing.get("error").is_some());
+    assert_eq!(device_call(&mut legacy, "pane.file.ticket", renew), missing);
+    legacy.close(None).unwrap();
+    for ticket in [&ordinary_ticket, &private_ticket] {
+        let (headers, _) = fetch_ticket(address, ticket, "HEAD");
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("Cache-Control: no-store")));
+    }
     let plugin = base.join("plugin");
     fs::create_dir(&plugin).unwrap();
     fs::write(
@@ -768,12 +960,12 @@ command = ["/bin/cat"]
 "#,
     )
     .unwrap();
-    ok(&socket, "plugin.link", json!({"path":plugin}));
-    ok(&socket, "pane.focus", json!({"pane_id":pane}));
-    for placement in ["tab", "split", "zoomed", "overlay"] {
+    ok(address, "plugin.link", json!({"path":plugin}));
+    ok(address, "pane.focus", json!({"pane_id":pane}));
+    for placement in ["tab", "split", "zoomed", "overlay", "popup"] {
         assert_eq!(
             call(
-                &socket,
+                address,
                 "plugin.pane.open",
                 json!({"plugin_id":"example.pane","entrypoint":"example","placement":placement})
             )["error"]["code"],
@@ -809,23 +1001,23 @@ command = ["/bin/cat"]
         ),
     ] {
         assert_eq!(
-            call(&socket, method, params)["error"]["code"],
+            call(address, method, params)["error"]["code"],
             "private_pane",
             "{method}"
         );
     }
     ok(
-        &socket,
+        address,
         "pane.set_flag",
         json!({"pane_id":pane,"note":"handoff-note-82"}),
     );
     ok(
-        &socket,
+        address,
         "pane.rename",
         json!({"pane_id":pane,"label":"handoff-label-23"}),
     );
     let sibling = ok(
-        &socket,
+        address,
         "pane.spawn_private",
         json!({"key":"rig","cwd":cwd}),
     );
@@ -833,7 +1025,7 @@ command = ["/bin/cat"]
     assert_ne!(sibling_instance, instance);
     let sibling = &sibling["pane_id"];
     let sibling_file = ok(
-        &socket,
+        address,
         "attachment.create",
         json!({"for_pane":sibling,"name":"sibling","bytes_b64":"eA=="}),
     );
@@ -849,10 +1041,9 @@ command = ["/bin/cat"]
     )
     .unwrap();
     fs::set_permissions(&importer, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(call(
+    assert!(request(
         &socket,
-        "server.live_handoff",
-        json!({"import_exe":importer})
+        json!({"id":"handoff","method":"server.live_handoff","params":{"import_exe":importer}})
     )
     .get("error")
     .is_some());
@@ -868,17 +1059,21 @@ command = ["/bin/cat"]
         ),
     )
     .unwrap();
-    ok(
+    assert_ok(request(
         &socket,
-        "server.live_handoff",
-        json!({"import_exe":importer}),
-    );
+        json!({"id":"handoff","method":"server.live_handoff","params":{"import_exe":importer}}),
+    ));
     server.child.wait().unwrap();
     wait_for_api(&socket, Duration::from_secs(10));
-    let restored = ok(&socket, "pane.get", json!({"pane_id":pane}));
+    for ticket in [&ordinary_ticket, &private_ticket] {
+        assert!(fetch_ticket(address, ticket, "HEAD")
+            .0
+            .starts_with("HTTP/1.1 404"));
+    }
+    let restored = ok(address, "pane.get", json!({"pane_id":pane}));
     assert_eq!(restored["pane"]["private_rig"], info["pane"]["private_rig"]);
     assert_eq!(restored["pane"]["private_instance"], instance);
-    let snapshot = ok(&socket, "session.snapshot", json!({}));
+    let snapshot = ok(address, "session.snapshot", json!({}));
     let panes = snapshot["snapshot"]["panes"].as_array().unwrap();
     for (id, expected) in [(pane, instance), (sibling, sibling_instance)] {
         assert_eq!(
@@ -889,42 +1084,99 @@ command = ["/bin/cat"]
     assert!(folder.is_dir());
     assert_eq!(fs::read(&file).unwrap(), b"works");
     ok(
-        &socket,
+        address,
         "attachment.append",
         json!({"upload_id":handle,"offset":3,"bytes_b64":"ZGVm"}),
     );
-    let committed = ok(
+    let committed = request(
         &socket,
-        "attachment.commit",
-        json!({"upload_id":handle,"size":6}),
-    );
+        json!({"id":"commit","method":"attachment.commit","params":{"upload_id":handle,"size":6}}),
+    )["result"]
+        .clone();
     let committed = PathBuf::from(committed["path"].as_str().unwrap());
     fs::remove_file(&launcher).unwrap();
-    assert!(ok(&socket, "ping", json!({}))["capabilities"]
+    assert!(ok(address, "ping", json!({}))["capabilities"]
         .get("private_panes")
         .is_none());
     assert_eq!(
-        ok(&socket, "pane.get", json!({"pane_id":pane}))["pane"]["private"],
+        ok(address, "pane.get", json!({"pane_id":pane}))["pane"]["private"],
         true
     );
     assert_eq!(fs::read(&committed).unwrap(), b"abcdef");
     let begin = ok(
-        &socket,
+        address,
         "attachment.begin",
         json!({"for_pane":pane,"name":"unfinished","size":6}),
     );
     let handle = &begin["upload_id"];
-    ok(&socket, "pane.close", json!({"pane_id":pane}));
+    let (new_ticket, _) = media_ticket(address, pane, &cwd, "private-sample.mp3");
+    let (control_ticket, _) = media_ticket(address, other, &base, "ordinary-sample.mp3");
+    let (headers, mut stream) = fetch_ticket(address, &new_ticket, "GET");
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("Cache-Control: no-store")));
+    let mut first = [0u8; 16];
+    stream.read_exact(&mut first).unwrap();
+    let mut stalled = Vec::new();
+    while fetch_ticket(address, &control_ticket, "HEAD")
+        .0
+        .starts_with("HTTP/1.1 200")
+    {
+        let (headers, blocked) = fetch_ticket(address, &new_ticket, "GET");
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        stalled.push(blocked);
+        assert!(stalled.len() < 32, "test did not fill the HTTP read slots");
+    }
+    assert!(fetch_ticket(address, &control_ticket, "HEAD")
+        .0
+        .starts_with("HTTP/1.1 503"));
+    // Let the receivers' windows fill while the readers still own every slot.
+    thread::sleep(Duration::from_millis(500));
+    assert!(fetch_ticket(address, &control_ticket, "HEAD")
+        .0
+        .starts_with("HTTP/1.1 503"));
+    ok(address, "pane.close", json!({"pane_id":pane}));
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut controls = Vec::new();
+    while controls.len() < stalled.len() + 1 {
+        let (headers, control) = fetch_ticket(address, &control_ticket, "GET");
+        if headers.starts_with("HTTP/1.1 200") {
+            controls.push(control);
+            continue;
+        }
+        assert!(headers.starts_with("HTTP/1.1 503"));
+        assert!(
+            Instant::now() < until,
+            "closing the pane did not release the stalled HTTP reads"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(controls);
+    assert!(fetch_ticket(address, &new_ticket, "HEAD")
+        .0
+        .starts_with("HTTP/1.1 404"));
+    let mut received = first.len();
+    let mut bytes = [0; 8192];
+    loop {
+        match stream.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(n) => received += n,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("draining the closed private response: {e}"),
+        }
+    }
+    assert!(received < 64 * 1024 * 1024);
     assert!(!file.exists());
     assert!(!committed.exists());
     assert_eq!(fs::read(&sibling_file).unwrap(), b"x");
     ok(
-        &socket,
+        address,
         "pane.send_keys",
         json!({"pane_id":sibling,"keys":["ctrl+d"]}),
     );
     let until = Instant::now() + Duration::from_secs(5);
-    while call(&socket, "pane.get", json!({"pane_id":sibling}))
+    while call(address, "pane.get", json!({"pane_id":sibling}))
         .get("result")
         .is_some()
     {
@@ -937,7 +1189,7 @@ command = ["/bin/cat"]
     assert!(!sibling_file.exists());
     assert_eq!(
         call(
-            &socket,
+            address,
             "attachment.create",
             json!({"for_pane":pane,"bytes_b64":"YQ==","name":"gone"})
         )["error"]["code"],
@@ -951,6 +1203,9 @@ command = ["/bin/cat"]
         for mark in [
             "handoff-label-23",
             "handoff-note-82",
+            "private-sample.mp3",
+            private_ticket["ticket"].as_str().unwrap(),
+            new_ticket["ticket"].as_str().unwrap(),
             instance,
             sibling_instance,
         ] {
@@ -965,12 +1220,15 @@ command = ["/bin/cat"]
         ("attachment.commit", json!({"upload_id":handle,"size":3})),
     ] {
         assert_eq!(
-            call(&socket, method, params)["error"]["code"],
+            call(address, method, params)["error"]["code"],
             "attachment_unknown_upload"
         );
     }
     assert!(!folder.exists());
-    ok(&socket, "server.stop", json!({}));
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
     let replacement = fs::read_to_string(replacement_pid)
         .unwrap()
         .trim()

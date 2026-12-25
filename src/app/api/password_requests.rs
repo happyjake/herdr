@@ -16,6 +16,7 @@ impl App {
             .workspaces
             .iter()
             .enumerate()
+            .filter(|(ws, _)| self.workspace_visible(*ws))
             .find_map(|(ws_idx, workspace)| {
                 workspace
                     .tabs
@@ -205,13 +206,16 @@ impl App {
 
     fn publish_password_requests(&mut self, ws_idx: usize, pane_id: PaneId) {
         if let Some(pane) = self.pane_info(ws_idx, pane_id) {
-            self.event_hub.push(EventEnvelope {
-                event: EventKind::PaneUpdated,
-                data: EventData::PaneUpdated { pane },
-            });
+            self.publish_event(
+                EventEnvelope {
+                    event: EventKind::PaneUpdated,
+                    data: EventData::PaneUpdated { pane },
+                },
+                false,
+            );
         }
         if let Some(event) = self.pane_kept_presentation_event(ws_idx, pane_id) {
-            self.event_hub.push(event);
+            self.publish_event(event, false);
         }
     }
 }

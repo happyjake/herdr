@@ -2564,7 +2564,7 @@ mod tests {
     }
 
     fn start_listener_holding(token: &str) -> TestListener {
-        let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, api_rx) = crate::api::request_channel();
         let config = crate::config::WebSocketApiConfig {
             bind: Some("127.0.0.1:0".to_string()),
             token: Some(token.to_string()),

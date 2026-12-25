@@ -47,11 +47,115 @@ pub(super) fn refused(id: String) -> String {
     encode_error(
         id,
         "private_pane",
-        "This operation is unavailable in a private pane.",
+        crate::api::private_panes::PrivatePaneOperation.to_string(),
     )
 }
 
 impl App {
+    pub(super) fn project_event_subjects(&self, data: &mut crate::api::schema::EventData) {
+        use crate::api::schema::{EventData::*, PaneInfo, TabInfo, WorkspaceInfo};
+        let active = self.request_active_workspace();
+        let ws = active.and_then(|idx| self.state.workspaces.get(idx));
+        let tab =
+            active.and_then(|idx| self.public_tab_id(idx, self.state.workspaces[idx].active_tab));
+        let pane = active.and_then(|idx| {
+            self.public_pane_id(idx, self.state.workspaces[idx].focused_pane_id()?)
+        });
+        let workspace = |subject: &mut WorkspaceInfo| {
+            if let Some((n, _)) = self
+                .visible_workspaces()
+                .enumerate()
+                .find(|(_, (_, ws))| ws.id == subject.workspace_id)
+            {
+                subject.number = n + 1;
+                subject.focused = ws.is_some_and(|w| w.id == subject.workspace_id);
+            }
+        };
+        let tab_info = |subject: &mut TabInfo| {
+            subject.focused = tab.as_deref() == Some(subject.tab_id.as_str())
+        };
+        let pane_info = |subject: &mut PaneInfo| {
+            subject.focused = pane.as_deref() == Some(subject.pane_id.as_str())
+        };
+        match data {
+            WorkspaceCreated { workspace: w }
+            | WorkspaceMetadataUpdated { workspace: w }
+            | WorkspaceUpdated { workspace: w }
+            | WorktreeCreated { workspace: w, .. }
+            | WorktreeOpened { workspace: w, .. } => workspace(w),
+            WorkspaceMoved { workspaces, .. } | WorkspaceReordered { workspaces, .. } => {
+                for (index, subject) in workspaces.iter_mut().enumerate() {
+                    subject.number = index + 1;
+                    subject.focused = ws.is_some_and(|w| w.id == subject.workspace_id);
+                }
+            }
+            PaneCreated { pane } | PaneUpdated { pane } => pane_info(pane),
+            PaneMoved {
+                pane,
+                created_workspace,
+                created_tab,
+                ..
+            } => {
+                pane_info(pane);
+                if let Some(w) = created_workspace {
+                    workspace(w)
+                }
+                if let Some(t) = created_tab {
+                    tab_info(t)
+                }
+            }
+            TabCreated { tab } => tab_info(tab),
+            TabMoved { tabs, .. } => tabs.iter_mut().for_each(tab_info),
+            _ => {}
+        }
+    }
+
+    pub(super) fn pane_event_privacy(&self, ws: usize) -> crate::api::schema::EventPrivacy {
+        let instance = self.state.workspaces[ws]
+            .private_pane()
+            .map(|p| p.public_instance.clone());
+        crate::api::schema::EventPrivacy {
+            private: instance.is_some(),
+            private_instance: instance,
+        }
+    }
+    pub(crate) fn requires_public_view(&self, msg: &crate::api::ApiRequestMessage) -> bool {
+        if msg.caller.sees_private() {
+            return false;
+        }
+        use crate::api::schema::operations::Privacy;
+        match msg.request.method.operation().privacy {
+            Privacy::Independent | Privacy::Bearer => return false,
+            Privacy::OwnReport => {}
+            _ => return true,
+        }
+        if self.private_folders.is_empty() {
+            return true;
+        }
+        use crate::api::schema::Method;
+        let target = match &msg.request.method {
+            Method::PaneReportAgent(p) => &p.pane_id,
+            Method::PaneReportAgentSession(p) => &p.pane_id,
+            Method::PaneReportMetadata(p) => &p.pane_id,
+            Method::PaneClearAgentAuthority(p) => &p.pane_id,
+            Method::PaneReleaseAgent(p) => &p.pane_id,
+            _ => return true,
+        };
+        let crate::api::Caller::Local(Some(peer)) = &msg.caller else {
+            return true;
+        };
+        let shell = self.parse_pane_id(target).and_then(|(ws, pane)| {
+            if !self.state.is_private(ws) {
+                return None;
+            }
+            self.lookup_runtime(ws, pane)?.0.child_pid()
+        });
+        !shell.is_some_and(|pid| {
+            peer.in_pane(pid, crate::platform::process_tty(pid).flatten())
+                == crate::api::PeerInPane::Inside
+        })
+    }
+
     pub(super) fn spawn_private(&mut self, id: String, params: PrivateSpawnParams) -> String {
         let Some(prepared) = params.prepared else {
             return unavailable(id);
@@ -126,6 +230,8 @@ impl App {
             .remove_alias_shadowed_by_new_pane(ws.tabs[0].root_pane);
         self.state.workspaces.push(ws);
         let index = self.state.workspaces.len() - 1;
+        self.event_hub
+            .register_private(&workspace_id, &private_instance, index + 1);
         if params.focus {
             self.state.switch_workspace(index);
             self.state.mode = Mode::Terminal;

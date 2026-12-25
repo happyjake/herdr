@@ -8,6 +8,14 @@ use super::tabs::TabInfo;
 use super::workspaces::WorkspaceInfo;
 use super::worktrees::WorktreeInfo;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EventPrivacy {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_instance: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EventsSubscribeParams {
     pub subscriptions: Vec<Subscription>,
@@ -396,6 +404,8 @@ pub enum SubscriptionEventData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneOutputMatchedEvent {
+    #[serde(flatten)]
+    pub privacy: EventPrivacy,
     pub pane_id: String,
     pub matched_line: String,
     pub read: PaneReadResult,
@@ -403,6 +413,8 @@ pub struct PaneOutputMatchedEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneAgentStatusChangedEvent {
+    #[serde(flatten)]
+    pub privacy: EventPrivacy,
     pub pane_id: String,
     pub workspace_id: String,
     pub agent_status: AgentStatus,
@@ -459,6 +471,8 @@ pub struct PaneAgentStatusChangedEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneScrollChangedEvent {
+    #[serde(flatten)]
+    pub privacy: EventPrivacy,
     pub pane_id: String,
     pub workspace_id: String,
     pub scroll: PaneScrollInfo,
@@ -477,26 +491,36 @@ pub enum EventData {
         workspace: WorkspaceInfo,
     },
     WorkspaceClosed {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceInfo>,
     },
     WorkspaceRenamed {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_id: String,
         label: String,
     },
     WorkspaceMoved {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_id: String,
         insert_index: usize,
         workspaces: Vec<WorkspaceInfo>,
     },
     WorkspaceReordered {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_workspace_id: Option<String>,
         workspaces: Vec<WorkspaceInfo>,
     },
     WorkspaceFocused {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_id: String,
     },
     WorktreeCreated {
@@ -509,6 +533,8 @@ pub enum EventData {
         already_open: bool,
     },
     WorktreeRemoved {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<WorkspaceInfo>,
@@ -519,21 +545,29 @@ pub enum EventData {
         tab: TabInfo,
     },
     TabClosed {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         tab_id: String,
         workspace_id: String,
     },
     TabRenamed {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         tab_id: String,
         workspace_id: String,
         label: String,
     },
     TabMoved {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         tab_id: String,
         workspace_id: String,
         insert_index: usize,
         tabs: Vec<TabInfo>,
     },
     TabFocused {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         tab_id: String,
         workspace_id: String,
     },
@@ -541,6 +575,8 @@ pub enum EventData {
         pane: PaneInfo,
     },
     PaneClosed {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
     },
@@ -548,6 +584,8 @@ pub enum EventData {
         pane: PaneInfo,
     },
     PaneFocused {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
     },
@@ -566,15 +604,21 @@ pub enum EventData {
         closed_tab_id: Option<String>,
     },
     PaneOutputChanged {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
         revision: u64,
     },
     PaneExited {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
     },
     PaneAgentDetected {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,6 +629,8 @@ pub enum EventData {
         final_status: Option<AgentStatus>,
     },
     PaneAgentStatusChanged {
+        #[serde(flatten)]
+        privacy: EventPrivacy,
         pane_id: String,
         workspace_id: String,
         agent_status: AgentStatus,
@@ -631,4 +677,25 @@ pub enum EventData {
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,
     },
+}
+
+impl EventData {
+    pub(crate) fn has_snapshot_subject(&self) -> bool {
+        use EventData::*;
+        matches!(
+            self,
+            WorkspaceCreated { .. }
+                | WorkspaceMetadataUpdated { .. }
+                | WorkspaceUpdated { .. }
+                | WorktreeCreated { .. }
+                | WorktreeOpened { .. }
+                | WorkspaceMoved { .. }
+                | WorkspaceReordered { .. }
+                | PaneCreated { .. }
+                | PaneUpdated { .. }
+                | PaneMoved { .. }
+                | TabCreated { .. }
+                | TabMoved { .. }
+        )
+    }
 }

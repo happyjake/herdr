@@ -39,8 +39,10 @@ pub struct SharedStatus(Arc<RwLock<StatusHistory>>);
 struct StatusHistory {
     mode: Mode,
     waiting: u64,
+    private_waiting: u64,
     reports: VecDeque<u64>,
     closes: VecDeque<u64>,
+    private_closes: VecDeque<u64>,
 }
 
 impl SharedStatus {
@@ -68,11 +70,16 @@ impl SharedStatus {
         shared
     }
 
-    pub fn current(&self) -> Option<Status> {
-        self.current_at(logbook::now_ms())
+    pub(crate) fn current_for(&self, caller: &crate::api::Caller) -> Option<Status> {
+        self.current_for_at(logbook::now_ms(), caller.sees_private())
     }
 
+    #[cfg(test)]
     fn current_at(&self, now: u64) -> Option<Status> {
+        self.current_for_at(now, true)
+    }
+
+    fn current_for_at(&self, now: u64, include_private: bool) -> Option<Status> {
         let state = self.0.read().unwrap_or_else(|error| error.into_inner());
         let mode = match state.mode {
             Mode::Off => return None,
@@ -81,7 +88,12 @@ impl SharedStatus {
         };
         Some(Status {
             mode,
-            waiting: state.waiting,
+            waiting: state.waiting
+                + if include_private {
+                    state.private_waiting
+                } else {
+                    0
+                },
             closed_24h: (if state.mode == Mode::Report {
                 &state.reports
             } else {
@@ -89,7 +101,16 @@ impl SharedStatus {
             })
             .iter()
             .filter(|at| **at <= now && now - **at < 86_400_000)
-            .count() as u64,
+            .count() as u64
+                + if include_private && state.mode != Mode::Report {
+                    state
+                        .private_closes
+                        .iter()
+                        .filter(|at| **at <= now && now - **at < 86_400_000)
+                        .count() as u64
+                } else {
+                    0
+                },
         })
     }
 }
@@ -966,6 +987,7 @@ impl App {
             .values()
             .filter(|state| matches!(state.phase, Phase::Waiting { .. }))
             .count() as u64;
+        status.private_waiting = 0;
     }
 
     fn auto_close_snapshot(&self, now: u64) -> Vec<PaneSnapshot> {
@@ -983,7 +1005,7 @@ impl App {
             .probes
             .retain(&terminals, &self.auto_close.config.debrief_skill_path);
         let mut panes = Vec::new();
-        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+        for (ws_idx, ws) in self.visible_workspaces() {
             let single_pane_workspace =
                 ws.tabs.iter().map(|tab| tab.panes.len()).sum::<usize>() == 1;
             let group_refusal = single_pane_workspace
@@ -992,7 +1014,7 @@ impl App {
                     .workspace_close_would_close_worktree_group(ws_idx);
             let group_members = ws.worktree_space().map_or_else(Vec::new, |space| {
                 let mut members = Vec::new();
-                for (other_idx, other_ws) in self.state.workspaces.iter().enumerate() {
+                for (other_idx, other_ws) in self.visible_workspaces() {
                     if other_ws
                         .worktree_space()
                         .is_none_or(|other_space| other_space.key != space.key)
@@ -1222,6 +1244,7 @@ impl App {
     pub(crate) fn record_auto_close_pane_closed(
         &mut self,
         pane_id: &str,
+        private: bool,
         by: CloseBy,
         reason: Option<&str>,
         age_secs: Option<u64>,
@@ -1232,13 +1255,17 @@ impl App {
             && age_secs.is_some()
             && reason.is_some_and(|reason| matches!(reason, "ended" | "dormant" | "plain-shell"))
         {
-            self.auto_close
+            let mut history = self
+                .auto_close
                 .status
                 .0
                 .write()
-                .unwrap_or_else(|error| error.into_inner())
-                .closes
-                .push_back(logbook::now_ms());
+                .unwrap_or_else(|e| e.into_inner());
+            if private {
+                history.private_closes.push_back(logbook::now_ms());
+            } else {
+                history.closes.push_back(logbook::now_ms());
+            }
         }
     }
 
@@ -1380,12 +1407,7 @@ impl App {
             self.flush_logbook();
             panes = self.auto_close_snapshot(now);
         }
-        self.auto_close
-            .status
-            .0
-            .write()
-            .unwrap_or_else(|error| error.into_inner())
-            .waiting = result
+        let (private_waiting, public_waiting) = result
             .candidates
             .iter()
             .filter(|candidate| {
@@ -1395,7 +1417,27 @@ impl App {
                         Some("debrief-in-progress" | "retry-working")
                     )
             })
-            .count() as u64;
+            .fold((0, 0), |(private, public), candidate| {
+                if !self.private_folders.is_empty()
+                    && panes
+                        .iter()
+                        .any(|p| p.private && p.pane_id == candidate.pane_id)
+                {
+                    (private + 1, public)
+                } else {
+                    (private, public + 1)
+                }
+            });
+        {
+            let mut history = self
+                .auto_close
+                .status
+                .0
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            history.private_waiting = private_waiting;
+            history.waiting = public_waiting;
+        }
         if self.auto_close.config.mode == Mode::Report {
             for candidate in &result.candidates {
                 let Some(pane) = panes.iter().find(|pane| pane.pane_id == candidate.pane_id) else {
@@ -1480,6 +1522,7 @@ impl App {
             let cutoff = logbook::now_ms().saturating_sub(86_400_000);
             history.reports.retain(|at| *at >= cutoff);
             history.closes.retain(|at| *at >= cutoff);
+            history.private_closes.retain(|at| *at >= cutoff);
         }
         self.auto_close.last_pass = Some(monotonic);
         self.auto_close
@@ -2537,6 +2580,23 @@ mod contract_tests {
         status.0.write().unwrap().mode = Mode::Close;
         assert_eq!(status.current_at(86_400_000).unwrap().closed_24h, 1);
         assert_eq!(status.current_at(172_800_000).unwrap().closed_24h, 0);
+    }
+
+    #[test]
+    fn auto_close_public_status_counts_only_visible_requests_and_closes() {
+        let shared = SharedStatus::default();
+        {
+            let mut state = shared.0.write().unwrap();
+            state.mode = Mode::Close;
+            state.waiting = 2;
+            state.private_waiting = 3;
+            state.closes = [100].into();
+            state.private_closes = [101, 102].into();
+        }
+        let public = shared.current_for_at(200, false).unwrap();
+        let full = shared.current_for_at(200, true).unwrap();
+        assert_eq!((public.waiting, public.closed_24h), (2, 1));
+        assert_eq!((full.waiting, full.closed_24h), (5, 3));
     }
 
     #[test]

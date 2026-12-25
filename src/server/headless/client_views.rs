@@ -812,8 +812,15 @@ impl HeadlessServer {
     /// Applies a public socket request, including its session-wide focus projection.
     pub(super) fn handle_api_request_with_shutdown_check(
         &mut self,
-        mut msg: api::ApiRequestMessage,
+        msg: api::ApiRequestMessage,
     ) -> bool {
+        self.app.public_request = self.app.requires_public_view(&msg);
+        let changed = self.handle_public_api_request(msg);
+        self.app.public_request = false;
+        changed
+    }
+
+    fn handle_public_api_request(&mut self, mut msg: api::ApiRequestMessage) -> bool {
         let target_before = self.default_shell_target();
         let popup_before = self.app.state.popup_pane.is_some();
         let method_claims_geometry = Self::public_request_may_change_geometry(&msg.request.method);

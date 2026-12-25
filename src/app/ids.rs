@@ -62,13 +62,67 @@ impl App {
     }
 
     pub(crate) fn parse_workspace_id(&self, id: &str) -> Option<usize> {
-        self.state
+        if let Some(index) = self
+            .state
             .workspaces
             .iter()
             .position(|workspace| workspace.id == id)
-            .or_else(|| id.strip_prefix("w_")?.parse::<usize>().ok()?.checked_sub(1))
-            .or_else(|| id.parse::<usize>().ok()?.checked_sub(1))
-            .filter(|&index| index < self.state.workspaces.len())
+        {
+            return self.workspace_visible(index).then_some(index);
+        }
+        let ordinal = id
+            .strip_prefix("w_")
+            .unwrap_or(id)
+            .parse::<usize>()
+            .ok()?
+            .checked_sub(1)?;
+        if self.has_hidden_workspaces() {
+            return (0..self.state.workspaces.len())
+                .filter(|&idx| self.workspace_visible(idx))
+                .nth(ordinal);
+        }
+        (ordinal < self.state.workspaces.len()).then_some(ordinal)
+    }
+
+    pub(crate) fn workspace_visible(&self, index: usize) -> bool {
+        !self.has_hidden_workspaces() || !self.state.is_private(index)
+    }
+
+    pub(crate) fn has_hidden_workspaces(&self) -> bool {
+        self.public_request && !self.private_folders.is_empty()
+    }
+
+    pub(crate) fn with_public_view<R>(
+        &mut self,
+        public: bool,
+        run: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = std::mem::replace(&mut self.public_request, public);
+        let value = run(self);
+        self.public_request = previous;
+        value
+    }
+
+    pub(crate) fn visible_workspaces(
+        &self,
+    ) -> impl Iterator<Item = (usize, &crate::workspace::Workspace)> {
+        self.state
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.workspace_visible(*idx))
+    }
+
+    pub(crate) fn request_active_workspace(&self) -> Option<usize> {
+        let active = self.state.active?;
+        if self.workspace_visible(active) {
+            return Some(active);
+        }
+        self.state
+            .last_public_workspace
+            .as_deref()
+            .and_then(|id| self.parse_workspace_id(id))
+            .or_else(|| self.visible_workspaces().next().map(|(idx, _)| idx))
     }
 
     pub(crate) fn parse_tab_id(&self, id: &str) -> Option<(usize, usize)> {
@@ -109,6 +163,11 @@ impl App {
     }
 
     pub(crate) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        self.resolve_pane_id(id)
+            .filter(|(index, _)| self.workspace_visible(*index))
+    }
+
+    fn resolve_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
         if let Some(alias) = self.state.public_pane_id_aliases.get(id).copied() {
             return self.find_pane(alias).map(|(ws_idx, _)| (ws_idx, alias));
         }

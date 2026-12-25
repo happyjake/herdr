@@ -107,7 +107,7 @@ mod tests {
         let credential = CredentialContext::local_socket(registry);
         let version = state.version(named_file::inspect(&path).unwrap()).unwrap();
         let read = || {
-            let (api_tx, mut app) = tokio::sync::mpsc::unbounded_channel();
+            let (api_tx, mut app) = crate::api::request_channel();
             let params = PaneFileBytesParams {
                 pane_id: "pane".into(),
                 file_id: "f_listed".into(),

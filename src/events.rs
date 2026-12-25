@@ -11,6 +11,7 @@ use crate::workspace::{GitStatusCacheEntry, WorkspaceGitStatus};
 
 #[derive(Debug)]
 pub struct ApiWorktreeAddRequest {
+    pub(crate) public_request: bool,
     pub id: String,
     pub operation_id: u64,
     pub checkout_key: std::path::PathBuf,
@@ -34,6 +35,7 @@ pub struct WorktreeAddResult {
 
 #[derive(Debug)]
 pub struct ApiWorktreeRemoveRequest {
+    pub(crate) public_request: bool,
     pub id: String,
     pub operation_id: u64,
     pub checkout_key: std::path::PathBuf,
@@ -54,6 +56,7 @@ pub struct WorktreeRemoveResult {
 
 #[derive(Debug)]
 pub struct WorktreeReadResult {
+    pub(crate) public_request: bool,
     // Keep the slot until completion is consumed, including time queued on the app loop.
     pub(crate) _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) client_local: bool,

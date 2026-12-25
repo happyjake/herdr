@@ -105,12 +105,12 @@ impl App {
                 )
             })?
         } else {
-            self.state
-                .active
+            self.request_active_workspace()
                 .or_else(|| {
                     self.state
                         .workspaces
                         .get(self.state.selected)
+                        .filter(|_| self.workspace_visible(self.state.selected))
                         .map(|_| self.state.selected)
                 })
                 .ok_or_else(|| {
@@ -183,6 +183,7 @@ impl App {
         let event_tx = self.event_tx.clone();
         let spawn_error_response = respond_to.clone();
         let request_id = request.id.clone();
+        let public_request = self.public_request;
         let spawned = std::thread::Builder::new()
             .name("worktree-read".into())
             .spawn(move || {
@@ -215,6 +216,7 @@ impl App {
                     .map_err(|err| (err.code.to_string(), err.message));
                 let _ = event_tx.blocking_send(AppEvent::WorktreeReadFinished(Box::new(
                     WorktreeReadResult {
+                        public_request,
                         _permit: permit,
                         request,
                         client_local,
@@ -235,6 +237,12 @@ impl App {
     }
 
     pub(crate) fn handle_api_worktree_read_finished(&mut self, result: WorktreeReadResult) {
+        self.with_public_view(result.public_request, |app| {
+            app.finish_worktree_read(result)
+        });
+    }
+
+    fn finish_worktree_read(&mut self, result: WorktreeReadResult) {
         let response = match result.result {
             Err((code, message)) => encode_error(result.request.id, &code, message),
             Ok(data) => {

@@ -26,7 +26,7 @@ use crate::api::{
         PaneChangesParams, Request, ResponseResult, SuccessResponse, WrittenState,
     },
     server::error_response_json,
-    ApiRequestMessage, ApiRequestSender,
+    ApiRequestSender,
 };
 use crate::pane::PaneProcessProbe;
 
@@ -611,8 +611,8 @@ fn lookup_pane(
     let capture = PaneChangesCapture::default();
     let (respond_to, receive) = std::sync::mpsc::channel();
     api_tx
-        .send(ApiRequestMessage {
-            request: Request {
+        .dispatch(
+            Request {
                 id,
                 method: Method::InternalPaneChanges {
                     pane_id,
@@ -620,8 +620,8 @@ fn lookup_pane(
                 },
             },
             respond_to,
-            response_write_complete: None,
-        })
+            None,
+        )
         .map_err(|_| PrepareError::Error("server_unavailable"))?;
     let response = receive
         .recv_timeout(Duration::from_secs(2))
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn pane_changes_can_answer_pending_while_the_app_is_still_looking_up_the_pane() {
-        let (api, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (api, mut inbox) = crate::api::request_channel();
         let shared = SharedNamedFiles::default();
         let response = handle_changes(
             "test".into(),

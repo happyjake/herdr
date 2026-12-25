@@ -143,8 +143,29 @@ impl HeadlessServer {
         if !private_panes.is_empty() {
             manifest.version = crate::server::handoff::PRIVATE_HANDOFF_VERSION;
             manifest.private_panes = private_panes;
+            manifest.last_public_workspace = self.app.state.last_public_workspace.clone();
         }
         manifest.next_agent_state_change_seq = self.app.state.next_agent_state_change_seq;
+        manifest.private_state_changes = self.app.state.private_state_changes;
+        if manifest.private_state_changes != 0 {
+            for (idx, ws) in self.app.state.workspaces.iter().enumerate() {
+                for &pane in ws.public_pane_numbers.keys() {
+                    let Some(terminal) = ws
+                        .terminal_id(pane)
+                        .and_then(|id| self.app.state.terminals.get(id))
+                    else {
+                        continue;
+                    };
+                    if terminal.public_sequence_offsets != [0; 2] {
+                        if let Some(id) = self.app.public_pane_id(idx, pane) {
+                            manifest
+                                .public_sequence_offsets
+                                .insert(id, terminal.public_sequence_offsets);
+                        }
+                    }
+                }
+            }
+        }
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),
             &socket_path,

@@ -524,6 +524,7 @@ mod tests {
             respond_to,
             "fallback".into(),
             PaneReadResult {
+                privacy: Default::default(),
                 cols: None,
                 pane_id: "w1:p1".into(),
                 workspace_id: "w1".into(),

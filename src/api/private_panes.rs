@@ -82,11 +82,19 @@ impl From<LauncherConfig> for SharedLauncher {
 }
 
 pub(crate) fn is_launcher_request(method: &Method) -> bool {
-    matches!(
-        method,
-        Method::ServerPrivateRigs(_) | Method::PaneSpawnPrivate(_)
-    )
+    method.operation().privacy == super::schema::operations::Privacy::Launcher
 }
+
+#[derive(Debug)]
+pub(crate) struct PrivatePaneOperation;
+
+impl std::fmt::Display for PrivatePaneOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This operation is unavailable in a private pane.")
+    }
+}
+
+impl std::error::Error for PrivatePaneOperation {}
 
 impl SharedLauncher {
     pub(super) fn serve<T: super::server::ApiTransport>(
@@ -146,11 +154,17 @@ impl SharedLauncher {
 }
 
 pub(crate) fn unavailable(id: String) -> String {
-    super::server::error_response_json(
+    serde_json::to_string(&unavailable_error(id)).unwrap()
+}
+
+pub(super) fn unavailable_error(id: String) -> super::schema::ErrorResponse {
+    super::schema::ErrorResponse {
         id,
-        "private_unavailable",
-        "Private launch is unavailable.".into(),
-    )
+        error: super::schema::ErrorBody {
+            code: "private_unavailable".into(),
+            message: "Private launch is unavailable.".into(),
+        },
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

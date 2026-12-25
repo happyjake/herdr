@@ -177,6 +177,12 @@ pub(crate) struct HandoffManifest {
     pub snapshot: crate::persist::SessionSnapshot,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub private_panes: PrivatePanes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_public_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub public_sequence_offsets: std::collections::BTreeMap<String, [u64; 2]>,
+    #[serde(default)]
+    pub private_state_changes: u64,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
     /// Includes sequences allocated to terminals that have since closed.
     #[serde(default)]
@@ -624,6 +630,9 @@ pub(crate) fn manifest_for(
     HandoffManifest {
         version: HANDOFF_VERSION,
         private_panes: Default::default(),
+        last_public_workspace: None,
+        public_sequence_offsets: Default::default(),
+        private_state_changes: 0,
         source_version: crate::build_info::version(),
         source_protocol: crate::protocol::PROTOCOL_VERSION,
         expected_version,

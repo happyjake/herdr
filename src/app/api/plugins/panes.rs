@@ -30,7 +30,11 @@ impl App {
             extra_env,
             crate::app::popup::PopupGeometry { width, height },
         ) {
-            return encode_error(id, "plugin_pane_open_failed", err.to_string());
+            return super::super::responses::encode_command_error(
+                id,
+                "plugin_pane_open_failed",
+                err,
+            );
         }
         let Some(popup) = self.state.popup_pane.as_ref() else {
             return encode_error(id, "plugin_pane_open_failed", "plugin popup disappeared");
@@ -49,8 +53,7 @@ impl App {
         pane: PluginManifestPane,
     ) -> String {
         if self
-            .state
-            .active
+            .request_active_workspace()
             .is_some_and(|idx| self.state.is_private(idx))
         {
             return super::super::private_panes::refused(id);
@@ -203,7 +206,7 @@ impl App {
                 Some(ws_idx) => ws_idx,
                 None => return encode_error(id, "workspace_not_found", "workspace not found"),
             },
-            None => match self.state.active {
+            None => match self.request_active_workspace() {
                 Some(ws_idx) => ws_idx,
                 None => return encode_error(id, "no_active_workspace", "no active workspace"),
             },
@@ -360,7 +363,7 @@ impl App {
     }
 
     fn current_public_pane_id(&self) -> Option<String> {
-        let ws_idx = self.state.active?;
+        let ws_idx = self.request_active_workspace()?;
         let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
         self.public_pane_id(ws_idx, pane_id)
     }

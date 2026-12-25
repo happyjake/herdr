@@ -713,7 +713,6 @@ mod tests {
     use crate::api::schema::{AgentStatus, PaneInfo, PromptTrailAgent, TurnEnd, TurnStart};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::mpsc;
 
     /// A throwaway home holding real records, so what a trail finds is
     /// answered by a filesystem rather than by a stub, and never by the
@@ -899,7 +898,7 @@ mod tests {
     fn a_blank_pane_id_never_reaches_the_app() {
         // The receiver is dropped, so any dispatch to the app would fail: a
         // refused request must be refused before it costs the app anything.
-        let (tx, _) = mpsc::unbounded_channel();
+        let (tx, _) = crate::api::request_channel();
         for pane_id in ["", "   ", "\t\n"] {
             let response = handle_prompt_trail(
                 "req_blank".into(),
@@ -917,7 +916,7 @@ mod tests {
 
     #[test]
     fn the_app_is_asked_which_pane_this_is_and_nothing_else() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (tx, mut rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             let mut methods = Vec::new();
             while let Some(message) = rx.blocking_recv() {
@@ -1612,7 +1611,7 @@ mod tests {
             "{\"type\":\"session\",\"id\":\"session\",\"version\":3}\n",
             "{\"type\":\"message\",\"id\":\"u\",\"parentId\":null,\"timestamp\":\"2026-03-04T09:15:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Explain the relay\"}}\n"
         ));
-        let (tx, mut rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (tx, mut rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             let message = rx.blocking_recv().expect("pane request");
             assert!(matches!(message.request.method, Method::PaneGet(_)));
@@ -1704,7 +1703,7 @@ mod tests {
         let error: ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "pane_not_found");
         assert_eq!(error.id, "request");
-        let (tx, _) = mpsc::unbounded_channel();
+        let (tx, _) = crate::api::request_channel();
         let error: ErrorResponse = serde_json::from_str(&handle_turn_index(
             "blank".into(),
             &PaneTarget {
@@ -2260,6 +2259,7 @@ mod tests {
                 _ => crate::pane::strip_ansi(row),
             });
             crate::api::schema::PaneReadResult {
+                privacy: Default::default(),
                 cols: None,
                 pane_id: "wG4:p1".into(),
                 workspace_id: "wG4".into(),
@@ -2291,6 +2291,7 @@ mod tests {
             let bottom = total - landed;
             let top = bottom.saturating_sub(lines.min(1000) as usize);
             crate::api::schema::PaneReadResult {
+                privacy: Default::default(),
                 cols: None,
                 pane_id: "wG4:p1".into(),
                 workspace_id: "wG4".into(),
@@ -2321,7 +2322,7 @@ mod tests {
         pane: PaneInfo,
         screen: FakeScreen,
     ) -> (ApiRequestSender, std::thread::JoinHandle<Vec<String>>) {
-        let (tx, mut rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (tx, mut rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             let mut screen = screen;
             let mut asked = Vec::new();
@@ -3652,7 +3653,7 @@ mod tests {
     #[test]
     fn preface_params_are_checked_before_the_app_is_asked() {
         // The receiver is dropped, so any dispatch to the app would fail.
-        let (tx, _) = mpsc::unbounded_channel();
+        let (tx, _) = crate::api::request_channel();
         for params in [
             PanePrefaceParams {
                 pane_id: " ".into(),

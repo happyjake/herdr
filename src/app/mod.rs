@@ -118,6 +118,7 @@ pub struct App {
     pub(crate) event_hub: crate::api::EventHub,
     pub(crate) password_requests: crate::password_request::Requests,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
+    pub(crate) public_request: bool,
     pub(crate) policy: AppPolicy,
     pub(crate) config_diagnostic_deadline: Option<Instant>,
     pub(crate) toast_deadline: Option<Instant>,
@@ -146,6 +147,7 @@ pub struct App {
     /// Recently applied `pane.send_input` send_ids, so a client re-issuing
     /// an unacked send after a reconnect is answered without a second write.
     pub(crate) applied_send_ids: send_affirm::AppliedSendIds,
+    applied_private_send_ids: send_affirm::AppliedSendIds,
     pub(crate) next_auto_update_check: Option<Instant>,
     pub(crate) next_agent_manifest_update_check: Option<Instant>,
     pub(crate) update_version_check_enabled: bool,
@@ -544,6 +546,7 @@ impl App {
             workspaces,
             active,
             previous_pane_focus: None,
+            last_public_workspace: None,
             selected,
             mode,
             should_quit: false,
@@ -582,6 +585,7 @@ impl App {
             sidebar_agents: config.ui.sidebar.agents.clone(),
             sidebar_spaces: config.ui.sidebar.spaces.clone(),
             next_agent_state_change_seq: 0,
+            private_state_changes: 0,
             confirm_close: config.ui.confirm_close,
             pane_borders: config.ui.pane_borders,
             pane_outer_borders: config.ui.pane_outer_borders,
@@ -696,6 +700,7 @@ impl App {
             pending_worktree_remove_runtime_restores: HashMap::new(),
             next_api_worktree_operation_id: 1,
             applied_send_ids: Default::default(),
+            applied_private_send_ids: Default::default(),
             next_auto_update_check: version_check_enabled
                 .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
             next_agent_manifest_update_check: manifest_check_enabled
@@ -727,6 +732,7 @@ impl App {
             event_hub,
             password_requests: Default::default(),
             last_focus,
+            public_request: false,
             policy,
             render_notify,
             render_dirty,
@@ -834,6 +840,12 @@ impl App {
 
         app.state.pane_id_aliases = pane_id_aliases;
         app.state.workspaces = workspaces;
+        for (idx, ws) in app.state.workspaces.iter().enumerate() {
+            if let Some(private) = ws.private_pane() {
+                app.event_hub
+                    .register_private(&ws.id, &private.public_instance, idx + 1);
+            }
+        }
         app.state.terminals = terminals;
         app.state
             .restore_agent_sequence_high_water_mark(next_agent_state_change_seq);

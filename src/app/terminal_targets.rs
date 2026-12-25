@@ -30,6 +30,18 @@ pub(crate) enum TerminalTargetError {
 }
 
 impl App {
+    pub(crate) fn visible_terminal_id(&self, target: &str) -> Option<crate::terminal::TerminalId> {
+        let (id, _) = self.state.terminals.get_key_value(target)?;
+        if self.has_hidden_workspaces()
+            && self.state.workspaces.iter().enumerate().any(|(idx, ws)| {
+                !self.workspace_visible(idx) && ws.terminal_id(ws.tabs[0].root_pane) == Some(id)
+            })
+        {
+            return None;
+        }
+        Some(id.clone())
+    }
+
     pub(crate) fn resolve_terminal_target(
         &self,
         target: &str,
@@ -175,10 +187,7 @@ impl App {
     }
 
     fn terminal_targets(&self) -> Vec<TerminalTarget> {
-        self.state
-            .workspaces
-            .iter()
-            .enumerate()
+        self.visible_workspaces()
             .flat_map(|(ws_idx, ws)| {
                 ws.tabs.iter().enumerate().flat_map(move |(tab_idx, tab)| {
                     tab.layout

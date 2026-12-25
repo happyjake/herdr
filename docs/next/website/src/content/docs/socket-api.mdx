@@ -33,6 +33,28 @@ Schema document for tools, and `--output PATH` writes that document to a file.
 The schema covers raw requests, success responses, error responses, emitted
 events, and subscription events.
 
+## Private panes
+
+A WebSocket client opts into private panes by including `private=1` in the
+handshake query on each connection. The desk endpoint includes them. Other
+connections see the ordinary workspaces, tabs, panes, and events. For these
+connections a private target has the same result as a missing target, and
+`server.private_rigs` and `pane.spawn_private` return `private_unavailable`.
+The `private_panes` capability in `ping` describes the server for all callers.
+
+Private event subjects carry `private: true`. Pane events also carry the
+`private_instance` returned at spawn, including when a close is delivered
+from retained history. A local process positively identified inside the pane
+can report its state, session, and metadata, clear its agent authority, and
+release its agent. A popup opened from a private pane returns `private_pane`.
+
+A file ticket issued for a visible private pane grants its holder HTTP
+access to that file version. The response uses `Cache-Control: no-store`.
+Closing the pane invalidates its tickets and cuts off unfinished reads.
+A live server replacement invalidates file tickets for all panes.
+An attachment upload ID similarly allows another connection to append or
+commit that upload during its owning pane's lifetime.
+
 ## What you can control
 
 The socket API can:

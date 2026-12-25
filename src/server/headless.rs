@@ -1129,14 +1129,16 @@ impl HeadlessServer {
         self.app.terminal_runtimes.get(&terminal_id)
     }
 
-    fn resolve_terminal_target_id_string(&self, target: &str) -> Option<String> {
-        if self.terminal_id_by_string(target).is_some() {
-            return Some(target.to_owned());
-        }
-        self.app
-            .resolve_terminal_target(target)
-            .ok()
-            .map(|resolved| resolved.terminal_id)
+    fn resolve_terminal_target_id_string(&mut self, target: &str) -> Option<String> {
+        self.app.with_public_view(true, |app| {
+            app.visible_terminal_id(target)
+                .map(|id| id.to_string())
+                .or_else(|| {
+                    app.resolve_terminal_target(target)
+                        .ok()
+                        .map(|resolved| resolved.terminal_id)
+                })
+        })
     }
 
     fn client_clipboard_image_target_is_valid(
@@ -1775,7 +1777,10 @@ impl HeadlessServer {
             return false;
         }
 
-        let Some(real_terminal_id) = self.terminal_id_by_string(&terminal_id) else {
+        let Some(real_terminal_id) = self
+            .app
+            .with_public_view(true, |app| app.visible_terminal_id(&terminal_id))
+        else {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
@@ -2605,6 +2610,7 @@ impl HeadlessServer {
                 self.handle_client_shell_api_request(
                     client_id,
                     api::ApiRequestMessage {
+                        caller: crate::api::Caller::Desk,
                         request: *request,
                         respond_to,
                         response_write_complete: None,
@@ -3048,7 +3054,9 @@ impl HeadlessServer {
                     | api::schema::Method::PaneSpawnPrivate(_)
                     | api::schema::Method::ServerPrivateRigs(_)
             );
+        let public_request = std::mem::take(&mut self.app.public_request);
         changed |= self.drain_all_internal_events_with_forwarding();
+        self.app.public_request = public_request;
         if self.host_shutdown_requested() {
             Self::reject_api_request_for_shutdown(msg);
             return changed;

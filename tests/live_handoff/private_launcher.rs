@@ -15,6 +15,7 @@ enum Connection {
     Desk {
         stream: UnixStream,
         boot: String,
+        commands: Value,
         screen: Screen,
     },
 }
@@ -124,7 +125,9 @@ esac
     fn connect(&self, lane: Lane) -> Connection {
         match lane {
             Lane::Local => Connection::Local(UnixStream::connect(&self.socket).unwrap()),
-            Lane::WebSocket => Connection::WebSocket(websocket_connect(self.ws, "test-launch")),
+            Lane::WebSocket => {
+                Connection::WebSocket(private_pane::device(self.ws, "test-launch", true))
+            }
             Lane::Desk => {
                 let mut stream =
                     UnixStream::connect(self.socket.with_file_name("s-client.sock")).unwrap();
@@ -140,13 +143,12 @@ esac
                     let ((kind, text), _): ((String, String), _) =
                         bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
                     if kind == "shell.snapshot.v1" {
-                        let boot = serde_json::from_str::<Value>(&text).unwrap()["boot_id"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned();
+                        let snapshot: Value = serde_json::from_str(&text).unwrap();
+                        let boot = snapshot["boot_id"].as_str().unwrap().to_owned();
                         break Connection::Desk {
                             stream,
                             boot,
+                            commands: snapshot["commands"].clone(),
                             screen: Screen::default(),
                         };
                     }
@@ -293,11 +295,63 @@ impl Connection {
 }
 
 #[test]
+fn desk_renders_input_in_a_private_pane() {
+    let f = Fixture::new();
+    let started = f.start(Lane::WebSocket, "pane.spawn_private").reply();
+    let pane = started["result"]["pane_id"].as_str().unwrap();
+    let config=format!("{}\n[private_panes]\nlauncher={:?}\n[[keys.command]]\nkey='prefix+alt+g'\ntype='popup'\ncommand='exec /bin/cat'\n",websocket_config(f.ws.port(),"test-launch"),f.home.join("launcher"));
+    write_config_everywhere(&f.home, &config);
+    assert_ok(request(
+        &f.socket,
+        json!({"id":"reload","method":"server.reload_config","params":{}}),
+    ));
+    let mut desk = f.connect(Lane::Desk);
+    desk.send("pane.focus", json!({"pane_id":pane}));
+    assert!(desk.reply().get("result").is_some());
+    let Connection::Desk { commands, .. } = &desk else {
+        unreachable!()
+    };
+    let popup = json!({"command_id":commands[0]["command_id"].as_str().unwrap()});
+    desk.send("command.invoke", popup.clone());
+    assert_eq!(desk.reply()["error"]["code"], "private_pane");
+    assert_ok(request(
+        &f.socket,
+        json!({"id":"popup","method":"command.invoke","params":popup}),
+    ));
+    assert_ok(request(
+        &f.socket,
+        json!({"id":"close","method":"popup.close","params":{}}),
+    ));
+    let Connection::Desk {
+        mut stream,
+        mut screen,
+        ..
+    } = desk
+    else {
+        unreachable!()
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let marker = "private-surface-input";
+    frame(
+        &mut stream,
+        (13u32, pane, vec![(1u32, format!("{marker}\r"))]),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while !screen.cells.concat().contains(marker) {
+        assert!(Instant::now() < until, "desk did not draw the private pane");
+        let (tag, bytes) = support::read_server_message(&mut stream).unwrap();
+        screen.apply(tag, &bytes);
+    }
+}
+
+#[test]
 fn slow_private_launcher_keeps_ordinary_input_and_output_responsive() {
     let f = Fixture::new();
     f.input_to_output(f.connect(Lane::Local), Lane::Local, 0);
     let mut runs = Vec::new();
-    for lane in [Lane::Local, Lane::WebSocket, Lane::Desk] {
+    for lane in [Lane::WebSocket, Lane::Desk] {
         for method in ["server.private_rigs", "pane.spawn_private"] {
             let probe = f.connect(lane);
             let mut conn = f.start(lane, method);
@@ -325,7 +379,7 @@ fn slow_private_launcher_keeps_ordinary_input_and_output_responsive() {
 fn private_plans_are_bounded_and_cancelled_on_disconnect_or_reconfiguration() {
     let f = Fixture::new();
     let mut requests = Vec::new();
-    for (index, lane) in [Lane::Local, Lane::WebSocket, Lane::Desk, Lane::Local]
+    for (index, lane) in [Lane::Desk, Lane::WebSocket, Lane::Desk, Lane::WebSocket]
         .into_iter()
         .enumerate()
     {
@@ -366,7 +420,7 @@ fn private_plans_are_bounded_and_cancelled_on_disconnect_or_reconfiguration() {
     drop(closing_ws);
     let good = first;
     assert_eq!(good["result"]["type"], "private_pane_spawned", "{good}");
-    for (i, lane) in [Lane::Local, Lane::WebSocket, Lane::Desk]
+    for (i, lane) in [Lane::WebSocket, Lane::WebSocket, Lane::Desk]
         .into_iter()
         .enumerate()
     {
@@ -404,10 +458,9 @@ fn private_plans_are_bounded_and_cancelled_on_disconnect_or_reconfiguration() {
             assert_eq!(pending.reply()["error"]["code"], "private_unavailable");
         }
     }
-    let panes = request(
-        &f.socket,
-        json!({"id":"list","method":"pane.list","params":{}}),
-    );
+    let mut inspector = f.connect(Lane::WebSocket);
+    inspector.send("pane.list", json!({}));
+    let panes = inspector.reply();
     assert_eq!(
         panes["result"]["panes"]
             .as_array()

@@ -102,6 +102,7 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
 }
 
 pub struct ApiRequestMessage {
+    pub(crate) caller: Caller,
     pub request: Request,
     pub respond_to: std::sync::mpsc::Sender<String>,
     pub response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
@@ -160,7 +161,58 @@ impl RequestPeer {
     }
 }
 
-pub type ApiRequestSender = mpsc::UnboundedSender<ApiRequestMessage>;
+#[derive(Clone, Debug)]
+pub(crate) enum Caller {
+    Desk,
+    Device { private: bool },
+    Local(Option<std::sync::Arc<RequestPeer>>),
+}
+
+impl Caller {
+    pub(crate) fn sees_private(&self) -> bool {
+        matches!(self, Self::Desk | Self::Device { private: true })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiRequestSender {
+    sender: mpsc::UnboundedSender<ApiRequestMessage>,
+    pub(crate) caller: Caller,
+}
+
+pub(crate) fn request_channel() -> (ApiRequestSender, mpsc::UnboundedReceiver<ApiRequestMessage>) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    (
+        ApiRequestSender {
+            sender,
+            caller: Caller::Local(None),
+        },
+        receiver,
+    )
+}
+
+impl ApiRequestSender {
+    fn for_caller(&self, caller: Caller) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            caller,
+        }
+    }
+
+    fn dispatch(
+        &self,
+        request: Request,
+        respond_to: std::sync::mpsc::Sender<String>,
+        response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> Result<(), mpsc::error::SendError<ApiRequestMessage>> {
+        self.sender.send(ApiRequestMessage {
+            caller: self.caller.clone(),
+            request,
+            respond_to,
+            response_write_complete,
+        })
+    }
+}
 
 pub fn socket_path() -> PathBuf {
     crate::session::active_api_socket_path()

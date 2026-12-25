@@ -266,6 +266,15 @@ impl AppState {
     fn record_pane_focus_after_navigation(&mut self, previous: Option<PaneFocusTarget>) {
         let current = self.current_pane_focus_target();
         if previous != current {
+            if self.active.is_some_and(|idx| self.is_private(idx)) {
+                if let Some(old) = previous.as_ref().filter(|p| {
+                    self.workspaces
+                        .iter()
+                        .any(|ws| ws.id == p.workspace_id && !ws.is_private())
+                }) {
+                    self.last_public_workspace = Some(old.workspace_id.clone());
+                }
+            }
             self.previous_pane_focus = previous;
         }
     }
@@ -653,6 +662,8 @@ impl AppState {
                 let sequence_resolution = terminal.resolve_handoff_sequence_baseline();
                 if sequence_resolution.is_some_and(|previous| previous != terminal.state) {
                     self.next_agent_state_change_seq += 1;
+                    self.private_state_changes += u64::from(pane.private_pane.is_some());
+                    terminal.public_sequence_offsets[0] = self.private_state_changes;
                     terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 }
                 let previous_reported_status = pane.agent_status();
@@ -764,6 +775,8 @@ impl AppState {
                         let sequence_resolution = terminal.resolve_handoff_sequence_baseline();
                         if sequence_resolution.is_some_and(|previous| previous != terminal.state) {
                             self.next_agent_state_change_seq += 1;
+                            self.private_state_changes += u64::from(pane.private_pane.is_some());
+                            terminal.public_sequence_offsets[0] = self.private_state_changes;
                             terminal.last_agent_state_change_seq =
                                 Some(self.next_agent_state_change_seq);
                         }
@@ -2300,7 +2313,9 @@ impl AppState {
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
         if change.previous_state != change.state && !preserve_handoff_sequences {
             self.next_agent_state_change_seq += 1;
+            self.private_state_changes += u64::from(self.is_private(ws_idx));
             if let Some(terminal) = self.terminals.get_mut(&terminal_id) {
+                terminal.public_sequence_offsets = [self.private_state_changes; 2];
                 terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 terminal.last_agent_completion_seq = (!suppress_completion
                     && is_completion_transition(&change))

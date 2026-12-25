@@ -60,7 +60,7 @@ impl App {
                 );
             };
             ws_idx
-        } else if let Some(active) = self.state.active {
+        } else if let Some(active) = self.request_active_workspace() {
             active
         } else {
             return encode_error(id, "workspace_not_found", "no active workspace");
@@ -83,7 +83,7 @@ impl App {
                 .clone()
         });
         let replace_was_active = replace_target.is_some_and(|(target_ws, target_tab)| {
-            self.state.active == Some(target_ws)
+            self.request_active_workspace() == Some(target_ws)
                 && self
                     .state
                     .workspaces
@@ -195,6 +195,7 @@ impl App {
                 self.emit_event(EventEnvelope {
                     event: EventKind::TabClosed,
                     data: EventData::TabClosed {
+                        privacy: Default::default(),
                         tab_id: closed_tab_id,
                         workspace_id: self.public_workspace_id(target_ws_idx),
                     },
@@ -287,7 +288,7 @@ impl App {
                 Some((ws_idx, tab_idx))
             }
             (None, None) => {
-                let ws_idx = self.state.active?;
+                let ws_idx = self.request_active_workspace()?;
                 let tab_idx = self.state.workspaces.get(ws_idx)?.active_tab_index();
                 Some((ws_idx, tab_idx))
             }

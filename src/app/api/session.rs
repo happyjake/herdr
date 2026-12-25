@@ -41,14 +41,13 @@ impl App {
         ) -> Option<PaneInfo>,
     ) -> SessionSnapshot {
         let focused_workspace_id = self
-            .state
-            .active
+            .request_active_workspace()
             .map(|ws_idx| self.public_workspace_id(ws_idx));
-        let focused_tab_id = self.state.active.and_then(|ws_idx| {
+        let focused_tab_id = self.request_active_workspace().and_then(|ws_idx| {
             let ws = self.state.workspaces.get(ws_idx)?;
             self.public_tab_id(ws_idx, ws.active_tab)
         });
-        let focused_pane_id = self.state.active.and_then(|ws_idx| {
+        let focused_pane_id = self.request_active_workspace().and_then(|ws_idx| {
             let ws = self.state.workspaces.get(ws_idx)?;
             self.public_pane_id(ws_idx, ws.focused_pane_id()?)
         });
@@ -57,7 +56,7 @@ impl App {
         let mut tabs = Vec::new();
         let mut layouts = Vec::new();
         let mut panes = Vec::new();
-        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+        for (ws_idx, ws) in self.visible_workspaces() {
             workspaces.push(self.workspace_info_with_status(ws_idx, projection));
             for tab_idx in 0..ws.tabs.len() {
                 if let Some(tab) = self.tab_info_with_status(ws_idx, tab_idx, projection) {

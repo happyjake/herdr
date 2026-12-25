@@ -1140,8 +1140,7 @@ fn search_sessions_reads_live_identity_while_a_terminal_core_is_locked() {
             )],
         );
         home.catalog.refresh();
-        let (api_tx, mut api_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let app_thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()

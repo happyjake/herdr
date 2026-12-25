@@ -606,7 +606,7 @@ fn handle_ws_connection(
         file_http::Route::WebSocket(bytes) => stream.preface = Some(Cursor::new(bytes)),
     }
     let mut auth_error = None;
-    let mut authenticated: Option<crate::api::credentials::HandshakeOutcome> = None;
+    let mut authenticated = None;
     let websocket = match accept_websocket(
         stream,
         deadline,
@@ -638,7 +638,7 @@ fn handle_ws_connection(
     // The connection acts as the credential it presented, for its whole
     // life: the tier is never re-read from the payload, and a revoke ends
     // this connection's access rather than only its next handshake.
-    let Some(authenticated) = authenticated else {
+    let Some((authenticated, private)) = authenticated else {
         debug!(peer = %format_peer(peer), "websocket api handshake produced no credential");
         return Ok(());
     };
@@ -665,6 +665,7 @@ fn handle_ws_connection(
     // Handshake done; use bounded blocking reads so sparse frames wake the
     // connection thread immediately while shutdown and liveness checks are
     // still observed within one poll interval.
+    let api_tx = &api_tx.for_caller(crate::api::Caller::Device { private });
     let mut transport = WsTransport::new(
         websocket,
         peer,
@@ -895,7 +896,7 @@ fn accept_websocket(
     deadline: Instant,
     credentials: &crate::api::SharedCredentialRegistry,
     auth_error: &mut Option<WsAuthError>,
-    authenticated: &mut Option<crate::api::credentials::HandshakeOutcome>,
+    authenticated: &mut Option<(crate::api::credentials::HandshakeOutcome, bool)>,
 ) -> Result<WebSocket<WsTcpStream>, tungstenite::Error> {
     // The Err type is tungstenite's `ErrorResponse`; the `Callback` trait
     // fixes this signature, so the variant cannot be boxed away.
@@ -920,7 +921,10 @@ fn accept_websocket(
         // attempt.
         match authorize_ws_request(authorization, request.uri().query(), credentials) {
             Ok(credential) => {
-                *authenticated = Some(credential);
+                let private = request.uri().query().is_some_and(|query| {
+                    query.split('&').any(|parameter| parameter == "private=1")
+                });
+                *authenticated = Some((credential, private));
                 Ok(response)
             }
             Err(reason) => {
@@ -1454,6 +1458,9 @@ impl WsTransport {
 }
 
 impl ApiTransport for WsTransport {
+    fn caller(&self) -> &crate::api::Caller {
+        &self.dispatch.api_tx.caller
+    }
     fn can_publish_private_spawn(&mut self) -> io::Result<bool> {
         // A Close can follow a queued request. Keep application frames in order
         // while checking for it, without dispatching them ahead of this spawn.
@@ -1665,7 +1672,7 @@ mod tests {
     /// Dispatch context for transport-level tests that never reach the app.
     /// The returned receiver is the app end; hold it for the test's lifetime.
     fn test_dispatch() -> (Arc<WsDispatch>, mpsc::UnboundedReceiver<ApiRequestMessage>) {
-        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (api_tx, api_rx) = crate::api::request_channel();
         let config = spec_config(Some("127.0.0.1:0"), Some(TEST_TOKEN));
         let dispatch = Arc::new(WsDispatch {
             api_tx,
@@ -2329,7 +2336,7 @@ mod tests {
         let address = reserved.local_addr().unwrap();
         drop(reserved);
         let config = spec_config(Some(&address.to_string()), Some(TEST_TOKEN));
-        let (api_tx, _api_rx) = mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         crate::thread_spawn::test_hook::fail_next_spawns(1);
         let result = start_websocket_server_with_capabilities(
             &config,
@@ -2352,7 +2359,7 @@ mod tests {
 
     #[test]
     fn start_returns_none_when_not_configured() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let handle = start_websocket_server_with_capabilities(
             &WebSocketApiConfig::default(),
             api_tx,
@@ -2381,7 +2388,7 @@ mod tests {
     }
 
     fn start_test_server_with_capabilities(capabilities: Option<ServerCapabilities>) -> TestServer {
-        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (api_tx, api_rx) = crate::api::request_channel();
         let event_hub = EventHub::default();
         let server_name = crate::api::SharedServerName::new(TEST_SERVER_NAME.to_string());
         let config = spec_config(Some("127.0.0.1:0"), Some(TEST_TOKEN));
@@ -2796,6 +2803,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w_after_register".to_string(),
             },
         });
@@ -2870,6 +2878,7 @@ mod tests {
             server.event_hub.push(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::WorkspaceRenamed,
                 data: crate::api::schema::EventData::WorkspaceRenamed {
+                    privacy: Default::default(),
                     workspace_id: "workspace_1".into(),
                     label: format!("flood-{index}"),
                 },
@@ -2939,6 +2948,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w1".to_string(),
             },
         });
@@ -2981,6 +2991,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w_after_interleaved_request".to_string(),
             },
         });
@@ -3018,6 +3029,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w_after_refusal".to_string(),
             },
         });
@@ -3063,6 +3075,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w_after_malformed".to_string(),
             },
         });
@@ -3095,6 +3108,7 @@ mod tests {
         server.event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: "w_after_binary".to_string(),
             },
         });

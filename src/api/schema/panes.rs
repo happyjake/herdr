@@ -1121,6 +1121,8 @@ pub enum PaneZoomReason {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneLayoutSnapshot {
+    #[serde(flatten)]
+    pub privacy: super::EventPrivacy,
     pub workspace_id: String,
     pub tab_id: String,
     pub zoomed: bool,
@@ -1140,6 +1142,8 @@ pub struct PaneLayoutRect {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneLayoutPane {
+    #[serde(flatten)]
+    pub privacy: super::EventPrivacy,
     pub pane_id: String,
     pub focused: bool,
     pub rect: PaneLayoutRect,
@@ -1207,6 +1211,8 @@ pub enum PaneResizeReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneReadResult {
+    #[serde(flatten)]
+    pub privacy: super::EventPrivacy,
     pub pane_id: String,
     pub workspace_id: String,
     pub tab_id: String,

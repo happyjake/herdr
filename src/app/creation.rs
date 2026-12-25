@@ -101,14 +101,16 @@ impl App {
     pub(super) fn workspace_creation_source(&self) -> Option<usize> {
         if self.state.mode == Mode::Navigate
             && self.state.workspaces.get(self.state.selected).is_some()
+            && self.workspace_visible(self.state.selected)
         {
             return Some(self.state.selected);
         }
 
-        self.state.active.or_else(|| {
+        self.request_active_workspace().or_else(|| {
             self.state
                 .workspaces
                 .get(self.state.selected)
+                .filter(|_| self.workspace_visible(self.state.selected))
                 .map(|_| self.state.selected)
         })
     }
@@ -191,10 +193,7 @@ impl App {
                 .collect())
         } else {
             Ok(self
-                .state
-                .workspaces
-                .iter()
-                .enumerate()
+                .visible_workspaces()
                 .flat_map(|(ws_idx, ws)| {
                     ws.tabs
                         .iter()
@@ -230,7 +229,7 @@ impl App {
             workspace_id: self.public_workspace_id(ws_idx),
             number: tab.number,
             label: ws.tab_display_name(tab_idx)?,
-            focused: self.state.active == Some(ws_idx) && ws.active_tab == tab_idx,
+            focused: self.request_active_workspace() == Some(ws_idx) && ws.active_tab == tab_idx,
             pane_count: tab.panes.len(),
             agent_status,
         })
@@ -357,7 +356,7 @@ impl App {
         let pane = ws.pane_state(pane_id)?;
         let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
         let tab_idx = ws.find_tab_index_for_pane(pane_id)?;
-        let focused = self.state.active == Some(ws_idx)
+        let focused = self.request_active_workspace() == Some(ws_idx)
             && ws.active_tab == tab_idx
             && ws
                 .focused_pane_id()
@@ -402,7 +401,13 @@ impl App {
             terminal_title_stripped: terminal.terminal_title_stripped(),
             display_agent: presentation.display_agent,
             agent_status,
-            completion_seq: terminal.last_agent_completion_seq,
+            completion_seq: terminal.last_agent_completion_seq.map(|seq| {
+                if self.public_request {
+                    seq.saturating_sub(terminal.public_sequence_offsets[1])
+                } else {
+                    seq
+                }
+            }),
             state_labels: presentation.state_labels,
             tokens: terminal.metadata_tokens.values(),
             agent_session: terminal_agent_session_info(terminal),
@@ -466,9 +471,16 @@ impl App {
         crate::api::schema::WorkspaceInfo {
             private: ws.is_private(),
             workspace_id: self.public_workspace_id(index),
-            number: index + 1,
+            number: if self.has_hidden_workspaces() {
+                self.visible_workspaces()
+                    .take_while(|(idx, _)| *idx < index)
+                    .count()
+                    + 1
+            } else {
+                index + 1
+            },
             label,
-            focused: self.state.active == Some(index),
+            focused: self.request_active_workspace() == Some(index),
             pane_count: ws.public_pane_numbers.len(),
             tab_count: ws.tabs.len(),
             active_tab_id: self.public_tab_id(index, ws.active_tab).unwrap_or_else(|| {

@@ -129,6 +129,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceRenamed,
                 data: EventData::WorkspaceRenamed {
+                    privacy: Default::default(),
                     workspace_id: self.public_workspace_id(index),
                     label: params.label,
                 },
@@ -155,25 +156,45 @@ impl App {
         if self.state.workspaces.get(index).is_none() {
             return workspace_not_found(id, &params.workspace_id);
         }
-        if params.insert_index > self.state.workspaces.len() {
+        let insert_index = if self.has_hidden_workspaces() {
+            self.visible_workspaces()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(self.state.workspaces.len()))
+                .nth(params.insert_index)
+        } else {
+            (params.insert_index <= self.state.workspaces.len()).then_some(params.insert_index)
+        };
+        let Some(insert_index) = insert_index else {
             return encode_error(
                 id,
                 "workspace_move_failed",
                 format!("insert_index {} is out of bounds", params.insert_index),
             );
-        }
+        };
 
         let workspace_id = self.public_workspace_id(index);
-        let insert_index = params.insert_index;
-        let moved = self.state.move_workspace(index, insert_index);
+        let already_in_place = self.has_hidden_workspaces() && {
+            let position = self
+                .visible_workspaces()
+                .take_while(|(idx, _)| *idx != index)
+                .count();
+            params.insert_index == position || params.insert_index == position + 1
+        };
+        let moved = !already_in_place && self.state.move_workspace(index, insert_index);
         let workspaces = self.workspace_list_info();
         if moved {
+            let event_workspaces = if self.has_hidden_workspaces() {
+                self.with_public_view(false, |app| app.workspace_list_info())
+            } else {
+                workspaces.clone()
+            };
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceMoved,
                 data: EventData::WorkspaceMoved {
+                    privacy: Default::default(),
                     workspace_id,
                     insert_index,
-                    workspaces: workspaces.clone(),
+                    workspaces: event_workspaces,
                 },
             });
         }
@@ -233,17 +254,32 @@ impl App {
             None => None,
         };
 
-        let moved = self
-            .state
-            .move_workspace_block(&workspace_ids, before_workspace_id.as_deref());
+        let already_in_place = self.has_hidden_workspaces() && {
+            let mut current = self
+                .visible_workspaces()
+                .map(|(_, ws)| &ws.id)
+                .skip_while(|id| *id != &workspace_ids[0]);
+            workspace_ids.iter().all(|id| current.next() == Some(id))
+                && current.next() == before_workspace_id.as_ref()
+        };
+        let moved = !already_in_place
+            && self
+                .state
+                .move_workspace_block(&workspace_ids, before_workspace_id.as_deref());
         let workspaces = self.workspace_list_info();
         if moved {
+            let event_workspaces = if self.has_hidden_workspaces() {
+                self.with_public_view(false, |app| app.workspace_list_info())
+            } else {
+                workspaces.clone()
+            };
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceReordered,
                 data: EventData::WorkspaceReordered {
+                    privacy: Default::default(),
                     workspace_ids,
                     before_workspace_id,
-                    workspaces: workspaces.clone(),
+                    workspaces: event_workspaces,
                 },
             });
         }
@@ -366,6 +402,10 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {
+                    privacy: crate::api::schema::EventPrivacy {
+                        private: workspace.private,
+                        private_instance: None,
+                    },
                     workspace_id,
                     workspace: Some(workspace),
                 },
@@ -376,10 +416,7 @@ impl App {
     }
 
     fn workspace_list_info(&self) -> Vec<crate::api::schema::WorkspaceInfo> {
-        self.state
-            .workspaces
-            .iter()
-            .enumerate()
+        self.visible_workspaces()
             .map(|(idx, _)| self.workspace_info(idx))
             .collect()
     }
@@ -880,8 +917,7 @@ mod tests {
                 &event.data,
                 EventData::WorkspaceClosed {
                     workspace_id: closed_id,
-                    workspace: Some(closed_workspace),
-                } if closed_id == &workspace_id && closed_workspace == &workspace
+                    workspace: Some(closed_workspace), .. } if closed_id == &workspace_id && closed_workspace == &workspace
             ));
         }
     }
@@ -935,8 +971,7 @@ mod tests {
                 &event.data,
                 EventData::WorkspaceClosed {
                     workspace_id: closed_id,
-                    workspace: Some(workspace),
-                } if closed_id == &workspace_id
+                    workspace: Some(workspace), .. } if closed_id == &workspace_id
                     && workspace
                         .worktree
                         .as_ref()
@@ -1082,8 +1117,7 @@ mod tests {
                 EventData::WorkspaceMoved {
                     workspace_id,
                     insert_index: 3,
-                    workspaces,
-                } if workspace_id == &moved_id
+                    workspaces, .. } if workspace_id == &moved_id
                     && workspaces[2].workspace_id == moved_id
             )
         }));
@@ -1140,6 +1174,7 @@ mod tests {
                 workspace_ids,
                 before_workspace_id,
                 workspaces,
+                ..
             } if workspace_ids.first() == Some(&parent_id)
                 && workspace_ids.get(1) == Some(&child_id)
                 && workspace_ids.len() == 2
@@ -1212,8 +1247,7 @@ mod tests {
             &events[0].1.data,
             EventData::WorkspaceRenamed {
                 workspace_id: id,
-                label,
-            } if id == &workspace_id && label == "renamed"
+                label, .. } if id == &workspace_id && label == "renamed"
         ));
         assert!(matches!(
             &events[1].1.data,

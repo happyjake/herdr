@@ -44,7 +44,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         crate::platform::allow_unelevated_clients();
     }
     crate::platform::private_folder::sweep();
-    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (api_tx, api_rx) = crate::api::request_channel();
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
@@ -214,7 +214,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     crate::server::handoff::honor_legacy_alternate_screen_panes(&mut received.manifest);
     crate::server::handoff::log_import_result(received.manifest.panes.len());
 
-    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (api_tx, api_rx) = crate::api::request_channel();
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
@@ -246,6 +246,19 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             &mut imports,
             received.manifest.next_agent_state_change_seq,
         )?;
+        app.state.last_public_workspace = received.manifest.last_public_workspace.clone();
+        app.state.private_state_changes = received.manifest.private_state_changes;
+        for (id, offsets) in &received.manifest.public_sequence_offsets {
+            if let Some((idx, pane)) = app.parse_pane_id(id) {
+                if let Some(terminal) = app
+                    .state
+                    .terminal_id_for_pane(idx, pane)
+                    .and_then(|id| app.state.terminals.get_mut(&id))
+                {
+                    terminal.public_sequence_offsets = *offsets;
+                }
+            }
+        }
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(

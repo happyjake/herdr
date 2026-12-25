@@ -296,7 +296,7 @@ pub(in crate::api) fn handle_ticket(
             },
         ),
         (Some(_), None, Some(ticket)) => {
-            state.renew_ticket(&id, ticket, &params, shared, &mut trace)
+            state.renew_ticket(&id, ticket, &params, shared, &mut trace, &api_tx.caller)
         }
         _ => Err(Failure::BadTicketParams),
     };
@@ -346,12 +346,17 @@ impl OpenState {
         params: &PaneFileTicketParams,
         shared: &SharedNamedFiles,
         trace: &mut OpenFacts,
+        caller: &crate::api::Caller,
     ) -> Result<String, Failure> {
         let binding = self
             .tickets
             .get(ticket)
             .filter(|binding| {
-                binding.pane_id == params.pane_id && binding.file_id == params.file_id
+                binding.pane_id == params.pane_id
+                    && binding.file_id == params.file_id
+                    && binding
+                        .live_pane()
+                        .is_some_and(|pane| !pane.private || caller.sees_private())
             })
             .ok_or(Failure::TicketUnknown)?;
         trace.kind = Some(binding.kind);
@@ -416,6 +421,7 @@ pub(in crate::api) struct TicketRead<'a> {
     ticket: &'a str,
     trace: OpenFacts,
     _read: SemaphorePermit<'a>,
+    response: Option<Arc<std::net::TcpStream>>,
 }
 
 pub(in crate::api) fn open_ticket<'a>(
@@ -484,6 +490,7 @@ fn open_ticket_with_admission<'a>(
             ticket,
             trace,
             _read: read,
+            response: None,
         }),
         Err(failure) => {
             state.trace_read_failure(&binding, failure, trace);
@@ -506,6 +513,29 @@ impl OpenState {
 }
 
 impl TicketRead<'_> {
+    /// A blocked HTTP write cannot reach the next slice's lifetime check.
+    pub(in crate::api) fn bind_response(
+        &mut self,
+        stream: &std::net::TcpStream,
+    ) -> Result<(), TicketReadError> {
+        let pane = self.binding.live_pane().ok_or(TicketReadError::NotFound)?;
+        if !pane.private {
+            return Ok(());
+        }
+        let mut readers = pane
+            .ticket_readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pane.is_retired() {
+            return Err(TicketReadError::NotFound);
+        }
+        let socket = Arc::new(stream.try_clone().map_err(|_| TicketReadError::Busy)?);
+        readers.retain(|r| r.strong_count() != 0);
+        readers.push(Arc::downgrade(&socket));
+        self.response = Some(socket);
+        Ok(())
+    }
+
     pub(in crate::api) fn size(&self) -> u64 {
         self.size
     }
@@ -650,6 +680,7 @@ mod tests {
             },
             &shared,
             &mut OpenFacts::default(),
+            &crate::api::Caller::Desk,
         );
         let issue = state
             .tickets
@@ -685,7 +716,7 @@ mod tests {
         shared.register_ticket_listener(&listening);
         ready_policy(&shared, &dir);
         let (pane, id) = registered_file(&path);
-        let (api_tx, mut app) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, mut app) = crate::api::request_channel();
         let params = PaneFileTicketParams {
             pane_id: "pane".into(),
             file_id: id.clone(),

@@ -113,12 +113,17 @@ impl App {
             &mut App,
         ) -> std::io::Result<(TerminalRuntime, Option<Vec<String>>)>,
     {
+        let Some(ws_idx) = self.request_active_workspace() else {
+            return Err(std::io::Error::other("no active workspace"));
+        };
+        if self.state.is_private(ws_idx) {
+            return Err(std::io::Error::other(
+                crate::api::private_panes::PrivatePaneOperation,
+            ));
+        }
         if self.state.popup_pane.is_some() {
             return Err(std::io::Error::other("popup already open"));
         }
-        let Some(ws_idx) = self.state.active else {
-            return Err(std::io::Error::other("no active workspace"));
-        };
         let ws = self
             .state
             .workspaces

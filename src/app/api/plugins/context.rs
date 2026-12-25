@@ -30,7 +30,7 @@ impl App {
     }
 
     pub(super) fn current_plugin_context(&self, correlation_id: &str) -> PluginInvocationContext {
-        let Some(ws_idx) = self.state.active else {
+        let Some(ws_idx) = self.request_active_workspace() else {
             return empty_plugin_context(correlation_id);
         };
         self.plugin_context_for_workspace(ws_idx, correlation_id)
@@ -52,6 +52,7 @@ impl App {
             EventData::WorkspaceClosed {
                 workspace_id,
                 workspace,
+                ..
             } => workspace
                 .as_ref()
                 .map(|workspace| self.plugin_context_for_workspace_info(workspace, correlation_id))
@@ -71,7 +72,7 @@ impl App {
                 .unwrap_or_else(|| empty_plugin_context(correlation_id)),
             EventData::WorkspaceRenamed { workspace_id, .. }
             | EventData::WorkspaceMoved { workspace_id, .. }
-            | EventData::WorkspaceFocused { workspace_id } => self
+            | EventData::WorkspaceFocused { workspace_id, .. } => self
                 .plugin_context_for_workspace_id(workspace_id, correlation_id)
                 .unwrap_or_else(|| {
                     let mut context = empty_plugin_context(correlation_id);
@@ -100,6 +101,7 @@ impl App {
             EventData::TabClosed {
                 tab_id,
                 workspace_id,
+                ..
             } => {
                 let mut context = empty_plugin_context(correlation_id);
                 context.workspace_id = Some(workspace_id.clone());
@@ -119,6 +121,7 @@ impl App {
             | EventData::TabFocused {
                 tab_id,
                 workspace_id,
+                ..
             } => self
                 .plugin_context_for_tab_id(tab_id, correlation_id)
                 .or_else(|| self.plugin_context_for_workspace_id(workspace_id, correlation_id))
@@ -148,6 +151,7 @@ impl App {
             EventData::PaneClosed {
                 pane_id,
                 workspace_id,
+                ..
             } => {
                 let mut context = empty_plugin_context(correlation_id);
                 context.workspace_id = Some(workspace_id.clone());
@@ -157,6 +161,7 @@ impl App {
             EventData::PaneFocused {
                 pane_id,
                 workspace_id,
+                ..
             }
             | EventData::PaneOutputChanged {
                 pane_id,
@@ -166,6 +171,7 @@ impl App {
             | EventData::PaneExited {
                 pane_id,
                 workspace_id,
+                ..
             }
             | EventData::PaneAgentDetected {
                 pane_id,

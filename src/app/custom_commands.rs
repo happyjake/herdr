@@ -127,7 +127,7 @@ impl App {
                 crate::api::schema::ResponseResult::Ok {},
             ),
             Err(error) => {
-                crate::app::api::responses::encode_error(id, "command_failed", error.to_string())
+                crate::app::api::responses::encode_command_error(id, "command_failed", error)
             }
         }
     }
@@ -254,7 +254,7 @@ impl App {
         }
 
         let mut cwd = None;
-        if let Some(ws_idx) = self.state.active {
+        if let Some(ws_idx) = self.request_active_workspace() {
             env.push((
                 "HERDR_ACTIVE_WORKSPACE_ID".to_string(),
                 self.public_workspace_id(ws_idx),
@@ -320,8 +320,7 @@ impl App {
         line: Option<u64>,
     ) -> std::io::Result<()> {
         let ws_idx = self
-            .state
-            .active
+            .request_active_workspace()
             .ok_or_else(|| std::io::Error::other("no active workspace"))?;
         let ws = self
             .state
@@ -388,7 +387,7 @@ impl App {
         command: &str,
         temp_files: Vec<std::path::PathBuf>,
     ) -> std::io::Result<()> {
-        let Some(ws_idx) = self.state.active else {
+        let Some(ws_idx) = self.request_active_workspace() else {
             return Err(std::io::Error::other("no active workspace"));
         };
         let previous_focus_target = self.state.current_pane_focus_target();
@@ -467,7 +466,7 @@ impl App {
         extra_env: Vec<(String, String)>,
         temp_files: Vec<std::path::PathBuf>,
     ) -> std::io::Result<(usize, crate::workspace::NewPane)> {
-        let Some(ws_idx) = self.state.active else {
+        let Some(ws_idx) = self.request_active_workspace() else {
             return Err(std::io::Error::other("no active workspace"));
         };
         let previous_focus_target = self.state.current_pane_focus_target();

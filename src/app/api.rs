@@ -67,6 +67,7 @@ fn pane_agent_status_changed_event(
     crate::api::schema::EventEnvelope {
         event: crate::api::schema::EventKind::PaneAgentStatusChanged,
         data: crate::api::schema::EventData::PaneAgentStatusChanged {
+            privacy: Default::default(),
             pane_id,
             workspace_id,
             agent_status,
@@ -494,6 +495,7 @@ impl App {
                     self.emit_event(crate::api::schema::EventEnvelope {
                         event: crate::api::schema::EventKind::PaneExited,
                         data: crate::api::schema::EventData::PaneExited {
+                            privacy: Default::default(),
                             pane_id: public_pane_id,
                             workspace_id: self.public_workspace_id(ws_idx),
                         },
@@ -919,6 +921,7 @@ impl App {
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneAgentDetected,
                 data: crate::api::schema::EventData::PaneAgentDetected {
+                    privacy: Default::default(),
                     pane_id: pane_id.clone(),
                     workspace_id: workspace_id.clone(),
                     agent: update.agent_label.clone(),
@@ -1065,13 +1068,59 @@ impl App {
         self.publish_event(event, true);
     }
 
-    fn publish_event(&mut self, event: crate::api::schema::EventEnvelope, run_hooks: bool) {
+    fn publish_event(&mut self, mut event: crate::api::schema::EventEnvelope, run_hooks: bool) {
+        let has_views = !self.private_folders.is_empty() && event.data.has_snapshot_subject();
+        if has_views && self.public_request {
+            self.with_public_view(false, |app| app.project_event_subjects(&mut event.data));
+        }
         self.record_published_facts(&event.data);
         self.mark_label_sources_changed(&event.data);
         if run_hooks {
             self.run_plugin_event_hooks(&event);
         }
-        self.event_hub.push(event);
+        let completion = self.public_event_completion(&event.data);
+        if has_views {
+            self.with_public_view(true, |app| {
+                app.event_hub.push_projected(
+                    event,
+                    completion,
+                    Some(&|data| app.project_event_subjects(data)),
+                )
+            });
+        } else if self.private_folders.is_empty() && completion.is_none() {
+            self.event_hub.push(event);
+        } else {
+            self.event_hub.push_projected(event, completion, None);
+        }
+    }
+
+    fn public_event_completion(&self, data: &crate::api::schema::EventData) -> Option<(u64, u64)> {
+        if self.state.private_state_changes == 0 {
+            return None;
+        }
+        use crate::api::schema::EventData::*;
+        let terminal = match data {
+            PaneCreated { pane } | PaneUpdated { pane } if pane.completion_seq.is_some() => {
+                self.state.terminals.get(pane.terminal_id.as_str())?
+            }
+            PaneMoved { pane, .. } if pane.completion_seq.is_some() => {
+                self.state.terminals.get(pane.terminal_id.as_str())?
+            }
+            PaneAgentStatusChanged {
+                pane_id,
+                completion_seq: Some(_),
+                ..
+            } => {
+                let (idx, pane) = self.parse_pane_id(pane_id)?;
+                self.state
+                    .terminals
+                    .get(self.state.workspaces[idx].terminal_id(pane)?)?
+            }
+            _ => return None,
+        };
+        let seq = terminal.last_agent_completion_seq?;
+        (terminal.public_sequence_offsets[1] > 0)
+            .then(|| (seq, seq.saturating_sub(terminal.public_sequence_offsets[1])))
     }
 
     pub(crate) fn emit_pane_updated(&mut self, ws_idx: usize, pane_id: crate::layout::PaneId) {
@@ -1182,6 +1231,7 @@ impl App {
         self.emit_event(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::WorkspaceFocused,
             data: crate::api::schema::EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: self.public_workspace_id(ws_idx),
             },
         });
@@ -1189,6 +1239,7 @@ impl App {
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::TabFocused,
                 data: crate::api::schema::EventData::TabFocused {
+                    privacy: Default::default(),
                     tab_id,
                     workspace_id: self.public_workspace_id(ws_idx),
                 },
@@ -1198,6 +1249,7 @@ impl App {
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneFocused,
                 data: crate::api::schema::EventData::PaneFocused {
+                    privacy: Default::default(),
                     pane_id: public_pane_id,
                     workspace_id: self.public_workspace_id(ws_idx),
                 },

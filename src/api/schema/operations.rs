@@ -1,18 +1,32 @@
 use std::sync::LazyLock;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Privacy {
+    /// No pane, tab or workspace is read or targeted.
+    Independent,
+    /// Resolve targets and construct answers in the caller's view.
+    Resources,
+    Launcher,
+    OwnReport,
+    /// The handle already grants access to the object it names.
+    Bearer,
+    Events,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Operation {
     pub name: &'static str,
     pub changes_ui: bool,
     pub client_shell: bool,
+    pub privacy: Privacy,
 }
 
 macro_rules! define_operations {
     (
-        $( $variant:ident($params:ty) => $name:literal, $changes_ui:literal, $client_shell:literal; )*
+        $( $variant:ident($params:ty) => $name:literal, $changes_ui:literal, $client_shell:literal, $privacy:ident; )*
         $(@internal {
             $( $internal_variant:ident { $( $field:ident: $field_type:ty ),* $(,)? }
-                => $internal_name:literal; )*
+                => $internal_name:literal, $internal_privacy:ident; )*
         })?
     ) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -35,6 +49,7 @@ macro_rules! define_operations {
                     name: $name,
                     changes_ui: $changes_ui,
                     client_shell: $client_shell,
+                    privacy: operations::Privacy::$privacy,
                 },)*
             ];
 
@@ -44,11 +59,13 @@ macro_rules! define_operations {
                         name: $name,
                         changes_ui: $changes_ui,
                         client_shell: $client_shell,
+                        privacy: operations::Privacy::$privacy,
                     },)*
                     $($(Self::$internal_variant { .. } => operations::Operation {
                         name: $internal_name,
                         changes_ui: false,
                         client_shell: false,
+                        privacy: operations::Privacy::$internal_privacy,
                     },)*)?
                 }
             }
@@ -145,6 +162,14 @@ mod tests {
             }))
             .unwrap_or_else(|error| panic!("sample for {name}: {error}"));
             let operation = request.method.operation();
+            assert_eq!(
+                operation.privacy,
+                Method::OPERATIONS
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .unwrap()
+                    .privacy
+            );
             assert_eq!(operation.name, name);
             assert_eq!(crate::api::api_method_name(&request.method), name);
             assert_eq!(serde_json::to_value(&request).unwrap()["method"], name);

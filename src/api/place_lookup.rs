@@ -285,7 +285,6 @@ mod tests {
     use super::*;
     use crate::api::schema::{AgentStatus, ErrorResponse, PaneInfo, PlaceSource};
     use std::collections::HashMap;
-    use tokio::sync::mpsc;
 
     fn pane(cwd: &str, foreground_cwd: Option<&str>) -> PaneInfo {
         PaneInfo {
@@ -390,7 +389,7 @@ mod tests {
         // The receiver is dropped, so any dispatch to the app would fail:
         // a refused request must be refused before it costs the app
         // anything.
-        let (tx, _) = mpsc::unbounded_channel();
+        let (tx, _) = crate::api::request_channel();
         for query in ["", "   ", "\t\n"] {
             let response = handle_lookup(
                 "req_blank".into(),
@@ -450,7 +449,7 @@ mod tests {
 
     #[test]
     fn the_app_is_asked_for_its_live_pane_directories_and_nothing_else() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (tx, mut rx) = crate::api::request_channel();
         // Directories that do not exist: the app's part of a lookup reads
         // state it already holds, so it must hand these back untouched
         // rather than stat anything.

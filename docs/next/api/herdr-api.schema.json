@@ -183,6 +183,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_closed",
                   "type": "string"
@@ -212,6 +221,15 @@
                 "label": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_renamed",
                   "type": "string"
@@ -233,6 +251,15 @@
                   "format": "uint",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "workspace_moved",
@@ -264,6 +291,15 @@
                     "null"
                   ]
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_reordered",
                   "type": "string"
@@ -290,6 +326,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_focused",
                   "type": "string"
@@ -353,6 +398,15 @@
                 "forced": {
                   "type": "boolean"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "worktree_removed",
                   "type": "string"
@@ -400,6 +454,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "tab_id": {
                   "type": "string"
                 },
@@ -422,6 +485,15 @@
               "properties": {
                 "label": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "tab_id": {
                   "type": "string"
@@ -448,6 +520,15 @@
                   "format": "uint",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "tab_id": {
                   "type": "string"
@@ -477,6 +558,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "tab_id": {
                   "type": "string"
                 },
@@ -516,6 +606,15 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "pane_closed",
                   "type": "string"
@@ -551,6 +650,15 @@
               "properties": {
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "pane_focused",
@@ -632,6 +740,15 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "revision": {
                   "format": "uint64",
                   "minimum": 0,
@@ -657,6 +774,15 @@
               "properties": {
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "pane_exited",
@@ -693,6 +819,15 @@
                 },
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "released": {
                   "type": "boolean"
@@ -809,6 +944,15 @@
                   "default": false,
                   "description": "Whether the user has pinned the pane, always serialized for the same\nreason the label is.",
                   "type": "boolean"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "state_labels": {
                   "additionalProperties": {
@@ -1207,6 +1351,15 @@
             "pane_id": {
               "type": "string"
             },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rect": {
               "$ref": "#/schemas/event/$defs/PaneLayoutRect"
             }
@@ -1266,6 +1419,15 @@
                 "$ref": "#/schemas/event/$defs/PaneLayoutPane"
               },
               "type": "array"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "splits": {
               "items": {
@@ -9403,6 +9565,15 @@
               "description": "Whether the user has pinned the pane, always serialized for the same\nreason the label is: a subscriber reads an absent key as a server that\npredates the pin, not as an unpinned pane.",
               "type": "boolean"
             },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -9469,6 +9640,15 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "read": {
               "$ref": "#/schemas/subscription_event/$defs/PaneReadResult"
@@ -9653,6 +9833,15 @@
                 "null"
               ]
             },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "revision": {
               "format": "uint64",
               "minimum": 0,
@@ -9690,6 +9879,15 @@
           "properties": {
             "pane_id": {
               "type": "string"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "scroll": {
               "$ref": "#/schemas/subscription_event/$defs/PaneScrollInfo"
@@ -11225,6 +11423,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_closed",
                   "type": "string"
@@ -11254,6 +11461,15 @@
                 "label": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_renamed",
                   "type": "string"
@@ -11275,6 +11491,15 @@
                   "format": "uint",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "workspace_moved",
@@ -11306,6 +11531,15 @@
                     "null"
                   ]
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_reordered",
                   "type": "string"
@@ -11332,6 +11566,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "workspace_focused",
                   "type": "string"
@@ -11395,6 +11638,15 @@
                 "forced": {
                   "type": "boolean"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "worktree_removed",
                   "type": "string"
@@ -11442,6 +11694,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "tab_id": {
                   "type": "string"
                 },
@@ -11464,6 +11725,15 @@
               "properties": {
                 "label": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "tab_id": {
                   "type": "string"
@@ -11490,6 +11760,15 @@
                   "format": "uint",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "tab_id": {
                   "type": "string"
@@ -11519,6 +11798,15 @@
             },
             {
               "properties": {
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "tab_id": {
                   "type": "string"
                 },
@@ -11558,6 +11846,15 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "pane_closed",
                   "type": "string"
@@ -11593,6 +11890,15 @@
               "properties": {
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "pane_focused",
@@ -11674,6 +11980,15 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "revision": {
                   "format": "uint64",
                   "minimum": 0,
@@ -11699,6 +12014,15 @@
               "properties": {
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "pane_exited",
@@ -11735,6 +12059,15 @@
                 },
                 "pane_id": {
                   "type": "string"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "released": {
                   "type": "boolean"
@@ -11851,6 +12184,15 @@
                   "default": false,
                   "description": "Whether the user has pinned the pane, always serialized for the same\nreason the label is.",
                   "type": "boolean"
+                },
+                "private": {
+                  "type": "boolean"
+                },
+                "private_instance": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "state_labels": {
                   "additionalProperties": {
@@ -14698,6 +15040,15 @@
             "pane_id": {
               "type": "string"
             },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rect": {
               "$ref": "#/schemas/success_response/$defs/PaneLayoutRect"
             }
@@ -14757,6 +15108,15 @@
                 "$ref": "#/schemas/success_response/$defs/PaneLayoutPane"
               },
               "type": "array"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "splits": {
               "items": {
@@ -15417,6 +15777,15 @@
               },
               "type": [
                 "array",
+                "null"
+              ]
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_instance": {
+              "type": [
+                "string",
                 "null"
               ]
             },

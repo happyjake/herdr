@@ -387,7 +387,7 @@ impl App {
             &action.id,
         )
         .map_err(|(_, message)| message)?;
-        let Some(ws_idx) = self.state.active else {
+        let Some(ws_idx) = self.request_active_workspace() else {
             return Ok(false);
         };
         let mut context = self.plugin_context_for_pane(ws_idx, pane_id, "link_click");
@@ -3130,6 +3130,7 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > {}"]
             &crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::TabClosed,
                 data: crate::api::schema::EventData::TabClosed {
+                    privacy: Default::default(),
                     tab_id: closed_tab_id.clone(),
                     workspace_id: workspace_id.clone(),
                 },
@@ -3147,6 +3148,7 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > {}"]
             &crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneClosed,
                 data: crate::api::schema::EventData::PaneClosed {
+                    privacy: Default::default(),
                     pane_id: closed_pane_id.clone(),
                     workspace_id: workspace_id.clone(),
                 },
@@ -3195,6 +3197,7 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > {}"]
             &crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::WorktreeRemoved,
                 data: crate::api::schema::EventData::WorktreeRemoved {
+                    privacy: Default::default(),
                     workspace_id: workspace_id.clone(),
                     workspace: Some(workspace.clone()),
                     worktree: worktree.clone(),
@@ -3216,6 +3219,7 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > {}"]
             &crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::WorktreeRemoved,
                 data: crate::api::schema::EventData::WorktreeRemoved {
+                    privacy: Default::default(),
                     workspace_id: workspace_id.clone(),
                     workspace: Some(workspace),
                     worktree,
@@ -3661,6 +3665,7 @@ command = ["sh", "-c", "echo ok"]
         app.run_plugin_event_hooks(&crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::PaneOutputChanged,
             data: crate::api::schema::EventData::PaneOutputChanged {
+                privacy: Default::default(),
                 pane_id: "w1-1".into(),
                 workspace_id: "w1".into(),
                 revision: 1,

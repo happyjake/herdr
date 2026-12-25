@@ -123,7 +123,10 @@ pub(super) fn serve(
             "Allow: GET, HEAD\r\n",
         );
     }
-    let mut read = match open_ticket(shared, &request.ticket, peer) {
+    let mut read = match open_ticket(shared, &request.ticket, peer).and_then(|mut read| {
+        read.bind_response(&writer.stream)?;
+        Ok(read)
+    }) {
         Ok(read) => read,
         Err(TicketReadError::NotFound) => return empty(&mut writer, "404 Not Found", ""),
         Err(TicketReadError::Busy) => {

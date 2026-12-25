@@ -85,6 +85,7 @@ impl App {
             EventData::WorkspaceRenamed {
                 workspace_id,
                 label,
+                ..
             } => {
                 self.last_emitted_workspace_labels
                     .insert(workspace_id.clone(), label.clone());

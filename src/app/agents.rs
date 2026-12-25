@@ -29,10 +29,7 @@ impl App {
         &self,
         projection: AgentStatusProjection,
     ) -> Vec<crate::api::schema::AgentInfo> {
-        self.state
-            .workspaces
-            .iter()
-            .enumerate()
+        self.visible_workspaces()
             .flat_map(|(ws_idx, ws)| {
                 ws.tabs.iter().flat_map(move |tab| {
                     tab.layout
@@ -417,8 +414,17 @@ impl App {
             focused: pane.focused,
             launch_pending: terminal.managed_agent_launch_pending(),
             interactive_ready: terminal.managed_agent_interactive_ready(),
-            state_change_seq: terminal.last_agent_state_change_seq.unwrap_or(0),
-            completion_seq: terminal.last_agent_completion_seq,
+            state_change_seq: terminal
+                .last_agent_state_change_seq
+                .map(|seq| {
+                    if self.public_request {
+                        seq.saturating_sub(terminal.public_sequence_offsets[0])
+                    } else {
+                        seq
+                    }
+                })
+                .unwrap_or(0),
+            completion_seq: pane.completion_seq,
             cwd: pane.cwd,
             foreground_cwd: pane.foreground_cwd,
             revision: pane.revision,

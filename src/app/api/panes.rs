@@ -154,7 +154,7 @@ impl App {
                 Some((ws_idx, pane_id))
             })
         } else {
-            self.state.active.and_then(|ws_idx| {
+            self.request_active_workspace().and_then(|ws_idx| {
                 let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
                 Some((ws_idx, pane_id))
             })
@@ -961,7 +961,7 @@ impl App {
                 .map(|(ws_idx, tab_idx, _)| (ws_idx, tab_idx))
                 .or_else(|| target.map(|(ws_idx, tab_idx, _)| (ws_idx, tab_idx)))
                 .or_else(|| {
-                    let ws_idx = self.state.active?;
+                    let ws_idx = self.request_active_workspace()?;
                     let tab_idx = self.state.workspaces.get(ws_idx)?.active_tab_index();
                     Some((ws_idx, tab_idx))
                 });
@@ -1461,6 +1461,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::TabClosed,
                 data: EventData::TabClosed {
+                    privacy: Default::default(),
                     tab_id: closed_tab_id.clone(),
                     workspace_id: previous_workspace_id.clone(),
                 },
@@ -1470,6 +1471,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {
+                    privacy: Default::default(),
                     workspace_id: closed_workspace_id.clone(),
                     workspace: None,
                 },
@@ -1866,6 +1868,7 @@ impl App {
             id,
             ResponseResult::PaneRead {
                 read: PaneReadResult {
+                    privacy: self.pane_event_privacy(ws_idx),
                     pane_id: public_pane_id,
                     workspace_id,
                     tab_id: self.public_tab_id(ws_idx, resolved.tab_idx).unwrap(),
@@ -1994,18 +1997,13 @@ impl App {
         let Some(root) = self.public_pane_id(workspace, target) else {
             return Vec::new();
         };
-        let open = self
-            .state
-            .workspaces
-            .iter()
-            .enumerate()
-            .flat_map(|(at, ws)| {
-                ws.tabs.iter().flat_map(move |tab| {
-                    tab.panes
-                        .iter()
-                        .map(move |(&id, pane)| (at, id, &pane.attached_terminal_id))
-                })
-            });
+        let open = self.visible_workspaces().flat_map(|(at, ws)| {
+            ws.tabs.iter().flat_map(move |tab| {
+                tab.panes
+                    .iter()
+                    .map(move |(&id, pane)| (at, id, &pane.attached_terminal_id))
+            })
+        });
         let mut children = HashMap::<_, Vec<_>>::new();
         for (at, id, terminal_id) in open.take(256) {
             if id == target {
@@ -2515,7 +2513,9 @@ impl App {
             // A re-issued send the server already applied: acknowledge the
             // affirmation without writing again — even if the pane has since
             // closed, "applied" is the truthful answer.
-            if self.applied_send_ids.contains(send_id) {
+            if self.applied_send_ids.contains(send_id)
+                || !self.public_request && self.applied_private_send_ids.contains(send_id)
+            {
                 return encode_success(id, ResponseResult::Ok {});
             }
         }
@@ -2555,7 +2555,11 @@ impl App {
         }
 
         if let Some(send_id) = params.send_id {
-            self.applied_send_ids.record(send_id);
+            if self.state.is_private(ws_idx) {
+                self.applied_private_send_ids.record(send_id);
+            } else {
+                self.applied_send_ids.record(send_id);
+            }
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2680,6 +2684,7 @@ impl App {
         };
         let workspace_id = self.public_workspace_id(ws_idx);
         let layout_update_target = self.layout_update_target_after_pane_removal(ws_idx, pane_id);
+        let privacy = self.pane_event_privacy(ws_idx);
         if self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
             self.require_restored_group_close_ready(
                 &id,
@@ -2732,6 +2737,7 @@ impl App {
             );
             self.record_auto_close_pane_closed(
                 &public_pane_id,
+                privacy.private,
                 by,
                 params.reason.as_deref(),
                 age_secs,
@@ -2746,6 +2752,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::PaneClosed,
                 data: EventData::PaneClosed {
+                    privacy: privacy.clone(),
                     pane_id: public_pane_id,
                     workspace_id: workspace_id.clone(),
                 },
@@ -2753,6 +2760,10 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {
+                    privacy: crate::api::schema::EventPrivacy {
+                        private: privacy.private,
+                        private_instance: None,
+                    },
                     workspace_id,
                     workspace: Some(workspace_snapshot),
                 },
@@ -2762,6 +2773,7 @@ impl App {
             self.state.remove_unattached_terminal_ids(terminal_id);
             self.record_auto_close_pane_closed(
                 &public_pane_id,
+                privacy.private,
                 by,
                 params.reason.as_deref(),
                 age_secs,
@@ -2775,6 +2787,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::PaneClosed,
                 data: EventData::PaneClosed {
+                    privacy: Default::default(),
                     pane_id: public_pane_id,
                     workspace_id,
                 },
@@ -2878,7 +2891,7 @@ impl App {
         match pane_id {
             Some(pane_id) => self.parse_pane_id(pane_id),
             None => {
-                let ws_idx = self.state.active?;
+                let ws_idx = self.request_active_workspace()?;
                 let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
                 Some((ws_idx, pane_id))
             }
@@ -2920,6 +2933,7 @@ impl App {
         .into_iter()
         .filter_map(|pane| {
             Some(PaneLayoutPane {
+                privacy: self.pane_event_privacy(ws_idx),
                 pane_id: self.public_pane_id(ws_idx, pane.id)?,
                 focused: pane.is_focused,
                 rect: pane.rect.into(),
@@ -2947,6 +2961,7 @@ impl App {
             .collect();
 
         Some(PaneLayoutSnapshot {
+            privacy: self.pane_event_privacy(ws_idx),
             workspace_id: self.public_workspace_id(ws_idx),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             zoomed: tab.zoomed,

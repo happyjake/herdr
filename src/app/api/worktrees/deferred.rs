@@ -182,6 +182,7 @@ impl App {
                 .and_then(|ws| ws.worktree_space().cloned())
         });
         let api_request = ApiWorktreeAddRequest {
+            public_request: self.public_request,
             id,
             operation_id,
             checkout_key,
@@ -369,6 +370,7 @@ impl App {
             params.trust_repository,
         );
         let api_request = ApiWorktreeRemoveRequest {
+            public_request: self.public_request,
             id,
             operation_id,
             checkout_key,
@@ -415,6 +417,16 @@ impl App {
         let Some(api) = result.api_request.take() else {
             return;
         };
+        self.with_public_view(api.public_request, |app| {
+            app.finish_worktree_add(result, api)
+        });
+    }
+
+    fn finish_worktree_add(
+        &mut self,
+        result: crate::events::WorktreeAddResult,
+        api: ApiWorktreeAddRequest,
+    ) {
         // Taken on every outcome; moves and closes kept it current meanwhile.
         let started_by = self.state.pending_starter_links.remove(&api.operation_id);
         let checkout_key = api.checkout_key.clone();
@@ -543,6 +555,16 @@ impl App {
         let Some(api) = result.api_request.take() else {
             return Vec::new();
         };
+        self.with_public_view(api.public_request, |app| {
+            app.finish_worktree_remove(result, api)
+        })
+    }
+
+    fn finish_worktree_remove(
+        &mut self,
+        result: crate::events::WorktreeRemoveResult,
+        api: ApiWorktreeRemoveRequest,
+    ) -> Vec<crate::app::actions::PaneStateUpdate> {
         let operation_matches = self
             .pending_api_worktree_removes
             .get(&result.workspace_id)
@@ -613,6 +635,10 @@ impl App {
                 self.emit_event(EventEnvelope {
                     event: EventKind::WorkspaceClosed,
                     data: EventData::WorkspaceClosed {
+                        privacy: crate::api::schema::EventPrivacy {
+                            private: workspace_snapshot.as_ref().is_some_and(|ws| ws.private),
+                            private_instance: None,
+                        },
                         workspace_id: workspace_id.clone(),
                         workspace: workspace_snapshot.clone(),
                     },

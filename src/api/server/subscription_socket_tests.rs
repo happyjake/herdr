@@ -3,6 +3,7 @@ use crate::api::schema::{
     AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo, PaneReadResult, ReadFormat,
     ReadSource,
 };
+use crate::api::ApiRequestMessage;
 use crate::ipc::{poll_local_stream_read_count, LocalStreamReadCount};
 use interprocess::local_socket::traits::Listener as _;
 use serde_json::{json, Value};
@@ -22,7 +23,7 @@ struct SocketTest {
 
 impl SocketTest {
     fn new() -> Self {
-        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (api_tx, api_rx) = crate::api::request_channel();
         Self {
             hub: EventHub::default(),
             running: Arc::new(AtomicBool::new(true)),
@@ -185,6 +186,7 @@ fn renamed_event(index: usize) -> EventEnvelope {
     EventEnvelope {
         event: EventKind::WorkspaceRenamed,
         data: EventData::WorkspaceRenamed {
+            privacy: Default::default(),
             workspace_id: "workspace_1".into(),
             label: format!("flood-{index}"),
         },
@@ -264,6 +266,7 @@ fn reply_to_probe_with_flag(
         },
         Method::PaneRead(_) => ResponseResult::PaneRead {
             read: PaneReadResult {
+                privacy: Default::default(),
                 cols: None,
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),

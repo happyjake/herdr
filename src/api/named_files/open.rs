@@ -1369,7 +1369,7 @@ mod tests {
         let credentials = CredentialContext::local_socket(registry);
         // The app keeps its request channel open but hasn't serviced either
         // lookup. Neither connection has a completed pane-table answer.
-        let (api_tx, _pending) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _pending) = crate::api::request_channel();
         let (open, chunk) = std::thread::scope(|scope| {
             let open = scope.spawn(|| {
                 handle_open(

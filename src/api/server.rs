@@ -15,7 +15,7 @@ use crate::api::schema::{
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
-use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
+use crate::api::{request_changes_ui, socket_path, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
     poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
@@ -44,6 +44,9 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// (request dispatch, subscription streaming, wait loops) is shared through
 /// this trait.
 pub(super) trait ApiTransport {
+    fn caller(&self) -> &super::Caller {
+        &super::Caller::Local(None)
+    }
     /// Write one JSON API message to the client.
     fn write_message(&mut self, message: &str) -> std::io::Result<()>;
 
@@ -357,7 +360,11 @@ mod accept_loop_tests {
     }
 }
 
-fn known_request_error(line: &str, id: Option<&str>) -> Option<ErrorResponse> {
+fn known_request_error(
+    line: &str,
+    id: Option<&str>,
+    caller: &super::Caller,
+) -> Option<ErrorResponse> {
     #[derive(serde::Deserialize)]
     struct RequestMethod {
         method: String,
@@ -366,6 +373,11 @@ fn known_request_error(line: &str, id: Option<&str>) -> Option<ErrorResponse> {
     let envelope = serde_json::from_str::<RequestMethod>(line).ok()?;
     let method = envelope.method.as_str();
     if let Some(message) = super::private_panes::invalid_request_message(method) {
+        if !caller.sees_private() {
+            return Some(super::private_panes::unavailable_error(
+                id.unwrap_or_default().into(),
+            ));
+        }
         return Some(ErrorResponse {
             id: id.unwrap_or_default().into(),
             error: ErrorBody {
@@ -462,11 +474,9 @@ fn handle_connection_with_stop(
     else {
         return Ok(());
     };
-    attach_request_peer(&mut request.method, &stream);
-    #[cfg(unix)]
-    if let Method::PaneSpawnPrivate(params) = &mut request.method {
-        params.local_caller = Some(crate::ipc::LocalCaller::capture(&stream));
-    }
+    let scoped = attach_request_peer(&mut request.method, &stream, event_hub)
+        .map(|peer| api_tx.for_caller(super::Caller::Local(Some(Arc::new(peer)))));
+    let api_tx = scoped.as_ref().unwrap_or(api_tx);
 
     // An SSH agent registration lives exactly as long as this local
     // connection, so it needs the owned local stream and stays outside the
@@ -499,20 +509,36 @@ fn handle_connection_with_stop(
 /// Agent lifecycle reports and create attribution depend on where the sender
 /// runs. Read the sender while it is connected:
 /// it may exit as soon as it has its answer.
-fn attach_request_peer(method: &mut Method, stream: &LocalStream) {
-    let peer = match method {
-        Method::TabCreate(params) => &mut params.peer,
-        Method::PaneSplit(params) => &mut params.peer,
-        Method::WorkspaceCreate(params) => &mut params.peer,
-        Method::WorktreeCreate(params) => &mut params.peer,
-        Method::PaneReportAgent(params) => &mut params.peer,
-        Method::PaneReportAgentSession(params) => &mut params.peer,
-        _ => return,
+fn attach_request_peer(
+    method: &mut Method,
+    stream: &LocalStream,
+    hub: &EventHub,
+) -> Option<super::RequestPeer> {
+    let private_report = method.operation().privacy
+        == super::schema::operations::Privacy::OwnReport
+        && hub.has_private_workspaces();
+    let slot = match method {
+        Method::TabCreate(params) => Some(&mut params.peer),
+        Method::PaneSplit(params) => Some(&mut params.peer),
+        Method::WorkspaceCreate(params) => Some(&mut params.peer),
+        Method::WorktreeCreate(params) => Some(&mut params.peer),
+        Method::PaneReportAgent(params) => Some(&mut params.peer),
+        Method::PaneReportAgentSession(params) => Some(&mut params.peer),
+        _ if private_report => None,
+        _ => return None,
     };
-    *peer = crate::ipc::local_stream_peer_pid(stream).and_then(|pid| {
+    let peer = crate::ipc::local_stream_peer_pid(stream).and_then(|pid| {
         crate::platform::process_placement(pid)
             .map(|placement| crate::api::RequestPeer { pid, placement })
     });
+    if let Some(slot) = slot {
+        if !private_report {
+            *slot = peer;
+            return None;
+        }
+        *slot = peer.clone();
+    }
+    peer
 }
 
 #[cfg(unix)]
@@ -595,8 +621,8 @@ fn parse_api_request<T: ApiTransport>(
             } else {
                 None
             };
-            let response =
-                known_request_error(text, id.as_deref()).unwrap_or_else(|| ErrorResponse {
+            let response = known_request_error(text, id.as_deref(), transport.caller())
+                .unwrap_or_else(|| ErrorResponse {
                     id: id.unwrap_or_default(),
                     error: ErrorBody {
                         code: "invalid_request".into(),
@@ -656,7 +682,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
                 request_id.clone(),
                 params,
                 api_tx,
-                event_hub,
+                &event_hub.for_caller(&api_tx.caller),
                 running,
             );
             match &result {
@@ -678,7 +704,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
                 params,
                 transport,
                 api_tx,
-                event_hub,
+                &event_hub.for_caller(&api_tx.caller),
                 running,
             )?;
             finish_wait_response(transport, response, &request_id, method, changes_ui)
@@ -707,7 +733,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
                 params,
                 transport,
                 api_tx,
-                event_hub,
+                &event_hub.for_caller(&api_tx.caller),
                 running,
             )?;
             finish_wait_response(transport, response, &request_id, method, changes_ui)
@@ -718,7 +744,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
                 params,
                 transport,
                 api_tx,
-                event_hub,
+                &event_hub.for_caller(&api_tx.caller),
                 running,
             )?;
             finish_wait_response(transport, response, &request_id, method, changes_ui)
@@ -796,8 +822,12 @@ fn serve_simple_request<T: ApiTransport>(
         .then(|| transport.peer_description())
         .flatten();
     let response = if super::private_panes::is_launcher_request(&request.method) {
-        live.private_launcher
-            .serve(request, transport, api_tx, credentials, server_stop)?
+        if api_tx.caller.sees_private() {
+            live.private_launcher
+                .serve(request, transport, api_tx, credentials, server_stop)?
+        } else {
+            super::private_panes::unavailable(request.id)
+        }
     } else {
         handle_request(
             request,
@@ -959,7 +989,7 @@ fn handle_request(
                 advertised_endpoint: advertised_endpoint.current(),
                 session: crate::session::active_name_for_api_socket(),
                 exe: crate::api::server_executable::path_for_pong(),
-                auto_close: live.auto_close.current(),
+                auto_close: live.auto_close.current_for(&api_tx.caller),
             },
         })
         .unwrap_or_else(|_| {
@@ -1370,7 +1400,7 @@ mod windows_tests {
     ) -> (Receiver<std::io::Result<()>>, std::thread::JoinHandle<()>) {
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (api_tx, _api_rx) = crate::api::request_channel();
             let result = handle_connection(
                 server,
                 &api_tx,
@@ -1646,11 +1676,7 @@ fn dispatch_to_app(
 ) -> String {
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
-    if let Err(err) = api_tx.send(ApiRequestMessage {
-        request,
-        respond_to,
-        response_write_complete,
-    }) {
+    if let Err(err) = api_tx.dispatch(request, respond_to, response_write_complete) {
         return error_response_json(
             request_id,
             "server_unavailable",
@@ -1697,7 +1723,7 @@ fn dispatch_to_app(
 #[cfg(test)]
 #[test]
 fn caller_timeout_dispatch_uses_timeout_error() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::api::request_channel();
     let response = dispatch_to_app_with_caller_timeout(
         Request {
             id: "prompt-timeout".into(),
@@ -1742,7 +1768,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::{Mutex, OnceLock};
-    use tokio::sync::mpsc;
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1806,7 +1831,7 @@ mod tests {
         let registry =
             crate::platform::ssh_agent::SshAgentRegistry::new(stable.clone(), None).unwrap();
         let (mut client, server, api_path) = local_stream_pair("agent-api");
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::api::request_channel();
         let worker_registry = registry.clone();
         let worker = std::thread::spawn(move || {
             handle_connection_with_stop(
@@ -1925,7 +1950,7 @@ mod tests {
     fn spawn_pane_get_responder(
         agent_status: crate::api::schema::AgentStatus,
     ) -> (ApiRequestSender, std::thread::JoinHandle<()>) {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             while let Some(msg) = api_rx.blocking_recv() {
                 match msg.request.method {
@@ -1982,6 +2007,7 @@ mod tests {
             event: crate::api::schema::EventKind::LayoutUpdated,
             data: crate::api::schema::EventData::LayoutUpdated {
                 layout: crate::api::schema::PaneLayoutSnapshot {
+                    privacy: Default::default(),
                     workspace_id: "ws_1".into(),
                     tab_id: tab_id.into(),
                     zoomed: false,
@@ -2006,7 +2032,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("herdr.sock");
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
-        let (api_tx, _api_rx) = mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
 
         crate::thread_spawn::test_hook::fail_next_spawns(1);
         let result = start_server_inner(
@@ -2117,7 +2143,7 @@ mod tests {
             "pane.graphics.stream",
         ] {
             let (mut client, server, _path) = local_stream_pair("removed-pane-graphics");
-            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+            let (api_tx, mut api_rx) = crate::api::request_channel();
             writeln!(
                 client,
                 "{{\"id\":\"removed\",\"method\":\"{method}\",\"params\":{{}}}}"
@@ -2149,7 +2175,7 @@ mod tests {
     #[test]
     fn unrelated_unknown_method_retains_standard_invalid_request_response() {
         let (mut client, server, _path) = local_stream_pair("unknown-api-request");
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         client
             .write_all(b"{\"id\":\"unknown\",\"method\":\"nope\",\"params\":{}}\n")
             .unwrap();
@@ -2174,7 +2200,7 @@ mod tests {
     #[test]
     fn ordinary_api_request_still_uses_normal_connection_path() {
         let (mut client, server, _path) = local_stream_pair("ordinary-api-request");
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         client
             .write_all(b"{\"id\":\"ordinary\",\"method\":\"ping\",\"params\":{}}\n")
             .unwrap();
@@ -2197,7 +2223,7 @@ mod tests {
 
     #[test]
     fn ping_request_returns_pong_with_the_declared_server_name() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::api::request_channel();
         let response = handle_request(
             Request {
                 id: "req_1".into(),
@@ -2252,7 +2278,7 @@ mod tests {
 
     #[test]
     fn pong_reflects_a_renamed_server_without_restarting_anything() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::api::request_channel();
         let server_name = crate::api::SharedServerName::new("before".to_string());
         let server_reach = undeclared_server_reach();
         let advertised_endpoint = undeclared_advertised_endpoint();
@@ -2289,7 +2315,7 @@ mod tests {
 
     #[test]
     fn server_stop_control_bypasses_app_channel() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::api::request_channel();
         let stop = ServerStop::default();
         let server_name = crate::api::SharedServerName::new("test".to_string());
         let server_reach = undeclared_server_reach();
@@ -2346,7 +2372,7 @@ mod tests {
 
     #[test]
     fn pong_publishes_the_advertised_endpoint_only_once_one_is_declared() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::api::request_channel();
         let server_name = crate::api::SharedServerName::new("test-server".to_string());
         let server_reach = undeclared_server_reach();
         let advertised_endpoint = undeclared_advertised_endpoint();
@@ -2419,7 +2445,7 @@ mod tests {
         // dispatched to the app, handle_request would fail, so these
         // assertions also pin that the method is served on the connection
         // thread — identically for every transport and server mode.
-        let (tx, _) = mpsc::unbounded_channel();
+        let (tx, _) = crate::api::request_channel();
         let server_name = crate::api::SharedServerName::new("test".to_string());
         let server_reach = undeclared_server_reach();
         let advertised_endpoint = undeclared_advertised_endpoint();
@@ -2488,7 +2514,7 @@ mod tests {
 
     #[test]
     fn request_dispatches_to_app_channel() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::api::request_channel();
         let request = Request {
             id: "req_2".into(),
             method: Method::WorkspaceList(crate::api::schema::EmptyParams::default()),
@@ -2530,7 +2556,7 @@ mod tests {
 
     #[test]
     fn dispatched_request_reports_response_write_completion() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let (mut client, server, _path) = local_stream_pair("write-ack");
         client
             .write_all(br#"{"id":"req_write","method":"workspace.list","params":{}}"#)
@@ -2625,7 +2651,7 @@ mod tests {
     fn events_wait_agent_status_returns_not_found_when_pane_closes() {
         let event_hub = EventHub::default();
         let responder_event_hub = event_hub.clone();
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             let mut pane_get_count = 0;
             while let Some(msg) = api_rx.blocking_recv() {
@@ -2646,6 +2672,7 @@ mod tests {
                         responder_event_hub.push(crate::api::schema::EventEnvelope {
                             event: crate::api::schema::EventKind::PaneClosed,
                             data: crate::api::schema::EventData::PaneClosed {
+                                privacy: Default::default(),
                                 pane_id: "pane_1".into(),
                                 workspace_id: "ws_1".into(),
                             },
@@ -2681,7 +2708,7 @@ mod tests {
 
     #[test]
     fn wait_for_output_stops_when_client_disconnects() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let (first_read_tx, first_read_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             let mut notified = false;
@@ -2697,6 +2724,7 @@ mod tests {
                             id: msg.request.id,
                             result: ResponseResult::PaneRead {
                                 read: crate::api::schema::PaneReadResult {
+                                    privacy: Default::default(),
                                     cols: None,
                                     pane_id: "pane_1".into(),
                                     workspace_id: "ws_1".into(),
@@ -2771,7 +2799,7 @@ mod tests {
             (r#"["not-an-object"]"#, ""),
         ];
         for (request, expected_id) in cases {
-            let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+            let (api_tx, mut api_rx) = crate::api::request_channel();
             let (mut client, server, path) = local_stream_pair("invalid-request-id");
             writeln!(client, "{request}").unwrap();
             let running = Arc::new(AtomicBool::new(true));
@@ -2795,7 +2823,7 @@ mod tests {
 
     #[test]
     fn subscription_setup_errors_preserve_request_id_and_reject_entire_stream() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let event_hub = EventHub::default();
         let responder_event_hub = event_hub.clone();
         let responder = std::thread::spawn(move || {
@@ -2807,6 +2835,7 @@ mod tests {
             responder_event_hub.push(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::PaneClosed,
                 data: crate::api::schema::EventData::PaneClosed {
+                    privacy: Default::default(),
                     pane_id: "w999:p9".into(),
                     workspace_id: "w999".into(),
                 },
@@ -2844,7 +2873,7 @@ mod tests {
 
     #[test]
     fn subscriptions_stop_when_client_disconnects() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-disconnect");
         client
             .write_all(
@@ -2877,7 +2906,7 @@ mod tests {
 
     #[test]
     fn live_only_subscribe_skips_ring_replay_and_streams_post_subscribe_events() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-live-only");
         client
             .set_recv_timeout(Some(Duration::from_secs(2)))
@@ -2927,7 +2956,7 @@ mod tests {
 
     #[test]
     fn live_only_subscribe_skips_ring_replay_for_layout_updated() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-live-only-layout");
         client
             .set_recv_timeout(Some(Duration::from_secs(2)))
@@ -2977,7 +3006,7 @@ mod tests {
 
     #[test]
     fn subscriptions_stop_when_server_shuts_down() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-shutdown");
         client
             .write_all(
@@ -3059,7 +3088,7 @@ mod tests {
             "\u{276f} ",
         ]
         .join("\n");
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let responder = std::thread::spawn(move || {
             while let Some(msg) = api_rx.blocking_recv() {
                 let result = match msg.request.method {
@@ -3076,6 +3105,7 @@ mod tests {
                     }
                     Method::PaneRead(params) => ResponseResult::PaneRead {
                         read: crate::api::schema::PaneReadResult {
+                            privacy: Default::default(),
                             cols: None,
                             pane_id: params.pane_id,
                             workspace_id: "ws_1".into(),

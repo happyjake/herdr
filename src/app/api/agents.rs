@@ -426,6 +426,7 @@ impl App {
             id,
             ResponseResult::PaneRead {
                 read: PaneReadResult {
+                    privacy: self.pane_event_privacy(resolved.ws_idx),
                     pane_id: self
                         .public_pane_id(resolved.ws_idx, resolved.pane_id)
                         .unwrap_or_else(|| params.target.clone()),

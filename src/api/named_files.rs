@@ -894,6 +894,7 @@ pub(crate) struct PaneFiles {
     work_search: Mutex<Option<Arc<changes::SearchQuestion>>>,
     // A listing or a pane read can still hold the table after the pane closes.
     retired: AtomicBool,
+    ticket_readers: Mutex<Vec<Weak<std::net::TcpStream>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -932,6 +933,17 @@ impl PaneFiles {
     }
     pub(crate) fn retire(self: &Arc<Self>) {
         self.retired.store(true, Ordering::Release);
+        if self.private {
+            for socket in self
+                .ticket_readers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .filter_map(|weak| weak.upgrade())
+            {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
         self.named_commits.retire();
         self.update_written_session(None);
         // What the pane was given goes with it, even while a reply still

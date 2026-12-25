@@ -225,7 +225,15 @@ impl App {
         }
         // Password requests are exposed to API clients only.
         use crate::api::schema::EventData;
-        let mut hook_event = event.clone();
+        let Some(mut hook_event) = self
+            .event_hub
+            .public_hook_event(event.clone(), self.public_event_completion(&event.data))
+        else {
+            return;
+        };
+        if !self.private_folders.is_empty() && hook_event.data.has_snapshot_subject() {
+            self.with_public_view(true, |app| app.project_event_subjects(&mut hook_event.data));
+        }
         match &mut hook_event.data {
             EventData::PaneCreated { pane } | EventData::PaneUpdated { pane } => {
                 pane.password_requests.clear();
@@ -237,7 +245,9 @@ impl App {
             _ => {}
         }
         let event_json = serde_json::to_string(&hook_event).ok();
-        let context = self.plugin_context_for_event(event, event_name);
+        let context = self.with_public_view(true, |app| {
+            app.plugin_context_for_event(&hook_event, event_name)
+        });
         for plugin in plugins {
             for hook in plugin.events.clone() {
                 if hook.on != event_name {

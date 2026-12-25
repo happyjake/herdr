@@ -265,6 +265,10 @@ impl ActiveSubscription {
                 let initial_event = agent_status
                     .is_some_and(|wanted| wanted == probe.agent_status)
                     .then_some(PaneAgentStatusChangedEvent {
+                        privacy: crate::api::schema::EventPrivacy {
+                            private: probe.private,
+                            private_instance: probe.private_instance,
+                        },
                         pane_id: probe.pane_id.clone(),
                         workspace_id: probe.workspace_id,
                         agent_status: probe.agent_status,
@@ -441,6 +445,7 @@ impl ActiveOutputMatchedSubscription {
                 Some(SubscriptionEventEnvelope {
                     event: SubscriptionEventKind::PaneOutputMatched,
                     data: SubscriptionEventData::PaneOutputMatched(PaneOutputMatchedEvent {
+                        privacy: read.privacy.clone(),
                         pane_id: read.pane_id.clone(),
                         matched_line,
                         read,
@@ -488,6 +493,7 @@ impl ActiveAgentStatusChangedSubscription {
             return None;
         }
         let crate::api::schema::EventData::PaneAgentStatusChanged {
+            privacy,
             pane_id,
             workspace_id,
             agent_status,
@@ -558,6 +564,7 @@ impl ActiveAgentStatusChangedSubscription {
         Some(SubscriptionEventEnvelope {
             event: SubscriptionEventKind::PaneAgentStatusChanged,
             data: SubscriptionEventData::PaneAgentStatusChanged(PaneAgentStatusChangedEvent {
+                privacy,
                 pane_id,
                 workspace_id,
                 agent_status,
@@ -638,6 +645,10 @@ impl ActiveAgentStatusChangedSubscription {
         Some(SubscriptionEventEnvelope {
             event: SubscriptionEventKind::PaneAgentStatusChanged,
             data: SubscriptionEventData::PaneAgentStatusChanged(PaneAgentStatusChangedEvent {
+                privacy: crate::api::schema::EventPrivacy {
+                    private: pane.private,
+                    private_instance: pane.private_instance,
+                },
                 pane_id: pane.pane_id,
                 workspace_id: pane.workspace_id,
                 agent_status: current_status,
@@ -684,6 +695,10 @@ impl ActiveScrollChangedSubscription {
         Some(SubscriptionEventEnvelope {
             event: SubscriptionEventKind::ScrollChanged,
             data: SubscriptionEventData::ScrollChanged(PaneScrollChangedEvent {
+                privacy: crate::api::schema::EventPrivacy {
+                    private: pane.private,
+                    private_instance: pane.private_instance,
+                },
                 pane_id: pane.pane_id,
                 workspace_id: pane.workspace_id,
                 scroll,
@@ -819,6 +834,7 @@ mod tests {
         EventEnvelope {
             event: EventKind::PaneAgentStatusChanged,
             data: EventData::PaneAgentStatusChanged {
+                privacy: Default::default(),
                 password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
@@ -843,6 +859,7 @@ mod tests {
         EventEnvelope {
             event: EventKind::WorkspaceFocused,
             data: EventData::WorkspaceFocused {
+                privacy: Default::default(),
                 workspace_id: workspace_id.into(),
             },
         }
@@ -944,8 +961,7 @@ mod tests {
             pane.agent_status = AgentStatus::Idle;
             pane.completion_seq = completion_seq;
             let event_hub = EventHub::default();
-            let (api_tx, mut api_rx) =
-                tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let (api_tx, mut api_rx) = crate::api::request_channel();
             let probe = pane.clone();
             let responder = std::thread::spawn(move || {
                 while let Some(message) = api_rx.blocking_recv() {
@@ -1014,8 +1030,7 @@ mod tests {
         pane.agent_status = AgentStatus::Idle;
         assert_eq!(pane.agent_status_changed_at, Some(PROBED_AT));
         let event_hub = EventHub::default();
-        let (api_tx, mut api_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let probe = pane.clone();
         let responder = std::thread::spawn(move || {
             while let Some(message) = api_rx.blocking_recv() {
@@ -1093,7 +1108,7 @@ mod tests {
         let event_start_sequence = event_hub.current_sequence();
         event_hub.push(workspace_focused_event("during_setup"));
 
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let mut subscription = ActiveSubscription::new(
             Subscription::WorkspaceFocused {},
             "test",
@@ -1118,7 +1133,7 @@ mod tests {
     #[test]
     fn workspace_metadata_subscription_uses_dedicated_event_kind() {
         let event_hub = EventHub::default();
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let subscription = ActiveSubscription::new(
             Subscription::WorkspaceMetadataUpdated {},
             "test",
@@ -1144,7 +1159,7 @@ mod tests {
         event_hub.push(workspace_focused_event("old"));
         let start = event_hub.current_sequence();
         event_hub.push(workspace_focused_event("setup"));
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::request_channel();
         let mut subscription = ActiveSubscription::new(
             Subscription::WorkspaceFocused {},
             "batch",
@@ -1183,6 +1198,7 @@ mod tests {
                     last_sequence: event_hub.current_sequence(),
                     probe_sequence: event_hub.current_sequence(),
                     initial_event: Some(PaneAgentStatusChangedEvent {
+                        privacy: Default::default(),
                         password_requests: Vec::new(),
                         pane_id: "pane_1".into(),
                         workspace_id: "workspace_1".into(),
@@ -1216,7 +1232,7 @@ mod tests {
                 *agent_status = status;
                 event_hub.push(event);
             }
-            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (api_tx, _api_rx) = crate::api::request_channel();
             let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
             let titles = events
                 .iter()
@@ -1301,7 +1317,7 @@ mod tests {
         };
 
         let set_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("set event");
         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
             panic!("wrong event data");
@@ -1309,7 +1325,7 @@ mod tests {
         assert_eq!(set_data.title.as_deref(), Some("short lived"));
 
         let expiry_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("expiry event");
         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
             panic!("wrong event data");
@@ -1342,6 +1358,7 @@ mod tests {
             last_sequence,
             probe_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
+                privacy: Default::default(),
                 password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
@@ -1363,7 +1380,7 @@ mod tests {
         };
 
         let set_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("set event");
         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
             panic!("wrong event data");
@@ -1371,7 +1388,7 @@ mod tests {
         assert_eq!(set_data.title.as_deref(), Some("short lived"));
 
         let expiry_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("expiry event");
         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
             panic!("wrong event data");
@@ -1382,6 +1399,7 @@ mod tests {
     #[test]
     fn agent_status_event_always_carries_the_label_while_pane_info_omits_it() {
         let unset = PaneAgentStatusChangedEvent {
+            privacy: Default::default(),
             password_requests: Vec::new(),
             pane_id: "pane_1".into(),
             workspace_id: "workspace_1".into(),
@@ -1410,6 +1428,7 @@ mod tests {
         );
 
         let set = PaneAgentStatusChangedEvent {
+            privacy: Default::default(),
             label: Some("reviewer".into()),
             ..unset.clone()
         };
@@ -1503,7 +1522,7 @@ mod tests {
 
         for expected in ["reviewer", "reviewer"] {
             let event = subscription
-                .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+                .poll(&crate::api::request_channel().0, &event_hub)
                 .expect("setup-window delivery");
             let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
                 panic!("wrong event data");
@@ -1525,7 +1544,7 @@ mod tests {
         // An entry published after the probe speaks for itself.
         event_hub.push(labelled_presentation_event(None, None));
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("live delivery");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -1557,7 +1576,7 @@ mod tests {
         event_hub.push(labelled_presentation_event(None, Some("reviewer")));
 
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("label event");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -1575,6 +1594,7 @@ mod tests {
     #[test]
     fn agent_status_event_and_pane_info_always_carry_the_pin() {
         let unpinned = PaneAgentStatusChangedEvent {
+            privacy: Default::default(),
             password_requests: Vec::new(),
             pane_id: "pane_1".into(),
             workspace_id: "workspace_1".into(),
@@ -1600,6 +1620,7 @@ mod tests {
         );
 
         let pinned = PaneAgentStatusChangedEvent {
+            privacy: Default::default(),
             pinned: true,
             ..unpinned.clone()
         };
@@ -1708,7 +1729,7 @@ mod tests {
             request_prefix: "test".into(),
         };
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .unwrap();
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("status event")
@@ -1818,7 +1839,7 @@ mod tests {
         };
 
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("setup-window delivery");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -1841,7 +1862,7 @@ mod tests {
             false,
         ));
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("live delivery");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -1872,7 +1893,7 @@ mod tests {
 
         for _ in 0..2 {
             let event = subscription
-                .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+                .poll(&crate::api::request_channel().0, &event_hub)
                 .expect("setup-window delivery");
             let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
                 panic!("wrong event data");
@@ -1893,7 +1914,7 @@ mod tests {
         // An entry published after the probe speaks for itself.
         event_hub.push(pinned_presentation_event(false));
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("live delivery");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -1913,8 +1934,7 @@ mod tests {
     #[test]
     fn a_subscription_opened_after_a_pin_reports_it_in_its_first_delivery() {
         let event_hub = EventHub::default();
-        let (api_tx, mut api_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         let mut pinned = pane_info_with_pin(true);
         pinned.agent_status = AgentStatus::Working;
         let responder = std::thread::spawn(move || loop {
@@ -1973,8 +1993,7 @@ mod tests {
     #[test]
     fn a_kept_field_changed_while_the_probe_was_answered_is_not_read_as_a_replay() {
         let event_hub = EventHub::default();
-        let (api_tx, mut api_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::request_channel();
         // What the app had already read when the change landed.
         let mut before_the_change = pane_info_with_pin(false);
         before_the_change.agent_status = AgentStatus::Working;
@@ -2021,7 +2040,7 @@ mod tests {
             panic!("wrong subscription kind");
         };
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("the published change is delivered");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");
@@ -2075,6 +2094,7 @@ mod tests {
             last_sequence,
             probe_sequence: event_hub.current_sequence(),
             initial_event: Some(PaneAgentStatusChangedEvent {
+                privacy: Default::default(),
                 password_requests: Vec::new(),
                 pane_id: "pane_1".into(),
                 workspace_id: "workspace_1".into(),
@@ -2096,7 +2116,7 @@ mod tests {
         };
 
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::request_channel().0, &event_hub)
             .expect("setup-window event");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");

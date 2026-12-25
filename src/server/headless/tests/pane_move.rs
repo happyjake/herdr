@@ -23,6 +23,7 @@ fn public_move(
 ) -> Result<PaneMoveResult, ErrorResponse> {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
+        caller: crate::api::Caller::Local(None),
         request: crate::api::schema::Request {
             id: "move-pane".into(),
             method: crate::api::schema::Method::PaneMove(params),

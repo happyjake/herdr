@@ -144,6 +144,7 @@ impl App {
                 self.emit_event(EventEnvelope {
                     event: EventKind::WorkspaceRenamed,
                     data: EventData::WorkspaceRenamed {
+                        privacy: Default::default(),
                         workspace_id,
                         label,
                     },
@@ -223,10 +224,11 @@ impl App {
             return Ok(source);
         }
 
-        let Some(ws_idx) = self.state.active.or_else(|| {
+        let Some(ws_idx) = self.request_active_workspace().or_else(|| {
             self.state
                 .workspaces
                 .get(self.state.selected)
+                .filter(|_| self.workspace_visible(self.state.selected))
                 .map(|_| self.state.selected)
         }) else {
             return Err(ApiFailure::new(
@@ -355,13 +357,15 @@ impl App {
     }
 
     fn find_parent_workspace_by_key(&self, repo_key: &str) -> Option<usize> {
-        self.state.workspaces.iter().position(|ws| {
-            ws.worktree_space()
-                .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
-                || ws
-                    .git_space()
+        self.visible_workspaces()
+            .find(|(_, ws)| {
+                ws.worktree_space()
                     .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
-        })
+                    || ws
+                        .git_space()
+                        .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
+            })
+            .map(|(idx, _)| idx)
     }
 
     fn mark_worktree_membership(
@@ -456,31 +460,33 @@ impl App {
     pub(crate) fn open_workspace_idx_for_checkout(&self, checkout_path: &Path) -> Option<usize> {
         let canonical_checkout = crate::worktree::canonical_or_original(checkout_path);
         let checkout_key = canonical_checkout.display().to_string();
-        self.state.workspaces.iter().position(|ws| {
-            if let Some(space) = ws.worktree_space() {
-                // Explicit checkout provenance must not be overridden by shell navigation.
-                return crate::worktree::canonical_or_original(&space.checkout_path)
-                    == canonical_checkout;
-            }
+        self.visible_workspaces()
+            .find(|(_, ws)| {
+                if let Some(space) = ws.worktree_space() {
+                    // Explicit checkout provenance must not be overridden by shell navigation.
+                    return crate::worktree::canonical_or_original(&space.checkout_path)
+                        == canonical_checkout;
+                }
 
-            let git_space = ws.git_space().cloned().or_else(|| {
+                let git_space = ws.git_space().cloned().or_else(|| {
+                    ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
+                        .as_deref()
+                        .and_then(crate::workspace::git_space_metadata)
+                });
+                if git_space
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.checkout_key == checkout_key)
+                {
+                    return true;
+                }
+
                 ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
                     .as_deref()
-                    .and_then(crate::workspace::git_space_metadata)
-            });
-            if git_space
-                .as_ref()
-                .is_some_and(|metadata| metadata.checkout_key == checkout_key)
-            {
-                return true;
-            }
-
-            ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                .as_deref()
-                .is_some_and(|cwd| {
-                    crate::worktree::canonical_or_original(cwd) == canonical_checkout
-                })
-        })
+                    .is_some_and(|cwd| {
+                        crate::worktree::canonical_or_original(cwd) == canonical_checkout
+                    })
+            })
+            .map(|(idx, _)| idx)
     }
 
     pub(crate) fn worktree_info_for_workspace(&self, ws_idx: usize) -> Option<WorktreeInfo> {
@@ -524,6 +530,10 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::WorktreeRemoved,
             data: EventData::WorktreeRemoved {
+                privacy: crate::api::schema::EventPrivacy {
+                    private: workspace.as_ref().is_some_and(|w| w.private),
+                    private_instance: None,
+                },
                 workspace_id,
                 workspace,
                 worktree,
@@ -1152,6 +1162,7 @@ mod tests {
         app.handle_api_worktree_add_finished(WorktreeAddResult {
             path: checkout.clone(),
             api_request: Some(ApiWorktreeAddRequest {
+                public_request: false,
                 id: "req".into(),
                 operation_id: 9,
                 checkout_key,
@@ -1606,8 +1617,7 @@ mod tests {
                 &event.data,
                 EventData::WorkspaceRenamed {
                     workspace_id,
-                    label
-                } if workspace_id == &child_id && label == "review"
+                    label, .. } if workspace_id == &child_id && label == "review"
             )
         }));
 
@@ -2194,8 +2204,7 @@ mod tests {
                 &event.data,
                 EventData::WorkspaceClosed {
                     workspace_id,
-                    workspace: Some(workspace),
-                } if workspace_id == &child_id
+                    workspace: Some(workspace), .. } if workspace_id == &child_id
                     && workspace
                         .worktree
                         .as_ref()
@@ -2210,6 +2219,7 @@ mod tests {
                     workspace: Some(workspace),
                     worktree,
                     forced,
+                    ..
                 } if workspace_id == &child_id
                     && workspace.workspace_id == child_id
                     && worktree.branch.as_deref() == Some("worktree/api-remove-event")
@@ -2603,6 +2613,7 @@ mod tests {
             worktree: Some(Box::new(worktree_snapshot)),
             forced: false,
             api_request: Some(ApiWorktreeRemoveRequest {
+                public_request: false,
                 id: "req".into(),
                 operation_id: 7,
                 checkout_key,
@@ -2690,6 +2701,7 @@ mod tests {
             worktree: Some(Box::new(worktree_snapshot)),
             forced: false,
             api_request: Some(ApiWorktreeRemoveRequest {
+                public_request: false,
                 id: "req".into(),
                 operation_id: 7,
                 checkout_key: crate::worktree::canonical_or_original(&checkout),
@@ -2760,6 +2772,7 @@ mod tests {
             worktree: Some(Box::new(worktree_snapshot)),
             forced: true,
             api_request: Some(ApiWorktreeRemoveRequest {
+                public_request: false,
                 id: "req".into(),
                 operation_id: 7,
                 checkout_key: crate::worktree::canonical_or_original(&checkout),

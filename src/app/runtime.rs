@@ -50,11 +50,15 @@ impl App {
     }
 
     pub(crate) fn release_retired_pane_resources(&mut self) {
+        let mut private_retired = false;
         for pane in self.state.retired_pane_records.drain(..) {
-            self.private_folders.remove(&pane);
+            private_retired |= self.private_folders.remove(&pane).is_some();
             if let Some(table) = self.named_file_panes.remove(&pane) {
                 table.retire();
             }
+        }
+        if private_retired {
+            self.event_hub.sync_private_order(&self.state.workspaces);
         }
     }
 

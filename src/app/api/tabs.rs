@@ -20,7 +20,7 @@ impl App {
             self.tab_list_info(ws_idx)
         } else {
             let mut tabs = Vec::new();
-            for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (ws_idx, ws) in self.visible_workspaces() {
                 for tab_idx in 0..ws.tabs.len() {
                     if let Some(tab) = self.tab_info(ws_idx, tab_idx) {
                         tabs.push(tab);
@@ -61,7 +61,7 @@ impl App {
                 return workspace_not_found(id, &workspace_id);
             };
             ws_idx
-        } else if let Some(active) = self.state.active {
+        } else if let Some(active) = self.request_active_workspace() {
             active
         } else {
             return encode_error(id, "workspace_not_found", "no active workspace");
@@ -169,6 +169,7 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::TabRenamed,
             data: EventData::TabRenamed {
+                privacy: Default::default(),
                 tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
                 workspace_id: self.public_workspace_id(ws_idx),
                 label: params.label,
@@ -210,6 +211,7 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::TabMoved,
                 data: EventData::TabMoved {
+                    privacy: Default::default(),
                     tab_id,
                     workspace_id,
                     insert_index,
@@ -264,6 +266,10 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::TabClosed,
                 data: EventData::TabClosed {
+                    privacy: crate::api::schema::EventPrivacy {
+                        private: workspace.private,
+                        private_instance: None,
+                    },
                     tab_id,
                     workspace_id: workspace_id.clone(),
                 },
@@ -271,6 +277,10 @@ impl App {
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {
+                    privacy: crate::api::schema::EventPrivacy {
+                        private: workspace.private,
+                        private_instance: None,
+                    },
                     workspace_id,
                     workspace: Some(workspace),
                 },
@@ -303,6 +313,7 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::TabClosed,
             data: EventData::TabClosed {
+                privacy: Default::default(),
                 tab_id,
                 workspace_id,
             },
@@ -386,15 +397,13 @@ mod tests {
             &events[0].1.data,
             EventData::TabClosed {
                 tab_id: closed_tab_id,
-                workspace_id: closed_workspace_id,
-            } if closed_tab_id == &tab_id && closed_workspace_id == &workspace_id
+                workspace_id: closed_workspace_id, .. } if closed_tab_id == &tab_id && closed_workspace_id == &workspace_id
         ));
         assert!(matches!(
             &events[1].1.data,
             EventData::WorkspaceClosed {
                 workspace_id: closed_workspace_id,
-                workspace: Some(workspace),
-            } if closed_workspace_id == &workspace_id
+                workspace: Some(workspace), .. } if closed_workspace_id == &workspace_id
                 && workspace.workspace_id == workspace_id
         ));
     }
@@ -441,8 +450,7 @@ mod tests {
                     tab_id,
                     workspace_id,
                     insert_index: 3,
-                    tabs,
-                } if tab_id == &moved_id
+                    tabs, .. } if tab_id == &moved_id
                     && workspace_id == &app.public_workspace_id(0)
                     && tabs[2].tab_id == moved_id
             )

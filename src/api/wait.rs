@@ -823,6 +823,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
             event: EventEnvelope {
                 event: EventKind::PaneAgentStatusChanged,
                 data: EventData::PaneAgentStatusChanged {
+                    privacy: data.privacy,
                     password_requests: data.password_requests,
                     pane_id: data.pane_id,
                     workspace_id: data.workspace_id,

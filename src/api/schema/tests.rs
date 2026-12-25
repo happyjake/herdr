@@ -1733,6 +1733,7 @@ fn pane_info_always_states_whose_the_label_is_and_when_it_was_written() {
 #[test]
 fn the_status_event_carries_the_labels_provenance_beside_the_label() {
     let event = PaneAgentStatusChangedEvent {
+        privacy: Default::default(),
         password_requests: Vec::new(),
         pane_id: "pane_1".into(),
         workspace_id: "workspace_1".into(),
@@ -1760,6 +1761,7 @@ fn the_status_event_carries_the_labels_provenance_beside_the_label() {
     );
 
     let nobodys = PaneAgentStatusChangedEvent {
+        privacy: Default::default(),
         label_source: None,
         label_at: None,
         name_kept_through: None,
@@ -2109,6 +2111,7 @@ fn event_envelope_round_trips() {
         EventEnvelope {
             event: EventKind::PaneOutputChanged,
             data: EventData::PaneOutputChanged {
+                privacy: Default::default(),
                 pane_id: "p_1".into(),
                 workspace_id: "w_1".into(),
                 revision: 42,
@@ -2117,6 +2120,7 @@ fn event_envelope_round_trips() {
         EventEnvelope {
             event: EventKind::WorkspaceMoved,
             data: EventData::WorkspaceMoved {
+                privacy: Default::default(),
                 workspace_id: "w_1".into(),
                 insert_index: 2,
                 workspaces: vec![],
@@ -2125,6 +2129,7 @@ fn event_envelope_round_trips() {
         EventEnvelope {
             event: EventKind::WorkspaceReordered,
             data: EventData::WorkspaceReordered {
+                privacy: Default::default(),
                 workspace_ids: vec!["w_1".into(), "w_2".into()],
                 before_workspace_id: Some("w_3".into()),
                 workspaces: vec![],
@@ -2133,6 +2138,7 @@ fn event_envelope_round_trips() {
         EventEnvelope {
             event: EventKind::TabMoved,
             data: EventData::TabMoved {
+                privacy: Default::default(),
                 tab_id: "w_1:1".into(),
                 workspace_id: "w_1".into(),
                 insert_index: 1,
@@ -2143,6 +2149,7 @@ fn event_envelope_round_trips() {
             event: EventKind::LayoutUpdated,
             data: EventData::LayoutUpdated {
                 layout: PaneLayoutSnapshot {
+                    privacy: Default::default(),
                     workspace_id: "w_1".into(),
                     tab_id: "w_1:1".into(),
                     zoomed: false,
@@ -2154,6 +2161,7 @@ fn event_envelope_round_trips() {
                     },
                     focused_pane_id: "w_1-1".into(),
                     panes: vec![PaneLayoutPane {
+                        privacy: Default::default(),
                         pane_id: "w_1-1".into(),
                         focused: true,
                         rect: PaneLayoutRect {
@@ -2287,9 +2295,11 @@ fn subscription_event_envelope_round_trips() {
     let event = SubscriptionEventEnvelope {
         event: SubscriptionEventKind::PaneOutputMatched,
         data: SubscriptionEventData::PaneOutputMatched(PaneOutputMatchedEvent {
+            privacy: Default::default(),
             pane_id: "p_1_1".into(),
             matched_line: "auth: received".into(),
             read: PaneReadResult {
+                privacy: Default::default(),
                 cols: None,
                 pane_id: "p_1_1".into(),
                 workspace_id: "w_1".into(),
@@ -2325,6 +2335,7 @@ fn scroll_changed_subscription_event_round_trips() {
     let event = SubscriptionEventEnvelope {
         event: SubscriptionEventKind::ScrollChanged,
         data: SubscriptionEventData::ScrollChanged(PaneScrollChangedEvent {
+            privacy: Default::default(),
             pane_id: "p_1_1".into(),
             workspace_id: "w_1".into(),
             scroll: PaneScrollInfo {
@@ -2695,6 +2706,7 @@ fn worktree_lifecycle_events_round_trip() {
         EventEnvelope {
             event: EventKind::WorktreeRemoved,
             data: EventData::WorktreeRemoved {
+                privacy: Default::default(),
                 workspace_id: "w_2".into(),
                 workspace: Some(workspace.clone()),
                 worktree: WorktreeInfo {
@@ -2707,6 +2719,7 @@ fn worktree_lifecycle_events_round_trip() {
         EventEnvelope {
             event: EventKind::WorkspaceClosed,
             data: EventData::WorkspaceClosed {
+                privacy: Default::default(),
                 workspace_id: "w_2".into(),
                 workspace: Some(workspace.clone()),
             },
