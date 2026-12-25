@@ -9,6 +9,20 @@ pub(crate) struct SpawnedPty {
     pub child: Box<dyn Child + Send + Sync>,
 }
 
+fn map_openpty_error<E>(err: &E) -> std::io::Error
+where
+    E: std::fmt::Display + AsRef<dyn std::error::Error + 'static>,
+{
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<std::io::Error>() {
+            return crate::platform::format_openpty_error(io_err);
+        }
+        source = current.source();
+    }
+    std::io::Error::other(err.to_string())
+}
+
 pub(crate) fn spawn_with_portable_pty(
     size: PtySize,
     cmd: CommandBuilder,
@@ -16,7 +30,7 @@ pub(crate) fn spawn_with_portable_pty(
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(size)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        .map_err(|err| map_openpty_error(&err))?;
     let master_fd = pair
         .master
         .as_raw_fd()
@@ -84,5 +98,70 @@ mod tests {
         let _ = spawned.child.kill();
         let _ = spawned.child.wait();
         drop(spawned.master_fd);
+    }
+}
+
+#[cfg(test)]
+mod pty_error_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestOpenPtyError {
+        message: String,
+        source: Option<std::io::Error>,
+    }
+
+    impl std::fmt::Display for TestOpenPtyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for TestOpenPtyError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_ref()
+                .map(|err| err as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    impl AsRef<dyn std::error::Error + 'static> for TestOpenPtyError {
+        fn as_ref(&self) -> &(dyn std::error::Error + 'static) {
+            self
+        }
+    }
+
+    #[test]
+    fn openpty_error_preserves_os_cause_for_limit_and_non_limit_errors() {
+        if let Some(limit_io_err) = crate::platform::pty_limit_sample_error_for_test() {
+            let expected_suffix = format!("({limit_io_err})");
+            let limit_err = TestOpenPtyError {
+                message: "failed to openpty".to_string(),
+                source: Some(limit_io_err),
+            };
+            let mapped_limit = map_openpty_error(&limit_err).to_string();
+            assert!(
+                mapped_limit.starts_with("no pseudo-terminals left")
+                    && mapped_limit.ends_with(&expected_suffix),
+                "unexpected limit message: {mapped_limit}"
+            );
+        }
+
+        let other_io_err = std::io::Error::from_raw_os_error(libc::EACCES);
+        let expected_other = format!("failed to openpty: {other_io_err:?}");
+        let other_err = TestOpenPtyError {
+            message: "failed to openpty".to_string(),
+            source: Some(other_io_err),
+        };
+        assert_eq!(map_openpty_error(&other_err).to_string(), expected_other);
+
+        let non_os_err = TestOpenPtyError {
+            message: "fcntl to set CLOEXEC failed: broken".to_string(),
+            source: None,
+        };
+        assert_eq!(
+            map_openpty_error(&non_os_err).to_string(),
+            "fcntl to set CLOEXEC failed: broken"
+        );
     }
 }

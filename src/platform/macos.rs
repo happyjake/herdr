@@ -1565,6 +1565,46 @@ pub fn process_exists(pid: u32) -> bool {
     }
 }
 
+pub(super) fn is_pty_limit_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENXIO) | Some(libc::EAGAIN))
+}
+
+pub(super) fn pty_limit_status() -> super::PtyLimitStatus {
+    super::PtyLimitStatus {
+        in_use: None,
+        max: read_ptmx_max(),
+        tuning_target: "kern.tty.ptmx_max",
+    }
+}
+
+fn read_ptmx_max() -> Option<u64> {
+    let mut max: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"kern.tty.ptmx_max".as_ptr(),
+            std::ptr::from_mut(&mut max).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    parse_ptmx_max(ret, len, max)
+}
+
+fn parse_ptmx_max(ret: libc::c_int, len: usize, max: libc::c_int) -> Option<u64> {
+    if ret == 0 && len == std::mem::size_of::<libc::c_int>() && max > 0 {
+        u64::try_from(max).ok()
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pty_limit_sample_error_for_test() -> Option<std::io::Error> {
+    Some(std::io::Error::from_raw_os_error(libc::ENXIO))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1795,5 +1835,48 @@ printf '%s\n' "$@" > "$HERDR_NOTIFY_ARGS"
         assert!(at_line[2].contains("EDITOR:-vi} +42 "), "{}", at_line[2]);
         let first_line = scrollback_editor_argv(path, Some(0)).unwrap();
         assert!(first_line[2].contains(" +1 "), "{}", first_line[2]);
+    }
+
+    #[test]
+    fn pty_limit_error_matches_enxio_and_eagain_only() {
+        assert!(is_pty_limit_error(&std::io::Error::from_raw_os_error(
+            libc::ENXIO
+        )));
+        assert!(is_pty_limit_error(&std::io::Error::from_raw_os_error(
+            libc::EAGAIN
+        )));
+
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EACCES,
+            libc::EINVAL,
+            libc::ENOENT,
+        ] {
+            assert!(
+                !is_pty_limit_error(&std::io::Error::from_raw_os_error(code)),
+                "errno {code} must not be classified as PTY limit exhaustion"
+            );
+        }
+        assert!(!is_pty_limit_error(&std::io::Error::other(
+            "Device not configured"
+        )));
+    }
+
+    #[test]
+    fn pty_limit_status_reads_kern_tty_ptmx_max() {
+        let c_int_len = std::mem::size_of::<libc::c_int>();
+        assert_eq!(parse_ptmx_max(0, c_int_len, 511), Some(511));
+        assert_eq!(parse_ptmx_max(0, c_int_len, 0), None);
+        assert_eq!(parse_ptmx_max(0, c_int_len, -1), None);
+        assert_eq!(parse_ptmx_max(-1, c_int_len, 511), None);
+        assert_eq!(parse_ptmx_max(0, c_int_len + 1, 511), None);
+
+        let status = pty_limit_status();
+        assert_eq!(status.in_use, None);
+        if let Some(max) = status.max {
+            assert!(max > 0);
+        }
+        assert_eq!(status.tuning_target, "kern.tty.ptmx_max");
     }
 }

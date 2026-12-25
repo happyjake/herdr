@@ -174,3 +174,38 @@ cp -r vendor/portable-pty "$TMP/portable-pty"
 printf '\n[workspace]\n' >> "$TMP/portable-pty/Cargo.toml"
 cargo test --manifest-path "$TMP/portable-pty/Cargo.toml" windows_search_path_skips_directories
 ```
+
+## 0005 preserve openpty OS error
+
+status: active
+
+patch: `vendor/patches/portable-pty/0005-preserve-openpty-os-error.patch`
+
+herdr issue: none
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `portable-pty 0.9.0`
+
+local files:
+
+- `vendor/portable-pty/src/unix.rs`
+
+reason: `openpty()` formatted `io::Error::last_os_error()` directly into
+`bail!`, flattening the underlying `std::io::Error` into message text. Callers
+need the raw OS error code (such as `ENXIO`/`EAGAIN` on macOS or `ENOSPC` on
+Linux) to distinguish pseudo-terminal exhaustion from unrelated failures without
+parsing error strings. Wrapping the `io::Error` with
+`.context("failed to openpty")` keeps the OS error reachable in the error
+chain.
+
+remove when: upstream `portable-pty` preserves the underlying `std::io::Error`
+on `openpty` failure, or Herdr replaces the Unix PTY backend.
+
+verification:
+
+```sh
+python3 -m unittest scripts.test_vendor_portable_pty
+```
