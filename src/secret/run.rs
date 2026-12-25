@@ -14,27 +14,33 @@ use std::{
 
 pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     let candidate = |path: PathBuf| {
-        secret_run::is_executable(&path)?;
-        let absolute = std::path::absolute(path)?;
+        let absolute = std::path::absolute(&path)?;
         let mut normalized = PathBuf::new();
         for component in absolute.components() {
             if component == Component::ParentDir {
                 if normalized.parent().is_none() {
                     continue;
                 }
-                // A link's target can have a different parent. Remove '..'
-                // only after a directory whose final component is not a link.
-                if normalized.file_name().is_some()
-                    && normalized
-                        .symlink_metadata()
-                        .is_ok_and(|meta| meta.is_dir())
+                // A directory link can have a different parent from its
+                // target. Resolve only the prefix needed to take that step.
+                if !normalized
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir())
                 {
-                    normalized.pop();
-                    continue;
+                    normalized = normalized
+                        .canonicalize()
+                        .ok()
+                        .filter(|directory| directory.is_dir())
+                        .ok_or(io::ErrorKind::NotFound)?;
                 }
+                normalized.pop();
+            } else {
+                normalized.push(component);
             }
-            normalized.push(component);
         }
+        // The original spelling must also open the executable. For example,
+        // normalizing away a trailing '/.' must not make a file runnable.
+        secret_run::is_executable(&path)?;
         Ok(normalized)
     };
     if program.is_empty() {
@@ -414,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_the_path_found_on_path_and_preserves_parent_components_after_links() {
+    fn starts_the_selected_path_without_parent_components() {
         let scratch = Scratch::new();
         let target = scratch.0.join("target");
         write_executable(&target, "#!/bin/sh\nprintf '%s\\n' \"$0\"\n");
@@ -434,14 +440,37 @@ mod tests {
         fs::create_dir(&child_dir).unwrap();
         symlink(&child_dir, scratch.0.join("hop")).unwrap();
         let through_link = OsStr::new("./hop/../runner");
-        let expected = scratch.0.join("hop/../runner");
-        assert_eq!(resolve(through_link, &scratch.0).unwrap(), expected);
+        let expected = commands.join("runner");
+        let resolved = resolve(through_link, &scratch.0).unwrap();
+        assert!(!resolved
+            .components()
+            .any(|part| part == Component::ParentDir));
+        assert_eq!(resolved, expected);
         let output = wrapper_program(through_link, &[], &scratch.0)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(stdout.lines().last(), expected.to_str());
+    }
+
+    #[test]
+    fn resolves_the_parent_of_root_to_root() {
+        let resolved = resolve(OsStr::new("/../bin/sh"), Path::new("/")).unwrap();
+        assert!(!resolved
+            .components()
+            .any(|part| part == Component::ParentDir));
+        assert_eq!(resolved, Path::new("/bin/sh"));
+    }
+
+    #[test]
+    fn reports_not_found_when_a_link_before_parent_is_not_a_directory() {
+        let scratch = Scratch::new();
+        let target = scratch.0.join("runner");
+        write_executable(&target, "#!/bin/sh\nexit 0\n");
+        symlink(&target, scratch.0.join("hop")).unwrap();
+        let error = resolve(OsStr::new("./hop/../runner"), &scratch.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -762,6 +791,15 @@ mod tests {
         PROBE_SIGNAL.store(signal, Ordering::Relaxed);
     }
 
+    fn write_probe_line(fd: libc::c_int, line: &str) {
+        // Both processes share the pipes. A single write within PIPE_BUF
+        // keeps each line intact.
+        assert!(line.len() <= libc::PIPE_BUF);
+        // SAFETY: The string is readable for the duration and size of the write.
+        let written = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+        assert_eq!(written, line.len() as isize);
+    }
+
     #[test]
     fn signal_probe() {
         let Ok(role) = env::var("SECRET_RUN_SIGNAL_PROBE") else {
@@ -783,7 +821,7 @@ mod tests {
                 .spawn()
                 .unwrap()
         });
-        println!("ready {role}");
+        write_probe_line(libc::STDOUT_FILENO, &format!("ready {role}\n"));
         let deadline = Instant::now() + Duration::from_secs(5);
         let signal = loop {
             let signal = PROBE_SIGNAL.load(Ordering::Relaxed);
@@ -792,7 +830,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        eprintln!("{role} received {signal}");
+        write_probe_line(libc::STDERR_FILENO, &format!("{role} received {signal}\n"));
         if let Some(child) = &mut descendant {
             assert!(child.wait().unwrap().success());
             if signal != 0 {
