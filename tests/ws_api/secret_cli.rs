@@ -71,17 +71,11 @@ fn answer(ws: &mut WsClient, request: &Value, value: &str) {
     assert_eq!(reply["result"]["type"], "ok", "{reply}");
 }
 
-#[test]
-fn secret_keep_matches_name_and_project_across_commands_and_worktrees() {
-    let _lock = test_lock();
-    let fixture = Fixture::start(&[]);
-    let pane = fixture.pane();
-    let base = &fixture.server().base;
+fn make_linked_worktree(base: &Path) {
     let git = base.join("main/.git");
     let metadata = git.join("worktrees/linked");
     fs::create_dir_all(&metadata).unwrap();
     fs::create_dir_all(base.join("linked/sub")).unwrap();
-    fs::create_dir_all(base.join("other")).unwrap();
     fs::write(
         base.join("linked/.git"),
         format!("gitdir: {}\n", metadata.display()),
@@ -93,7 +87,16 @@ fn secret_keep_matches_name_and_project_across_commands_and_worktrees() {
         format!("{}\n", base.join("linked/.git").display()),
     )
     .unwrap();
+}
 
+#[test]
+fn secret_keep_matches_name_and_project_across_commands_and_worktrees() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let base = &fixture.server().base;
+    make_linked_worktree(base);
+    fs::create_dir_all(base.join("other")).unwrap();
     let keep = |directory: &str, name: &str, args: &str| {
         launch_in(
             &fixture,
@@ -146,6 +149,54 @@ fn secret_keep_matches_name_and_project_across_commands_and_worktrees() {
         keep("other", "APP_KEY", "-- /usr/bin/true")["keep"],
         first["keep"]
     );
+}
+
+#[test]
+fn a_symlink_copy_of_a_linked_worktree_has_its_own_keep_identity() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let base = &fixture.server().base;
+    make_linked_worktree(base);
+    fs::create_dir_all(base.join("copy/sub")).unwrap();
+    fs::write(base.join("linked/sub/config"), "fixture").unwrap();
+    symlink("../../linked/sub/config", base.join("copy/sub/config")).unwrap();
+    symlink("../linked/.git", base.join("copy/.git")).unwrap();
+
+    let args = "run --key APP_KEY -- /usr/bin/true";
+    launch_in(&fixture, &pane, "linked/sub", args);
+    let original = request(&fixture, &pane, "APP_KEY");
+    assert_eq!(original["keep"]["grace"], true);
+    answer_with_grace(&fixture, &pane, &original);
+    launch_in(&fixture, &pane, "linked/sub", args);
+    assert_eq!(exit_code(&fixture), 0);
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+
+    launch_in(&fixture, &pane, "copy/sub", args);
+    let copied = wait_for(ASK_TIMEOUT, || {
+        assert!(
+            read(&fixture, "cli.status").is_empty(),
+            "the copy was answered without approval"
+        );
+        fixture.get(&pane)["password_requests"].get(0).cloned()
+    });
+    assert_eq!(copied["keep"]["grace"], true);
+    assert_ne!(copied["keep"]["id"], original["keep"]["id"]);
+    assert_eq!(
+        copied["secret"]["run"]["project"],
+        base.join("copy").canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        fixture.ws().request(&call(
+            "decline",
+            "password_request.decline",
+            json!({"request_id": copied["id"]}),
+        ))["result"]["type"],
+        "ok"
+    );
+    assert_eq!(exit_code(&fixture), 3);
 }
 
 fn launch_in(fixture: &Fixture, pane: &str, directory: &str, args: &str) {
@@ -288,6 +339,10 @@ fn a_grace_answers_only_the_same_terminal_and_requester() {
 fn open_grace(fixture: &Fixture, pane: &str, name: &str) -> (Value, String) {
     launch(fixture, pane, &format!("run --key {name} -- /usr/bin/true"));
     let open = request(fixture, pane, name);
+    answer_with_grace(fixture, pane, &open)
+}
+
+fn answer_with_grace(fixture: &Fixture, pane: &str, open: &Value) -> (Value, String) {
     let marker = secret_marker(open["id"].as_str().unwrap());
     let reply = fixture.ws().request(&call(
         "answer",
@@ -303,7 +358,7 @@ fn open_grace(fixture: &Fixture, pane: &str, name: &str) -> (Value, String) {
         .last()
         .unwrap()
         .clone();
-    assert_eq!(grace["secret"]["name"], name);
+    assert_eq!(grace["secret"]["name"], open["secret"]["name"]);
     (grace, marker)
 }
 
@@ -493,8 +548,51 @@ command = ["/bin/sh", "-c", {}]
     let linked = fixture.local("plugin.link", json!({"path": plugin, "enabled": true}));
     assert_eq!(linked["result"]["type"], "plugin_linked", "{linked}");
 
-    let (grace, marker) = open_grace(&fixture, &pane, "APP_KEY");
+    launch(&fixture, &pane, "run --key APP_KEY -- /usr/bin/true");
+    let open = request(&fixture, &pane, "APP_KEY");
+    let mut subscriber = fixture.ws();
+    assert_eq!(
+        subscriber.request(&call(
+            "sub",
+            "events.subscribe",
+            json!({"live_only": true, "subscriptions": [
+                {"type": "pane.updated"},
+                {"type": "pane.agent_status_changed", "pane_id": pane}
+            ]}),
+        ))["result"]["type"],
+        "subscription_started",
+    );
+    let (grace, marker) = answer_with_grace(&fixture, &pane, &open);
     let prefix = marker.split("-é").next().unwrap();
+    let mut read_event = |timeout| {
+        let event = subscriber.read_json(timeout);
+        assert!(!event.to_string().contains(prefix));
+        event
+    };
+    let opening = wait_for_event_matching(&mut read_event, "pane_updated", ASK_TIMEOUT, |event| {
+        let updated = &event["data"]["pane"];
+        updated["pane_id"] == pane && updated["password_graces"][0]["id"] == grace["id"]
+    });
+    assert!(opening["data"]["pane"].get("password_requests").is_none());
+    wait_for_event_matching(
+        &mut read_event,
+        "pane.agent_status_changed",
+        ASK_TIMEOUT,
+        |event| {
+            event["data"]["pane_id"] == pane && event["data"].get("password_requests").is_none()
+        },
+    );
+    let snapshot = fixture
+        .ws()
+        .request(&call("snapshot", "session.snapshot", json!({})));
+    assert!(!snapshot.to_string().contains(prefix));
+    let snapshot_pane = snapshot["result"]["snapshot"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["pane_id"] == pane)
+        .unwrap();
+    assert_eq!(snapshot_pane["password_graces"], json!([grace]));
     let moved = fixture.local(
         "pane.move",
         json!({"pane_id": pane, "destination": {"type": "new_workspace"}}),

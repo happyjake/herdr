@@ -1487,6 +1487,8 @@ fn answer_metadata_checks_the_wire_and_records_the_client_source() {
     for fields in [
         json!({"with": "grace"}),
         json!({"with": null}),
+        json!({"with": {"kept": null}}),
+        json!({"with": {"typed": null}}),
         json!({"grace": "true"}),
         json!({"grace": null}),
         json!({"grace": true}),
@@ -1497,10 +1499,9 @@ fn answer_metadata_checks_the_wire_and_records_the_client_source() {
         );
         assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], request_id);
     }
-    assert_eq!(
-        ws.request(&answer(json!({"with": "kept", "grace": false})))["result"]["type"],
-        "ok"
-    );
+    let kept =
+        answer(json!({"with": "kept", "grace": false})).replace(r#""kept""#, r#""k\u0065pt""#);
+    assert_eq!(ws.request(&kept)["result"]["type"], "ok");
     let ended = helper_reply(&dir, "ended-0", ASK_TIMEOUT);
     assert!(ended["result"]["password"] == marker);
     let entry = &record_entries(&mut ws)[0];

@@ -164,6 +164,74 @@ fn grace_expiry_uses_the_suspend_inclusive_clock_and_checks_shell_identity() {
     assert_eq!(requests.grace_count(&terminal), 0);
 }
 
+#[tokio::test]
+async fn an_idle_grace_is_wiped_and_withdrawn_by_the_scheduled_poll() {
+    use crate::api::schema::{EventData, EventKind};
+    use crate::api::EventHub;
+    use crate::app::{App, AppPolicy};
+    use crate::terminal::TerminalRuntime;
+    use crate::workspace::Workspace;
+    use std::sync::atomic::Ordering;
+
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = EventHub::default();
+    let mut app = App::new(
+        &crate::config::Config::default(),
+        AppPolicy::TEST,
+        None,
+        rx,
+        events.clone(),
+    );
+    app.state.workspaces = vec![Workspace::test_new("request")];
+    app.state.ensure_test_terminals();
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+    let shell = ProcessIdentity::read(std::process::id()).unwrap();
+    let runtime = TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+    runtime
+        .child_pid_handle()
+        .store(shell.pid, Ordering::Relaxed);
+    app.terminal_runtimes.insert(terminal.clone(), runtime);
+    let marker = format!("fixture-{}", std::process::id());
+    let (helper, id) = ask(
+        &mut app.password_requests,
+        &terminal,
+        shell,
+        shell,
+        "match",
+        None,
+    );
+    answer(&mut app.password_requests, &id, &marker);
+    assert_delivered(helper, &id, &marker);
+
+    let sequence = events.current_sequence();
+    let now = Instant::now();
+    app.poll_password_requests(now);
+    assert_eq!(app.password_requests.grace_count(&terminal), 1);
+    assert!(events.events_after(sequence).is_empty());
+
+    SIMULATED_SUSPEND.set(Duration::from_secs(601));
+    secret::WIPED_ON_DROP.set(false);
+    app.poll_password_requests(now + Duration::from_millis(250));
+    SIMULATED_SUSPEND.set(Duration::ZERO);
+    assert!(
+        secret::WIPED_ON_DROP.get(),
+        "poll must wipe the expired grace"
+    );
+    assert_eq!(app.password_requests.grace_count(&terminal), 0);
+
+    let updates = events.events_after(sequence);
+    let [(_, event)] = updates.as_slice() else {
+        panic!("expected one withdrawal event, got {}", updates.len());
+    };
+    assert_eq!(event.event, EventKind::PaneUpdated);
+    let EventData::PaneUpdated { pane } = &event.data else {
+        panic!("expected a pane update");
+    };
+    assert_eq!(pane.terminal_id, terminal.as_str());
+    assert!(pane.password_graces.is_empty());
+}
+
 #[test]
 fn grace_capacity_does_not_prevent_delivery_or_replacement() {
     let shell = ProcessIdentity::read(std::process::id()).unwrap();

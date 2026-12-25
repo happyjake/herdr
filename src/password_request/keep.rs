@@ -57,13 +57,18 @@ fn git_file_project(folder: &Path, marker: &Path) -> Option<PathBuf> {
     };
     // In an ordinary linked worktree Git keeps the private directory under
     // the main checkout's .git/worktrees and records a link back to this one.
-    let back = read_git_path(&gitdir.join("gitdir")).ok()?;
+    let backlink = gitdir.join(read_git_path(&gitdir.join("gitdir")).ok()?);
     if common.file_name()? != ".git"
         || gitdir.parent()? != common.join("worktrees")
-        || gitdir.join(back).canonicalize().ok()? != marker.canonicalize().ok()?
+        || backlink.file_name()? != ".git"
     {
         return None;
     }
+    // A copy of the marker cannot claim the registered worktree's project.
+    if backlink.parent()?.canonicalize().ok()? != folder {
+        return Some(folder.to_owned());
+    }
+    // Linked worktrees of a bare .git directory also share its parent as their project.
     Some(common.parent()?.to_owned())
 }
 
