@@ -28,6 +28,24 @@ impl HeadlessServer {
     ) -> io::Result<()> {
         info!("starting live handoff");
         let import_exe = params.import_exe.as_deref().map(std::path::PathBuf::from);
+        let mut private_panes = std::collections::BTreeMap::new();
+        for ws in &self.app.state.workspaces {
+            if let Some(private) = ws.private_pane() {
+                let folder = self
+                    .app
+                    .private_folders
+                    .get(&ws.tabs[0].root_pane)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                private_panes.insert(
+                    ws.id.clone(),
+                    (
+                        private.rig.clone(),
+                        private.instance.clone(),
+                        folder.directory_id()?,
+                    ),
+                );
+            }
+        }
         let socket_path = crate::server::handoff::handoff_socket_path();
         let token = format!(
             "{}-{}",
@@ -87,9 +105,8 @@ impl HeadlessServer {
             self.app.state.selected,
         );
 
-        let mut private_panes = std::collections::BTreeMap::new();
         for (index, ws) in self.app.state.workspaces.iter().enumerate() {
-            if let Some(private) = ws.private_pane() {
+            if ws.is_private() {
                 snapshot.workspaces.insert(
                     index,
                     crate::persist::capture_workspace(
@@ -97,10 +114,6 @@ impl HeadlessServer {
                         &self.app.state.terminals,
                         &self.app.terminal_runtimes,
                     ),
-                );
-                private_panes.insert(
-                    ws.id.clone(),
-                    (private.rig.clone(), private.instance.clone()),
                 );
             }
         }
@@ -330,7 +343,10 @@ impl HeadlessServer {
                 "handoff replacement server did not become ready: {err}"
             )));
         }
-        if let Err(err) = crate::server::handoff::report_committed(&mut stream) {
+        if let Err(err) = crate::platform::private_folder::commit_handoff(
+            self.app.private_folders.values_mut(),
+            || crate::server::handoff::report_committed(&mut stream),
+        ) {
             crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             match self.wait_then_restore_public_sockets_after_failed_handoff() {
                 Ok(()) => {

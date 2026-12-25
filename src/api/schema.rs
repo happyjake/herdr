@@ -232,6 +232,10 @@ operations::define_operations! {
             audit: crate::api::named_files::LookupAudit,
             found: std::sync::Arc<std::sync::OnceLock<(bool, Option<crate::api::named_files::FileLookup>)>>,
         } => "internal.named_file";
+        InternalAttachmentOwner {
+            owner: crate::api::attachment::scoped::Owner,
+            capture: crate::api::attachment::scoped::Capture,
+        } => "internal.attachment_owner";
     }
 }
 

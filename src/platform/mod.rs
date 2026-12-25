@@ -8,18 +8,18 @@ pub(crate) mod askpass;
 pub(crate) mod named_file;
 #[cfg(unix)]
 pub(crate) mod private_folder;
+#[cfg(unix)]
+pub(crate) mod private_process;
 #[cfg(not(unix))]
 pub(crate) mod private_folder {
     use std::{io, path::PathBuf};
     pub(crate) struct Folder {
         pub(crate) name: String,
+        pub(crate) uploads: crate::api::attachment::scoped::Scope,
         pub(crate) path: PathBuf,
     }
     impl Folder {
         pub(crate) fn create() -> io::Result<Self> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-        pub(crate) fn record(&mut self, _: u32) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
     }

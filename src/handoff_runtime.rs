@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HandoffRuntimeState {
+    #[serde(skip)]
+    pub(crate) private: bool,
     pub pane_id: u32,
     pub child_pid: u32,
     pub rows: u16,

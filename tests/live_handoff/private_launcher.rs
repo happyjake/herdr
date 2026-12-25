@@ -293,6 +293,95 @@ impl Connection {
 }
 
 #[test]
+fn private_groups_end_before_their_launch_or_pane_finishes() {
+    let fixture = Fixture::new();
+    let survived = fixture.home.join("survived");
+    let helper = "(trap '' HUP; : > ready; sleep 0.6; : > survived) </dev/null >/dev/null 2>&1 &\nwhile [ ! -f ready ]; do sleep 0.01; done";
+    for (method, response, status) in [
+        ("server.private_rigs", json!({"version":1,"rigs":[]}), 0),
+        ("pane.spawn_private", json!({"reason":"failed"}), 3),
+        (
+            "pane.spawn_private",
+            json!({"argv":["/bin/cat"],"stays":[],"env":{}}),
+            0,
+        ),
+    ] {
+        fs::write(
+            fixture.home.join("launcher"),
+            format!(
+                "#!/bin/sh\ncd \"$HOME\" || exit 1\n{helper}\necho '{response}'\nexit {status}\n"
+            ),
+        )
+        .unwrap();
+        let reply = fixture.start(Lane::Local, method).reply();
+        if let Some(id) = reply["result"]["pane_id"].as_str() {
+            assert_ok(request(
+                &fixture.socket,
+                json!({"id":"close","method":"pane.close","params":{"pane_id":id}}),
+            ));
+        } else if status == 3 {
+            assert_eq!(reply["error"]["code"], "private_rig_not_ready");
+        } else {
+            assert_eq!(reply["result"]["type"], "private_rigs");
+        }
+        thread::sleep(Duration::from_millis(800));
+        assert!(
+            !survived.exists(),
+            "{method} left a helper after exit {status}"
+        );
+        fs::remove_file(fixture.home.join("ready")).unwrap();
+    }
+}
+
+#[test]
+fn private_close_does_not_run_the_ordinary_session_shutdown() {
+    let fixture = Fixture::new();
+    let reply = fixture.start(Lane::Local, "pane.spawn_private").reply();
+    let pane = &reply["result"]["pane_id"];
+    assert!(pane.is_string());
+    assert_ok(request(
+        &fixture.socket,
+        json!({"id":"close","method":"pane.close","params":{"pane_id":pane}}),
+    ));
+    let log = fixture.home.join("herdr-dev/herdr-server.log");
+    assert!(!fs::read_to_string(&log)
+        .unwrap()
+        .contains("pane session terminated"));
+    assert_ok(request(
+        &fixture.socket,
+        json!({"id":"close","method":"pane.close","params":{"pane_id":fixture.pane}}),
+    ));
+    assert!(fs::read_to_string(log)
+        .unwrap()
+        .contains("pane session terminated"));
+}
+
+#[test]
+fn private_leader_exit_ends_the_remaining_group() {
+    let fixture = Fixture::new();
+    let body =
+        "trap '' HUP; (sleep 0.8; : > survived) </dev/null >/dev/null 2>&1 & echo ready; read line";
+    let plan = json!({"argv":["/bin/sh","-c",body],"env":{},"stays":[]});
+    fs::write(
+        fixture.home.join("launcher"),
+        format!("#!/bin/sh\ncat >/dev/null\ncat <<'PLAN'\n{plan}\nPLAN\n"),
+    )
+    .unwrap();
+    let reply = fixture.start(Lane::Local, "pane.spawn_private").reply();
+    let pane = reply["result"]["pane_id"].as_str().unwrap();
+    wait_for_output(&fixture.socket, pane, "ready");
+    assert_ok(request(
+        &fixture.socket,
+        json!({"id":"exit","method":"pane.send_keys","params":{"pane_id":pane,"keys":["Enter"]}}),
+    ));
+    thread::sleep(Duration::from_millis(1100));
+    assert!(
+        !fixture.home.join("survived").exists(),
+        "pane helper survived its leader"
+    );
+}
+
+#[test]
 fn slow_private_inventory_allows_input_reads_and_events_on_one_websocket() {
     let fixture = Fixture::new();
     let mut connection = fixture.connect(Lane::WebSocket);

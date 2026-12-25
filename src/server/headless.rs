@@ -1175,6 +1175,28 @@ impl HeadlessServer {
         }
     }
 
+    fn private_clipboard_pane(
+        &self,
+        client_id: u64,
+        target: &protocol::ClientClipboardImageTarget,
+    ) -> Option<crate::layout::PaneId> {
+        use protocol::ClientClipboardImageTarget::*;
+        let (workspace, pane) = match target {
+            Pane(id) => self.app.parse_pane_id(id)?,
+            DirectTerminal => {
+                let ClientConnectionMode::TerminalAttach { terminal_id } =
+                    &self.clients.get(&client_id)?.mode
+                else {
+                    return None;
+                };
+                let target = self.app.resolve_terminal_target(terminal_id).ok()?;
+                (target.ws_idx, target.pane_id)
+            }
+            Popup(_) => return None,
+        };
+        self.app.state.is_private(workspace).then_some(pane)
+    }
+
     fn stage_client_clipboard_image(
         &self,
         client_id: u64,
@@ -2162,14 +2184,33 @@ impl HeadlessServer {
                 if !self.client_clipboard_image_target_is_valid(client_id, &target) {
                     return false;
                 }
-                match self.stage_client_clipboard_image(client_id, &extension, &data) {
+                let owner = self.private_clipboard_pane(client_id, &target);
+                let staged = if let Some(owner) = owner {
+                    self.app
+                        .private_folders
+                        .get(&owner)
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                        .and_then(|folder| {
+                            crate::server::clipboard_image::stage_in(
+                                &folder.path,
+                                client_id,
+                                &extension,
+                                &data,
+                            )
+                        })
+                } else {
+                    self.stage_client_clipboard_image(client_id, &extension, &data)
+                };
+                match staged {
                     Ok(staged) => {
                         let routed = self.paste_client_clipboard_image_path(
                             client_id,
                             target,
                             staged.paste_text,
                         );
-                        if routed {
+                        if routed && owner.is_some() {
+                            return true;
+                        } else if routed {
                             if let Some(client) = self.clients.get_mut(&client_id) {
                                 client.staged_clipboard_files.push(staged.path);
                             } else {
@@ -2182,7 +2223,7 @@ impl HeadlessServer {
                         routed
                     }
                     Err(err) => {
-                        warn!(client_id, err = %err, "failed to stage client clipboard image");
+                        warn!(client_id, error_kind = ?err.kind(), "failed to stage client clipboard image");
                         true
                     }
                 }

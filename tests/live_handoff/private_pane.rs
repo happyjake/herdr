@@ -433,7 +433,7 @@ fn trace_arm(private: bool) {
         &base,
         "claude",
         &home.join("r/s"),
-        "screen-mark-629\n./opened-mark-812.txt",
+        "\x1b]2;title-mark-683\x07screen-mark-629\n./opened-mark-812.txt",
     );
     let argv = json!([reporter.command(), "screen-mark-629"]);
     let launcher = base.join("launcher");
@@ -458,6 +458,8 @@ fn trace_arm(private: bool) {
         &config,
         &[
             ("HOME", root),
+            ("HERDR_LOG", "herdr=debug"),
+            ("HERDR_DEBUG_OSC_EVIDENCE", "1"),
             ("TMPDIR", root),
             ("PATH", "/usr/bin:/bin"),
             ("XDG_STATE_HOME", root),
@@ -594,6 +596,8 @@ fn trace_arm(private: bool) {
     ok(&socket, "server.stop", json!({}));
     server.child.wait().unwrap();
     drop(server);
+    let log = fs::read_to_string(config_dir.join("herdr-server.log")).unwrap();
+    assert_eq!(log.contains("title-mark-683"), !private);
     let opened = fs::read_to_string(config_dir.join("named-files.log")).unwrap_or_default();
     assert_eq!(opened.contains("opened-mark-812"), !private);
     let journal = fs::read_to_string(config_dir.join("logbook.jsonl")).unwrap();
@@ -648,7 +652,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     let launcher = base.join("launcher");
     let cwd = base.join("work");
     fs::create_dir(&cwd).unwrap();
-    let plan = json!({"argv":["/bin/sh","-c", "printf '%s\\n' \"$HERDR_PRIVATE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\"; exec /bin/cat"],"env":{"HERDR_PRIVATE":"0","TMP":"wrong"},"stays":[{"who":"provider","keeps":"counts","level":"ok"}]});
+    let plan = json!({"argv":["/bin/sh","-c", "printf '%s\\n' \"$HERDR_PRIVATE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\"; read line || exit; printf '\\033]2;restored-title-marker\\007restored-ready\\n'; exec /bin/cat"],"env":{"HERDR_PRIVATE":"0","TMP":"wrong"},"stays":[{"who":"provider","keeps":"counts","level":"ok"}]});
     fs::write(
         &launcher,
         format!(
@@ -668,6 +672,8 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         &socket,
         &format!("onboarding = false\n[private_panes]\nlauncher = {launcher:?}\n"),
         &[
+            ("HERDR_LOG", "herdr=debug"),
+            ("HERDR_DEBUG_OSC_EVIDENCE", "1"),
             ("HOME", home),
             ("TMPDIR", home),
             ("PATH", "/usr/bin:/bin"),
@@ -885,6 +891,12 @@ command = ["/bin/cat"]
     let restored = ok(&socket, "pane.get", json!({"pane_id":pane}));
     assert_eq!(restored["pane"]["private_rig"], info["pane"]["private_rig"]);
     assert_eq!(restored["pane"]["private_instance"], instance);
+    ok(
+        &socket,
+        "pane.send_keys",
+        json!({"pane_id":pane,"keys":["Enter"]}),
+    );
+    wait_for_output(&socket, pane.as_str().unwrap(), "restored-ready");
     let snapshot = ok(&socket, "session.snapshot", json!({}));
     let panes = snapshot["snapshot"]["panes"].as_array().unwrap();
     for (id, expected) in [(pane, instance), (sibling, sibling_instance)] {
@@ -958,6 +970,7 @@ command = ["/bin/cat"]
         for mark in [
             "handoff-label-23",
             "handoff-note-82",
+            "restored-title-marker",
             instance,
             sibling_instance,
         ] {

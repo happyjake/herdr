@@ -203,7 +203,8 @@ pub struct App {
     pub(crate) advertised_endpoint: Option<crate::api::SharedAdvertisedEndpoint>,
     pub(crate) named_files: crate::api::named_files::SharedNamedFiles,
     pub(crate) private_launcher: crate::api::private_panes::SharedLauncher,
-    private_folders: HashMap<crate::layout::PaneId, crate::platform::private_folder::Folder>,
+    pub(crate) private_folders:
+        HashMap<crate::layout::PaneId, crate::platform::private_folder::Folder>,
     named_file_panes:
         HashMap<crate::layout::PaneId, std::sync::Arc<crate::api::named_files::PaneFiles>>,
     pub(crate) pending_pane_cwd_updates: HashMap<crate::layout::PaneId, PendingCwdUpdate>,
@@ -790,6 +791,21 @@ impl App {
         ) {
             app.plugin_installation_cleanup_allowed = false;
         }
+        for ws in &snapshot.workspaces {
+            if ws
+                .id
+                .as_ref()
+                .is_some_and(|id| private_panes.contains_key(id))
+            {
+                for pane in ws.tabs.iter().flat_map(|tab| tab.panes.keys()) {
+                    imports
+                        .get_mut(pane)
+                        .ok_or(io::ErrorKind::InvalidData)?
+                        .state
+                        .private = true;
+                }
+            }
+        }
         let (mut workspaces, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
@@ -800,7 +816,7 @@ impl App {
             app.render_notify.clone(),
             app.render_dirty.clone(),
         )?;
-        for (id, (rig, instance)) in private_panes {
+        for (id, (rig, instance, directory_id)) in private_panes {
             let ws = workspaces
                 .iter_mut()
                 .find(|w| &w.id == id)
@@ -823,6 +839,7 @@ impl App {
                         .get(&pane.attached_terminal_id)
                         .and_then(|r| r.child_pid())
                         .ok_or(io::ErrorKind::InvalidData)?,
+                    *directory_id,
                 )?,
             );
             pane.private_pane = Some(crate::api::private_panes::PrivatePane::new(
@@ -872,6 +889,9 @@ impl App {
 
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
+        for folder in self.private_folders.values_mut() {
+            folder.assume_ownership();
+        }
         self.terminal_runtimes.assume_handoff_ownership();
     }
 

@@ -1066,13 +1066,12 @@ fn handle_request(
     }
     match request.method {
         method if super::attachment::scoped::requires_pane(&method) => {
-            dispatch_to_app_with_timeout(
+            super::attachment::scoped::serve(
                 Request {
                     id: request.id,
                     method,
                 },
                 api_tx,
-                None,
             )
         }
         Method::PasswordRequestRecord(params) => {
@@ -2431,6 +2430,80 @@ mod tests {
             .apply_reloaded_config(&crate::config::WebSocketApiConfig::default()));
         let withdrawn = ping("req_withdrawn");
         assert!(!withdrawn.contains("advertised_endpoint"), "{withdrawn}");
+    }
+
+    #[test]
+    fn scoped_upload_workers_only_ask_the_app_to_resolve_the_owner() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_unused, app_rx) = mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            app_rx,
+            Default::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("upload");
+        workspace.id = "w1".into();
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || handle_request(
+                serde_json::from_value(serde_json::json!({"id":"upload","method":"attachment.create","params":{"for_pane":"w1:p1","bytes_b64":"eA==","name":"payload"}})).unwrap(),
+                &tx, None, None, None, None, &crate::api::SharedServerName::new("server".into()),
+                &undeclared_server_reach(), &undeclared_advertised_endpoint(), &Default::default(), &test_credentials(),
+            ));
+            let message = rx.blocking_recv().unwrap();
+            assert!(matches!(
+                message.request.method,
+                Method::InternalAttachmentOwner { .. }
+            ));
+            let answer = app.handle_api_request(message.request);
+            message.respond_to.send(answer).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&worker.join().unwrap()).unwrap();
+            let path = PathBuf::from(reply["result"]["path"].as_str().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), b"x");
+            fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_cancels_a_resolved_upload_before_the_worker_writes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_app_tx, app_rx) = mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            app_rx,
+            Default::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("upload");
+        let tab = &mut workspace.tabs[0];
+        let pane = tab.root_pane;
+        let folder = crate::platform::private_folder::Folder::create().unwrap();
+        let name = folder.name.clone();
+        tab.panes.get_mut(&pane).unwrap().private_pane =
+            Some(super::super::private_panes::PrivatePane::test_new());
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.private_folders.insert(pane, folder);
+        let target = app.public_pane_id(0, pane).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || super::super::attachment::scoped::serve(
+                serde_json::from_value(serde_json::json!({"id":"upload","method":"attachment.create","params":{"for_pane":target,"bytes_b64":"eA==","name":"payload"}})).unwrap(), &tx
+            ));
+            let lookup = rx.blocking_recv().unwrap();
+            let answer = app.handle_api_request(lookup.request);
+            app.private_folders.remove(&pane);
+            lookup.respond_to.send(answer).unwrap();
+            let error: ErrorResponse = serde_json::from_str(&worker.join().unwrap()).unwrap();
+            assert_eq!(error.error.code, "pane_not_found");
+        });
+        let root =
+            std::env::temp_dir().join(format!("herdr-attachments-{}", unsafe { libc::geteuid() }));
+        assert!(!root.join(format!("pane-{name}")).exists());
     }
 
     #[test]

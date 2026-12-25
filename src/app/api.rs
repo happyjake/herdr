@@ -1283,10 +1283,10 @@ impl App {
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
 
-        if crate::api::attachment::scoped::requires_pane(&request.method) {
-            return self.scoped_attachment(request);
-        }
         let response = match request.method {
+            Method::InternalAttachmentOwner { owner, capture } => {
+                return self.resolve_attachment_owner(request.id, owner, capture)
+            }
             Method::InternalPasswordRequestAsk { ask } => {
                 return self.open_password_request(request.id, ask);
             }

@@ -19,10 +19,10 @@ use tracing::{info, warn};
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
 #[cfg(unix)]
-pub(crate) const PRIVATE_HANDOFF_VERSION: u32 = 2;
+pub(crate) const PRIVATE_HANDOFF_VERSION: u32 = 3;
 #[cfg(unix)]
 pub(crate) type PrivatePanes =
-    std::collections::BTreeMap<String, (crate::api::private_panes::PrivateRig, String)>;
+    std::collections::BTreeMap<String, (crate::api::private_panes::PrivateRig, String, (u64, u64))>;
 #[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
@@ -1327,6 +1327,7 @@ mod tests {
         initial_history_ansi: Option<&str>,
     ) -> crate::handoff_runtime::HandoffRuntimeState {
         crate::handoff_runtime::HandoffRuntimeState {
+            private: false,
             pane_id,
             child_pid: 100 + pane_id,
             rows: 24,

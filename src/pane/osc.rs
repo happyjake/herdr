@@ -635,9 +635,9 @@ pub(super) struct OscDebugEvent {
 }
 
 impl OscDebugTracker {
-    pub(super) fn from_env() -> Self {
+    pub(super) fn for_pane(private: bool) -> Self {
         Self {
-            enabled: osc_debug_enabled_from_env(),
+            enabled: !private && osc_debug_enabled_from_env(),
             collector: OscStreamCollector::default(),
             pending: Vec::new(),
         }
@@ -662,7 +662,7 @@ impl OscDebugTracker {
 
 impl Default for OscDebugTracker {
     fn default() -> Self {
-        Self::from_env()
+        Self::for_pane(false)
     }
 }
 

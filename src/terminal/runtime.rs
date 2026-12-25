@@ -688,6 +688,11 @@ impl TerminalRuntime {
         self.0.child_pid()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn private_group(&self) -> Option<&Arc<crate::platform::private_process::Group>> {
+        self.0.private_group()
+    }
+
     pub(crate) fn process_probe(&self) -> crate::pane::PaneProcessProbe {
         self.0.process_probe()
     }

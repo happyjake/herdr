@@ -1793,7 +1793,13 @@ impl App {
             let _ = respond_to.send(pane_not_found(id, &params.pane_id));
             return;
         };
-        super::pictures::fetch(pane.picture_terminal(), id, params, respond_to);
+        super::pictures::fetch(
+            pane.picture_terminal(),
+            self.state.is_private(resolved.ws_idx),
+            id,
+            params,
+            respond_to,
+        );
     }
 
     pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {

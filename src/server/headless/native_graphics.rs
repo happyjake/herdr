@@ -162,7 +162,14 @@ impl NativeGraphics {
         scene: &mut SurfaceGraphicsScene,
         delivery: &DeliveryCache,
     ) -> Option<(Pending, ServerMessage)> {
-        self.prepare_with_sources(client, scope, scene, delivery, &mut SourceFiles::default())
+        self.prepare_with_sources(
+            client,
+            scope,
+            scene,
+            delivery,
+            &mut SourceFiles::default(),
+            |_| true,
+        )
     }
 
     pub(super) fn prepare_with_sources(
@@ -172,6 +179,7 @@ impl NativeGraphics {
         scene: &mut SurfaceGraphicsScene,
         delivery: &DeliveryCache,
         sources: &mut SourceFiles,
+        allow_file: impl Fn(&SurfaceGraphicsSource) -> bool,
     ) -> Option<(Pending, ServerMessage)> {
         if self.disabled.contains(&client)
             || self.pending.contains_key(&client)
@@ -182,7 +190,7 @@ impl NativeGraphics {
         let index = scene
             .assets
             .iter()
-            .position(|asset| eligible(asset, sources))?;
+            .position(|asset| eligible(asset, sources) && allow_file(&asset.key.source))?;
         let asset = &scene.assets[index];
         if self.pending.values().map(|p| p.export.len()).sum::<usize>()
             + asset.key.data_len as usize
@@ -356,6 +364,19 @@ impl HeadlessServer {
             scene,
             delivery,
             sources,
+            |source| match source {
+                SurfaceGraphicsSource::Terminal {
+                    target: crate::protocol::SurfaceGraphicsTarget::Pane { pane_id },
+                    ..
+                } => {
+                    self.app.private_folders.is_empty()
+                        || self
+                            .app
+                            .parse_pane_id(pane_id)
+                            .is_some_and(|(ws, _)| !self.app.state.is_private(ws))
+                }
+                _ => true,
+            },
         );
         self.materialize_native_sources(client, scene, delivery, sources);
         if let Some((pending, _)) = &mut prepared {
