@@ -266,6 +266,8 @@ mod tests {
     #[test]
     fn a_version_4_name_reads_in_each_of_its_writings() {
         assert_eq!(shown(b"a\x82", false), ("aé".into(), b"a\x82".to_vec()));
+        let chinese = b"\xb1\xb1\x81\\";
+        assert_eq!(shown(chinese, false), ("北乗".into(), chinese.to_vec()));
         let utf8 = "дом.txt".as_bytes();
         assert_eq!(shown(utf8, true), ("дом.txt".into(), utf8.to_vec()));
         // Three letters that share an upper byte, then a run of the plain name.

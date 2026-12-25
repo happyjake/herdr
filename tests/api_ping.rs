@@ -318,7 +318,8 @@ impl JsonLineReader {
 fn send_request(socket_path: &Path, json: &str) -> serde_json::Value {
     let mut reader = JsonLineReader::connect(socket_path);
     reader.send_line(json);
-    reader.read_json_line(Duration::from_secs(5))
+    // On a busy machine the first reply of a new server can take more than five seconds.
+    reader.read_json_line(Duration::from_secs(30))
 }
 
 fn open_subscription(socket_path: &Path, json: &str) -> JsonLineReader {

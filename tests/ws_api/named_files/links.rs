@@ -791,12 +791,12 @@ fn file_links_hide_missing_secret_and_unreached_targets() {
             )
         );
     }
-    let checks = reader.call("pane.checkouts", json!({"pane_id":reader.pane}));
-    assert!(checks["result"]["checkouts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|row| row["name"] != "other"));
+    // A reply before the checkouts are judged has none.
+    let checks = changes::until(|| {
+        let reply = reader.call("pane.checkouts", json!({"pane_id":reader.pane}));
+        reply["result"]["checkouts"].as_array().cloned()
+    });
+    assert!(checks.iter().all(|row| row["name"] != "other"));
 }
 
 #[test]

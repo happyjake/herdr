@@ -1,5 +1,7 @@
-//! A `.pem` is judged by what it holds, and only where a pane named it.
+//! A `.pem` and a `.key` are judged by what they hold, and only where a pane
+//! named them.
 
+use super::preview_kinds::fixtures;
 use super::*;
 
 /// A block in the form of a private key. No key is in it.
@@ -475,4 +477,38 @@ fn a_bundle_too_large_to_read_names_no_format() {
         json!({"pane_id":pane,"file_id":marks["larger.crt"],"version":larger["version"]}),
     );
     assert_eq!(code(&info), "info_unavailable");
+}
+
+#[test]
+fn a_named_key_opens_as_a_keynote_deck_and_not_once_a_key_stands_there() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let deck = fixtures::zip(&[b"Data/photo.jpg", b"Index/Document.iwa"], 0);
+    plant(&fixture, "talk.key", &deck);
+    plant(&fixture, "server.key", KEY);
+    plant(&fixture, "push.p8", KEY);
+    plant(&fixture, "bundle.key", fixtures::zip(&[b"server.key"], 0));
+    let names = ["talk.key", "server.key", "push.p8", "bundle.key"];
+    let marks = marked(&fixture, &pane, &names);
+    assert_eq!(marks.keys().collect::<Vec<_>>(), ["talk.key"]);
+
+    let open = || {
+        fixture.request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":marks["talk.key"],"preview":2}),
+        )
+    };
+    let opened = open();
+    assert_eq!(result(&opened)["file"]["kind"], "archive", "{opened}");
+
+    let path = fixture.home.join("talk.key");
+    for content in [KEY.as_bytes(), &fixtures::zip(&[b"server.key"], 0)] {
+        fs::write(&path, content).unwrap();
+        let reply = open();
+        assert_eq!(code(&reply), "file_refused", "{reply}");
+        assert!(!reply.to_string().contains("BEGIN"), "{reply}");
+        fs::write(&path, &deck).unwrap();
+        assert_eq!(result(&open())["file"]["kind"], "archive");
+    }
 }

@@ -1,9 +1,7 @@
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use super::*;
-
-#[path = "../../../../../tests/support/named_file_archives.rs"]
-mod fixtures;
+use crate::api::named_files::archive_fixtures as fixtures;
 
 struct Meter<'a> {
     bytes: Cursor<&'a [u8]>,
@@ -194,6 +192,77 @@ fn named_archive_zip_decodes_each_name_from_its_metadata() {
             "legacy.txt",
         ]
     );
+}
+
+#[test]
+fn named_archive_zip_shows_names_that_windows_wrote_in_china() {
+    let encode = |name: &str| encoding_rs::GB18030.encode(name).0.into_owned();
+    let names = [
+        "中文说明.txt",
+        "报告/2008年 总结.doc",
+        // Its second byte is a backslash.
+        "北京乗車.txt",
+        // One of four bytes, and one that GB2312 did not have.
+        "汉字㐀镕.txt",
+    ];
+    let stored = names.map(encode);
+    assert!(stored[2].contains(&b'\\'));
+    let entries: Vec<_> = stored.iter().map(Vec::as_slice).collect();
+    let archive = read_index(&fixtures::zip(&entries, 0), Format::Zip)
+        .0
+        .unwrap();
+    let shown: Vec<_> = archive.entries.iter().map(|entry| &entry.name).collect();
+    assert_eq!(shown, names);
+
+    // A name in code page 437 has letters with accents beside plain ones, and
+    // bytes that no writer in China leaves are not its either.
+    let western: [&[u8]; 5] = [
+        b"caf\x82.txt",
+        b"\x9aber Gr\x94\xe1e.txt",
+        b"\x81bung.txt",
+        b"\xd6\xd0\xff.txt",
+        b"\xd6\xd0\xd6",
+    ];
+    let archive = read_index(&fixtures::zip(&western, 0), Format::Zip)
+        .0
+        .unwrap();
+    let shown: Vec<_> = archive.entries.iter().map(|entry| &entry.name).collect();
+    assert_eq!(shown[..3], ["café.txt", "Über Größe.txt", "übung.txt"]);
+    assert!(
+        shown[3..].iter().all(|name| !name.contains('中')),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_zip_name_in_chinese_is_read_whole_and_cut_at_a_character() {
+    let long = format!("中{}", "㐀".repeat(1024));
+    let stored = encoding_rs::GB18030.encode(&long).0;
+    let text = zip::decode_name(&stored, 0, 64);
+    assert!(long.starts_with(&*text) && (64..68).contains(&text.len()));
+    let broken = [&*stored, b"\xd6"].concat();
+    assert!(!zip::decode_name(&broken, 0, 64).contains('中'));
+    // Windows writes the euro sign in one byte.
+    assert_eq!(zip::decode_name(b"\x80\xd6\xd0", 0, 64), "€中");
+}
+
+#[test]
+fn a_backslash_inside_a_character_divides_no_path() {
+    for (stored, divided) in [
+        // 北\乗, 乗\北, and one of four bytes before a separator.
+        (&b"\xb1\xb1\\\x81\\"[..], &b"\xb1\xb1/\x81\\"[..]),
+        (b"\x81\\\\\xb1\xb1", b"\x81\\/\xb1\xb1"),
+        (b"\x81\x39\xee\x39\\\xb1\xb1", b"\x81\x39\xee\x39/\xb1\xb1"),
+        // Code page 437, where each byte is a character.
+        (b"caf\x82\\a\\b", b"caf\x82/a/b"),
+    ] {
+        let text = zip::decode_name(stored, 0, 64);
+        let mut path = stored.to_vec();
+        zip::divide_at_backslashes(&mut path, &text);
+        assert_eq!(path, divided, "{text}");
+        let parts = path.split(|&byte| byte == b'/').count();
+        assert_eq!(parts, text.split('\\').count(), "{text}");
+    }
 }
 
 #[test]

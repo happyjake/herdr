@@ -55,7 +55,7 @@ use crate::file_info::{
 };
 use crate::platform::named_file::{self, Facts};
 
-use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Policy, Refusal};
+use super::policy::{content_allows, JudgedFile, Policy, Refusal};
 use super::policy_cache::PolicySnapshot;
 use super::{FileLookup, SharedNamedFiles};
 use content::{Body, OnDisk, OpenedFile, Revision};
@@ -588,8 +588,8 @@ impl OpenState {
         let disk = open_judged(&judged)?;
         trace.size = Some(disk.facts.size);
         if matches!(content, Content::Read(_))
-            && judged_by_content(&listed.file.spelling, &judged.canonical)
-            && !holds_only_certificates(&disk.file).map_err(|_| Failure::Refused)?
+            && !content_allows(&listed.file.spelling, &judged.canonical, &disk.file)
+                .map_err(|_| Failure::Refused)?
         {
             return Err(Failure::Refused);
         }
@@ -1045,6 +1045,17 @@ fn accepts_text(bytes: &[u8], size: u64) -> bool {
 /// Whether a whole file is text to its last byte, as a file of kind `text` is.
 pub(super) fn is_text(whole: &[u8]) -> bool {
     matches!(sniff(whole, whole.len() as u64), Sniffed::Text)
+}
+
+/// Whether the file is a Keynote deck: a zip whose index names the document
+/// that Apple's office apps keep. Leaves the file's cursor at its start.
+pub(super) fn is_keynote_deck(mut file: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::Seek as _;
+
+    let size = crate::platform::named_file::descriptor_facts(file)?.size;
+    let deck = archive::zip_holds(file, &[], size, b"Index/Document.iwa");
+    file.rewind()?;
+    Ok(deck)
 }
 
 fn sniff(bytes: &[u8], size: u64) -> Sniffed {
