@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 
+#[path = "public_walk.rs"]
+mod public_walk;
+
 const TOKEN: &str = "visibility-test";
 
 #[test]
@@ -432,6 +435,15 @@ struct Fixture {
 
 impl Fixture {
     fn start(home: &Path, port: u16) -> Self {
+        Self::start_with_config(home, port, "", &[])
+    }
+
+    fn start_with_config(
+        home: &Path,
+        port: u16,
+        extra_config: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         fs::create_dir(home).unwrap();
         let launcher = home.join("launcher");
         fs::write(
@@ -443,8 +455,8 @@ impl Fixture {
         let runtime = home.join("r");
         let socket = runtime.join("s");
         let config = format!(
-            "{}\n[private_panes]\nlauncher={launcher:?}\n",
-            websocket_config(port, TOKEN)
+            "{}\n[private_panes]\nlauncher={launcher:?}\n{extra_config}",
+            websocket_config(port, TOKEN),
         );
         let h = home.to_str().unwrap();
         let server = spawn_server_with_config_and_env(
@@ -460,7 +472,10 @@ impl Fixture {
                 ("XDG_DATA_HOME", h),
                 ("PATH", "/usr/bin:/bin"),
                 ("PS1", "$ "),
-            ],
+            ]
+            .into_iter()
+            .chain(extra_env.iter().copied())
+            .collect::<Vec<_>>(),
         );
         wait_for_api(&socket, Duration::from_secs(10));
         let address = ([127, 0, 0, 1], port).into();
