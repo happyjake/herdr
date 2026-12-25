@@ -1110,6 +1110,10 @@ impl Terminal {
     }
 
     pub fn enable_kitty_graphics(&mut self) -> Result<(), Error> {
+        self.configure_kitty_graphics(true)
+    }
+
+    pub fn configure_kitty_graphics(&mut self, allow_files: bool) -> Result<(), Error> {
         install_png_decoder_once();
         let storage_limit = KITTY_IMAGE_STORAGE_LIMIT_BYTES;
         let enable_medium = true;
@@ -1129,13 +1133,17 @@ impl Terminal {
             ffi::ghostty_terminal_set(
                 self.raw,
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE,
-                (&enable_medium as *const bool).cast(),
+                (&allow_files as *const bool).cast(),
             )
             .into_result()?;
             ffi::ghostty_terminal_set(
                 self.raw,
                 ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE,
-                (&temp_dir as *const ffi::GhosttyString).cast(),
+                if allow_files {
+                    (&temp_dir as *const ffi::GhosttyString).cast()
+                } else {
+                    std::ptr::null()
+                },
             )
             .into_result()?;
             ffi::ghostty_terminal_set(
@@ -1157,7 +1165,7 @@ impl Terminal {
             )
             .into_result()?;
         }
-        self.set_kitty_source_forwarding(true)?;
+        self.set_kitty_source_forwarding(allow_files)?;
         Ok(())
     }
 

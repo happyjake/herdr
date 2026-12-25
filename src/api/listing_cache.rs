@@ -138,22 +138,13 @@ where
 /// been quiet for [LINGER]; and what is left of its session then gets the
 /// hangup a closed terminal sends. At the deadline the whole session is
 /// killed.
-pub(super) fn run_bounded(command: Command, deadline: Duration) -> Option<(ExitStatus, Vec<u8>)> {
-    run_bounded_input(command, deadline, None)
-}
-
-pub(super) fn run_bounded_input(
+pub(super) fn run_bounded(
     mut command: Command,
     deadline: Duration,
-    input: Option<Vec<u8>>,
 ) -> Option<(ExitStatus, Vec<u8>)> {
     let started = Instant::now();
     command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
@@ -161,20 +152,6 @@ pub(super) fn run_bounded_input(
     let mut child = command.spawn().ok()?;
     #[cfg(unix)]
     let _in_flight = InFlight::track(&child);
-    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
-        // A launcher that never reads its request must still meet the same deadline.
-        if std::thread::Builder::new()
-            .name("launcher-input".into())
-            .spawn(move || {
-                use std::io::Write;
-                let _ = pipe.write_all(&bytes);
-            })
-            .is_err()
-        {
-            kill(&mut child);
-            return None;
-        }
-    }
     let Some(chunks) = child.stdout.take().and_then(read_in_background) else {
         kill(&mut child);
         return None;
@@ -224,6 +201,61 @@ pub(super) fn run_bounded_input(
 
 /// How often a running listing is checked.
 const POLL: Duration = Duration::from_millis(20);
+
+#[cfg(unix)]
+pub(super) fn run_launcher(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+) -> Option<(ExitStatus, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    start_own_session(&mut command);
+    let mut child = command.spawn().ok()?;
+    let group = Arc::new(crate::platform::private_process::Group::new(child.id()));
+    crate::platform::private_process::track_launcher(&group);
+    if let Some(bytes) = input {
+        let mut pipe = child.stdin.take()?;
+        crate::thread_spawn::spawn_named("launcher-input", move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        })
+        .ok()?;
+    }
+    let chunks = read_in_background(child.stdout.take()?)?;
+    let mut output = Vec::new();
+    let mut status = None;
+    while Instant::now() < deadline {
+        if status.is_none() {
+            status = group.finish_if_exited().ok()?;
+        }
+        match chunks.recv_timeout(POLL) {
+            Ok(chunk) if output.len() + chunk.len() <= MAX_OUTPUT_BYTES as usize => {
+                output.extend(chunk)
+            }
+            Ok(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(status) = status {
+                    return Some((status, output));
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn run_launcher(_: Command, _: Option<Vec<u8>>) -> Option<(ExitStatus, Vec<u8>)> {
+    None
+}
 /// How long stdout may stay open and quiet after the command exits before
 /// the output counts as complete.
 const LINGER: Duration = Duration::from_millis(500);

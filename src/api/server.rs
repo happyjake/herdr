@@ -47,6 +47,24 @@ pub(super) trait ApiTransport {
     fn caller(&self) -> &super::Caller {
         &super::Caller::Local(None)
     }
+    fn serve_launcher(
+        &mut self,
+        request: Request,
+        launcher: &super::private_panes::SharedLauncher,
+        api: &ApiRequestSender,
+        credentials: &super::credentials::CredentialContext,
+        stop: Option<&ServerStop>,
+    ) -> io::Result<()>
+    where
+        Self: Sized,
+    {
+        let id = request.id.clone();
+        let method = api_method_name(&request.method);
+        let changes_ui = request_changes_ui(&request);
+        let reply = launcher.serve(request, self, api, credentials, stop)?;
+        write_and_log_response(self, &reply, &id, method, changes_ui)
+    }
+
     /// Write one JSON API message to the client.
     fn write_message(&mut self, message: &str) -> std::io::Result<()>;
 
@@ -820,7 +838,7 @@ pub(super) fn handle_parsed_request<T: ApiTransport>(
 
 /// Write one response and record how it went. Every non-streaming answer ends
 /// here, so a request is never logged as completed without being written.
-fn write_and_log_response<T: ApiTransport>(
+pub(super) fn write_and_log_response<T: ApiTransport>(
     transport: &mut T,
     response: &str,
     request_id: &str,
@@ -864,28 +882,32 @@ fn serve_simple_request<T: ApiTransport>(
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
     let changes_ui = request_changes_ui(&request);
+    if super::private_panes::is_launcher_request(&request.method) {
+        return transport.serve_launcher(
+            request,
+            &live.private_launcher,
+            api_tx,
+            credentials,
+            server_stop,
+        );
+    }
     let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
     let stop_caller = matches!(&request.method, Method::ServerStop(_))
         .then(|| transport.peer_description())
         .flatten();
-    let response = if super::private_panes::is_launcher_request(&request.method) {
-        live.private_launcher
-            .serve(request, transport, api_tx, credentials, server_stop)?
-    } else {
-        handle_request(
-            request,
-            api_tx,
-            capabilities,
-            server_stop,
-            stop_caller,
-            Some(response_write_rx),
-            server_name,
-            server_reach,
-            advertised_endpoint,
-            live,
-            credentials,
-        )
-    };
+    let response = handle_request(
+        request,
+        api_tx,
+        capabilities,
+        server_stop,
+        stop_caller,
+        Some(response_write_rx),
+        server_name,
+        server_reach,
+        advertised_endpoint,
+        live,
+        credentials,
+    );
     let result = write_and_log_response(transport, &response, &request_id, method, changes_ui);
     let _ = response_write_tx.send(());
     result
@@ -1117,13 +1139,12 @@ fn handle_request(
     }
     match request.method {
         method if super::attachment::scoped::requires_pane(&method) => {
-            dispatch_to_app_with_timeout(
+            super::attachment::scoped::serve(
                 Request {
                     id: request.id,
                     method,
                 },
                 api_tx,
-                None,
             )
         }
         Method::PasswordRequestRecord(params) => {
@@ -2563,6 +2584,80 @@ mod tests {
         assert_eq!(error.id, "history");
         assert_eq!(error.error.code, "invalid_params");
         assert!(error.error.message.contains("500"));
+    }
+
+    #[test]
+    fn scoped_upload_workers_only_ask_the_app_to_resolve_the_owner() {
+        let (tx, mut rx) = crate::api::request_channel();
+        let (_unused, app_rx) = crate::api::request_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            app_rx,
+            Default::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("upload");
+        workspace.id = "w1".into();
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || handle_request(
+                serde_json::from_value(serde_json::json!({"id":"upload","method":"attachment.create","params":{"for_pane":"w1:p1","bytes_b64":"eA==","name":"payload"}})).unwrap(),
+                &tx, None, None, None, None, &crate::api::SharedServerName::new("server".into()),
+                &undeclared_server_reach(), &undeclared_advertised_endpoint(), &Default::default(), &test_credentials(),
+            ));
+            let message = rx.blocking_recv().unwrap();
+            assert!(matches!(
+                message.request.method,
+                Method::InternalAttachmentOwner { .. }
+            ));
+            let answer = app.handle_api_request(message.request);
+            message.respond_to.send(answer).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&worker.join().unwrap()).unwrap();
+            let path = PathBuf::from(reply["result"]["path"].as_str().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), b"x");
+            fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_cancels_a_resolved_upload_before_the_worker_writes() {
+        let (tx, mut rx) = crate::api::request_channel();
+        let (_app_tx, app_rx) = crate::api::request_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            app_rx,
+            Default::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("upload");
+        let tab = &mut workspace.tabs[0];
+        let pane = tab.root_pane;
+        let folder = crate::platform::private_folder::Folder::create().unwrap();
+        let name = folder.name.clone();
+        tab.panes.get_mut(&pane).unwrap().private_pane =
+            Some(super::super::private_panes::PrivatePane::test_new());
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.private_folders.insert(pane, folder);
+        let target = app.public_pane_id(0, pane).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || super::super::attachment::scoped::serve(
+                serde_json::from_value(serde_json::json!({"id":"upload","method":"attachment.create","params":{"for_pane":target,"bytes_b64":"eA==","name":"payload"}})).unwrap(), &tx
+            ));
+            let lookup = rx.blocking_recv().unwrap();
+            let answer = app.handle_api_request(lookup.request);
+            app.private_folders.remove(&pane);
+            lookup.respond_to.send(answer).unwrap();
+            let error: ErrorResponse = serde_json::from_str(&worker.join().unwrap()).unwrap();
+            assert_eq!(error.error.code, "pane_not_found");
+        });
+        let root =
+            std::env::temp_dir().join(format!("herdr-attachments-{}", unsafe { libc::geteuid() }));
+        assert!(!root.join(format!("pane-{name}")).exists());
     }
 
     #[test]

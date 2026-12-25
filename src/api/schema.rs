@@ -235,12 +235,16 @@ operations::define_operations! {
             pane_id: String,
             capture: crate::api::named_files::PaneChangesCapture,
         } => "internal.pane_changes", Resources;
-        InternalRecordablePane { pane_id: String, recordable: std::sync::Arc<std::sync::OnceLock<bool>> } => "internal.recordable_pane", Resources;
         InternalNamedFile {
             pane_id: String,
             file_id: String,
-            found: std::sync::Arc<std::sync::OnceLock<crate::api::named_files::FileLookup>>,
+            audit: crate::api::named_files::LookupAudit,
+            found: std::sync::Arc<std::sync::OnceLock<(bool, Option<crate::api::named_files::FileLookup>)>>,
         } => "internal.named_file", Resources;
+        InternalAttachmentOwner {
+            owner: crate::api::attachment::scoped::Owner,
+            capture: crate::api::attachment::scoped::Capture,
+        } => "internal.attachment_owner", Resources;
     }
 }
 

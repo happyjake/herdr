@@ -227,6 +227,9 @@ impl App {
         action_id: String,
         selected_text: Option<String>,
     ) -> Result<(), String> {
+        if self.private_plugin_target() {
+            return Err("private_pane".into());
+        }
         self.refresh_installed_plugins()
             .map_err(|err| format!("failed to load plugin registry: {err}"))?;
         let (plugin, action) = self
@@ -3010,6 +3013,106 @@ command = ["sh", "-c", "printf '%s:%s' \"$HERDR_PLUGIN_ID\" \"$HERDR_PLUGIN_EVEN
         let plugin = app.state.installed_plugins.get("example.startup").unwrap();
         assert_eq!(plugin.startup.len(), 1);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_events_and_commands_exclude_private_pane_context() {
+        let mut app = test_app();
+        let mut ws = crate::workspace::Workspace::test_new("private-label");
+        let tab = &mut ws.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        app.event_hub.register_private(&ws.id, "instance", 1);
+        app.state.workspaces = vec![ws, crate::workspace::Workspace::test_new("ordinary")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        let root = unique_temp_path("private-hook");
+        write_manifest_content(
+            &root,
+            r#"
+id = "test.private-hook"
+name = "Fixture"
+version = "0.1.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos"]
+[[events]]
+on = "workspace.focused"
+command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > hook.json"]
+[[events]]
+on = "pane.closed"
+command = ["sh", "-c", "echo closed"]
+[[events]]
+on = "workspace.closed"
+command = ["sh", "-c", "echo closed"]
+[[actions]]
+id = "inspect"
+title = "Inspect"
+command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > action.json"]
+"#,
+        );
+        link_manifest(&mut app, &root);
+        let before = app.state.plugin_command_logs.len();
+        for (idx, expected) in [(0, before), (1, before + 1)] {
+            app.emit_event(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::WorkspaceFocused,
+                data: crate::api::schema::EventData::WorkspaceFocused {
+                    privacy: Default::default(),
+                    workspace_id: app.public_workspace_id(idx),
+                },
+            });
+            assert_eq!(app.state.plugin_command_logs.len(), expected);
+        }
+        let context = app.current_plugin_context("test");
+        let ordinary_hook: PluginInvocationContext =
+            serde_json::from_str(&read_capture_when_ready(&root.join("hook.json"), || {
+                app.drain_all_internal_events();
+            }))
+            .unwrap();
+        assert_eq!(ordinary_hook.workspace_id, Some(app.public_workspace_id(1)));
+        let invocation = serde_json::from_value(
+            serde_json::json!({"plugin_id":"test.private-hook","action_id":"inspect"}),
+        )
+        .unwrap();
+        let reply = app.handle_plugin_action_invoke("explicit".into(), invocation);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["result"].is_object(),
+            "{reply}"
+        );
+        let received: PluginInvocationContext =
+            serde_json::from_str(&read_capture_when_ready(&root.join("action.json"), || {
+                app.drain_all_internal_events();
+            }))
+            .unwrap();
+        assert!(
+            received.workspace_id.is_none()
+                && received.tab_id.is_none()
+                && received.focused_pane_id.is_none()
+                && received.workspace_cwd.is_none()
+        );
+        assert!(
+            context.workspace_id.is_none()
+                && context.tab_id.is_none()
+                && context.focused_pane_id.is_none()
+        );
+        assert!(context.workspace_label.is_none() && context.focused_pane_cwd.is_none());
+        let mut provided = app.plugin_context_for_workspace(1, "ordinary");
+        provided.focused_pane_id = app.public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane);
+        app.state.active = Some(1);
+        let explicit = app.merge_plugin_context(Some(provided), "test");
+        assert!(explicit.workspace_id.is_none() && explicit.focused_pane_id.is_none());
+        let private = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        let log_count = app.state.plugin_command_logs.len();
+        let close = serde_json::from_value(
+            serde_json::json!({"id":"close","method":"pane.close","params":{"pane_id":private}}),
+        )
+        .unwrap();
+        let reply = app.handle_api_request(close);
+        assert!(serde_json::from_str::<serde_json::Value>(&reply).unwrap()["result"].is_object());
+        assert_eq!(app.state.plugin_command_logs.len(), log_count);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

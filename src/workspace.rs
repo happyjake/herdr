@@ -365,7 +365,7 @@ impl Workspace {
         render_dirty: Arc<RenderSignal>,
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
-        private_pane: Option<crate::api::private_panes::PrivatePane>,
+        private_pane: Option<(crate::api::private_panes::PrivatePane, &std::path::Path)>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         // Disk snapshots cannot reserve an old private handle after a restart.
         // A longer handle keeps late requests out of the ordinary ID sequence.
@@ -381,7 +381,10 @@ impl Workspace {
             public_tab_id_for_number(&id, 1),
             public_pane_id_for_number(&id, 1),
         );
-        launch_env.private = private_pane.is_some();
+        let private_pane = private_pane.map(|(pane, directory)| {
+            launch_env.private_dir = Some(directory.to_owned());
+            pane
+        });
         let (tab, terminal, runtime) = Tab::new_with_runtime(
             1,
             initial_cwd,

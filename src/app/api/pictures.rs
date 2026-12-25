@@ -45,6 +45,7 @@ impl EncodeCache {
 
 pub(super) fn fetch(
     terminal: PictureTerminal,
+    private: bool,
     id: String,
     params: PanePictureParams,
     respond_to: mpsc::Sender<String>,
@@ -62,7 +63,7 @@ pub(super) fn fetch(
         let reply_id = id.clone();
         let response = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            match fetch_picture(terminal, fingerprint, width_bucket) {
+            match fetch_picture(terminal, fingerprint, width_bucket, private) {
                 Ok(Some(picture)) => encode_success(
                     id,
                     ResponseResult::PanePicture {
@@ -114,6 +115,7 @@ fn fetch_picture(
     terminal: PictureTerminal,
     fingerprint: u64,
     width_bucket: u32,
+    private: bool,
 ) -> io::Result<Option<Arc<EncodedPicture>>> {
     let Some(image) = terminal.held_image(fingerprint)? else {
         return Ok(None);
@@ -121,6 +123,10 @@ fn fetch_picture(
     // Validate live storage before the process-wide cache. Widths above
     // the source's native width share one actual encode.
     let width = width_bucket.min(image.image_px()[0]);
+    if private {
+        return encode_picture(image.pixels()?, width, MAX_ENCODED_BYTES)
+            .map(|picture| Some(Arc::new(picture)));
+    }
     let key = (fingerprint, width);
     if let Some(picture) = CACHE
         .lock()
@@ -166,6 +172,66 @@ fn wait_at_test_encode_barrier() -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::api::schema::PanePictureMediaType;
+
+    #[test]
+    fn private_picture_fetch_does_not_populate_the_shared_cache() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _enter = rt.enter();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            rx,
+            Default::default(),
+        );
+        let mut ws = crate::workspace::Workspace::test_new("picture");
+        let tab = &mut ws.tabs[0];
+        let pane = tab.root_pane;
+        tab.panes.get_mut(&pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        let terminal = ws.terminal_id(pane).unwrap().clone();
+        app.state.workspaces.push(ws);
+        app.state.ensure_test_terminals();
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(
+            80,
+            24,
+            b"\x1b_Ga=T,f=32,s=1,v=1,i=79,c=1,r=1;PDTs/w==\x1b\\",
+        );
+        let pictures = runtime
+            .read_pane_ansi(crate::api::schema::ReadSource::Visible, None, None)
+            .pictures
+            .unwrap()
+            .finish()
+            .unwrap();
+        let crate::api::schema::PanePicture::Placement(ref placement) = pictures.entries[0] else {
+            panic!("missing placement")
+        };
+        let fingerprint = parse_fingerprint(&placement.fingerprint).unwrap();
+        app.terminal_runtimes.insert(terminal, runtime);
+        let (answer, reply) = std::sync::mpsc::channel();
+        app.handle_pane_picture(
+            "fetch".into(),
+            PanePictureParams {
+                pane_id: app.public_pane_id(0, pane).unwrap(),
+                fingerprint: format!("{fingerprint:016x}"),
+                width_px: 64,
+            },
+            answer,
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &reply
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["result"]["type"], "pane_picture", "{value}");
+        assert!(!CACHE
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&(fingerprint, 1)));
+    }
 
     #[test]
     fn encode_cache_evicts_the_oldest_entry_when_crossing_sixteen_mib() {

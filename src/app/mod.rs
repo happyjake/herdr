@@ -205,7 +205,10 @@ pub struct App {
     pub(crate) advertised_endpoint: Option<crate::api::SharedAdvertisedEndpoint>,
     pub(crate) named_files: crate::api::named_files::SharedNamedFiles,
     pub(crate) private_launcher: crate::api::private_panes::SharedLauncher,
-    private_folders: HashMap<crate::layout::PaneId, crate::platform::private_folder::Folder>,
+    pub(crate) private_folders:
+        HashMap<crate::layout::PaneId, crate::platform::private_folder::Folder>,
+    #[cfg(unix)]
+    pub(crate) private_cleanups: Vec<crate::platform::private_folder::PendingCleanup>,
     named_file_panes:
         HashMap<crate::layout::PaneId, std::sync::Arc<crate::api::named_files::PaneFiles>>,
     pub(crate) pending_pane_cwd_updates: HashMap<crate::layout::PaneId, PendingCwdUpdate>,
@@ -749,6 +752,8 @@ impl App {
             private_launcher: config.private_panes.clone().into(),
             named_file_panes: HashMap::new(),
             private_folders: HashMap::new(),
+            #[cfg(unix)]
+            private_cleanups: Vec::new(),
             pending_pane_cwd_updates: HashMap::new(),
             dirty_workspace_labels: HashMap::new(),
             last_emitted_pane_cwds: HashMap::new(),
@@ -778,7 +783,7 @@ impl App {
             crate::handoff_runtime::ImportedHandoffRuntime,
         >,
         next_agent_state_change_seq: u64,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, Vec<(crate::layout::PaneId, String)>)> {
         let mut app = Self::try_new(
             config,
             AppPolicy {
@@ -796,6 +801,21 @@ impl App {
         ) {
             app.plugin_installation_cleanup_allowed = false;
         }
+        for ws in &snapshot.workspaces {
+            if ws
+                .id
+                .as_ref()
+                .is_some_and(|id| private_panes.contains_key(id))
+            {
+                for pane in ws.tabs.iter().flat_map(|tab| tab.panes.keys()) {
+                    imports
+                        .get_mut(pane)
+                        .ok_or(io::ErrorKind::InvalidData)?
+                        .state
+                        .private = true;
+                }
+            }
+        }
         let (mut workspaces, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
@@ -806,7 +826,8 @@ impl App {
             app.render_notify.clone(),
             app.render_dirty.clone(),
         )?;
-        for (id, (rig, instance)) in private_panes {
+        let mut missing_directories = Vec::new();
+        for (id, (rig, instance, directory_id, start)) in private_panes {
             let ws = workspaces
                 .iter_mut()
                 .find(|w| &w.id == id)
@@ -821,16 +842,19 @@ impl App {
                 .panes
                 .get_mut(&root)
                 .ok_or_else(|| io::Error::other("missing private pane"))?;
-            app.private_folders.insert(
-                root,
-                crate::platform::private_folder::Folder::adopt(
-                    instance,
-                    runtimes
-                        .get(&pane.attached_terminal_id)
-                        .and_then(|r| r.child_pid())
-                        .ok_or(io::ErrorKind::InvalidData)?,
-                )?,
-            );
+            if let Some(folder) = crate::platform::private_folder::Folder::adopt(
+                instance,
+                runtimes
+                    .get(&pane.attached_terminal_id)
+                    .and_then(|r| r.child_pid())
+                    .ok_or(io::ErrorKind::InvalidData)?,
+                *directory_id,
+                *start,
+            )? {
+                app.private_folders.insert(root, folder);
+            } else {
+                missing_directories.push((root, instance.clone()));
+            }
             pane.private_pane = Some(crate::api::private_panes::PrivatePane::new(
                 rig.clone(),
                 instance,
@@ -874,7 +898,7 @@ impl App {
         app.configure_auto_close(config.auto_close.clone());
         app.initialize_auto_close_history();
         app.seed_emitted_pane_and_workspace_facts();
-        Ok(app)
+        Ok((app, missing_directories))
     }
 
     #[cfg(unix)]
@@ -884,7 +908,40 @@ impl App {
 
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
+        let mut ended = Vec::new();
+        for (&pane, folder) in &mut self.private_folders {
+            folder.assume_ownership();
+            if folder.leader_ended() {
+                ended.push(pane);
+            }
+        }
         self.terminal_runtimes.assume_handoff_ownership();
+        for pane in ended {
+            self.retire_exited_private_pane(pane);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn retire_exited_private_pane(&mut self, pane: crate::layout::PaneId) {
+        if let Some(public) = self
+            .find_pane(pane)
+            .and_then(|(ws, _)| self.public_pane_id(ws, pane))
+        {
+            self.handle_api_request_after_internal_events_drained(crate::api::schema::Request {
+                id: String::new(),
+                method: crate::api::schema::Method::PaneClose(
+                    crate::api::schema::PaneCloseParams::new(public),
+                ),
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn wait_for_private_cleanups(&mut self) {
+        for cleanup in &mut self.private_cleanups {
+            crate::platform::private_folder::wait_for_cleanup(cleanup.done.clone()).await;
+        }
+        self.private_cleanups.retain(|cleanup| cleanup.ongoing());
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {
@@ -2720,6 +2777,31 @@ mod tests {
             app.parse_tab_id(&format!("{}:4", app.state.workspaces[0].id)),
             Some((0, fourth_position_idx))
         );
+    }
+
+    #[test]
+    fn private_workspace_is_never_an_implicit_launch_directory() {
+        let mut app = test_app();
+        let mut workspace = Workspace::test_new("marked");
+        workspace.identity_cwd = std::path::PathBuf::from("marked");
+        let tab = &mut workspace.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::new(
+                crate::api::private_panes::PrivateRig {
+                    key: "rig".into(),
+                    stays: vec![],
+                },
+                "instance",
+            ));
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.state.new_terminal_cwd = crate::config::NewTerminalCwdConfig::Follow;
+        assert_eq!(
+            app.resolved_new_workspace_cwd_from_tab(0, Some(0)),
+            app.resolve_new_terminal_cwd(None)
+        );
+        assert!(app.focused_pane_cwd_in_workspace(0).is_none());
+        assert!(app.seed_cwd_from_workspace(0).is_none());
     }
 
     #[test]

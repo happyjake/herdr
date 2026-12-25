@@ -1369,9 +1369,17 @@ fn text_fingerprint(text: &str) -> u64 {
 }
 
 impl GhosttyPaneTerminal {
+    #[cfg(test)]
     pub fn new(
-        mut terminal: crate::ghostty::Terminal,
+        terminal: crate::ghostty::Terminal,
         _response_writer: mpsc::Sender<Bytes>,
+    ) -> std::io::Result<Self> {
+        Self::for_pane(terminal, false)
+    }
+
+    pub(super) fn for_pane(
+        mut terminal: crate::ghostty::Terminal,
+        private: bool,
     ) -> std::io::Result<Self> {
         let pending_pty_responses = Arc::new(Mutex::new(Vec::new()));
         let callback_responses = pending_pty_responses.clone();
@@ -1417,7 +1425,7 @@ impl GhosttyPaneTerminal {
                 c1_xtgettcap_tracker: C1XtgettcapQueryTracker::default(),
                 child_default_foreground_changed: false,
                 child_default_background_changed: false,
-                osc_debug_tracker: OscDebugTracker::default(),
+                osc_debug_tracker: OscDebugTracker::for_pane(private),
                 agent_osc_state: AgentOscStateTracker::default(),
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),

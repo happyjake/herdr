@@ -6,6 +6,14 @@ use serde_json::{json, Value};
 
 use super::*;
 
+fn record_pane() -> Option<RecordPane> {
+    Some(RecordPane {
+        pane_id: "w1:p1".into(),
+        pane_label: None,
+        agent: None,
+    })
+}
+
 fn ask(
     requests: &mut Requests,
     terminal: &TerminalId,
@@ -13,6 +21,26 @@ fn ask(
     shell: ProcessIdentity,
     keep_id: &str,
     prompt_digest: Option<[u8; 32]>,
+) -> (BufReader<UnixStream>, String) {
+    ask_from(
+        requests,
+        terminal,
+        caller,
+        shell,
+        keep_id,
+        prompt_digest,
+        record_pane(),
+    )
+}
+
+fn ask_from(
+    requests: &mut Requests,
+    terminal: &TerminalId,
+    caller: ProcessIdentity,
+    shell: ProcessIdentity,
+    keep_id: &str,
+    prompt_digest: Option<[u8; 32]>,
+    record_pane: Option<RecordPane>,
 ) -> (BufReader<UnixStream>, String) {
     let (stream, helper) = UnixStream::pair().unwrap();
     stream.set_nonblocking(true).unwrap();
@@ -36,11 +64,7 @@ fn ask(
             "ask",
             terminal.clone(),
             shell.pid,
-            RecordPane {
-                pane_id: "w1:p1".into(),
-                pane_label: None,
-                agent: None,
-            },
+            record_pane,
         )
         .unwrap();
     let mut helper = BufReader::new(helper);
@@ -108,18 +132,13 @@ fn a_grace_crosses_the_helper_and_terminal_and_stops_on_repeat() {
         });
         judgment
     };
-    let record = || RecordPane {
-        pane_id: "w1:p1".into(),
-        pane_label: None,
-        agent: None,
-    };
     let mut delivered = false;
     let disposition = requests
         .open_prompt(
             terminal.clone(),
             shell,
             terminal_judgment(),
-            record(),
+            record_pane(),
             |target, password| {
                 assert_eq!(target.foreground, shell);
                 assert!(target.hidden && password.bytes() == original.as_bytes());
@@ -136,7 +155,7 @@ fn a_grace_crosses_the_helper_and_terminal_and_stops_on_repeat() {
             terminal.clone(),
             shell,
             terminal_judgment(),
-            record(),
+            record_pane(),
             |_, _| panic!("a repeated prompt must never use a grace"),
         )
         .unwrap();
@@ -160,6 +179,54 @@ fn a_grace_crosses_the_helper_and_terminal_and_stops_on_repeat() {
     assert_eq!(requests.grace_count(&terminal), 1);
     let (helper, id) = ask(&mut requests, &terminal, shell, shell, keep_id, None);
     assert_delivered(helper, &id, &replacement);
+}
+
+#[test]
+fn a_pane_without_a_record_has_no_kept_password_and_no_grace() {
+    let shell = ProcessIdentity::read(std::process::id()).unwrap();
+    let marker = new_id("fixture").unwrap();
+    for recorded in [true, false] {
+        let pane = || record_pane().filter(|_| recorded);
+        let terminal = TerminalId::alloc();
+        let mut requests = Requests::default();
+        let (helper, id) = ask_from(
+            &mut requests,
+            &terminal,
+            shell,
+            shell,
+            "match",
+            None,
+            pane(),
+        );
+        assert_eq!(requests.open[0].info.keep.is_some(), recorded);
+        answer(&mut requests, &id, &marker);
+        assert_delivered(helper, &id, &marker);
+        assert_eq!(requests.grace_count(&terminal), usize::from(recorded));
+
+        let mut judgment = judge_requester(shell, None, "").unwrap();
+        judgment.keep = Some(PasswordKeepInfo {
+            id: "match".into(),
+            grace: true,
+        });
+        let disposition = requests
+            .open_prompt(terminal.clone(), shell, judgment, pane(), |_, _| recorded)
+            .unwrap();
+        assert_eq!(matches!(disposition, AskDisposition::Replied), recorded);
+        if !recorded {
+            assert!(requests.open[0].info.keep.is_none());
+            let json = serde_json::value::to_raw_value(&marker).unwrap();
+            let answer = Answer {
+                password: Password::from_json(&json).unwrap(),
+                with: PasswordAnswerSource::Typed,
+                grace: true,
+            };
+            assert_eq!(
+                requests.finish(0, Outcome::Answered, Some(answer), None, |_, _| true),
+                Outcome::Answered
+            );
+            assert_eq!(requests.grace_count(&terminal), 0);
+        }
+    }
 }
 
 #[test]

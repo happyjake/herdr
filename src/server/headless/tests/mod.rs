@@ -2947,6 +2947,48 @@ async fn focused_private_spawn_moves_the_attached_client_to_its_tab() {
     shutdown_test_runtimes(&mut server);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn private_clipboard_file_lives_with_its_pane() {
+    let mut server = test_headless_server();
+    let mut input = install_focused_test_runtime(&mut server, b"");
+    let pane_id = server.app.session_snapshot().focused_pane_id.unwrap();
+    let (ws, pane) = server.app.parse_pane_id(&pane_id).unwrap();
+    let folder = crate::platform::private_folder::Folder::create().unwrap();
+    let directory = folder.path.clone();
+    let tab = &mut server.app.state.workspaces[ws].tabs[0];
+    tab.panes.get_mut(&pane).unwrap().private_pane =
+        Some(crate::api::private_panes::PrivatePane::test_new());
+    server.app.private_folders.insert(pane, folder);
+    server.clients.insert(
+        11,
+        ClientConnection::new_with_mode(
+            ClientConnectionMode::ClientShell,
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            None,
+        ),
+    );
+    assert!(
+        server.handle_server_event(ServerEvent::ClientClipboardImage {
+            client_id: 11,
+            target: protocol::ClientClipboardImageTarget::Pane(pane_id),
+            extension: "png".into(),
+            data: vec![1, 2, 3],
+        })
+    );
+    let path = PathBuf::from(std::str::from_utf8(&input.try_recv().unwrap()).unwrap());
+    assert_eq!(path.parent(), Some(directory.as_path()));
+    assert!(server.clients[&11].staged_clipboard_files.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), [1, 2, 3]);
+    let done = server.app.private_folders.get(&pane).unwrap().done.clone();
+    server.app.private_folders.remove(&pane);
+    crate::platform::private_folder::wait_for_cleanup(done).await;
+    assert!(!path.exists());
+}
+
 #[tokio::test]
 async fn client_shell_input_targets_runtime_without_server_shell_classification() {
     let mut server = test_headless_server();
@@ -7541,6 +7583,46 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
         !server.clients.contains_key(&1),
         "failed targeted send should remove the broken foreground client"
     );
+}
+
+#[test]
+fn private_semantic_notifications_omit_the_agent_and_workspace_name() {
+    let mut server = test_headless_server();
+    let mut workspace = crate::workspace::Workspace::test_new("workspace-marker");
+    let tab = &mut workspace.tabs[0];
+    let pane = tab.root_pane;
+    tab.panes.get_mut(&pane).unwrap().private_pane =
+        Some(api::private_panes::PrivatePane::test_new());
+    server.app.state.workspaces = vec![workspace];
+    let (writer, control, _render) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new_with_mode(
+            ClientConnectionMode::ClientShell,
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    assert!(server.forward_semantic_agent_transition(
+        0,
+        pane,
+        crate::detect::AgentState::Working,
+        crate::detect::AgentState::Idle,
+        Some("previous"),
+        Some("agent-marker"),
+        Some(crate::detect::Agent::Pi)
+    ));
+    let ServerMessage::SemanticNotification(notification) =
+        read_server_message(control.recv_timeout(Duration::from_secs(1)).unwrap())
+    else {
+        panic!("missing notification")
+    };
+    assert_eq!(notification.title, "Private pane");
+    assert_eq!(notification.body.as_deref(), Some("finished"));
+    assert_eq!(notification.agent, None);
 }
 
 #[test]

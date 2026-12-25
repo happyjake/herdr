@@ -205,16 +205,16 @@ impl App {
             self.render_dirty.clone(),
             Some(&plan.argv),
             env,
-            Some(private),
+            Some((private, &folder.path)),
         );
         let Ok((ws, terminal, runtime)) = created else {
+            #[cfg(unix)]
+            self.private_cleanups.push(folder.receipt());
             return unavailable(id);
         };
-        if runtime
-            .child_pid()
-            .is_none_or(|pid| folder.record(pid).is_err())
+        #[cfg(unix)]
         {
-            return unavailable(id);
+            folder.child = runtime.private_group().cloned();
         }
         self.private_folders.insert(ws.tabs[0].root_pane, folder);
         self.named_file_panes.insert(

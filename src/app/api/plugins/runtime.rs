@@ -123,6 +123,9 @@ impl App {
             let _installation_lease = installation_lease;
             let child =
                 crate::plugin_command::command_for_argv_in_dir(&program, &args, &plugin_root)
+                    .env_remove("HERDR_WORKSPACE_ID")
+                    .env_remove("HERDR_TAB_ID")
+                    .env_remove("HERDR_PANE_ID")
                     .envs(env)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())

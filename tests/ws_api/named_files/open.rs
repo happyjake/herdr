@@ -376,7 +376,8 @@ fn named_file_open_preserves_crlf_at_the_end_of_a_window() {
 #[test]
 fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
     let _lock = test_lock();
-    let fixture = NamedFileServer::start();
+    let base = std::env::temp_dir().join(format!("audit-{}", std::process::id()));
+    let fixture = NamedFileServer::start_with(base, "", &[]);
     let pane = fixture.pane();
     let other = fixture.pane();
     let names = [
@@ -476,7 +477,12 @@ fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
     let response = client.open(&pane, &marks["rewrite.txt"], Value::Null);
     let first = result(&response);
     fs::write(home.join("rewrite.txt"), b"new content").unwrap();
-    let response = client.open(&pane, &marks["rewrite.txt"], Value::Null);
+    let terminal = fixture.request("pane.get", json!({"pane_id":pane}))["result"]["pane"]
+        ["terminal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let response = client.open(&terminal, &marks["rewrite.txt"], Value::Null);
     let second = result(&response);
     assert_eq!(second["text"]["content"], "new content");
     assert_ne!(first["file"]["version"], second["file"]["version"]);
@@ -522,6 +528,13 @@ fn named_file_open_checks_pane_ids_and_current_policy_before_reading() {
     assert!(events.iter().any(
         |event| event["path"] == secret.to_str().unwrap() && event["outcome"] == "file_refused"
     ));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["pane_id"] == terminal && row["outcome"] == "ok")
+            .count(),
+        2
+    );
 }
 
 #[test]

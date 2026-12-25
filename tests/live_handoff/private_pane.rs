@@ -29,6 +29,20 @@ pub(super) fn device_call(ws: &mut WebSocket<TcpStream>, method: &str, params: V
     }
 }
 
+/// Reads as a device that sees private panes. The local socket does not.
+pub(super) fn wait_for_text(address: SocketAddr, token: &str, pane: &str, needle: &str) {
+    let mut ws = device(address, token, true);
+    let mut last = Value::Null;
+    let shown = support::wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
+        let params = json!({"pane_id":pane,"source":"visible"});
+        last = device_call(&mut ws, "pane.read", params);
+        last["result"]["read"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(needle))
+    });
+    assert!(shown, "{needle:?} did not appear: {last}");
+}
+
 #[test]
 fn private_launcher_access_belongs_to_the_connection() {
     let home = std::env::temp_dir().join(format!("device-{}", std::process::id()));
@@ -162,6 +176,7 @@ fn private_spawn_requires_a_launcher() {
         &socket,
         &ws_config,
         &[
+            ("HERDR_LOG", "trace,tungstenite::protocol::frame=trace"),
             ("HOME", home),
             ("TMPDIR", home),
             ("PATH", "/usr/bin:/bin"),
@@ -226,6 +241,12 @@ fn private_spawn_requires_a_launcher() {
         &mut ws,
         "pane.spawn_private",
         json!({"key":"test","cwd":base,"focus":true}),
+    );
+    let server_log = fs::read_to_string(base.join("config/herdr-dev/herdr-server.log")).unwrap();
+    assert!(server_log.contains("api.request"));
+    assert!(
+        !server_log.contains("tungstenite::"),
+        "WebSocket library emitted a log record"
     );
     let id = spawned["result"]["pane_id"].as_str().unwrap();
     let instance = spawned["result"]["private_instance"].as_str().unwrap();
@@ -618,7 +639,7 @@ fn trace_arm(private: bool) {
         &base,
         "claude",
         &home.join("r/s"),
-        "screen-mark-629\n./opened-mark-812.txt",
+        "\x1b]2;title-mark-683\x07screen-mark-629\n./opened-mark-812.txt",
     );
     let argv = json!([reporter.command(), "screen-mark-629"]);
     let launcher = base.join("launcher");
@@ -646,6 +667,8 @@ fn trace_arm(private: bool) {
         &config,
         &[
             ("HOME", root),
+            ("HERDR_LOG", "herdr=debug"),
+            ("HERDR_DEBUG_OSC_EVIDENCE", "1"),
             ("TMPDIR", root),
             ("PATH", "/usr/bin:/bin"),
             ("XDG_STATE_HOME", root),
@@ -785,6 +808,8 @@ fn trace_arm(private: bool) {
     ));
     server.child.wait().unwrap();
     drop(server);
+    let log = fs::read_to_string(config_dir.join("herdr-server.log")).unwrap();
+    assert_eq!(log.contains("title-mark-683"), !private);
     let opened = fs::read_to_string(config_dir.join("named-files.log")).unwrap_or_default();
     assert_eq!(opened.contains("opened-mark-812"), !private);
     let journal = fs::read_to_string(config_dir.join("logbook.jsonl")).unwrap();
@@ -839,7 +864,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     let launcher = base.join("launcher");
     let cwd = base.join("work");
     fs::create_dir(&cwd).unwrap();
-    let plan = json!({"argv":["/bin/sh","-c", "printf '%s\\n' \"$HERDR_PRIVATE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\"; exec /bin/cat"],"env":{"HERDR_PRIVATE":"0","TMP":"wrong"},"stays":[{"who":"provider","keeps":"counts","level":"ok"}]});
+    let plan = json!({"argv":["/bin/sh","-c", "printf '%s\\n' \"$HERDR_PRIVATE\" \"$TMPDIR\" \"$TMP\" \"$TEMP\"; read line || exit; printf '\\033]2;restored-title-marker\\007restored-ready\\n'; exec /bin/cat"],"env":{"HERDR_PRIVATE":"0","TMP":"wrong"},"stays":[{"who":"provider","keeps":"counts","level":"ok"}]});
     fs::write(
         &launcher,
         format!(
@@ -862,6 +887,8 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         &socket,
         &format!("{ws_config}\n[private_panes]\nlauncher = {launcher:?}\n"),
         &[
+            ("HERDR_LOG", "herdr=debug"),
+            ("HERDR_DEBUG_OSC_EVIDENCE", "1"),
             ("HOME", home),
             ("TMPDIR", home),
             ("PATH", "/usr/bin:/bin"),
@@ -1107,6 +1134,12 @@ command = ["/bin/cat"]
     let restored = ok(address, "pane.get", json!({"pane_id":pane}));
     assert_eq!(restored["pane"]["private_rig"], info["pane"]["private_rig"]);
     assert_eq!(restored["pane"]["private_instance"], instance);
+    ok(
+        address,
+        "pane.send_keys",
+        json!({"pane_id":pane,"keys":["Enter"]}),
+    );
+    wait_for_text(address, TOKEN, pane.as_str().unwrap(), "restored-ready");
     let snapshot = ok(address, "session.snapshot", json!({}));
     let panes = snapshot["snapshot"]["panes"].as_array().unwrap();
     for (id, expected) in [(pane, instance), (sibling, sibling_instance)] {
@@ -1240,6 +1273,7 @@ command = ["/bin/cat"]
             "private-sample.mp3",
             private_ticket["ticket"].as_str().unwrap(),
             new_ticket["ticket"].as_str().unwrap(),
+            "restored-title-marker",
             instance,
             sibling_instance,
         ] {

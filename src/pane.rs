@@ -145,7 +145,7 @@ fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PaneLaunchEnv {
-    pub(crate) private: bool,
+    pub(crate) private_dir: Option<std::path::PathBuf>,
     extra: Vec<(String, String)>,
     identity: PaneLaunchIdentity,
 }
@@ -166,7 +166,7 @@ impl PaneLaunchEnv {
     pub(crate) fn from_extra(extra: Vec<(String, String)>) -> Self {
         Self {
             extra,
-            private: false,
+            private_dir: None,
             identity: PaneLaunchIdentity::Inherit,
         }
     }
@@ -241,7 +241,7 @@ struct PendingAgentRelease {
 
 #[derive(Clone, Copy, Default)]
 struct SpawnInitialState<'a> {
-    private: bool,
+    private_dir: Option<&'a std::path::Path>,
     detected_agent: Option<Agent>,
     history_ansi: Option<&'a str>,
     windows_powershell_prompt_cwd_reporting: bool,
@@ -1551,6 +1551,14 @@ async fn run_terminal_compression_task(
     }
 }
 
+enum ChildWaitCompletion {
+    Ordinary(Arc<AtomicBool>),
+    Private {
+        #[cfg(unix)]
+        group: Option<Arc<crate::platform::private_process::Group>>,
+    },
+}
+
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
@@ -1565,7 +1573,7 @@ pub struct PaneRuntime {
     cwd_observation: Arc<Mutex<CwdObservation>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
     cwd_process_exited: Arc<AtomicBool>,
-    child_wait_completed: Option<Arc<AtomicBool>>,
+    child_wait_completed: Option<ChildWaitCompletion>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     content_seq: Arc<AtomicU64>,
     content_write_lock: Arc<Mutex<()>>,
@@ -1941,11 +1949,11 @@ impl Drop for PaneRuntime {
         }
         self.compression.abort();
         self.io.shutdown();
-        if !self.preserve_processes_on_drop {
+        if !self.uses_private_shutdown() && !self.preserve_processes_on_drop {
             shutdown_pane_processes(
                 self.pane_id,
                 self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
+                self.ordinary_child_completion(),
             );
         }
     }
@@ -2595,7 +2603,32 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
+    fn ordinary_child_completion(&self) -> Option<&AtomicBool> {
+        match self.child_wait_completed.as_ref()? {
+            ChildWaitCompletion::Ordinary(flag) => Some(flag),
+            ChildWaitCompletion::Private { .. } => None,
+        }
+    }
+
+    fn uses_private_shutdown(&self) -> bool {
+        matches!(
+            self.child_wait_completed,
+            Some(ChildWaitCompletion::Private { .. })
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn private_group(&self) -> Option<&Arc<crate::platform::private_process::Group>> {
+        match self.child_wait_completed.as_ref()? {
+            ChildWaitCompletion::Private { group } => group.as_ref(),
+            ChildWaitCompletion::Ordinary(_) => None,
+        }
+    }
+
     pub fn shutdown(mut self) {
+        if self.uses_private_shutdown() {
+            return;
+        }
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
@@ -2604,7 +2637,7 @@ impl PaneRuntime {
         shutdown_pane_processes(
             self.pane_id,
             self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
+            self.ordinary_child_completion(),
         );
         self.preserve_processes_on_drop = true;
     }
@@ -2616,6 +2649,9 @@ impl PaneRuntime {
 
     #[cfg(unix)]
     pub fn preserve_for_handoff(mut self) {
+        if let Some(group) = self.private_group() {
+            group.relinquish();
+        }
         if let Err(err) = self.io.release_after_commit() {
             warn!(
                 pane = self.pane_id.raw(),
@@ -2679,6 +2715,7 @@ impl PaneRuntime {
             agent_osc_progress = None;
         }
         crate::handoff_runtime::HandoffRuntimeState {
+            private: self.uses_private_shutdown(),
             pane_id,
             child_pid,
             rows,
@@ -2818,7 +2855,7 @@ impl PaneRuntime {
             cmd,
             "failed to spawn shell",
             SpawnInitialState {
-                private: false,
+                private_dir: None,
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
@@ -2890,7 +2927,7 @@ impl PaneRuntime {
         };
         let mut cmd = CommandBuilder::new(program);
         #[cfg(unix)]
-        if launch_env.private {
+        if launch_env.private_dir.is_some() {
             cmd.require_cwd();
         }
         for arg in args {
@@ -2912,7 +2949,7 @@ impl PaneRuntime {
             cmd,
             "failed to spawn argv command pane",
             SpawnInitialState {
-                private: launch_env.private,
+                private_dir: launch_env.private_dir.as_deref(),
                 ..Default::default()
             },
             agent_detection,
@@ -2931,6 +2968,7 @@ impl PaneRuntime {
     ) -> std::io::Result<Self> {
         let crate::handoff_runtime::ImportedHandoffRuntime { master_fd, state } = import;
         let crate::handoff_runtime::HandoffRuntimeState {
+            private,
             pane_id,
             child_pid,
             rows,
@@ -2966,10 +3004,10 @@ impl PaneRuntime {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if crate::kitty_graphics::is_enabled() {
             terminal
-                .enable_kitty_graphics()
+                .configure_kitty_graphics(!private)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
+        let pane_terminal = GhosttyPaneTerminal::for_pane(terminal, private)?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
         let handoff_osc_owner = agent_osc_owner.and_then(|owner| {
@@ -3124,7 +3162,7 @@ impl PaneRuntime {
             cwd_observation: last_observed_cwd,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited,
-            child_wait_completed: None,
+            child_wait_completed: private.then_some(ChildWaitCompletion::Private { group: None }),
             kitty_keyboard_flags,
             content_seq,
             content_write_lock,
@@ -3169,10 +3207,11 @@ impl PaneRuntime {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if crate::kitty_graphics::is_enabled() {
             terminal
-                .enable_kitty_graphics()
+                .configure_kitty_graphics(initial_state.private_dir.is_none())
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
+        let pane_terminal =
+            GhosttyPaneTerminal::for_pane(terminal, initial_state.private_dir.is_some())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
         pane_terminal.set_windows_powershell_prompt_cwd_reporting(
@@ -3189,12 +3228,29 @@ impl PaneRuntime {
         let size = crate::pty::window_size(rows, cols, cell_width_px, cell_height_px);
         let spawned =
             crate::pty::backend::spawn_with_portable_pty(size, cmd).inspect_err(|err| {
-                if initial_state.private {
+                if initial_state.private_dir.is_some() {
                     error!(pane = pane_id.raw(), "{spawn_error_message}");
                 } else {
                     error!(pane=pane_id.raw(), err=%err,"{spawn_error_message}");
                 }
             })?;
+
+        #[cfg(unix)]
+        let private_group = if let Some(dir) = initial_state.private_dir {
+            let pid = spawned
+                .child
+                .process_id()
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            let group = Arc::new(crate::platform::private_process::Group::new(pid));
+            if let Err(error) = group.record_leader(dir) {
+                if error.kind() != std::io::ErrorKind::NotFound || !group.has_exited()? {
+                    return Err(error);
+                }
+            }
+            Some(group)
+        } else {
+            None
+        };
 
         // --- Child watcher task ---
         let child_pid = Arc::new(AtomicU32::new(0));
@@ -3204,7 +3260,7 @@ impl PaneRuntime {
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
-        {
+        let watch = {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
             let events = events.clone();
@@ -3214,8 +3270,30 @@ impl PaneRuntime {
                 child_pid.store(pid, Ordering::Release);
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }
-            tokio::task::spawn_blocking(move || {
-                let exit_reason = match child.wait() {
+            #[cfg(unix)]
+            let private_waiter = private_group.as_ref().map(Arc::downgrade);
+            move || {
+                #[cfg(unix)]
+                let status = if let Some(waiter) = private_waiter {
+                    loop {
+                        let Some(group) = waiter.upgrade() else {
+                            return;
+                        };
+                        match group.finish_if_exited() {
+                            Ok(Some(status)) => break Ok(status.into()),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                            Err(error) => break Err(error),
+                            Ok(None) => (),
+                        }
+                        drop(group);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                } else {
+                    child.wait()
+                };
+                #[cfg(not(unix))]
+                let status = child.wait();
+                let exit_reason = match status {
                     Ok(status) => {
                         let exit_reason = crate::platform::classify_child_exit(&status);
                         let status_text = format!("{status:?}");
@@ -3235,8 +3313,14 @@ impl PaneRuntime {
                 })) {
                     error!(pane = pane_id.raw(), err = %e, "failed to send PaneDied event");
                 }
-            });
-        }
+            }
+        };
+        let private_watch = if initial_state.private_dir.is_some() {
+            Some(watch)
+        } else {
+            tokio::task::spawn_blocking(watch);
+            None
+        };
 
         let input_activity = Arc::new(crate::terminal::activity::InputActivity::default());
         let io = {
@@ -3312,6 +3396,9 @@ impl PaneRuntime {
                 on_reader_exit: None,
             })?)
         };
+        if let Some(watch) = private_watch {
+            tokio::task::spawn_blocking(watch);
+        }
 
         // --- Detection task ---
         let initial_pid = child_pid.load(Ordering::Acquire);
@@ -3786,7 +3873,14 @@ impl PaneRuntime {
             cwd_observation: last_observed_cwd,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited: child_wait_completed.clone(),
-            child_wait_completed: Some(child_wait_completed),
+            child_wait_completed: Some(if initial_state.private_dir.is_some() {
+                ChildWaitCompletion::Private {
+                    #[cfg(unix)]
+                    group: private_group,
+                }
+            } else {
+                ChildWaitCompletion::Ordinary(child_wait_completed)
+            }),
             kitty_keyboard_flags,
             content_seq,
             content_write_lock,
@@ -5030,6 +5124,35 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(AppEvent::TerminalCwdReported { cwd, .. }) if cwd == std::path::Path::new("/tmp/beta"))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_start_requires_the_leader_record_before_returning_a_runtime() {
+        let folder = crate::platform::private_folder::Folder::create().unwrap();
+        std::fs::write(folder.path.join("leader"), b"occupied").unwrap();
+        let mut launch = PaneLaunchEnv::from_extra(vec![(
+            "TMPDIR".into(),
+            folder.path.to_str().unwrap().into(),
+        )]);
+        launch.private_dir = Some(folder.path.clone());
+        let (events, _rx) = mpsc::channel(8);
+        let result = PaneRuntime::spawn_argv_command(
+            PaneId::from_raw(42),
+            24,
+            80,
+            folder.path.clone(),
+            &["/bin/cat".into()],
+            &launch,
+            AgentDetection::Disabled,
+            0,
+            Default::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        assert!(result.is_err());
     }
 
     #[cfg(unix)]

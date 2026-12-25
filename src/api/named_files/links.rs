@@ -259,8 +259,9 @@ fn prepare(
     listing: &Arc<Listing>,
 ) -> Result<Scan, Failure> {
     let snapshot = listing.policy.get().ok_or(Failure::Busy)?;
-    let source = changes::lookup_link_source(&params.pane_id, &params.file_id, api_tx)?
-        .ok_or(Failure::Unknown)?;
+    let source =
+        changes::lookup_link_source(&params.pane_id, &params.file_id, api_tx, &mut None, None)?
+            .ok_or(Failure::Unknown)?;
     let pane = live_pane(&source.pane)?;
     let context = source.context.clone().ok_or(Failure::Busy)?;
     let file = source.file.clone();

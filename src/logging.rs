@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tracing_subscriber::fmt::writer::MakeWriter;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -22,11 +23,19 @@ pub(crate) fn init_file_logging(file_name: &str) {
     let filter =
         EnvFilter::try_from_env("HERDR_LOG").unwrap_or_else(|_| EnvFilter::new("herdr=info"));
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(make_writer)
-        .with_ansi(false)
-        .with_target(true)
+    let payload_free = tracing_subscriber::filter::filter_fn(|metadata| {
+        let target = metadata.target();
+        target != "tungstenite" && !target.starts_with("tungstenite::")
+    });
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(payload_free)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(make_writer)
+                .with_ansi(false)
+                .with_target(true),
+        )
         .try_init();
 }
 

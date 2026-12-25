@@ -32,6 +32,9 @@ impl App {
             return;
         };
         let Some(parent_idx) = self.state.workspaces.iter().position(|workspace| {
+            if workspace.is_private() {
+                return false;
+            }
             workspace
                 .worktree_space()
                 .is_some_and(|space| !space.is_linked_worktree && space.key == parent_key)

@@ -44,7 +44,8 @@ impl App {
                 "caller belongs to no pane",
             );
         };
-        let Some(record_pane) = self.password_request_record_pane(ws_idx, pane_id) else {
+        let record_pane = self.password_request_record_pane(ws_idx, pane_id);
+        if record_pane.is_none() && !self.state.is_private(ws_idx) {
             return responses::encode_error(
                 id,
                 "password_request_unplaced",
@@ -238,9 +239,10 @@ impl App {
         {
             return;
         }
-        let Some(record) = self.password_request_record_pane(ws, pane) else {
+        let record = self.password_request_record_pane(ws, pane);
+        if record.is_none() && !self.state.is_private(ws) {
             return;
-        };
+        }
         let before = self.password_requests.grace_count(&terminal);
         match self.password_requests.open_prompt(
             terminal.clone(),
@@ -382,7 +384,9 @@ impl App {
         if let Some(record_pane) =
             pane.and_then(|(ws, pane)| self.password_request_record_pane(ws, pane))
         {
-            self.password_requests.open[index].record_pane = record_pane;
+            if let Some(existing) = &mut self.password_requests.open[index].record_pane {
+                *existing = record_pane;
+            }
         }
         let terminal = &self.password_requests.open[index].terminal;
         let runtime = self.terminal_runtimes.get(terminal);
@@ -407,12 +411,17 @@ impl App {
                 .password_request_pane(terminal)
                 .and_then(|(ws, pane)| self.password_request_record_pane(ws, pane))
             {
-                self.password_requests.open[index].record_pane = record_pane;
+                if let Some(existing) = &mut self.password_requests.open[index].record_pane {
+                    *existing = record_pane;
+                }
             }
         }
     }
 
     fn password_request_record_pane(&self, ws: usize, pane: PaneId) -> Option<RecordPane> {
+        if self.state.is_private(ws) {
+            return None;
+        }
         let terminal = self.state.workspaces.get(ws)?.terminal_id(pane)?;
         let terminal = self.state.terminals.get(terminal)?;
         Some(RecordPane {
@@ -476,6 +485,66 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn private_password_requests_survive_placement_without_leaving_a_record() {
+        let dir = std::env::temp_dir().join(format!("request-record-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Default::default(),
+            AppPolicy::TEST,
+            None,
+            rx,
+            Default::default(),
+        );
+        app.password_requests.record = crate::password_request::Record::at(dir.clone());
+        let identity = ProcessIdentity::read(std::process::id()).unwrap();
+        for private in [false, true] {
+            let mut workspace = Workspace::test_new("workspace");
+            let tab = &mut workspace.tabs[0];
+            let pane = tab.root_pane;
+            if private {
+                tab.panes.get_mut(&pane).unwrap().private_pane =
+                    Some(crate::api::private_panes::PrivatePane::test_new());
+            }
+            app.state.workspaces = vec![workspace];
+            app.state.ensure_test_terminals();
+            let terminal = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+            let runtime = TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+            runtime
+                .child_pid_handle()
+                .store(identity.pid, Ordering::Relaxed);
+            app.terminal_runtimes.insert(terminal, runtime);
+            let (server, _helper) = UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let reply = app.open_password_request(
+                "ask".into(),
+                Transfer::new(Ask {
+                    stream: LocalStream::UdSocket(server.into()),
+                    peer: identity,
+                    ancestry: vec![identity.pid],
+                    judgment: judge_requester(identity, None, "Fixture").unwrap(),
+                }),
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).unwrap()["result"]["type"],
+                "ok"
+            );
+            assert_eq!(app.pane_info(0, pane).unwrap().password_requests.len(), 1);
+            app.state.workspaces.clear();
+            app.end_password_requests_for_shutdown();
+            assert!(app.password_requests.record.drain());
+            assert_eq!(
+                std::fs::read_to_string(dir.join("password-requests.log"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn answer_checks_a_dead_caller_while_the_stream_and_request_are_still_open() {

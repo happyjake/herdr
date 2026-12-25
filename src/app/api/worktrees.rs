@@ -46,6 +46,23 @@ struct WorktreeSource {
 }
 
 impl App {
+    fn worktree_workspace_idx(&self, id: &str) -> Option<usize> {
+        self.parse_workspace_id(id)
+            .filter(|&idx| !self.state.is_private(idx))
+    }
+
+    fn current_worktree_workspace(&self) -> Option<usize> {
+        self.request_active_workspace()
+            .into_iter()
+            .chain(std::iter::once(self.state.selected))
+            .find(|&idx| {
+                self.state
+                    .workspaces
+                    .get(idx)
+                    .is_some_and(|ws| !ws.is_private())
+            })
+    }
+
     fn finish_worktree_list(
         &self,
         id: String,
@@ -191,7 +208,7 @@ impl App {
         }
 
         if let Some(workspace_id) = workspace_id {
-            let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
+            let Some(ws_idx) = self.worktree_workspace_idx(&workspace_id) else {
                 return Err(ApiFailure::new(
                     "workspace_not_found",
                     format!("workspace {workspace_id} not found"),
@@ -224,13 +241,7 @@ impl App {
             return Ok(source);
         }
 
-        let Some(ws_idx) = self.request_active_workspace().or_else(|| {
-            self.state
-                .workspaces
-                .get(self.state.selected)
-                .filter(|_| self.workspace_visible(self.state.selected))
-                .map(|_| self.state.selected)
-        }) else {
+        let Some(ws_idx) = self.current_worktree_workspace() else {
             return Err(ApiFailure::new(
                 "invalid_request",
                 "workspace_id or cwd is required when no workspace is active",
@@ -358,6 +369,7 @@ impl App {
 
     fn find_parent_workspace_by_key(&self, repo_key: &str) -> Option<usize> {
         self.visible_workspaces()
+            .filter(|(_, ws)| !ws.is_private())
             .find(|(_, ws)| {
                 ws.worktree_space()
                     .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
@@ -386,7 +398,12 @@ impl App {
         membership: crate::workspace::WorktreeSpaceMembership,
         emit_update: bool,
     ) -> bool {
-        let changed = if let Some(workspace) = self.state.workspaces.get_mut(ws_idx) {
+        let changed = if let Some(workspace) = self
+            .state
+            .workspaces
+            .get_mut(ws_idx)
+            .filter(|ws| !ws.is_private())
+        {
             if workspace.worktree_space.as_ref() == Some(&membership) {
                 false
             } else {
@@ -461,6 +478,7 @@ impl App {
         let canonical_checkout = crate::worktree::canonical_or_original(checkout_path);
         let checkout_key = canonical_checkout.display().to_string();
         self.visible_workspaces()
+            .filter(|(_, ws)| !ws.is_private())
             .find(|(_, ws)| {
                 if let Some(space) = ws.worktree_space() {
                     // Explicit checkout provenance must not be overridden by shell navigation.
@@ -1354,6 +1372,83 @@ mod tests {
         let error: ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "invalid_request");
         assert!(app.state.workspaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn worktree_open_creates_an_ordinary_neighbor_at_a_private_checkout() {
+        let repo = create_committed_repo("private-worktree-source");
+        let checkout = unique_temp_path("private-worktree-target");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "linked",
+                checkout.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let mut app = app_with_parent(&repo);
+        let mut ws = Workspace::test_new("private-label");
+        ws.identity_cwd = checkout.clone();
+        let tab = &mut ws.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        app.state.workspaces.push(ws);
+        app.state.ensure_test_terminals();
+        let source = app.public_workspace_id(0);
+        let list = serde_json::from_value(serde_json::json!({"id":"list","method":"worktree.list","params":{"workspace_id":source}})).unwrap();
+        let listed: serde_json::Value =
+            serde_json::from_str(&run_deferred_api_request(&mut app, list)).unwrap();
+        let linked = listed["result"]["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["branch"] == "linked")
+            .unwrap();
+        assert!(linked["open_workspace_id"].is_null());
+        let open = serde_json::from_value(serde_json::json!({"id":"open","method":"worktree.open","params":{"workspace_id":source,"path":checkout,"label":"ordinary"}})).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&run_deferred_api_request(&mut app, open)).unwrap();
+        assert_eq!(result["result"]["already_open"], false, "{result}");
+        assert_eq!(app.state.workspaces.len(), 3);
+        assert!(app.state.workspaces[1].worktree_space().is_none());
+        assert_eq!(
+            app.state.workspaces[1].custom_name.as_deref(),
+            Some("private-label")
+        );
+        let private = app.public_workspace_id(1);
+        for (method, params) in [
+            ("worktree.list", serde_json::json!({"workspace_id":private})),
+            (
+                "worktree.open",
+                serde_json::json!({"workspace_id":private,"path":checkout}),
+            ),
+            (
+                "worktree.create",
+                serde_json::json!({"workspace_id":private,"branch":"unused"}),
+            ),
+            (
+                "worktree.remove",
+                serde_json::json!({"workspace_id":private,"force":true}),
+            ),
+        ] {
+            let req = serde_json::from_value(
+                serde_json::json!({"id":"request","method":method,"params":params}),
+            )
+            .unwrap();
+            let reply: serde_json::Value =
+                serde_json::from_str(&run_deferred_api_request(&mut app, req)).unwrap();
+            assert_eq!(
+                reply["error"]["code"], "workspace_not_found",
+                "{method}: {reply}"
+            );
+        }
+        drop(app);
+        std::fs::remove_dir_all(checkout).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
