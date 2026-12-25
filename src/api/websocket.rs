@@ -671,6 +671,7 @@ fn handle_ws_connection(
         peer,
         Arc::new(WsDispatch {
             api_tx: api_tx.clone(),
+            event_hub: event_hub.clone(),
             capabilities: capabilities.clone(),
             server_name: server_name.clone(),
             server_reach: server_reach.clone(),
@@ -995,7 +996,7 @@ fn ws_request_loop(
                 // answer with the refusal below, and the verdict it writes
                 // is terminal — a revoked connection is served nothing else.
                 let revoked = credentials.is_revoked();
-                let Some(request) = transport.parse_text(text, credentials)? else {
+                let Some(request) = transport.parse_text(text, credentials, event_hub)? else {
                     continue;
                 };
                 handle_parsed_request(
@@ -1226,6 +1227,7 @@ impl WsLiveness {
 /// transport can hand it to a dispatch call that borrows the transport itself.
 struct WsDispatch {
     api_tx: ApiRequestSender,
+    event_hub: EventHub,
     capabilities: Option<ServerCapabilities>,
     server_name: crate::api::SharedServerName,
     server_reach: crate::api::SharedServerReach,
@@ -1269,9 +1271,10 @@ impl WsTransport {
         &mut self,
         text: Utf8Bytes,
         credentials: &crate::api::credentials::CredentialContext,
+        event_hub: &EventHub,
     ) -> io::Result<Option<crate::api::schema::Request>> {
         let bytes: bytes::Bytes = text.into();
-        match bytes.try_into_mut() {
+        let request = match bytes.try_into_mut() {
             Ok(mut bytes) => {
                 let result = std::str::from_utf8(&bytes)
                     .map_err(|_| invalid_websocket_text())
@@ -1285,7 +1288,13 @@ impl WsTransport {
                 let text = std::str::from_utf8(&bytes).map_err(|_| invalid_websocket_text())?;
                 parse_websocket_request(self, text, credentials)
             }
+        }?;
+        if let Some(request) = &request {
+            if super::server::refuse_private_request(self, request, event_hub, credentials)? {
+                return Ok(None);
+            }
         }
+        Ok(request)
     }
 
     fn new(
@@ -1547,7 +1556,9 @@ impl ApiTransport for WsTransport {
                 // the client waiting on a response that would never come.
                 InboundFrame::Text(text) => {
                     let dispatch = Arc::clone(&self.dispatch);
-                    let Some(request) = self.parse_text(text, &dispatch.credentials)? else {
+                    let Some(request) =
+                        self.parse_text(text, &dispatch.credentials, &dispatch.event_hub)?
+                    else {
                         continue;
                     };
                     serve_interleaved_request(
@@ -1676,6 +1687,7 @@ mod tests {
         let config = spec_config(Some("127.0.0.1:0"), Some(TEST_TOKEN));
         let dispatch = Arc::new(WsDispatch {
             api_tx,
+            event_hub: EventHub::default(),
             capabilities: None,
             server_name: crate::api::SharedServerName::new(TEST_SERVER_NAME.to_string()),
             server_reach: crate::api::SharedServerReach::from_config(&config),
@@ -2433,6 +2445,76 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn scoped_upload_admission_precedes_websocket_dispatch() {
+        let mut server = start_test_server();
+        server.event_hub.register_private("w2", "instance", 2);
+        server.api_rx.close();
+        for private in [false, true] {
+            let query = if private { "&private=1" } else { "" };
+            let url = format!(
+                "ws://{}/?token={TEST_TOKEN}{query}",
+                server.handle.local_addr()
+            );
+            let (mut ws, _) = tungstenite::connect(url.as_str()).unwrap();
+            set_client_read_timeout(&ws);
+            for subscribed in [false, true] {
+                if subscribed {
+                    ws.send(Message::text(
+                        r#"{"id":"sub","method":"events.subscribe","params":{"subscriptions":[]}}"#,
+                    ))
+                    .unwrap();
+                    assert_eq!(read_json(&mut ws)["result"]["type"], "subscription_started");
+                }
+                for method in ["attachment.create", "attachment.begin"] {
+                    ws.send(Message::text(
+                        serde_json::json!({"id":"upload","method":method,"params":{
+                            "for_pane":"w2:p1","name":"fixture","bytes_b64":"","size":0
+                        }})
+                        .to_string(),
+                    ))
+                    .unwrap();
+                    let reply = read_json(&mut ws);
+                    assert_eq!(reply["id"], "upload");
+                    assert_eq!(
+                        reply["error"]["code"],
+                        if private {
+                            "server_unavailable"
+                        } else {
+                            "pane_not_found"
+                        },
+                        "{method}: {reply}"
+                    );
+                }
+            }
+            ws.close(None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_revoked_connection_gets_its_verdict_before_private_admission() {
+        let server = start_test_server();
+        let (credential, token) = server.credentials.mint(None).unwrap();
+        server
+            .credentials
+            .revoke_limited(&credential.credential_id)
+            .unwrap();
+        let url = format!("ws://{}/?token={token}", server.handle.local_addr());
+        let (mut ws, _) = tungstenite::connect(url.as_str()).unwrap();
+        set_client_read_timeout(&ws);
+        ws.send(Message::text(
+            r#"{"id":"rigs","method":"server.private_rigs","params":{}}"#,
+        ))
+        .unwrap();
+        let reply = read_json(&mut ws);
+        assert_eq!(reply["id"], "rigs");
+        assert_eq!(reply["error"]["code"], "credential_revoked");
+        assert!(matches!(
+            ws.read(),
+            Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed)
+        ));
     }
 
     fn read_json(websocket: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> serde_json::Value {

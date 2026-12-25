@@ -116,6 +116,27 @@ struct Client {
     buffered: Vec<u8>,
 }
 
+#[test]
+fn scoped_upload_admission_precedes_local_dispatch() {
+    let mut test = SocketTest::new();
+    test.hub.register_private("w2", "instance", 2);
+    test.api_rx.close();
+    for method in ["attachment.begin", "attachment.create"] {
+        for (pane, expected) in [("w2:p1", "pane_not_found"), ("w1:p1", "server_unavailable")] {
+            let mut client = test.connect();
+            client.send(json!({"id":"upload","method":method,"params":{
+                "for_pane":pane,"name":"fixture","bytes_b64":"","size":0
+            }}));
+            let reply = client.response();
+            assert_eq!(reply["id"], "upload");
+            assert_eq!(reply["error"]["code"], expected, "{method}: {reply}");
+            if pane == "w2:p1" {
+                assert_eq!(reply["error"]["message"], "Pane not found.");
+            }
+        }
+    }
+}
+
 impl Client {
     fn send(&mut self, request: Value) {
         writeln!(self.stream, "{request}").unwrap();

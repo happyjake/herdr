@@ -474,6 +474,9 @@ fn handle_connection_with_stop(
     else {
         return Ok(());
     };
+    if refuse_private_request(&mut stream, &request, event_hub, credentials)? {
+        return Ok(());
+    }
     let scoped = attach_request_peer(&mut request.method, &stream, event_hub)
         .map(|peer| api_tx.for_caller(super::Caller::Local(Some(Arc::new(peer)))));
     let api_tx = scoped.as_ref().unwrap_or(api_tx);
@@ -633,6 +636,50 @@ fn parse_api_request<T: ApiTransport>(
             Ok(None)
         }
     }
+}
+
+/// Decide visibility before the transport starts or schedules the operation.
+pub(super) fn refuse_private_request<T: ApiTransport>(
+    transport: &mut T,
+    request: &Request,
+    hub: &EventHub,
+    credentials: &crate::api::credentials::CredentialContext,
+) -> std::io::Result<bool> {
+    if transport.caller().sees_private() {
+        return Ok(false);
+    }
+    let refusal = if super::private_panes::is_launcher_request(&request.method) {
+        super::private_panes::unavailable(request.id.clone())
+    } else {
+        let target = match &request.method {
+            Method::AttachmentBegin(params) => params.for_pane.as_deref(),
+            Method::AttachmentCreate(params) => params.for_pane.as_deref(),
+            _ => None,
+        };
+        if !target.is_some_and(|pane| hub.private_upload_target(pane)) {
+            return Ok(false);
+        }
+        error_response_json(
+            request.id.clone(),
+            "pane_not_found",
+            "Pane not found.".into(),
+        )
+    };
+    let method = api_method_name(&request.method);
+    let changes_ui = request_changes_ui(request);
+    crate::logging::api_request_started(&request.id, method, changes_ui);
+    let revoked = credentials.revocation_refusal(&request.id);
+    write_and_log_response(
+        transport,
+        revoked.as_deref().unwrap_or(&refusal),
+        &request.id,
+        method,
+        changes_ui,
+    )?;
+    if revoked.is_some() {
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    Ok(true)
 }
 
 // Both transports pass their shared declaration slots explicitly so hello
@@ -822,12 +869,8 @@ fn serve_simple_request<T: ApiTransport>(
         .then(|| transport.peer_description())
         .flatten();
     let response = if super::private_panes::is_launcher_request(&request.method) {
-        if api_tx.caller.sees_private() {
-            live.private_launcher
-                .serve(request, transport, api_tx, credentials, server_stop)?
-        } else {
-            super::private_panes::unavailable(request.id)
-        }
+        live.private_launcher
+            .serve(request, transport, api_tx, credentials, server_stop)?
     } else {
         handle_request(
             request,

@@ -34,7 +34,17 @@ fn private_launcher_access_belongs_to_the_connection() {
     let home = std::env::temp_dir().join(format!("device-{}", std::process::id()));
     fs::create_dir(&home).unwrap();
     let launcher = home.join("launcher");
-    fs::write(&launcher, "#!/bin/sh\necho '{\"version\":1,\"rigs\":[]}'\n").unwrap();
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+echo "$1" >> "$HOME/launcher-calls"
+case "$1" in
+    rigs) echo '{"version":1,"rigs":[]}' ;;
+    plan) cat >/dev/null; echo '{"reason":"no_pass"}'; exit 3 ;;
+esac
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let port = unused_local_port();
     let runtime = home.join("r");
@@ -44,7 +54,7 @@ fn private_launcher_access_belongs_to_the_connection() {
         websocket_config(port, "test-device")
     );
     let h = home.to_str().unwrap();
-    let server = spawn_server_with_config_and_env(
+    let mut server = spawn_server_with_config_and_env(
         &home,
         &runtime,
         &socket,
@@ -64,27 +74,46 @@ fn private_launcher_access_belongs_to_the_connection() {
     let mut old = device(address, "test-device", false);
     let mut opted_in = device(address, "test-device", true);
     let inventory = "server.private_rigs";
-    for ws in [&mut old, &mut opted_in] {
-        assert_ok(device_call(
-            ws,
-            "events.subscribe",
-            json!({"subscriptions":[]}),
-        ));
+    let spawn = "pane.spawn_private";
+    let params = json!({"key":"test","cwd":home});
+    for subscribed in [false, true] {
+        if subscribed {
+            for ws in [&mut old, &mut opted_in] {
+                assert_ok(device_call(
+                    ws,
+                    "events.subscribe",
+                    json!({"subscriptions":[]}),
+                ));
+            }
+        }
+        for (method, body) in [
+            (inventory, json!({"private":true})),
+            (spawn, params.clone()),
+        ] {
+            assert_eq!(
+                device_call(&mut old, method, body.clone())["error"]["code"],
+                "private_unavailable"
+            );
+            assert_eq!(
+                request(
+                    &socket,
+                    json!({"id":"request","method":method,"params":body})
+                )["error"]["code"],
+                "private_unavailable"
+            );
+        }
+        assert_eq!(
+            device_call(&mut opted_in, inventory, json!({}))["result"]["rigs"],
+            json!([])
+        );
+        assert_eq!(
+            device_call(&mut opted_in, spawn, params.clone())["error"]["code"],
+            "private_rig_not_ready"
+        );
     }
     assert_eq!(
-        device_call(&mut opted_in, inventory, json!({}))["result"]["rigs"],
-        json!([])
-    );
-    assert_eq!(
-        device_call(&mut old, inventory, json!({"private":true}))["error"]["code"],
-        "private_unavailable"
-    );
-    assert_eq!(
-        request(
-            &socket,
-            json!({"id":"request","method":inventory,"params":{"private":true}})
-        )["error"]["code"],
-        "private_unavailable"
+        fs::read_to_string(home.join("launcher-calls")).unwrap(),
+        "rigs\nplan\nrigs\nplan\n"
     );
     for mut ws in [old, opted_in] {
         assert_eq!(
@@ -93,6 +122,11 @@ fn private_launcher_access_belongs_to_the_connection() {
         );
         ws.close(None).unwrap();
     }
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    server.child.wait().unwrap();
     drop(server);
     fs::remove_dir_all(home).unwrap();
 }

@@ -118,6 +118,15 @@ impl EventHub {
             .is_ok_and(|state| !state.private_workspaces.is_empty())
     }
 
+    /// Scoped uploads name a canonical pane, whose workspace owns its privacy.
+    pub(super) fn private_upload_target(&self, pane: &str) -> bool {
+        pane.rsplit_once(":p").is_some_and(|(workspace, _)| {
+            self.inner.lock().map_or(true, |state| {
+                state.private_workspaces.contains_key(workspace)
+            })
+        })
+    }
+
     pub(super) fn for_caller(&self, caller: &super::Caller) -> Self {
         Self {
             inner: self.inner.clone(),
