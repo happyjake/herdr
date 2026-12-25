@@ -109,7 +109,11 @@ fn decode_endpoint_request(request: &str) -> serde_json::Result<DecodedEndpointR
             Err(error) => DecodedEndpointRequest::Error {
                 request_id: head.id,
                 code: "invalid_request",
-                message: format!("invalid endpoint request: {error}"),
+                message: crate::api::private_panes::invalid_request_message(&head.method)
+                    .map_or_else(
+                        || format!("invalid endpoint request: {error}"),
+                        str::to_owned,
+                    ),
             },
         },
     )

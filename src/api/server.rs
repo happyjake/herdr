@@ -352,7 +352,7 @@ mod accept_loop_tests {
     }
 }
 
-fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorResponse> {
+fn known_request_error(line: &str, id: Option<&str>) -> Option<ErrorResponse> {
     #[derive(serde::Deserialize)]
     struct RequestMethod {
         method: String,
@@ -360,6 +360,16 @@ fn retired_pane_graphics_method_error(line: &str, id: &str) -> Option<ErrorRespo
 
     let envelope = serde_json::from_str::<RequestMethod>(line).ok()?;
     let method = envelope.method.as_str();
+    if let Some(message) = super::private_panes::invalid_request_message(method) {
+        return Some(ErrorResponse {
+            id: id.unwrap_or_default().into(),
+            error: ErrorBody {
+                code: "invalid_request".into(),
+                message: message.into(),
+            },
+        });
+    }
+    let id = id?;
     if !matches!(
         method,
         "pane.graphics.info" | "pane.graphics.set" | "pane.graphics.clear" | "pane.graphics.stream"
@@ -576,10 +586,8 @@ fn parse_api_request<T: ApiTransport>(
             } else {
                 None
             };
-            let response = id
-                .as_deref()
-                .and_then(|id| retired_pane_graphics_method_error(text, id))
-                .unwrap_or_else(|| ErrorResponse {
+            let response =
+                known_request_error(text, id.as_deref()).unwrap_or_else(|| ErrorResponse {
                     id: id.unwrap_or_default(),
                     error: ErrorBody {
                         code: "invalid_request".into(),

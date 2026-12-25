@@ -111,6 +111,11 @@ pub(crate) struct PrivatePane {
     pub(crate) instance: String,
 }
 
+pub(crate) fn invalid_request_message(method: &str) -> Option<&'static str> {
+    matches!(method, "pane.spawn_private" | "server.private_rigs")
+        .then_some("The private pane request is invalid.")
+}
+
 impl LauncherConfig {
     pub(crate) fn plan(
         &self,

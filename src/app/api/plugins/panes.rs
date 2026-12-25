@@ -48,6 +48,13 @@ impl App {
         plugin: &InstalledPluginInfo,
         pane: PluginManifestPane,
     ) -> String {
+        if self
+            .state
+            .active
+            .is_some_and(|idx| self.state.is_private(idx))
+        {
+            return super::super::private_panes::refused(id);
+        }
         let context = self.current_plugin_context("plugin-pane");
         let cwd = self.plugin_pane_cwd(plugin, params.cwd);
         let extra_env =
@@ -101,6 +108,9 @@ impl App {
                 format!("pane {target_pane_id} not found"),
             );
         };
+        if self.state.is_private(ws_idx) {
+            return super::super::private_panes::refused(id);
+        }
         let context = self.plugin_context_for_pane(ws_idx, target_pane, "plugin-pane");
         let cwd = self.plugin_pane_cwd(plugin, params.cwd);
         let extra_env =
@@ -198,6 +208,9 @@ impl App {
                 None => return encode_error(id, "no_active_workspace", "no active workspace"),
             },
         };
+        if self.state.is_private(ws_idx) {
+            return super::super::private_panes::refused(id);
+        }
         let cwd = self.plugin_pane_cwd(plugin, params.cwd);
         let context = self.plugin_context_for_workspace(ws_idx, "plugin-pane");
         let extra_env =

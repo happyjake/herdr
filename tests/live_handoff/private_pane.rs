@@ -131,9 +131,28 @@ fn private_spawn_requires_a_launcher() {
 
 fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
     let before = ok(socket, "session.snapshot", json!({}))["snapshot"].clone();
+    let mut events = UnixStream::connect(socket).unwrap();
+    events
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    writeln!(events,"{}",json!({"id":"events","method":"events.subscribe","params":{"live_only":true,"subscriptions":[{"type":"workspace.created"},{"type":"tab.created"},{"type":"pane.created"}]}})).unwrap();
+    let mut events = BufReader::new(events).lines();
+    let mut next_event =
+        || serde_json::from_str::<Value>(&events.next().unwrap().unwrap()).unwrap();
+    assert!(next_event().get("result").is_some());
     let place = base.join("rejected-place-mark");
     fs::create_dir(&place).unwrap();
     let request = json!({"cwd":place,"permissions":"plan","key":"test"});
+    let malformed = call(
+        socket,
+        "pane.spawn_private",
+        json!({"key":"test","cwd":place,"focus":"rejected-place-mark"}),
+    );
+    assert_eq!(malformed["error"]["code"], "invalid_request");
+    assert!(!malformed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("rejected-place-mark"));
     let stdin = base.join("plan-stdin");
     fs::write(
         launcher,
@@ -202,6 +221,30 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
     for (_, bytes) in disk_files(&base.join("config")) {
         assert!(!bytes.windows(19).any(|w| w == b"rejected-place-mark"));
     }
+    // A subsequent successful start is a barrier for every preceding refusal.
+    let plan = json!({"argv":["/bin/cat"],"env":{},"stays":[]});
+    fs::write(
+        launcher,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", plan),
+    )
+    .unwrap();
+    let spawned = ok(
+        socket,
+        "pane.spawn_private",
+        json!({"key":"control","cwd":base}),
+    );
+    for kind in ["workspace", "tab", "pane"] {
+        let event = next_event();
+        assert_eq!(event["event"], format!("{kind}_created"));
+        let object = &event["data"][kind];
+        assert_eq!(object["private"], true);
+        let id = format!("{kind}_id");
+        assert_eq!(object[&id], spawned[&id]);
+        if kind == "pane" {
+            assert_eq!(object["private_rig"], json!({"key":"control","stays":[]}));
+        }
+    }
+    ok(socket, "pane.close", json!({"pane_id":spawned["pane_id"]}));
 }
 
 fn disk_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -695,6 +738,36 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     assert_eq!(fs::read(&file).unwrap(), b"works");
     let ordinary = ok(&socket, "workspace.create", json!({"cwd":base}));
     let other = &ordinary["root_pane"]["pane_id"];
+    let plugin = base.join("plugin");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("herdr-plugin.toml"),
+        r#"
+id = "example.pane"
+name = "Example Pane"
+version = "0.1.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos"]
+[[panes]]
+id = "example"
+title = "Example"
+command = ["/bin/cat"]
+"#,
+    )
+    .unwrap();
+    ok(&socket, "plugin.link", json!({"path":plugin}));
+    ok(&socket, "pane.focus", json!({"pane_id":pane}));
+    for placement in ["tab", "split", "zoomed", "overlay"] {
+        assert_eq!(
+            call(
+                &socket,
+                "plugin.pane.open",
+                json!({"plugin_id":"example.pane","entrypoint":"example","placement":placement})
+            )["error"]["code"],
+            "private_pane",
+            "{placement}"
+        );
+    }
     for (method, params) in [
         ("pane.edit_scrollback", json!({"pane_id":pane})),
         (
