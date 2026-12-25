@@ -7,6 +7,7 @@ const FIXTURE_PROMPT: &str = "Fixture\n\u{202e}prompt";
 
 struct Fixture {
     server: Option<WsTestServer>,
+    data_dir: PathBuf,
 }
 
 impl Fixture {
@@ -33,12 +34,20 @@ impl Fixture {
             ("PATH", bin.to_str().unwrap()),
         ];
         env.extend_from_slice(extra_env);
+        let server = start_ws_test_server_at(Path::new(env!("CARGO_BIN_EXE_herdr")), base, &env);
+        let log_path = server_log_path(&server.config_home);
+        let config_dir = log_path.parent().unwrap();
+        let session = extra_env
+            .iter()
+            .rev()
+            .find_map(|&(key, value)| (key == "HERDR_SESSION").then_some(value));
+        let data_dir = match session {
+            Some(name) => config_dir.join("sessions").join(name),
+            None => config_dir.to_owned(),
+        };
         Self {
-            server: Some(start_ws_test_server_at(
-                Path::new(env!("CARGO_BIN_EXE_herdr")),
-                base,
-                &env,
-            )),
+            server: Some(server),
+            data_dir,
         }
     }
 
@@ -108,9 +117,15 @@ impl Fixture {
         } else {
             invoke
         };
+        let private_bin = self.server().base.join("bin");
+        let expected_path = if cfg!(target_os = "linux") {
+            std::env::join_paths([self.data_dir.join("askpass-bin"), private_bin]).unwrap()
+        } else {
+            private_bin.into_os_string()
+        };
         let mut command = format!(
-            "set +m; PW_TEST_DIR={} PW_TEST_SOCKET={} PW_TEST_MODE={mode} PW_TEST_COUNT={count} {invoke} &",
-            quote(&dir), quote(&self.server().socket_path),
+            "set +m; PW_TEST_DIR={} PW_TEST_SOCKET={} PW_TEST_PATH={} PW_TEST_MODE={mode} PW_TEST_COUNT={count} {invoke} &",
+            quote(&dir), quote(&self.server().socket_path), quote(Path::new(&expected_path)),
         );
         if mode == "daemon" {
             command.push_str(" wait");
@@ -129,14 +144,8 @@ impl Fixture {
         dir
     }
 
-    fn install_stand_in_helper(&self, session: Option<&str>) {
-        let base = server_log_path(&self.server().config_home);
-        let data = base.parent().unwrap();
-        let data = match session {
-            Some(name) => data.join("sessions").join(name),
-            None => data.to_owned(),
-        };
-        let helper = data.join("herdr-askpass");
+    fn install_stand_in_helper(&self) {
+        let helper = self.data_dir.join("herdr-askpass");
         assert!(fs::symlink_metadata(&helper).unwrap().is_symlink());
         let replacement = helper.with_extension("replacement");
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &replacement).unwrap();
@@ -215,8 +224,8 @@ fn ask_child() {
     let socket = PathBuf::from(std::env::var_os("PW_TEST_SOCKET").unwrap());
     let mode = std::env::var("PW_TEST_MODE").unwrap();
     let count: usize = std::env::var("PW_TEST_COUNT").unwrap().parse().unwrap();
-    let private_path = dir.parent().unwrap().join("bin").into_os_string();
-    if std::env::var_os("PATH").as_ref() != Some(&private_path) {
+    let expected_path = std::env::var_os("PW_TEST_PATH").unwrap();
+    if std::env::var_os("PATH").as_ref() != Some(&expected_path) {
         fs::write(dir.join("state"), "fixture shell PATH is not private").unwrap();
         panic!("fixture shell PATH is not private");
     }
@@ -312,7 +321,7 @@ fn password_request_without_a_pane_is_refused() {
 fn a_fresh_helper_for_the_same_caller_and_answered_prompt_is_again() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
-    fixture.install_stand_in_helper(None);
+    fixture.install_stand_in_helper();
     let pane = fixture.pane();
     let mut ws = fixture.ws();
     let common_prefix = "q".repeat(400);
@@ -381,7 +390,7 @@ fn an_installed_stand_in_helper_projects_its_system_ssh_parent() {
 fn assert_installed_stand_in_helper_projects_its_system_ssh_parent(session: Option<&str>) {
     let env = session.map(|name| [("HERDR_SESSION", name)]);
     let fixture = Fixture::start(env.as_ref().map_or(&[], |pairs| pairs.as_slice()));
-    fixture.install_stand_in_helper(session);
+    fixture.install_stand_in_helper();
     let pane = fixture.pane();
     let (dir, id) = open_one(&fixture, &pane, "ssh-parent", "ssh");
 
