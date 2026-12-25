@@ -269,10 +269,45 @@ impl App {
         let _ = self.handle_internal_event_with_pane_updates(ev);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn defer_private_exit(&mut self, ev: &AppEvent) -> bool {
+        let AppEvent::PaneDied {
+            pane_id,
+            exit_reason,
+        } = *ev
+        else {
+            return false;
+        };
+        let Some(folder) = self.private_folders.get_mut(&pane_id) else {
+            return false;
+        };
+        if *folder.done.borrow() || folder.done.has_changed().is_err() {
+            return false;
+        }
+        if folder.begin_retirement() {
+            let done = folder.done.clone();
+            let events = self.event_tx.clone();
+            tokio::spawn(async move {
+                crate::platform::private_folder::wait_for_cleanup(done).await;
+                let _ = events
+                    .send(AppEvent::PaneDied {
+                        pane_id,
+                        exit_reason,
+                    })
+                    .await;
+            });
+        }
+        true
+    }
+
     pub(crate) fn handle_internal_event_with_pane_updates(
         &mut self,
         ev: AppEvent,
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
+        #[cfg(unix)]
+        if self.defer_private_exit(&ev) {
+            return Vec::new();
+        }
         let mut worktree_restore_failed = false;
         let ev = match ev {
             AppEvent::WorktreeRuntimeRestoreFailed {

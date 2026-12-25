@@ -1,78 +1,164 @@
-//! The parent retains the leader's wait status until its process group is closed.
+//! Keep the leader waitable until the live processes in its session have exited.
 
+use super::password_request::ProcessIdentity;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-pub(crate) struct Group(Mutex<Option<libc::pid_t>>);
+pub(crate) struct Group {
+    pub(super) sid: u32,
+    owner: Mutex<WaitRight>,
+    recorded: std::sync::OnceLock<ProcessIdentity>,
+}
+
+enum WaitRight {
+    Owned,
+    Reaped(ExitStatus),
+    Released,
+}
+
+impl WaitRight {
+    fn has_exited(&self, sid: u32) -> io::Result<bool> {
+        match self {
+            Self::Owned => exited(sid as libc::pid_t),
+            Self::Reaped(_) => Ok(true),
+            Self::Released => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+}
 
 impl Group {
     /// Takes the only wait right for a newly spawned process group leader.
     pub(crate) fn new(pid: u32) -> Self {
-        Self(Mutex::new(Some(pid as libc::pid_t)))
+        Self {
+            sid: pid,
+            owner: Mutex::new(WaitRight::Owned),
+            recorded: Default::default(),
+        }
+    }
+
+    pub(crate) fn record_leader(&self, path: &std::path::Path) -> io::Result<()> {
+        let identity = super::private_folder::record_leader(path, self.sid)?;
+        let _ = self.recorded.set(identity);
+        Ok(())
+    }
+
+    pub(super) fn identity(&self) -> Option<ProcessIdentity> {
+        self.recorded.get().copied()
     }
 
     pub(crate) fn relinquish(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        *self.owner.lock().unwrap_or_else(PoisonError::into_inner) = WaitRight::Released;
     }
 
     pub(super) fn transfer<'a>(
         groups: impl Iterator<Item = &'a Group>,
         commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let owners: Vec<_> = groups
-            .map(|group| group.0.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut owners: Vec<_> = groups
+            .map(|group| {
+                (
+                    group.sid,
+                    group.owner.lock().unwrap_or_else(PoisonError::into_inner),
+                )
+            })
             .collect();
+        for (sid, owner) in &mut owners {
+            if owner.has_exited(*sid)? {
+                // Keep the status for the local watcher if commit rolls back.
+                end_locked(*sid, owner)?;
+            }
+        }
         commit()?;
-        for mut owner in owners {
-            owner.take();
+        for (_, mut owner) in owners {
+            *owner = WaitRight::Released;
         }
         Ok(())
     }
 
     pub(crate) fn end(&self) -> io::Result<ExitStatus> {
-        let mut owner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        end_locked(&mut owner)
+        let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        end_locked(self.sid, &mut owner)
     }
 
     pub(crate) fn finish_if_exited(&self) -> io::Result<Option<ExitStatus>> {
-        let mut owner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let pid = owner.ok_or(io::ErrorKind::NotFound)?;
-        if exited(pid)? {
-            end_locked(&mut owner).map(Some)
+        let mut owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        if owner.has_exited(self.sid)? {
+            end_locked(self.sid, &mut owner).map(Some)
         } else {
             Ok(None)
         }
     }
 
     pub(crate) fn has_exited(&self) -> io::Result<bool> {
-        let owner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        exited(owner.ok_or(io::ErrorKind::NotFound)?)
+        let owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        owner.has_exited(self.sid)
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        let _ = end_locked(self.0.get_mut().unwrap_or_else(PoisonError::into_inner));
+        let _ = end_locked(
+            self.sid,
+            self.owner.get_mut().unwrap_or_else(PoisonError::into_inner),
+        );
     }
 }
 
-fn end_locked(owner: &mut Option<libc::pid_t>) -> io::Result<ExitStatus> {
-    let pid = owner
-        .take()
+fn end_locked(sid: u32, owner: &mut WaitRight) -> io::Result<ExitStatus> {
+    match *owner {
+        WaitRight::Reaped(status) => return Ok(status),
+        WaitRight::Released => return Err(io::ErrorKind::NotFound.into()),
+        WaitRight::Owned => (),
+    }
+    let pid = libc::pid_t::try_from(sid)
+        .ok()
         .filter(|pid| *pid > 1)
-        .ok_or(io::ErrorKind::NotFound)?;
-    // No other waiter reaps this child. Even a zombie still reserves its PID.
-    unsafe { libc::killpg(pid, libc::SIGKILL) };
+        .ok_or(io::ErrorKind::InvalidData)?;
+    // Re-enumerate after stopping the leader: a job may have forked since
+    // the first snapshot. The unreaped child reserves the session number.
+    loop {
+        let stopped = exited(pid)?;
+        let jobs = super::live_session_members(pid as u32);
+        if let Ok(jobs) = &jobs {
+            kill_jobs(pid as u32, jobs, || true);
+        }
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+        if stopped && jobs.is_ok_and(|jobs| jobs.iter().all(|&member| member == pid as u32)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let mut status = 0;
     loop {
         if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
-            return Ok(ExitStatus::from_raw(status));
+            let status = ExitStatus::from_raw(status);
+            *owner = WaitRight::Reaped(status);
+            return Ok(status);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
+        }
+    }
+}
+
+pub(super) fn kill_jobs(sid: u32, jobs: &[u32], authorized: impl Fn() -> bool) {
+    for &pid in jobs {
+        if pid <= 1 || pid == sid {
+            continue;
+        }
+        let Some(member) = ProcessIdentity::read(pid) else {
+            continue;
+        };
+        if unsafe { libc::getsid(pid as _) } == sid as libc::pid_t
+            && member.is_live()
+            && authorized()
+        {
+            unsafe {
+                libc::kill(pid as _, libc::SIGKILL);
+            }
         }
     }
 }
@@ -121,5 +207,35 @@ extern "C" fn end_launchers() {
     let groups = std::mem::take(&mut *LAUNCHERS.lock().unwrap_or_else(PoisonError::into_inner));
     for group in groups.into_iter().filter_map(|group| group.upgrade()) {
         let _ = group.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn transfer_finishes_an_exited_session_before_commit_and_preserves_the_status_on_rollback() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let group = Group::new(pid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !group.has_exited().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut still_waitable = false;
+        Group::transfer(std::iter::once(&group), || {
+            still_waitable = exited(pid as libc::pid_t).is_ok();
+            Err(io::ErrorKind::BrokenPipe.into())
+        })
+        .unwrap_err();
+        assert_eq!(group.finish_if_exited().unwrap().unwrap().code(), Some(7));
+        assert!(!still_waitable);
     }
 }

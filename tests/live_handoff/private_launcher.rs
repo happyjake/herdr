@@ -66,6 +66,10 @@ impl Fixture {
                 .unwrap()
                 .subsec_nanos()
         ));
+        Self::new_at(home)
+    }
+
+    fn new_at(home: PathBuf) -> Self {
         fs::create_dir(&home).unwrap();
         let launcher = home.join("launcher");
         fs::write(
@@ -357,6 +361,55 @@ fn private_close_does_not_run_the_ordinary_session_shutdown() {
 }
 
 #[test]
+fn private_session_ends_jobs_in_other_process_groups() {
+    let f = Fixture::new();
+    for close in [false, true] {
+        let body = "set -m; (trap '' HUP; sleep 1.2; : > survived) </dev/null >/dev/null 2>&1 & child=$!; echo \"$$ $child\" > jobs; echo ready; read line";
+        let pane = spawn_fixture_private(&f, &f.home, json!(["/bin/sh", "-c", body]));
+        wait_for_output(&f.socket, pane.as_str().unwrap(), "ready");
+        let jobs = fs::read_to_string(f.home.join("jobs")).unwrap();
+        let ids: Vec<_> = jobs
+            .split_whitespace()
+            .map(|id| id.parse::<i32>().unwrap())
+            .collect();
+        assert_eq!(unsafe { libc::getsid(ids[1]) }, ids[0]);
+        assert_ne!(unsafe { libc::getpgid(ids[1]) }, ids[0]);
+        if close {
+            assert_ok(request(
+                &f.socket,
+                json!({"id":"close","method":"pane.close","params":{"pane_id":pane}}),
+            ));
+        } else {
+            assert_ok(request(
+                &f.socket,
+                json!({"id":"exit","method":"pane.send_keys","params":{"pane_id":pane,"keys":["Enter"]}}),
+            ));
+        }
+        thread::sleep(Duration::from_millis(1400));
+        assert!(
+            !f.home.join("survived").exists(),
+            "separate job group survived"
+        );
+    }
+}
+
+fn spawn_fixture_private(f: &Fixture, cwd: &Path, argv: Value) -> Value {
+    let plan = json!({"argv":argv,"env":{},"stays":[]});
+    fs::write(
+        f.home.join("launcher"),
+        format!("#!/bin/sh\ncat >/dev/null\ncat <<'PLAN'\n{plan}\nPLAN\n"),
+    )
+    .unwrap();
+    let response = request(
+        &f.socket,
+        json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"rig","cwd":cwd}}),
+    );
+    let pane = &response["result"]["pane_id"];
+    assert!(pane.is_string(), "{response}");
+    pane.clone()
+}
+
+#[test]
 fn private_pane_refuses_agent_start() {
     let f = Fixture::new();
     let reply = f.start(Lane::Local, "pane.spawn_private").reply();
@@ -366,6 +419,168 @@ fn private_pane_refuses_agent_start() {
         json!({"id":"start","method":"agent.start","params":{"name":"fixture","kind":"pi","pane_id":pane}}),
     );
     assert_eq!(reply["error"]["code"], "private_pane", "{reply}");
+}
+
+#[test]
+fn private_exit_during_handoff_retires_only_the_finished_instance() {
+    check_private_leader_exit(ExitDuring::FirstHandoff);
+}
+
+#[test]
+fn reaped_imported_leader_retires_uploads_and_waits_for_its_session_to_empty() {
+    check_private_leader_exit(ExitDuring::LaterHandoff);
+}
+
+#[test]
+fn imported_leader_exit_with_an_open_pty_retires_its_pane() {
+    check_private_leader_exit(ExitDuring::ImportedSession);
+}
+
+#[test]
+fn handoff_retires_uploads_when_the_exiting_leader_removed_its_directory() {
+    check_private_leader_exit(ExitDuring::DirectoryRemoved);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitDuring {
+    FirstHandoff,
+    LaterHandoff,
+    ImportedSession,
+    DirectoryRemoved,
+}
+
+fn check_private_leader_exit(phase: ExitDuring) {
+    let f = Fixture::new_at(std::env::temp_dir().join(format!(
+        "q{:x}{}",
+        std::process::id(),
+        phase as u8
+    )));
+    let already_imported = matches!(
+        phase,
+        ExitDuring::LaterHandoff | ExitDuring::ImportedSession
+    );
+    let job = if already_imported {
+        "set -m; (trap '' HUP; : > job-ready; for i in $(seq 1 800); do [ -f release-job ] && break; [ -d \"$HOME\" ] || exit; sleep 0.05; done; : > job-finished) </dev/null & while [ ! -f job-ready ]; do sleep 0.02; done;"
+    } else {
+        ""
+    };
+    let cleanup = if phase == ExitDuring::DirectoryRemoved {
+        "rm \"$TMPDIR/leader\" && rmdir \"$TMPDIR\""
+    } else {
+        ":"
+    };
+    let body = format!("{job} echo \"$TMPDIR\" > folder; echo $$ > leader-pid; while [ ! -f finish ]; do sleep 0.02; done; {cleanup}");
+    let pane = spawn_fixture_private(&f, &f.home, json!(["/bin/sh", "-c", body]));
+    assert!(support::wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        || f.home.join("leader-pid").is_file()
+    ));
+    let upload = request(
+        &f.socket,
+        json!({"id":"upload","method":"attachment.create","params":{"for_pane":pane,"name":"fixture","bytes_b64":"eA=="}}),
+    );
+    let path = PathBuf::from(upload["result"]["path"].as_str().unwrap());
+    let folder = PathBuf::from(fs::read_to_string(f.home.join("folder")).unwrap().trim());
+    let survivor = spawn_fixture_private(&f, &f.home, json!(["/bin/cat"]));
+    if already_imported {
+        assert_ok(request(
+            &f.socket,
+            json!({"id":"first","method":"server.live_handoff","params":{}}),
+        ));
+        wait_for_api(&f.socket, Duration::from_secs(10));
+    }
+    if phase == ExitDuring::ImportedSession {
+        fs::write(f.home.join("finish"), b"").unwrap();
+        assert!(
+            support::wait_until(
+                Duration::from_secs(3),
+                Duration::from_millis(20),
+                || request(
+                    &f.socket,
+                    json!({"id":"get","method":"pane.get","params":{"pane_id":pane}})
+                )["error"]["code"]
+                    == "pane_not_found"
+            ),
+            "the imported pane waited on the job's PTY"
+        );
+    } else {
+        let importer = f.home.join("import");
+        fs::write(&importer, format!("#!/bin/sh\necho $$ > \"$HOME/import-pid\"\ntouch \"$HOME/finish\"\npid=$(cat \"$HOME/leader-pid\")\nfor i in $(seq 1 120); do kill -0 \"$pid\" 2>/dev/null || break; sleep 0.02; done\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_herdr").replace('\'', "'\\''"))).unwrap();
+        fs::set_permissions(&importer, fs::Permissions::from_mode(0o700)).unwrap();
+        let response = request(
+            &f.socket,
+            json!({"id":"upgrade","method":"server.live_handoff","params":{"import_exe":importer}}),
+        );
+        assert_ok(response);
+        wait_for_api(&f.socket, Duration::from_secs(10));
+    }
+    for id in [&f.pane, &survivor] {
+        assert!(request(
+            &f.socket,
+            json!({"id":"get","method":"pane.get","params":{"pane_id":id}})
+        )["result"]["pane"]
+            .is_object());
+    }
+    assert_eq!(
+        request(
+            &f.socket,
+            json!({"id":"gone","method":"pane.get","params":{"pane_id":pane}})
+        )["error"]["code"],
+        "pane_not_found"
+    );
+    if already_imported {
+        assert!(
+            !path.exists(),
+            "retired upload was still visible after handoff"
+        );
+        assert!(
+            folder.is_dir(),
+            "the surviving job still owns the directory"
+        );
+        if phase == ExitDuring::LaterHandoff {
+            assert_ok(request(
+                &f.socket,
+                json!({"id":"close-survivor","method":"pane.close","params":{"pane_id":survivor}}),
+            ));
+            let exporter: i32 = fs::read_to_string(f.home.join("import-pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_ok(request(
+                &f.socket,
+                json!({"id":"transfer-cleanup","method":"server.live_handoff","params":{}}),
+            ));
+            wait_for_api(&f.socket, Duration::from_secs(10));
+            assert!(support::wait_until(
+                Duration::from_secs(5),
+                Duration::from_millis(20),
+                || unsafe { libc::kill(exporter, 0) } != 0
+            ));
+            assert!(folder.is_dir());
+        }
+        fs::write(f.home.join("release-job"), b"").unwrap();
+        assert!(support::wait_until(
+            Duration::from_secs(3),
+            Duration::from_millis(10),
+            || f.home.join("job-finished").exists()
+        ));
+    }
+    assert!(support::wait_until(
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        || !folder.exists() && !path.exists()
+    ));
+    assert_ok(request(
+        &f.socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    assert!(support::wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        || !f.socket.exists()
+    ));
 }
 
 #[test]

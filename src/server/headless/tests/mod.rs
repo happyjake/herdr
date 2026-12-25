@@ -2935,7 +2935,9 @@ async fn private_clipboard_file_lives_with_its_pane() {
     assert_eq!(path.parent(), Some(directory.as_path()));
     assert!(server.clients[&11].staged_clipboard_files.is_empty());
     assert_eq!(fs::read(&path).unwrap(), [1, 2, 3]);
+    let done = server.app.private_folders.get(&pane).unwrap().done.clone();
     server.app.private_folders.remove(&pane);
+    crate::platform::private_folder::wait_for_cleanup(done).await;
     assert!(!path.exists());
 }
 

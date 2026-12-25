@@ -3176,6 +3176,8 @@ impl HeadlessServer {
             self.app.state.view.terminal_area =
                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
         }
+        #[cfg(unix)]
+        let cleanup_start = self.app.private_cleanups.len();
         let mut response = if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
@@ -3235,6 +3237,19 @@ impl HeadlessServer {
                 }
             }
         }
+        #[cfg(unix)]
+        if self.app.private_cleanups.len() > cleanup_start {
+            let cleanups = self.app.private_cleanups[cleanup_start..].to_vec();
+            tokio::spawn(async move {
+                for cleanup in cleanups {
+                    crate::platform::private_folder::wait_for_cleanup(cleanup.done).await;
+                }
+                let _ = msg.respond_to.send(response);
+            });
+        } else {
+            let _ = msg.respond_to.send(response);
+        }
+        #[cfg(not(unix))]
         let _ = msg.respond_to.send(response);
 
         // Forward new toast state only when a client-local delivery mode is selected.

@@ -246,6 +246,16 @@ pub fn session_processes(_child_pid: u32) -> Vec<u32> {
     Vec::new()
 }
 
+#[cfg(unix)]
+pub(super) fn live_session_members(_: u32) -> std::io::Result<Vec<u32>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+pub(super) fn private_leader_zombie(_: u32) -> bool {
+    false
+}
+
 /// Unsupported platform stub.
 pub fn signal_processes(_pids: &[u32], _signal: Signal) {}
 

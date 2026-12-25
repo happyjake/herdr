@@ -319,6 +319,10 @@ impl HeadlessServer {
         if self.host_shutdown_requested() {
             return false;
         }
+        #[cfg(unix)]
+        if self.app.defer_private_exit(&ev) {
+            return false;
+        }
         let focus_response = match &mut ev {
             AppEvent::WorktreeAddFinished(result) => result
                 .api_request

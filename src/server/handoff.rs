@@ -19,10 +19,19 @@ use tracing::{info, warn};
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
 #[cfg(unix)]
-pub(crate) const PRIVATE_HANDOFF_VERSION: u32 = 3;
+pub(crate) const PRIVATE_HANDOFF_VERSION: u32 = 4;
+/// Each private workspace carries its launch rig, directory name and identity,
+/// and the leader's start time if it lived long enough to record one.
 #[cfg(unix)]
-pub(crate) type PrivatePanes =
-    std::collections::BTreeMap<String, (crate::api::private_panes::PrivateRig, String, (u64, u64))>;
+pub(crate) type PrivatePanes = std::collections::BTreeMap<
+    String,
+    (
+        crate::api::private_panes::PrivateRig,
+        String,
+        (u64, u64),
+        Option<u64>,
+    ),
+>;
 #[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
@@ -177,6 +186,8 @@ pub(crate) struct HandoffManifest {
     pub snapshot: crate::persist::SessionSnapshot,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub private_panes: PrivatePanes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_private: Vec<crate::platform::private_folder::RetiredDirectory>,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
     /// Includes sequences allocated to terminals that have since closed.
     #[serde(default)]
@@ -523,7 +534,7 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
     drop(manifest_line);
     if manifest.version
-        != (if manifest.private_panes.is_empty() {
+        != (if manifest.private_panes.is_empty() && manifest.retired_private.is_empty() {
             HANDOFF_VERSION
         } else {
             PRIVATE_HANDOFF_VERSION
@@ -624,6 +635,7 @@ pub(crate) fn manifest_for(
     HandoffManifest {
         version: HANDOFF_VERSION,
         private_panes: Default::default(),
+        retired_private: Vec::new(),
         source_version: crate::build_info::version(),
         source_protocol: crate::protocol::PROTOCOL_VERSION,
         expected_version,

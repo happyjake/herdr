@@ -1016,6 +1016,20 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     pids
 }
 
+pub(super) fn live_session_members(sid: u32) -> std::io::Result<Vec<u32>> {
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if unsafe { libc::getsid(pid as _) } == sid as libc::pid_t && !private_leader_zombie(pid) {
+            members.push(pid);
+        }
+    }
+    Ok(members)
+}
+
 pub fn signal_processes(pids: &[u32], signal: Signal) {
     let sig = match signal {
         Signal::Hangup => libc::SIGHUP,
@@ -1430,6 +1444,10 @@ fn process_session_and_state(pid: u32) -> Option<(i32, char)> {
     let state = fields.next()?.chars().next()?;
     let session = fields.nth(2)?.parse().ok()?;
     Some((session, state))
+}
+
+pub(super) fn private_leader_zombie(pid: u32) -> bool {
+    process_session_and_state(pid).is_some_and(|(_, state)| matches!(state, 'Z' | 'X' | 'x'))
 }
 
 #[cfg(test)]

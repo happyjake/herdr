@@ -10,6 +10,7 @@ const PREFIX: &str = "upload-private-";
 pub(crate) struct Scope {
     instance: String,
     closed: Arc<Mutex<bool>>,
+    retiring: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Scope {
@@ -20,11 +21,18 @@ impl Scope {
         Self {
             instance: instance.into(),
             closed: Default::default(),
+            retiring: Default::default(),
         }
     }
 
     pub(crate) fn close(&self) {
         *self.lease() = true;
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn retire(&self) {
+        self.retiring
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -172,7 +180,7 @@ pub(crate) fn serve(request: Request, api: &crate::api::ApiRequestSender) -> Str
     };
     let _lease = if let Some(scope) = scope {
         let guard = scope.lease();
-        if *guard {
+        if *guard || scope.retiring.load(std::sync::atomic::Ordering::Acquire) {
             if matches!(
                 request.method,
                 Method::AttachmentBegin(_) | Method::AttachmentCreate(_)

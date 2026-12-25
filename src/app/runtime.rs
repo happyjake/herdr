@@ -23,6 +23,8 @@ fn retain_detached_process_after_wait(
 
 impl App {
     pub(crate) fn reap_finished_detached_processes(&mut self) {
+        #[cfg(unix)]
+        self.private_cleanups.retain(|cleanup| cleanup.ongoing());
         self.detached_process_children
             .retain_mut(|child| retain_detached_process_after_wait(child.id(), child.try_wait()));
     }
@@ -51,7 +53,11 @@ impl App {
 
     pub(crate) fn release_retired_pane_resources(&mut self) {
         for pane in self.state.retired_pane_records.drain(..) {
-            self.private_folders.remove(&pane);
+            if let Some(folder) = self.private_folders.remove(&pane) {
+                #[cfg(unix)]
+                self.private_cleanups.push(folder.receipt());
+                drop(folder);
+            }
             if let Some(table) = self.named_file_panes.remove(&pane) {
                 table.retire();
             }

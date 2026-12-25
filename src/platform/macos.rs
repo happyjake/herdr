@@ -1469,6 +1469,24 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 }
 
 fn all_pids() -> Vec<u32> {
+    try_all_pids().unwrap_or_default()
+}
+
+pub(super) fn live_session_members(sid: u32) -> std::io::Result<Vec<u32>> {
+    Ok(try_all_pids()?
+        .into_iter()
+        .filter(|&pid| {
+            (unsafe { libc::getsid(pid as libc::pid_t) }) == sid as libc::pid_t
+                && process_bsdinfo(pid).is_none_or(|info| info.pbi_status != libc::SZOMB)
+        })
+        .collect())
+}
+
+pub(super) fn private_leader_zombie(pid: u32) -> bool {
+    process_bsdinfo(pid).is_some_and(|info| info.pbi_status == libc::SZOMB)
+}
+
+fn try_all_pids() -> std::io::Result<Vec<u32>> {
     let initial_count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     let mut capacity = if initial_count > 0 {
         initial_count as usize + 128
@@ -1485,17 +1503,17 @@ fn all_pids() -> Vec<u32> {
             )
         };
         if count <= 0 {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
         }
 
         let count = count as usize;
         if count < capacity {
-            return collect_positive_pids(pids, count);
+            return Ok(collect_positive_pids(pids, count));
         }
         capacity = capacity.saturating_mul(2);
     }
 
-    Vec::new()
+    Err(std::io::ErrorKind::WouldBlock.into())
 }
 
 fn collect_positive_pids(pids: Vec<libc::pid_t>, count: usize) -> Vec<u32> {

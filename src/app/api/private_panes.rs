@@ -104,6 +104,8 @@ impl App {
             Some((private, &folder.path)),
         );
         let Ok((ws, terminal, runtime)) = created else {
+            #[cfg(unix)]
+            self.private_cleanups.push(folder.receipt());
             return unavailable(id);
         };
         #[cfg(unix)]

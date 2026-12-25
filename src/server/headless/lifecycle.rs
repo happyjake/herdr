@@ -42,6 +42,7 @@ impl HeadlessServer {
                         private.rig.clone(),
                         private.instance.clone(),
                         folder.directory_id()?,
+                        folder.leader_start(),
                     ),
                 );
             }
@@ -85,14 +86,45 @@ impl HeadlessServer {
         let _ = reject_pending_client_connections(&self.client_listener);
 
         let mut paused_terminal_ids = Vec::new();
-        for terminal_id in pane_by_terminal.keys() {
+        let mut private_masters = HashMap::new();
+        let mut exited_panes = Vec::new();
+        for (terminal_id, &raw) in &pane_by_terminal {
+            let pane = crate::layout::PaneId::from_raw(raw);
+            let folder = self.app.private_folders.get(&pane);
+            if folder.is_some_and(|folder| folder.leader_ended()) {
+                exited_panes.push((terminal_id.clone(), pane));
+                continue;
+            }
             if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
-                if let Err(err) = runtime.pause_handoff_reader(Duration::from_secs(2)) {
+                let paused = runtime
+                    .pause_handoff_reader(Duration::from_secs(2))
+                    .and_then(|()| {
+                        paused_terminal_ids.push(terminal_id.clone());
+                        if folder.is_some() {
+                            use std::os::fd::{FromRawFd, OwnedFd};
+                            let raw = runtime.duplicate_handoff_fd()?;
+                            // The actor returns a new, owned descriptor.
+                            private_masters
+                                .insert(terminal_id.clone(), unsafe { OwnedFd::from_raw_fd(raw) });
+                        }
+                        Ok(())
+                    });
+                if let Err(err) = paused {
+                    if folder.is_some_and(|folder| folder.leader_ended()) {
+                        exited_panes.push((terminal_id.clone(), pane));
+                        continue;
+                    }
                     self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
                     return Err(err);
                 }
-                paused_terminal_ids.push(terminal_id.clone());
             }
+        }
+        for (terminal, pane) in exited_panes {
+            pane_by_terminal.remove(&terminal);
+            if let Some((ws, _)) = self.app.find_pane(pane) {
+                private_panes.remove(&self.app.public_workspace_id(ws));
+            }
+            self.app.retire_exited_private_pane(pane);
         }
 
         // The replacement replays this file before accepting new reports.
@@ -153,7 +185,20 @@ impl HeadlessServer {
             self.api_window_title.clone(),
             self.host_shutdown_intent.get(),
         );
-        if !private_panes.is_empty() {
+        let retired = self
+            .app
+            .private_cleanups
+            .iter()
+            .map(|cleanup| cleanup.for_handoff())
+            .collect::<io::Result<Vec<_>>>();
+        match retired {
+            Ok(records) => manifest.retired_private = records.into_iter().flatten().collect(),
+            Err(err) => {
+                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+                return Err(err);
+            }
+        }
+        if !private_panes.is_empty() || !manifest.retired_private.is_empty() {
             manifest.version = crate::server::handoff::PRIVATE_HANDOFF_VERSION;
             manifest.private_panes = private_panes;
         }
@@ -175,6 +220,11 @@ impl HeadlessServer {
         let mut fds = Vec::new();
         let duplicate_result = (|| {
             for (terminal_id, _) in &handoff_entries {
+                if let Some(master) = private_masters.remove(terminal_id) {
+                    use std::os::fd::IntoRawFd;
+                    fds.push(master.into_raw_fd());
+                    continue;
+                }
                 let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) else {
                     continue;
                 };
@@ -531,6 +581,13 @@ impl HeadlessServer {
     /// Completes the shutdown sequence: send ServerShutdown to clients,
     /// close client connections, remove socket files, and clean up.
     pub(super) async fn complete_shutdown(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            for (_, folder) in self.app.private_folders.drain() {
+                self.app.private_cleanups.push(folder.receipt());
+            }
+            self.app.wait_for_private_cleanups().await;
+        }
         info!("completing server shutdown");
         self.reject_late_client_connections().await;
 

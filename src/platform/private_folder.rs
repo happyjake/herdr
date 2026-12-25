@@ -1,6 +1,7 @@
 //! A shared directory lock keeps a live pane's scratch space through handoff.
 
 use crate::platform::password_request::ProcessIdentity;
+use std::sync::{mpsc, Arc};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -8,6 +9,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use tokio::sync::watch;
 
 fn root() -> PathBuf {
     std::env::temp_dir().join(format!("herdr-private-{}", unsafe { libc::geteuid() }))
@@ -33,11 +35,74 @@ pub(crate) struct Folder {
     pub(crate) name: String,
     pub(crate) uploads: crate::api::attachment::scoped::Scope,
     pub(crate) path: PathBuf,
-    lock: File,
-    gate: File,
+    lock: Arc<File>,
+    cleanup: mpsc::Sender<Retired>,
+    pub(crate) done: watch::Receiver<bool>,
     leader: Option<ProcessIdentity>,
+    imported_session: Option<u32>,
+    remove_uploads: bool,
     pub(crate) child: Option<std::sync::Arc<super::private_process::Group>>,
     armed: bool,
+}
+
+struct Retired {
+    child: Option<Arc<super::private_process::Group>>,
+    leader: Option<ProcessIdentity>,
+    session: Option<u32>,
+    remove_uploads: bool,
+}
+
+/// A replacement may observe this session and remove this inode when empty.
+/// This record conveys no authority to signal processes.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RetiredDirectory {
+    instance: String,
+    directory_id: (u64, u64),
+    session: u32,
+    remove_uploads: bool,
+}
+
+impl RetiredDirectory {
+    pub(crate) fn upload_scope(&self) -> Option<&str> {
+        self.remove_uploads.then_some(self.instance.as_str())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingCleanup {
+    pub(crate) done: watch::Receiver<bool>,
+    held: std::sync::Weak<File>,
+    instance: String,
+    session: Option<u32>,
+    uploads: Option<crate::api::attachment::scoped::Scope>,
+}
+
+impl PendingCleanup {
+    pub(crate) fn ongoing(&self) -> bool {
+        self.held.strong_count() != 0
+    }
+
+    pub(crate) fn for_handoff(&self) -> io::Result<Option<RetiredDirectory>> {
+        let (Some(held), Some(session)) = (self.held.upgrade(), self.session) else {
+            return Ok(None);
+        };
+        // Retirement has already disabled new writes. Drain an upload that
+        // acquired its permission before retirement before transferring the scope.
+        if let Some(uploads) = &self.uploads {
+            drop(uploads.lease());
+        }
+        let meta = held.metadata()?;
+        Ok(Some(RetiredDirectory {
+            instance: self.instance.clone(),
+            directory_id: (meta.dev() as u64, meta.ino()),
+            session,
+            remove_uploads: self.uploads.is_some(),
+        }))
+    }
+}
+
+pub(crate) async fn wait_for_cleanup(mut done: watch::Receiver<bool>) {
+    let _ = done.wait_for(|done| *done).await;
 }
 
 impl Folder {
@@ -65,53 +130,190 @@ impl Folder {
         Ok((held.dev() as u64, held.ino()))
     }
 
-    pub(crate) fn adopt(name: &str, pid: u32, directory_id: (u64, u64)) -> io::Result<Self> {
-        let mut folder = Self::open(name, false)?;
-        if folder.directory_id()? != directory_id {
+    pub(crate) fn receipt(&self) -> PendingCleanup {
+        PendingCleanup {
+            done: self.done.clone(),
+            held: Arc::downgrade(&self.lock),
+            instance: self.name.clone(),
+            session: self
+                .imported_session
+                .or_else(|| self.child.as_ref().map(|child| child.sid)),
+            uploads: self.remove_uploads.then(|| self.uploads.clone()),
+        }
+    }
+
+    pub(crate) fn prepare_retired(record: &RetiredDirectory) -> io::Result<Option<Self>> {
+        Self::prepare_retired_in(&root(), record)
+    }
+
+    fn prepare_retired_in(root: &Path, record: &RetiredDirectory) -> io::Result<Option<Self>> {
+        if !valid_instance(&record.instance)
+            || record.session <= 1
+            || record.session > i32::MAX as u32
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let identity = read_identity(&folder.lock)
-            .filter(|id| id.pid == pid && id.is_live())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        folder.leader = Some(identity);
-        Ok(folder)
+        let path = root.join(&record.instance);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if (meta.dev() as u64, meta.ino()) != record.directory_id => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+            Ok(_) => (),
+        }
+        let mut folder = match Self::open_in(root, &record.instance, false) {
+            Ok(folder) => folder,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if folder.directory_id()? != record.directory_id {
+            return Ok(None);
+        }
+        folder.imported_session = Some(record.session);
+        folder.remove_uploads = record.remove_uploads;
+        Ok(Some(folder))
+    }
+
+    pub(crate) fn leader_start(&self) -> Option<u64> {
+        self.leader
+            .or_else(|| self.child.as_ref()?.identity())
+            .map(|id| id.start_time)
+    }
+
+    pub(crate) fn leader_ended(&self) -> bool {
+        (self.imported_session.is_some() || self.child.is_some())
+            && self
+                .leader
+                .or_else(|| self.child.as_ref()?.identity())
+                .is_none_or(leader_ended)
+    }
+
+    pub(crate) fn adopt(
+        name: &str,
+        pid: u32,
+        directory_id: (u64, u64),
+        start: Option<u64>,
+    ) -> io::Result<Option<Self>> {
+        let record = RetiredDirectory {
+            instance: name.to_owned(),
+            directory_id,
+            session: pid,
+            remove_uploads: true,
+        };
+        let expected = start.map(|start_time| ProcessIdentity { pid, start_time });
+        let Some(mut folder) = Self::prepare_retired(&record)? else {
+            return if expected.is_none_or(leader_ended) {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            };
+        };
+        if expected.is_none_or(leader_ended) {
+            return Ok(Some(folder));
+        }
+        if read_identity(&folder.lock) != expected
+            || !expected.is_some_and(ProcessIdentity::is_live)
+        {
+            if expected.is_none_or(leader_ended) {
+                return Ok(Some(folder));
+            }
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        folder.leader = expected;
+        Ok(Some(folder))
     }
 
     pub(crate) fn assume_ownership(&mut self) {
         self.armed = true;
     }
 
+    pub(crate) fn begin_retirement(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.armed = false;
+        self.uploads.retire();
+        let _ = self.cleanup.send(Retired {
+            child: self.child.clone(),
+            leader: self.leader,
+            session: self.imported_session,
+            remove_uploads: self.remove_uploads,
+        });
+        true
+    }
+
     fn open(name: &str, armed: bool) -> io::Result<Self> {
+        Self::open_in(&root(), name, armed)
+    }
+
+    fn open_in(root: &Path, name: &str, armed: bool) -> io::Result<Self> {
         if !valid_instance(name) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let path = root().canonicalize()?.join(name);
+        let path = root.canonicalize()?.join(name);
         if path.to_str().is_none() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let lock = directory(&path)?;
+        let lock = Arc::new(directory(&path)?);
         lock.try_lock_shared().map_err(io::Error::from)?;
+        let held = lock.clone();
+        let gate = directory(root)?;
+        let uploads = crate::api::attachment::scoped::Scope::new(name);
+        let (cleanup, retired) = mpsc::channel::<Retired>();
+        let (finished, done) = watch::channel(false);
+        let (instance, dir, scope) = (name.to_owned(), path.clone(), uploads.clone());
+        crate::thread_spawn::spawn_named("private-pane-cleanup", move || {
+            let Ok(retired) = retired.recv() else { return };
+            scope.close();
+            let waiting = if let Some(child) = retired.child {
+                child
+                    .end()
+                    .err()
+                    .filter(|error| error.kind() != io::ErrorKind::NotFound)
+                    .map(|_| child.sid)
+            } else {
+                retired
+                    .session
+                    .filter(|sid| !end_imported_session(*sid, retired.leader))
+            };
+            if retired.remove_uploads {
+                crate::api::attachment::scoped::remove(&instance);
+            }
+            if let Some(sid) = waiting {
+                // The pane and uploads are retired. No further signal is
+                // authorized while waiting for the last writer to disappear.
+                finished.send_replace(true);
+                wait_for_empty_session(sid);
+            }
+            if gate.lock().is_ok() {
+                remove_if_same_directory(&held, &dir);
+            }
+            finished.send_replace(true);
+        })?;
         Ok(Self {
             name: name.into(),
-            uploads: crate::api::attachment::scoped::Scope::new(name),
+            uploads,
             path,
             lock,
-            gate: directory(&root())?,
+            cleanup,
+            done,
             leader: None,
+            imported_session: None,
+            remove_uploads: true,
             child: None,
             armed,
         })
     }
 }
 
-pub(crate) fn record_leader(path: &Path, pid: u32) -> io::Result<()> {
+pub(crate) fn record_leader(path: &Path, pid: u32) -> io::Result<ProcessIdentity> {
     let identity = ProcessIdentity::read(pid).ok_or(io::ErrorKind::NotFound)?;
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(path.join("leader"))?;
-    writeln!(file, "{} {}", identity.pid, identity.start_time)
+    writeln!(file, "{} {}", identity.pid, identity.start_time)?;
+    Ok(identity)
 }
 
 fn read_identity(directory: &File) -> Option<ProcessIdentity> {
@@ -149,33 +351,46 @@ fn remove_if_same_directory(lock: &File, path: &Path) {
     }
 }
 
-fn end_leader(identity: ProcessIdentity) {
-    let pid = identity.pid;
-    if pid > 1 && pid <= i32::MAX as u32 && identity.is_live() {
-        // The PTY leader starts a new session and is its process group leader.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+fn leader_ended(id: ProcessIdentity) -> bool {
+    match ProcessIdentity::read(id.pid) {
+        Some(current) => current != id,
+        None => !super::process_exists(id.pid) || super::private_leader_zombie(id.pid),
+    }
+}
+
+fn wait_for_empty_session(sid: u32) {
+    while !super::live_session_members(sid).is_ok_and(|jobs| jobs.is_empty()) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn end_imported_session(sid: u32, identity: Option<ProcessIdentity>) -> bool {
+    let authorized = || {
+        identity
+            .is_some_and(|id| id.pid == sid && sid > 1 && sid <= i32::MAX as u32 && id.is_live())
+    };
+    loop {
+        let jobs = super::live_session_members(sid);
+        if !authorized() {
+            return jobs.is_ok_and(|jobs| jobs.is_empty());
         }
+        if let Ok(jobs) = jobs {
+            super::private_process::kill_jobs(sid, &jobs, authorized);
+            if authorized() {
+                if unsafe { libc::killpg(sid as _, libc::SIGKILL) } < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    return false;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.uploads.close();
-        if self.gate.lock().is_err() {
-            return;
-        }
-        if let Some(identity) = self.leader {
-            end_leader(identity)
-        }
-        if let Some(child) = &self.child {
-            let _ = child.end();
-        }
-        crate::api::attachment::scoped::remove(&self.name);
-        remove_if_same_directory(&self.lock, &self.path);
+        self.begin_retirement();
     }
 }
 
@@ -205,17 +420,21 @@ pub(crate) fn commit_handoff<'a>(
     Ok(())
 }
 
-pub(crate) fn sweep() {
-    let root = root();
-    sweep_root(&root);
+pub(crate) fn sweep() -> Vec<PendingCleanup> {
+    sweep_root(&root())
 }
 
-fn sweep_root(root: &Path) {
-    let Ok(gate) = directory(&root) else { return };
+fn sweep_root(root: &Path) -> Vec<PendingCleanup> {
+    let mut pending = Vec::new();
+    let Ok(gate) = directory(&root) else {
+        return pending;
+    };
     if gate.lock().is_err() {
-        return;
+        return pending;
     }
-    let Ok(entries) = root.read_dir() else { return };
+    let Ok(entries) = root.read_dir() else {
+        return pending;
+    };
     for entry in entries.flatten() {
         if !entry.file_name().to_str().is_some_and(valid_instance) {
             continue;
@@ -224,11 +443,27 @@ fn sweep_root(root: &Path) {
         let Ok(lock) = directory(&path) else { continue };
         if lock.try_lock().is_ok() {
             if let Some(identity) = read_identity(&lock) {
-                end_leader(identity)
+                let sid = identity.pid;
+                if !end_imported_session(sid, Some(identity)) {
+                    let Ok(meta) = lock.metadata() else { continue };
+                    let record = RetiredDirectory {
+                        instance: entry.file_name().to_string_lossy().into_owned(),
+                        directory_id: (meta.dev() as u64, meta.ino()),
+                        session: sid,
+                        remove_uploads: false,
+                    };
+                    drop(lock);
+                    if let Ok(Some(mut folder)) = Folder::prepare_retired_in(root, &record) {
+                        folder.assume_ownership();
+                        pending.push(folder.receipt());
+                    }
+                    continue;
+                }
             }
             remove_if_same_directory(&lock, &path);
         }
     }
+    pending
 }
 
 #[cfg(test)]
@@ -247,16 +482,40 @@ mod tests {
     }
 
     #[test]
+    fn retiring_a_private_folder_does_not_block_its_caller_on_directory_cleanup() {
+        let folder = Folder::create().unwrap();
+        let path = folder.path.clone();
+        let gate = directory(&root()).unwrap();
+        gate.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                drop(folder);
+                send.send(()).unwrap();
+            });
+            let returned = recv.recv_timeout(Duration::from_millis(500));
+            assert!(path.exists());
+            gate.unlock().unwrap();
+            assert!(returned.is_ok(), "caller blocked on the directory lock");
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while path.exists() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn private_folder_failed_adoption_preserves_the_replacement() {
         let owner = Folder::create().unwrap();
-        let child = Group(
+        let mut child = Group(
             Command::new("/bin/sleep")
                 .arg("30")
                 .process_group(0)
                 .spawn()
                 .unwrap(),
         );
-        record_leader(&owner.path, child.0.id()).unwrap();
+        let identity = record_leader(&owner.path, child.0.id()).unwrap();
         let moved = owner.path.with_extension("moved");
         fs::rename(&owner.path, &moved).unwrap();
         fs::DirBuilder::new()
@@ -265,7 +524,23 @@ mod tests {
             .unwrap();
         let replacement = owner.path.clone();
         fs::copy(moved.join("leader"), replacement.join("leader")).unwrap();
-        assert!(Folder::adopt(&owner.name, child.0.id(), owner.directory_id().unwrap()).is_err());
+        assert!(Folder::adopt(
+            &owner.name,
+            child.0.id(),
+            owner.directory_id().unwrap(),
+            Some(identity.start_time)
+        )
+        .is_err());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(Folder::adopt(
+            &owner.name,
+            identity.pid,
+            owner.directory_id().unwrap(),
+            Some(identity.start_time)
+        )
+        .unwrap()
+        .is_none());
         drop(owner);
         fs::remove_dir_all(moved).unwrap();
         assert!(replacement.exists());
@@ -306,8 +581,8 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    #[test]
-    fn committed_import_can_close_while_the_exporter_still_holds_its_directory() {
+    #[tokio::test]
+    async fn committed_import_can_close_while_the_exporter_still_holds_its_directory() {
         let mut source = Folder::create().unwrap();
         let mut child = Group(
             Command::new("/bin/sleep")
@@ -317,15 +592,26 @@ mod tests {
                 .unwrap(),
         );
         let pid = child.0.id();
-        record_leader(&source.path, pid).unwrap();
-        let import = || Folder::adopt(&source.name, pid, source.directory_id().unwrap()).unwrap();
+        let identity = record_leader(&source.path, pid).unwrap();
+        let import = || {
+            Folder::adopt(
+                &source.name,
+                pid,
+                source.directory_id().unwrap(),
+                Some(identity.start_time),
+            )
+            .unwrap()
+            .expect("the live import retains its verified directory")
+        };
         drop(import());
         assert!(source.path.is_dir());
         assert!(child.0.try_wait().unwrap().is_none());
         let mut imported = import();
         commit_handoff(std::iter::once(&mut source), || Ok(())).unwrap();
         imported.assume_ownership();
+        let done = imported.done.clone();
         drop(imported);
+        wait_for_cleanup(done).await;
         assert!(!source.path.exists());
         let until = Instant::now() + Duration::from_secs(2);
         while child.0.try_wait().unwrap().is_none() {
@@ -334,8 +620,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn private_uploads_end_when_the_pane_directory_has_disappeared() {
+    #[tokio::test]
+    async fn private_uploads_end_when_the_pane_directory_has_disappeared() {
         let owner = Folder::create().unwrap();
         let uploads = std::env::temp_dir()
             .canonicalize()
@@ -350,7 +636,9 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&scope).unwrap();
         fs::write(scope.join("attachment"), b"fixture").unwrap();
         fs::remove_dir(&owner.path).unwrap();
+        let done = owner.done.clone();
         drop(owner);
+        wait_for_cleanup(done).await;
         assert!(!scope.exists());
     }
 

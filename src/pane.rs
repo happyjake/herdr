@@ -1949,10 +1949,6 @@ impl Drop for PaneRuntime {
         }
         self.compression.abort();
         self.io.shutdown();
-        #[cfg(unix)]
-        if let Some(group) = self.private_group() {
-            let _ = group.end();
-        }
         if !self.uses_private_shutdown() && !self.preserve_processes_on_drop {
             shutdown_pane_processes(
                 self.pane_id,
@@ -3246,7 +3242,7 @@ impl PaneRuntime {
                 .process_id()
                 .ok_or(std::io::ErrorKind::InvalidData)?;
             let group = Arc::new(crate::platform::private_process::Group::new(pid));
-            if let Err(error) = crate::platform::private_folder::record_leader(dir, pid) {
+            if let Err(error) = group.record_leader(dir) {
                 if error.kind() != std::io::ErrorKind::NotFound || !group.has_exited()? {
                     return Err(error);
                 }
