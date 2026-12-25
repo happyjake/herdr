@@ -791,6 +791,15 @@ mod tests {
         PROBE_SIGNAL.store(signal, Ordering::Relaxed);
     }
 
+    fn write_probe_line(fd: libc::c_int, line: &str) {
+        // Both processes share the pipes. A single write within PIPE_BUF
+        // keeps each line intact.
+        assert!(line.len() <= libc::PIPE_BUF);
+        // SAFETY: The string is readable for the duration and size of the write.
+        let written = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+        assert_eq!(written, line.len() as isize);
+    }
+
     #[test]
     fn signal_probe() {
         let Ok(role) = env::var("SECRET_RUN_SIGNAL_PROBE") else {
@@ -812,7 +821,7 @@ mod tests {
                 .spawn()
                 .unwrap()
         });
-        println!("ready {role}");
+        write_probe_line(libc::STDOUT_FILENO, &format!("ready {role}\n"));
         let deadline = Instant::now() + Duration::from_secs(5);
         let signal = loop {
             let signal = PROBE_SIGNAL.load(Ordering::Relaxed);
@@ -821,7 +830,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        eprintln!("{role} received {signal}");
+        write_probe_line(libc::STDERR_FILENO, &format!("{role} received {signal}\n"));
         if let Some(child) = &mut descendant {
             assert!(child.wait().unwrap().success());
             if signal != 0 {
