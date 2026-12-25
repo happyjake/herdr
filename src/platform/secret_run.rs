@@ -322,10 +322,17 @@ pub(crate) fn poll_output(
     }
     Ok(std::array::from_fn(|index| {
         let input = fds[2 * index].revents;
-        let output = fds[2 * index + 1].revents;
-        if output & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        let output = fds[2 * index + 1];
+        // macOS also reports POLLNVAL for valid descriptors it cannot
+        // poll, such as /dev/null. Let write decide whether these work.
+        let unpollable = output.revents & libc::POLLNVAL != 0;
+        // SAFETY: F_GETFD only queries this descriptor's flags.
+        let invalid = unpollable && unsafe { libc::fcntl(output.fd, libc::F_GETFD) } == -1;
+        if invalid || output.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
             Ready::Closed
-        } else if output & libc::POLLOUT != 0 {
+        } else if output.revents & libc::POLLOUT != 0
+            || (unpollable && output.events & libc::POLLOUT != 0)
+        {
             Ready::Write
         } else if input != 0 {
             Ready::Read

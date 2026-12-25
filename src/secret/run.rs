@@ -173,13 +173,32 @@ impl Stream {
 mod tests {
     use super::*;
     use std::{
-        env,
+        env, fs,
         io::{BufRead as _, BufReader, Write as _},
         os::fd::AsRawFd,
         process::{Child, Command, Stdio},
         sync::atomic::{AtomicI32, Ordering},
         thread,
     };
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("secret-run-{:016x}", getrandom::u64().unwrap()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     struct Running(Child);
 
@@ -335,6 +354,64 @@ mod tests {
         assert!(running.0.try_wait().unwrap().is_none());
         writeln!(stdin, "finish").unwrap();
         assert_eq!(running.wait(), 19);
+    }
+
+    #[test]
+    fn redirects_large_output_to_null_and_regular_files() {
+        let scratch = Scratch::new();
+        let file = scratch.0.join("output");
+        let mut statuses = Vec::new();
+        for (stdout_null, stderr_null) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            let mut command = wrapper(
+                r#"
+                    i=0
+                    while [ "$i" -lt 128 ]; do
+                        printf 'out=%01024d:%s\n' 0 "$FIRST_VALUE"
+                        printf 'err=%01024d:%s\n' 0 "$SECOND_VALUE" >&2
+                        i=$((i+1))
+                    done
+                    exit 37
+                "#,
+                &scratch.0,
+            );
+            if stdout_null {
+                command.stdout(Stdio::null());
+            } else if !stderr_null {
+                command.stdout(File::create(&file).unwrap());
+            }
+            if stderr_null {
+                command.stderr(Stdio::null());
+            }
+            let output = command.output().unwrap();
+            statuses.push(output.status.code());
+            if output.status.code() == Some(37) {
+                if !stdout_null {
+                    let stdout = if stderr_null {
+                        String::from_utf8(output.stdout).unwrap()
+                    } else {
+                        fs::read_to_string(&file).unwrap()
+                    };
+                    assert_eq!(
+                        stdout
+                            .matches(&format!("out={}:••••\n", "0".repeat(1024)))
+                            .count(),
+                        128
+                    );
+                }
+                if !stderr_null {
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    assert_eq!(
+                        stderr
+                            .matches(&format!("err={}:••••\n", "0".repeat(1024)))
+                            .count(),
+                        128
+                    );
+                }
+            }
+        }
+        assert_eq!(statuses, [Some(37); 4]);
     }
 
     #[test]
