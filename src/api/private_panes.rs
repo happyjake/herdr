@@ -268,6 +268,17 @@ pub(crate) struct PrivatePane {
 }
 
 impl PrivatePane {
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        Self::new(
+            PrivateRig {
+                key: "fixture".into(),
+                stays: vec![],
+            },
+            "instance",
+        )
+    }
+
     pub(crate) fn new(rig: PrivateRig, instance: &str) -> Self {
         use sha2::{Digest, Sha256};
 

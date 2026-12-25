@@ -1584,8 +1584,11 @@ impl App {
                 pane_id,
                 file_id,
                 found,
+                audit,
             } => {
-                let _ = found.set(self.lookup_named_file(&pane_id, &file_id));
+                let (private, file) = self.lookup_named_file(&pane_id, &file_id);
+                audit.confirm(private == Some(false));
+                let _ = found.set((private.unwrap_or(false), file));
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
             Method::PaneFiles(_)

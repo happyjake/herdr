@@ -59,6 +59,7 @@ use super::policy::{holds_only_certificates, judged_by_content, JudgedFile, Poli
 use super::policy_cache::PolicySnapshot;
 use super::{FileLookup, SharedNamedFiles};
 use content::{Body, OnDisk, OpenedFile, Revision};
+pub(crate) use trace::LookupAudit;
 use trace::{OpenFacts, Trace};
 
 pub(super) const MAX_BYTES: u64 = crate::api::attachment::MAX_UPLOAD_BYTES;
@@ -229,7 +230,7 @@ pub(in crate::api) fn handle_open(
     }
     let state = &shared.access;
     let mut facts = OpenFacts::default();
-    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts);
     let response = state.open(&id, &params, shared, || listed, &mut facts);
     state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     let outcome = response
@@ -253,10 +254,18 @@ fn lookup(
     api_tx: &ApiRequestSender,
     pane_id: &str,
     file_id: &str,
-    private: &mut Option<bool>,
+    facts: &mut OpenFacts,
 ) -> Result<Option<FileLookup>, Failure> {
+    let audit = LookupAudit::default();
+    facts.pending = Some(audit.clone());
     if super::links::is_link(file_id) {
-        return super::changes::lookup_link_source(pane_id, file_id, api_tx, private);
+        return super::changes::lookup_link_source(
+            pane_id,
+            file_id,
+            api_tx,
+            &mut facts.private,
+            Some(audit),
+        );
     }
     let found = Arc::new(OnceLock::new());
     let response = dispatch_to_app_with_timeout(
@@ -266,6 +275,7 @@ fn lookup(
                 pane_id: pane_id.into(),
                 file_id: file_id.into(),
                 found: found.clone(),
+                audit,
             },
         },
         api_tx,
@@ -280,7 +290,7 @@ fn lookup(
         _ => return Err(Failure::Busy),
     }
     let (is_private, found) = found.get().cloned().ok_or(Failure::Busy)?;
-    *private = Some(is_private);
+    facts.private = Some(is_private);
     if !is_entry(file_id) {
         return Ok(found);
     }
@@ -288,14 +298,14 @@ fn lookup(
     let archive = found.entry.as_ref().map(|entry| entry.key.file_id());
     match archive.filter(|id| super::links::is_link(id)) {
         // An archive a file link led to is judged by where the pane is now.
-        Some(link) => Ok(
-            super::changes::lookup_link_source(pane_id, link, api_tx, &mut None)?
-                .filter(|link| link.pane.ptr_eq(&found.pane))
-                .map(|link| FileLookup {
-                    entry: found.entry.clone(),
-                    ..link
-                }),
-        ),
+        Some(link) => Ok(super::changes::lookup_link_source(
+            pane_id, link, api_tx, &mut None, None,
+        )?
+        .filter(|link| link.pane.ptr_eq(&found.pane))
+        .map(|link| FileLookup {
+            entry: found.entry.clone(),
+            ..link
+        })),
         None => Ok(Some(found)),
     }
 }
@@ -309,7 +319,7 @@ pub(in crate::api) fn handle_stat(
 ) -> String {
     let state = &shared.access;
     let mut trace = OpenFacts::default();
-    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut trace.private);
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut trace);
     let admitted = state.admit_file(
         shared,
         || listed,
@@ -1362,13 +1372,13 @@ mod tests {
         let credentials = CredentialContext::local_socket(registry);
         // The app keeps its request channel open but hasn't serviced either
         // lookup. Neither connection has a completed pane-table answer.
-        let (api_tx, _pending) = tokio::sync::mpsc::unbounded_channel();
-        let (open, chunk) = std::thread::scope(|scope| {
-            let open = scope.spawn(|| {
+        let (api_tx, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let replies = std::thread::scope(|scope| {
+            let open = |pane: &'static str| {
                 handle_open(
                     "open".into(),
                     PaneFileOpenParams {
-                        pane_id: "w1:p1".into(),
+                        pane_id: pane.into(),
                         file_id: "f_pending".into(),
                         place: None,
                         width_px: None,
@@ -1379,7 +1389,9 @@ mod tests {
                     &shared,
                     &credentials,
                 )
-            });
+            };
+            let ordinary = scope.spawn(move || open("w1:p1"));
+            let private = scope.spawn(move || open("w2:p1"));
             let chunk = scope.spawn(|| {
                 handle_chunk(
                     "chunk".into(),
@@ -1394,13 +1406,64 @@ mod tests {
                     &credentials,
                 )
             });
-            (open.join().unwrap(), chunk.join().unwrap())
+            [
+                ordinary.join().unwrap(),
+                private.join().unwrap(),
+                chunk.join().unwrap(),
+            ]
         });
-        for raw in [open, chunk] {
+        for raw in replies {
             let failure: ErrorResponse = serde_json::from_str(&raw).unwrap();
             assert_eq!(failure.error.code, "file_busy");
         }
         assert!(!dir.join("named-files.log").exists());
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            rx,
+            Default::default(),
+        );
+        let mut ordinary = crate::workspace::Workspace::test_new("ordinary");
+        ordinary.id = "w1".into();
+        let mut private = crate::workspace::Workspace::test_new("private");
+        private.id = "w2".into();
+        let tab = &mut private.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        app.state.workspaces = vec![ordinary, private];
+        app.state.ensure_test_terminals();
+        let mut requests: Vec<_> = (0..3).map(|_| pending.try_recv().unwrap()).collect();
+        requests.sort_by_key(|message| matches!(&message.request.method, Method::InternalNamedFile { pane_id, .. } if pane_id == "w1:p1"));
+        for message in requests {
+            app.handle_api_request(message.request);
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        let lines = loop {
+            let log = std::fs::read_to_string(dir.join("named-files.log")).unwrap_or_default();
+            if log.lines().count() == 2 {
+                break log;
+            }
+            assert!(
+                Instant::now() < until,
+                "ordinary audit rows did not follow lookup completion"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let lines: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(lines.iter().any(|line| line["event"] == "open"));
+        assert!(lines.iter().any(|line| line["event"] == "export"));
+        for line in lines {
+            assert_eq!(line["outcome"], "file_busy");
+            assert_eq!(line["pane_id"], "w1:p1");
+            assert_eq!(line["local"], true);
+            assert!(line.get("path").is_none());
+            assert!(line.get("file_id").is_none());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

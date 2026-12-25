@@ -229,6 +229,7 @@ operations::define_operations! {
         InternalNamedFile {
             pane_id: String,
             file_id: String,
+            audit: crate::api::named_files::LookupAudit,
             found: std::sync::Arc<std::sync::OnceLock<(bool, Option<crate::api::named_files::FileLookup>)>>,
         } => "internal.named_file";
     }

@@ -1911,12 +1911,13 @@ impl App {
         &self,
         pane: &str,
         file: &str,
-    ) -> (bool, Option<crate::api::named_files::FileLookup>) {
-        let table = self
-            .unique_terminal_pane(pane)
-            .and_then(|pane| self.named_file_panes.get(&pane));
+    ) -> (Option<bool>, Option<crate::api::named_files::FileLookup>) {
+        let Some(target) = self.unique_terminal_target(pane) else {
+            return (None, None);
+        };
+        let table = self.named_file_panes.get(&target.pane_id);
         (
-            table.is_some_and(|table| table.private),
+            Some(self.state.is_private(target.ws_idx)),
             table.and_then(|table| table.lookup_for_open(file)),
         )
     }

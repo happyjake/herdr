@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, PoisonError,
+    Arc, Mutex, OnceLock, PoisonError,
 };
 
 use serde::Serialize;
@@ -13,11 +13,77 @@ use crate::api::schema::PaneFileKind;
 
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Trace {
     path: PathBuf,
     max_bytes: u64,
-    write_lock: Mutex<()>,
-    warned: AtomicBool,
+    write_lock: Arc<Mutex<()>>,
+    warned: Arc<AtomicBool>,
+}
+
+type WriteRow = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+enum Decision {
+    #[default]
+    Waiting,
+    Deferred(WriteRow),
+    Known(bool),
+}
+
+/// A timeout can return to the connection before the app reaches the original
+/// lookup. That lookup alone can release the waiting audit row.
+#[derive(Clone, Default)]
+pub(crate) struct LookupAudit(Arc<Mutex<Decision>>);
+
+impl std::fmt::Debug for LookupAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LookupAudit")
+    }
+}
+impl PartialEq for LookupAudit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for LookupAudit {}
+
+impl LookupAudit {
+    pub(crate) fn confirm(&self, ordinary: bool) {
+        let previous = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            Decision::Known(ordinary),
+        );
+        if let (true, Decision::Deferred(write)) = (ordinary, previous) {
+            // Classification runs on the app loop. The writer only receives
+            // rows whose original lookup has already finished.
+            static WRITER: OnceLock<Option<std::sync::mpsc::Sender<WriteRow>>> = OnceLock::new();
+            if let Some(writer) = WRITER.get_or_init(|| {
+                let (send, receive) = std::sync::mpsc::channel::<WriteRow>();
+                crate::thread_spawn::spawn_named("file-audit", move || {
+                    for write in receive {
+                        write();
+                    }
+                })
+                .ok()
+                .map(|_| send)
+            }) {
+                let _ = writer.send(write);
+            }
+        }
+    }
+
+    fn defer(&self, write: WriteRow) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            Decision::Known(true) => {
+                drop(state);
+                write();
+            }
+            Decision::Waiting => *state = Decision::Deferred(write),
+            _ => (),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -38,6 +104,7 @@ enum Actor<'a> {
 #[derive(Default)]
 pub(super) struct OpenFacts {
     pub(super) private: Option<bool>,
+    pub(super) pending: Option<LookupAudit>,
     pub(super) path: Option<PathBuf>,
     pub(super) size: Option<u64>,
     pub(super) kind: Option<PaneFileKind>,
@@ -96,8 +163,8 @@ impl Trace {
         Self {
             path: dir.join("named-files.log"),
             max_bytes,
-            write_lock: Mutex::new(()),
-            warned: AtomicBool::new(false),
+            write_lock: Default::default(),
+            warned: Default::default(),
         }
     }
 
@@ -119,9 +186,21 @@ impl Trace {
         file_id: &str,
         outcome: &'static str,
         credential: &CredentialContext,
-        facts: OpenFacts,
+        mut facts: OpenFacts,
     ) {
         if facts.private != Some(false) {
+            if let (None, Some(audit)) = (facts.private, facts.pending.take()) {
+                let (trace, pane, file, credential) = (
+                    self.clone(),
+                    pane_id.to_owned(),
+                    file_id.to_owned(),
+                    credential.clone(),
+                );
+                audit.defer(Box::new(move || {
+                    facts.private = Some(false);
+                    trace.record(event, &pane, &file, outcome, &credential, facts);
+                }));
+            }
             return;
         }
         let actor = match credential.credential_id() {

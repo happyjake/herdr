@@ -61,7 +61,7 @@ const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PaneChangesCapture(Arc<OnceLock<Context>>);
+pub(crate) struct PaneChangesCapture(Arc<OnceLock<Context>>, Option<super::LookupAudit>);
 
 #[derive(Debug, Clone)]
 pub(super) struct Context {
@@ -186,6 +186,9 @@ impl PaneChangesCapture {
         family: Vec<FamilyPane>,
         written: super::WrittenFamily,
     ) {
+        if let Some(audit) = &self.1 {
+            audit.confirm(!table.private);
+        }
         let _ = self.0.set(Context {
             probe,
             cwd,
@@ -608,7 +611,16 @@ fn lookup_pane(
     pane_id: String,
     api_tx: &ApiRequestSender,
 ) -> Result<Context, PrepareError> {
-    let capture = PaneChangesCapture::default();
+    lookup_pane_with_audit(id, pane_id, api_tx, None)
+}
+
+fn lookup_pane_with_audit(
+    id: String,
+    pane_id: String,
+    api_tx: &ApiRequestSender,
+    audit: Option<super::LookupAudit>,
+) -> Result<Context, PrepareError> {
+    let capture = PaneChangesCapture(Default::default(), audit);
     let (respond_to, receive) = std::sync::mpsc::channel();
     api_tx
         .send(ApiRequestMessage {
@@ -639,9 +651,10 @@ pub(super) fn lookup_link_source(
     file_id: &str,
     api_tx: &ApiRequestSender,
     private: &mut Option<bool>,
+    audit: Option<super::LookupAudit>,
 ) -> Result<Option<super::FileLookup>, super::open::Failure> {
     use super::open::Failure;
-    let context = match lookup_pane(String::new(), pane_id.to_owned(), api_tx) {
+    let context = match lookup_pane_with_audit(String::new(), pane_id.to_owned(), api_tx, audit) {
         Ok(context) => context,
         Err(PrepareError::Api(_)) => {
             *private = Some(false);

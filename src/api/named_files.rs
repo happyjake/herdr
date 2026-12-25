@@ -41,6 +41,7 @@ pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(crate) use open::archive;
+pub(crate) use open::LookupAudit;
 pub(super) use open::CHUNK_BYTES;
 pub(super) use open::{handle_bytes, handle_chunk, handle_info, handle_open, handle_stat};
 pub(super) use open::{handle_entries, is_entry, unsupported_entry};

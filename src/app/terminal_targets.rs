@@ -42,9 +42,9 @@ impl App {
 
     /// Resolve the same target forms without probing directories for an
     /// ambiguity diagnostic.
-    pub(super) fn unique_terminal_pane(&self, target: &str) -> Option<crate::layout::PaneId> {
+    pub(super) fn unique_terminal_target(&self, target: &str) -> Option<TerminalTarget> {
         let mut matches = self.terminal_target_matches(target).into_iter();
-        let pane = matches.next()?.pane_id;
+        let pane = matches.next()?;
         matches.next().is_none().then_some(pane)
     }
 

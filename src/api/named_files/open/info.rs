@@ -64,7 +64,7 @@ pub(in crate::api) fn handle_info(
     let started = Instant::now();
     let state = &shared.access;
     let mut facts = OpenFacts::default();
-    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts.private);
+    let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts);
     let response = state
         .info(
             &params,

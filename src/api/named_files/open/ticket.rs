@@ -54,6 +54,7 @@ struct Registry {
 }
 
 struct Binding {
+    private: bool,
     pane_id: String,
     pane: Weak<PaneFiles>,
     file_id: String,
@@ -74,8 +75,13 @@ impl Binding {
             return Ok(None);
         };
         if let Some(api_tx) = &self.link_api {
-            return Ok(lookup(api_tx, &self.pane_id, &self.file_id, &mut None)?
-                .filter(|found| found.pane.ptr_eq(&self.pane)));
+            return Ok(lookup(
+                api_tx,
+                &self.pane_id,
+                &self.file_id,
+                &mut OpenFacts::default(),
+            )?
+            .filter(|found| found.pane.ptr_eq(&self.pane)));
         }
         match pane.lookup_for_open(&self.file_id) {
             None if is_entry(&self.file_id) => Err(Failure::EntryUnknown),
@@ -246,60 +252,59 @@ pub(in crate::api) fn handle_ticket(
     let state = &shared.access;
     let mut trace = OpenFacts::default();
     let generation = state.tickets.generation();
-    let listed = if params.ticket.is_none() || super::super::links::is_link(&params.file_id) {
-        lookup(api_tx, &params.pane_id, &params.file_id, &mut trace.private)
-    } else {
-        Ok(None)
-    };
     let result = match (shared.ticket_ttl_ms(), &params.version, &params.ticket) {
         (None, _, _) => Err(Failure::TicketRefused),
-        (Some(_), Some(version), None) => state.with_file(
-            shared,
-            || listed,
-            Some(version),
-            &mut trace,
-            |path, policy, mut opened, trace, listed| {
-                let prefix = opened.sniff_prefix()?;
-                let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
-                trace.kind = Some(if kind == PaneFileKind::Text {
-                    let file = state.file_info(path, policy, &opened)?;
-                    TextPreview::read(
-                        &id,
-                        path,
-                        file,
-                        &mut opened,
-                        prefix,
-                        None,
-                        &state.text_windows,
-                    )?
-                    .kind()
-                } else {
-                    kind
-                });
-                state.check_version(&opened.disk, version)?;
-                if !matches!(
-                    kind,
-                    PaneFileKind::Audio | PaneFileKind::Video | PaneFileKind::Image
-                ) {
-                    return Err(Failure::TicketRefused);
-                }
-                state.tickets.issue(
-                    &id,
-                    generation,
-                    Binding {
-                        pane_id: params.pane_id.clone(),
-                        pane: listed.pane,
-                        file_id: params.file_id.clone(),
-                        version: version.clone(),
-                        media_type,
+        (Some(_), Some(version), None) => {
+            let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut trace);
+            state.with_file(
+                shared,
+                || listed,
+                Some(version),
+                &mut trace,
+                |path, policy, mut opened, trace, listed| {
+                    let prefix = opened.sniff_prefix()?;
+                    let (kind, media_type) = media::ticket_kind(&prefix, path, &opened);
+                    trace.kind = Some(if kind == PaneFileKind::Text {
+                        let file = state.file_info(path, policy, &opened)?;
+                        TextPreview::read(
+                            &id,
+                            path,
+                            file,
+                            &mut opened,
+                            prefix,
+                            None,
+                            &state.text_windows,
+                        )?
+                        .kind()
+                    } else {
+                        kind
+                    });
+                    state.check_version(&opened.disk, version)?;
+                    if !matches!(
                         kind,
-                        credential: credential.clone(),
-                        link_api: (listed.scope == super::super::FileScope::Link)
-                            .then(|| api_tx.clone()),
-                    },
-                )
-            },
-        ),
+                        PaneFileKind::Audio | PaneFileKind::Video | PaneFileKind::Image
+                    ) {
+                        return Err(Failure::TicketRefused);
+                    }
+                    state.tickets.issue(
+                        &id,
+                        generation,
+                        Binding {
+                            private: trace.private.unwrap_or(true),
+                            pane_id: params.pane_id.clone(),
+                            pane: listed.pane,
+                            file_id: params.file_id.clone(),
+                            version: version.clone(),
+                            media_type,
+                            kind,
+                            credential: credential.clone(),
+                            link_api: (listed.scope == super::super::FileScope::Link)
+                                .then(|| api_tx.clone()),
+                        },
+                    )
+                },
+            )
+        }
         (Some(_), None, Some(ticket)) => {
             state.renew_ticket(&id, ticket, &params, shared, &mut trace)
         }
@@ -309,6 +314,9 @@ pub(in crate::api) fn handle_ticket(
     if !matches!((&params.version, &params.ticket), (None, Some(_)))
         || result.is_err() && super::super::links::is_link(&params.file_id)
     {
+        if trace.private.is_none() && trace.pending.is_none() {
+            let _ = lookup(api_tx, &params.pane_id, &params.file_id, &mut trace);
+        }
         state.trace.get_or_init(super::Trace::for_server).record(
             "ticket",
             &params.pane_id,
@@ -360,6 +368,7 @@ impl OpenState {
             })
             .ok_or(Failure::TicketUnknown)?;
         trace.kind = Some(binding.kind);
+        trace.private = Some(binding.private);
         // It hands over no content, so it makes no copy of an entry.
         let admitted = self.admit_file(
             shared,
@@ -454,7 +463,7 @@ fn open_ticket_with_admission<'a>(
         .map_err(|_| TicketReadError::Busy)?;
     let mut trace = OpenFacts {
         kind: Some(binding.kind),
-        private: binding.pane.upgrade().map(|pane| pane.private),
+        private: Some(binding.private),
         ..OpenFacts::default()
     };
     let file = (|| {
@@ -612,6 +621,7 @@ mod tests {
         let (pane, file_id) = registered_file(&path);
         let state = &shared.access;
         let binding = || Binding {
+            private: false,
             pane_id: "pane".into(),
             pane: Arc::downgrade(&pane),
             file_id: file_id.clone(),
@@ -744,6 +754,7 @@ mod tests {
         let (pane, id) = registered_file(&path);
         let state = &shared.access;
         let binding = Binding {
+            private: false,
             pane_id: "pane".into(),
             pane: Arc::downgrade(&pane),
             file_id: id,
@@ -785,6 +796,7 @@ mod tests {
                 "test",
                 tickets.generation(),
                 Binding {
+                    private: false,
                     pane_id: "pane".into(),
                     pane: Arc::downgrade(&pane),
                     file_id: "file".into(),
