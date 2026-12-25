@@ -218,20 +218,27 @@ impl ListOptions {
     }
 }
 
-enum Directory {
-    Native(PathBuf),
-    Windows { root: String, path: PathBuf },
+struct Directory {
+    native: Option<PathBuf>,
+    windows: Option<(String, PathBuf)>,
 }
 
 impl Directory {
     fn from_argument(value: &str) -> std::io::Result<Self> {
-        let path = crate::worktree::expand_tilde_path(value);
-        match Self::from_path(&path) {
-            Self::Native(path) if !path.has_root() && !super::target::is_remote() => {
-                Ok(Self::from_path(&std::env::current_dir()?.join(path)))
-            }
-            directory => Ok(directory),
+        let home_relative = value
+            .strip_prefix("~//")
+            .map(|rest| format!("~/{}", rest.trim_start_matches('/')));
+        let path = crate::worktree::expand_tilde_path(home_relative.as_deref().unwrap_or(value));
+        let directory = Self::from_path(&path);
+        if directory
+            .native
+            .as_ref()
+            .is_some_and(|path| !path.has_root())
+            && !super::target::is_remote()
+        {
+            return Ok(Self::from_path(&std::env::current_dir()?.join(path)));
         }
+        Ok(directory)
     }
 
     fn from_path(path: &Path) -> Self {
@@ -239,37 +246,44 @@ impl Directory {
             let bytes = text.as_bytes();
             let drive =
                 matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-            if drive || text.starts_with(r"\\") || text.starts_with("//") {
+            let explicit_windows = drive || text.starts_with(r"\\");
+            if explicit_windows || text.starts_with("//") {
                 let slashes = text.replace('\\', "/");
                 if let Some((root, tail)) = windows_root(&slashes, drive) {
-                    return Self::Windows {
-                        root: if drive {
-                            root.to_ascii_uppercase()
-                        } else {
-                            root.to_owned()
-                        },
-                        path: clean_path(Path::new(if tail.is_empty() { "/" } else { tail })),
+                    let root = if drive {
+                        root.to_ascii_uppercase()
+                    } else {
+                        root.to_owned()
+                    };
+                    return Self {
+                        native: (!explicit_windows).then(|| clean_path(path)),
+                        windows: Some((
+                            root,
+                            clean_path(Path::new(if tail.is_empty() { "/" } else { tail })),
+                        )),
                     };
                 }
             }
         }
-        Self::Native(clean_path(path))
+        Self {
+            native: Some(clean_path(path)),
+            windows: None,
+        }
     }
 
     fn contains(&self, candidate: &Path) -> bool {
-        match (self, Self::from_path(candidate)) {
-            (Self::Native(directory), Self::Native(path)) => {
-                path.has_root() == directory.has_root() && path.starts_with(directory)
-            }
-            (
-                Self::Windows { root, path },
-                Self::Windows {
-                    root: candidate_root,
-                    path: candidate,
-                },
-            ) => *root == candidate_root && candidate.starts_with(path),
-            _ => false,
+        let candidate = Self::from_path(candidate);
+        // Slash-only UNC spellings can be Unix paths. Compare native
+        // components first when both paths admit that interpretation.
+        if let (Some(directory), Some(path)) = (&self.native, &candidate.native) {
+            return path.has_root() == directory.has_root() && path.starts_with(directory);
         }
+        self.windows
+            .as_ref()
+            .zip(candidate.windows.as_ref())
+            .is_some_and(|((root, path), (candidate_root, candidate))| {
+                root == candidate_root && candidate.starts_with(path)
+            })
     }
 }
 
@@ -797,36 +811,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn list_cwd_treats_repeated_unix_root_separators_as_native() {
+        let response = json!({"result":{"panes":[
+            {"pane_id":"child","cwd":"/project/root/child"},
+            {"pane_id":"repeated-root","cwd":"//project/root/other"},
+            {"pane_id":"sibling","cwd":"/project/root-other/child"}
+        ]}});
+        for directory in ["//project/root", "/project/root"] {
+            let list = options(
+                ListKind::Pane,
+                "pane",
+                &["--cwd", directory, "--brief", "--fields", "pane_id"],
+            );
+            assert_eq!(
+                list.render(&mut response.clone()).unwrap().as_deref(),
+                Some("child\nrepeated-root\n"),
+                "{directory}"
+            );
+        }
+    }
+
+    #[test]
     fn forwarded_list_keeps_windows_shares_rooted_at_their_own_boundary() {
         use crate::api::client::ApiClient;
 
         crate::cli::target::with_test_client(ApiClient::local(), || {
-            let mut response = json!({"result":{"panes":[
+            let response = json!({"result":{"panes":[
                 {"pane_id":"child","cwd":r"\\host\share\child"},
+                {"pane_id":"other","cwd":"//host/share/other"},
                 {"pane_id":"sibling","cwd":r"\\host\share-other\child"},
                 {"pane_id":"same-path-on-client","cwd":std::env::current_dir().unwrap()}
             ]}});
-            let list = options(
-                ListKind::Pane,
-                "pane",
-                &[
-                    "--cwd",
-                    r"\\host\share\folder\..",
-                    "--brief",
-                    "--fields",
-                    "pane_id",
-                ],
-            );
-            assert_eq!(
-                list.render(&mut response).unwrap().as_deref(),
-                Some("child\n")
-            );
+            for directory in [r"\\host\share\folder\..", "//host/share/folder/.."] {
+                let list = options(
+                    ListKind::Pane,
+                    "pane",
+                    &["--cwd", directory, "--brief", "--fields", "pane_id"],
+                );
+                assert_eq!(
+                    list.render(&mut response.clone()).unwrap().as_deref(),
+                    Some("child\nother\n"),
+                    "{directory}"
+                );
+            }
             let list = options(
                 ListKind::Pane,
                 "pane",
                 &["--cwd", ".", "--brief", "--fields", "pane_id"],
             );
-            assert_eq!(list.render(&mut response).unwrap().as_deref(), Some(""));
+            assert_eq!(
+                list.render(&mut response.clone()).unwrap().as_deref(),
+                Some("")
+            );
         });
     }
 
@@ -862,28 +899,31 @@ mod tests {
         let Some(home) = crate::worktree::home_dir() else {
             return;
         };
+        let Some(outside_home) = home.parent() else {
+            return;
+        };
         let response = json!({"result":{"agents":[
             {"pane_id":"p1","cwd":home.join("project").join("child")},
             {"pane_id":"p2","cwd":home.join("project-other")},
+            {"pane_id":"outside-home","cwd":outside_home},
         ]}});
-        let list = options(
-            ListKind::Agent,
-            "agent",
-            &["--cwd", "~/project", "--brief", "--fields", "pane_id"],
-        );
-        assert_eq!(
-            list.render(&mut response.clone()).unwrap().as_deref(),
-            Some("p1\n")
-        );
-        let list = options(
-            ListKind::Agent,
-            "agent",
-            &["--cwd", "~", "--brief", "--fields", "pane_id"],
-        );
-        assert_eq!(
-            list.render(&mut response.clone()).unwrap().as_deref(),
-            Some("p1\np2\n")
-        );
+        for (directory, expected) in [
+            ("~/project", "p1\n"),
+            ("~//project", "p1\n"),
+            ("~", "p1\np2\n"),
+            ("~//", "p1\np2\n"),
+        ] {
+            let list = options(
+                ListKind::Agent,
+                "agent",
+                &["--cwd", directory, "--brief", "--fields", "pane_id"],
+            );
+            assert_eq!(
+                list.render(&mut response.clone()).unwrap().as_deref(),
+                Some(expected),
+                "{directory}"
+            );
+        }
         #[cfg(windows)]
         {
             let list = options(

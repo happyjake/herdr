@@ -111,7 +111,12 @@ fn pane_list_and_history_cli_dispatch_preserve_their_output_contracts() {
 
     let base = unique_test_dir();
     let config_home = base.join("config");
-    let config = config_home.join("herdr-dev");
+    let app_dir = if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    };
+    let config = config_home.join(app_dir);
     fs::create_dir_all(&config).unwrap();
     let event = json!({"type":"pane_closed","pane":"closed-pane","at":42,"session":null});
     fs::write(config.join("logbook.jsonl"), format!("{event}\n")).unwrap();
