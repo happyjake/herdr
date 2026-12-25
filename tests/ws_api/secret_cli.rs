@@ -476,7 +476,7 @@ fn a_save_refuses_a_non_utf8_resolved_path_before_requesting_a_value() {
         &fixture,
         2,
         "",
-        "herdr: cannot save in .env.link: the file is not UTF-8\n",
+        "herdr: cannot save in .env.link: the path is not UTF-8\n",
     );
     assert!(record_entries(&mut fixture.ws()).is_empty());
 }
