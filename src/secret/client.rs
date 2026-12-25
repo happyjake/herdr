@@ -10,7 +10,7 @@ use crate::api::schema::{
     PasswordRequestAskParams, PasswordRequestRunParams, PasswordRequestSaveParams,
     PasswordRequestSecretParams,
 };
-use crate::askpass::{open_request, request_password, say, Call};
+use crate::askpass::{open_request, request_password, Call};
 use crate::password_request::Password;
 
 pub(crate) use crate::api::schema::SecretKind as Kind;
@@ -51,10 +51,10 @@ pub(crate) fn ask(ask: &Ask<'_>) -> Result<Password, Failure> {
         socket,
         &params,
         |limit| {
-            say(&format!(
+            format!(
                 "herdr: waiting for a person to enter {}{steps} (up to {limit})",
                 ask.name
-            ))
+            )
         },
         Ok,
     )
@@ -130,6 +130,7 @@ impl Ask<'_> {
 mod tests {
     use super::*;
     use std::io::{self, BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::process::{Command, Output};
@@ -204,6 +205,18 @@ mod tests {
                 }
             })).unwrap();
         }
+
+        fn answer(&self, mut stream: UnixStream, request: &Value) {
+            let id = &request["id"];
+            let opened = json!({"id": id, "result": {
+                "type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600,
+            }});
+            let ended = json!({"id": id, "result": {
+                "type": "password_request_ended", "request_id": "pr_fixture",
+                "outcome": "answered", "password": marker(&self.path),
+            }});
+            writeln!(stream, "{opened}\n{ended}").unwrap();
+        }
     }
 
     impl Drop for Socket {
@@ -236,36 +249,90 @@ mod tests {
 
     #[test]
     fn answer_is_returned_from_the_held_connection() {
-        let socket = Socket::new();
-        std::thread::scope(|scope| {
-            let child = scope.spawn(|| socket.child("run").output().unwrap());
-            socket.pong(true);
-            let (mut stream, request) = socket.request();
-            assert_eq!(request["method"], "password_request.ask");
-            assert_eq!(
-                request["params"],
-                json!({"prompt": "", "secret": {
+        for (mode, claim, waiting_for) in [
+            (
+                "run",
+                json!({
                     "kind": "code", "name": "APP_CODE", "purpose": "sign in", "step": 1, "steps": 2,
                     "run": {"path": "/usr/bin/true", "argv": ["true", "two words"], "cwd": "/"}
-                }})
+                }),
+                "APP_CODE (1 of 2)",
+            ),
+            (
+                "save",
+                json!({
+                    "kind": "key", "name": "APP_KEY", "purpose": "sign in",
+                    "save": {"file": "/project/.env", "project": "/project", "replaces": false, "creates": true}
+                }),
+                "APP_KEY",
+            ),
+        ] {
+            let socket = Socket::new();
+            std::thread::scope(|scope| {
+                let child = scope.spawn(|| socket.child(mode).output().unwrap());
+                socket.pong(true);
+                let (stream, request) = socket.request();
+                assert_eq!(request["method"], "password_request.ask");
+                assert_eq!(request["params"], json!({"prompt": "", "secret": claim}));
+                socket.answer(stream, &request);
+                let output = child.join().unwrap();
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(&marker(&socket.path)));
+                check_child(
+                    output,
+                    &format!(
+                        "herdr: waiting for a person to enter {waiting_for} (up to 10 minutes)\n"
+                    ),
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn answer_is_returned_when_stderr_cannot_accept_the_notice() {
+        let socket = Socket::new();
+        let output = std::thread::scope(|scope| {
+            let (reader, mut writer) = io::pipe().unwrap();
+            let fd = writer.as_raw_fd();
+            // SAFETY: fd is the write descriptor of a private pipe.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                0
             );
-            let id = &request["id"];
-            let opened = json!({"id": id, "result": {
-                "type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600,
-            }});
-            let ended = json!({"id": id, "result": {
-                "type": "password_request_ended", "request_id": "pr_fixture",
-                "outcome": "answered", "password": marker(&socket.path),
-            }});
-            writeln!(stream, "{opened}\n{ended}").unwrap();
-            drop(stream);
-            let output = child.join().unwrap();
-            assert!(!String::from_utf8_lossy(&output.stdout).contains(&marker(&socket.path)));
-            check_child(
-                output,
-                "herdr: waiting for a person to enter APP_CODE (1 of 2) (up to 10 minutes)\n",
-            );
+            for bytes in [&[0; 512][..], &[0][..]] {
+                loop {
+                    match writer.write(bytes) {
+                        Ok(count) => assert_eq!(count, bytes.len()),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("fill stderr pipe: {error}"),
+                    }
+                }
+            }
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+            let monitor = writer.try_clone().unwrap();
+            // Filling a pipe can set kernel-maintained status bits on macOS.
+            let filled_flags = unsafe { libc::fcntl(monitor.as_raw_fd(), libc::F_GETFL) };
+            assert_eq!(filled_flags & libc::O_NONBLOCK, 0);
+            let (done, finished) = std::sync::mpsc::sync_channel(1);
+            let fixture = &socket;
+            scope.spawn(move || {
+                let output = fixture.child("run").stderr(writer).output().unwrap();
+                let _ = done.send(output);
+            });
+            socket.pong(true);
+            let (stream, request) = socket.request();
+            assert_eq!(request["method"], "password_request.ask");
+            socket.answer(stream, &request);
+            let output = finished.recv_timeout(Duration::from_secs(2));
+            let restored = unsafe { libc::fcntl(monitor.as_raw_fd(), libc::F_GETFL) };
+            // Release a blocked child before joining it if the notice regresses.
+            drop(reader);
+            let output = output.expect("client blocked on an undrained stderr");
+            assert_eq!(restored, filled_flags);
+            output
         });
+        check_child(output, "");
     }
 
     fn marker(socket: &Path) -> String {
@@ -279,13 +346,14 @@ mod tests {
     #[ignore = "run with a private Unix socket"]
     fn ask_child() {
         let mode = std::env::var("HERDR_TEST_SECRET_MODE").unwrap();
+        let run = mode == "run";
         let argv = ["true".into(), "two words".into()];
         let result = ask(&Ask {
-            kind: if mode == "old" { Kind::Key } else { Kind::Code },
-            name: "APP_CODE",
+            kind: if run { Kind::Code } else { Kind::Key },
+            name: if run { "APP_CODE" } else { "APP_KEY" },
             purpose: Some("sign in"),
-            step: (mode != "old").then_some((1, 2)),
-            target: if mode == "old" {
+            step: run.then_some((1, 2)),
+            target: if !run {
                 Target::Save {
                     file: Path::new("/project/.env"),
                     project: Path::new("/project"),
