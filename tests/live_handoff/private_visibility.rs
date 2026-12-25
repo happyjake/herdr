@@ -1032,3 +1032,158 @@ fn workspace_close_events_keep_visible_numbers_and_focus() {
     drop(f);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn public_workspace_local_operations_keep_desk_on_private_pane() {
+    let home = std::env::temp_dir().join(format!("focuskeep{}", std::process::id()));
+    let mut f = Fixture::start(&home, unused_local_port());
+    let mut owner = device(f.address, TOKEN, true);
+    let mut opted = device(f.address, TOKEN, true);
+    let sub = json!({"subscriptions":[
+        {"type":"workspace.focused"},
+        {"type":"tab.focused"},
+        {"type":"pane.focused"},
+        {"type":"workspace.renamed"}
+    ]});
+    assert_ok(device_call(&mut opted, "events.subscribe", sub));
+
+    let w1 = device_call(
+        &mut owner,
+        "workspace.create",
+        json!({"cwd":home,"focus":true}),
+    )["result"]["workspace"]["workspace_id"]
+        .clone();
+    let p1 = device_call(&mut owner, "pane.list", json!({"workspace_id":w1}))["result"]["panes"][0]
+        ["pane_id"]
+        .clone();
+    let priv_spawn = device_call(
+        &mut owner,
+        "pane.spawn_private",
+        json!({"key":"fixture","cwd":home,"focus":true}),
+    )["result"]
+        .clone();
+    let p_priv = priv_spawn["pane_id"].clone();
+
+    // Drain initial focus events up to a rename barrier.
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.rename",
+        json!({"workspace_id":w1,"label":"ready"}),
+    ));
+    let drain_until_rename = |ws: &mut WebSocket<TcpStream>| {
+        let mut events = Vec::new();
+        loop {
+            if let Message::Text(text) = ws.read().unwrap() {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["event"] == "workspace_renamed" {
+                    break events;
+                }
+                events.push(v);
+            }
+        }
+    };
+    let _ = drain_until_rename(&mut opted);
+
+    // 1. Single-pane zoom from public caller reports unchanged and keeps Desk on p_priv.
+    let zoom_single = f.local("pane.zoom", json!({"mode":"on"}));
+    assert_eq!(
+        zoom_single["result"]["zoom"]["changed"], false,
+        "{zoom_single}"
+    );
+    assert_eq!(
+        zoom_single["result"]["zoom"]["focus_changed"], false,
+        "{zoom_single}"
+    );
+    assert_eq!(
+        zoom_single["result"]["zoom"]["reason"], "single_pane",
+        "{zoom_single}"
+    );
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+
+    // Split w1 with focus=false so w1 has [p1, p2] while Desk stays on p_priv.
+    let p2 = f.local(
+        "pane.split",
+        json!({"target_pane_id":p1,"direction":"right","focus":false}),
+    )["result"]["pane"]["pane_id"]
+        .clone();
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+
+    // 2. pane.zoom on p1 keeps Desk on p_priv and reports focus_changed=false.
+    let zoom_on = f.local("pane.zoom", json!({"pane_id":p1,"mode":"on"}));
+    assert_eq!(zoom_on["result"]["zoom"]["zoom_changed"], true, "{zoom_on}");
+    assert_eq!(
+        zoom_on["result"]["zoom"]["focus_changed"], false,
+        "{zoom_on}"
+    );
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+    assert_ok(f.local("pane.zoom", json!({"pane_id":p1,"mode":"off"})));
+
+    // 3. pane.focus_direction inside w1 moves to p2 there, keeps Desk on p_priv.
+    let dir = f.local("pane.focus_direction", json!({"direction":"right"}));
+    assert_eq!(dir["result"]["focus"]["changed"], true, "{dir}");
+    assert_eq!(dir["result"]["focus"]["focused_pane_id"], p2, "{dir}");
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+
+    // 4. pane.swap inside w1 keeps Desk on p_priv.
+    let swap = f.local(
+        "pane.swap",
+        json!({"source_pane_id":p2,"target_pane_id":p1}),
+    );
+    assert_eq!(swap["result"]["swap"]["changed"], true, "{swap}");
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+
+    // 5. layout.apply replacing w1's active tab with focus=false keeps Desk on p_priv.
+    let t1 = f.local("tab.list", json!({"workspace_id":w1}))["result"]["tabs"][0]["tab_id"].clone();
+    let applied = f.local(
+        "layout.apply",
+        json!({"tab_id":t1,"root":{"type":"pane"},"focus":false}),
+    );
+    assert_ok(applied.clone());
+    let p_new = applied["result"]["layout"]["root"]["pane_id"].clone();
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_priv
+    );
+    assert_eq!(
+        f.local("pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_new
+    );
+
+    assert_ok(device_call(
+        &mut owner,
+        "workspace.rename",
+        json!({"workspace_id":w1,"label":"before-explicit"}),
+    ));
+    let opt_events = drain_until_rename(&mut opted);
+    assert!(
+        opt_events.is_empty(),
+        "opted-in caller should not see focus leave private pane: {opt_events:?}"
+    );
+
+    // 6. Explicit pane.focus still moves Desk off p_priv.
+    assert_ok(f.local("pane.focus", json!({"pane_id":p_new})));
+    assert_eq!(
+        device_call(&mut owner, "pane.current", json!({}))["result"]["pane"]["pane_id"],
+        p_new
+    );
+
+    assert_ok(f.local("server.stop", json!({})));
+    f.server.child.wait().unwrap();
+    drop(f);
+    fs::remove_dir_all(home).unwrap();
+}

@@ -812,10 +812,16 @@ impl App {
             .is_none()
             .then_some(PaneFocusDirectionReason::NoNeighbor);
 
+        let keep_desk = self.keeps_private_desk_focus(ws_idx);
         if let Some(target_pane_id) = target {
-            self.state.focus_pane_in_workspace(ws_idx, target_pane_id);
-            self.state.switch_workspace_tab(ws_idx, tab_idx);
-            self.state.mode = crate::app::Mode::Terminal;
+            if keep_desk {
+                self.state
+                    .focus_pane_inside_workspace(ws_idx, target_pane_id);
+            } else {
+                self.state.focus_pane_in_workspace(ws_idx, target_pane_id);
+                self.state.switch_workspace_tab(ws_idx, tab_idx);
+                self.state.mode = crate::app::Mode::Terminal;
+            }
         }
         let focused_pane_id = self
             .state
@@ -995,6 +1001,7 @@ impl App {
             (ws_idx, tab_idx, source_pane_id, target_pane_id, reason)
         };
 
+        let keep_desk = self.keeps_private_desk_focus(ws_idx);
         let mut changed = false;
         if reason.is_none() {
             if let Some(target_pane_id) = target_pane_id {
@@ -1008,9 +1015,18 @@ impl App {
                     changed = tab.layout.swap_panes(source_pane_id, target_pane_id);
                     tab.layout.focus_pane(source_pane_id);
                     if changed {
-                        self.state.switch_workspace_tab(ws_idx, tab_idx);
-                        self.state
-                            .record_pane_focus_change(previous_focus, ws_idx, source_pane_id);
+                        if keep_desk {
+                            if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
+                                ws.switch_tab(tab_idx);
+                            }
+                        } else {
+                            self.state.switch_workspace_tab(ws_idx, tab_idx);
+                            self.state.record_pane_focus_change(
+                                previous_focus,
+                                ws_idx,
+                                source_pane_id,
+                            );
+                        }
                         self.state.mark_session_dirty();
                         self.schedule_session_save();
                     }
@@ -1570,13 +1586,19 @@ impl App {
             PaneZoomMode::On => PaneZoomCommand::On,
             PaneZoomMode::Off => PaneZoomCommand::Off,
         };
-        let Some(outcome) = self.state.apply_pane_zoom(ws_idx, pane_id, command) else {
+        let keep_desk = self.keeps_private_desk_focus(ws_idx);
+        let Some(outcome) = self
+            .state
+            .apply_pane_zoom_with_scope(ws_idx, pane_id, command, keep_desk)
+        else {
             return pane_not_found(id, &pane_public_id);
         };
         if outcome.changed || outcome.focus_changed {
             self.schedule_session_save();
         }
-        self.state.mode = crate::app::Mode::Terminal;
+        if !keep_desk {
+            self.state.mode = crate::app::Mode::Terminal;
+        }
         let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) else {
             return encode_error(id, "pane_layout_unavailable", "pane layout unavailable");
         };

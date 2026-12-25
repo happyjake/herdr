@@ -308,6 +308,22 @@ impl AppState {
         }
         false
     }
+
+    pub(crate) fn focus_pane_inside_workspace(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        let Some(ws) = self.workspaces.get_mut(ws_idx) else {
+            return false;
+        };
+        let Some(tab_idx) = ws.find_tab_index_for_pane(pane_id) else {
+            return false;
+        };
+        if ws.active_tab == tab_idx && ws.focused_pane_id() == Some(pane_id) {
+            return false;
+        }
+        ws.switch_tab(tab_idx);
+        ws.tabs[tab_idx].layout.focus_pane(pane_id);
+        self.mark_session_dirty();
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,17 +1201,32 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_pane_zoom(
         &mut self,
         ws_idx: usize,
         pane_id: PaneId,
         command: PaneZoomCommand,
     ) -> Option<PaneZoomOutcome> {
+        self.apply_pane_zoom_with_scope(ws_idx, pane_id, command, false)
+    }
+
+    pub(crate) fn apply_pane_zoom_with_scope(
+        &mut self,
+        ws_idx: usize,
+        pane_id: PaneId,
+        command: PaneZoomCommand,
+        keep_active_workspace: bool,
+    ) -> Option<PaneZoomOutcome> {
         let tab_idx = self
             .workspaces
             .get(ws_idx)?
             .find_tab_index_for_pane(pane_id)?;
-        let focus_changed = self.focus_pane_in_workspace(ws_idx, pane_id);
+        let focus_changed = if keep_active_workspace {
+            self.focus_pane_inside_workspace(ws_idx, pane_id)
+        } else {
+            self.focus_pane_in_workspace(ws_idx, pane_id)
+        };
         let tab = self
             .workspaces
             .get_mut(ws_idx)

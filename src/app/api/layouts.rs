@@ -82,6 +82,7 @@ impl App {
                 .custom_name
                 .clone()
         });
+        let keep_desk = !params.focus && self.keeps_private_desk_focus(ws_idx);
         let replace_was_active = replace_target.is_some_and(|(target_ws, target_tab)| {
             self.request_active_workspace() == Some(target_ws)
                 && self
@@ -211,9 +212,14 @@ impl App {
             return encode_error(id, "layout_apply_failed", "new layout tab disappeared");
         };
 
-        if params.focus || replace_was_active {
+        if params.focus || (replace_was_active && !keep_desk) {
             self.state.switch_workspace_tab(ws_idx, new_tab_idx);
             self.state.mode = Mode::Terminal;
+        } else if replace_was_active {
+            if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
+                ws.switch_tab(new_tab_idx);
+            }
+            self.state.mark_session_dirty();
         }
         self.schedule_session_save();
         if let Some(tab) = self.tab_info(ws_idx, new_tab_idx) {

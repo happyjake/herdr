@@ -125,6 +125,17 @@ impl App {
             .or_else(|| self.visible_workspaces().next().map(|(idx, _)| idx))
     }
 
+    /// A caller that cannot see the private pane on the desk's screen asked for
+    /// something inside the workspace it takes for the focused one.
+    pub(crate) fn keeps_private_desk_focus(&self, ws_idx: usize) -> bool {
+        self.has_hidden_workspaces()
+            && self
+                .state
+                .active
+                .is_some_and(|idx| self.state.is_private(idx))
+            && self.request_active_workspace() == Some(ws_idx)
+    }
+
     pub(crate) fn parse_tab_id(&self, id: &str) -> Option<(usize, usize)> {
         if let Some(rest) = id.strip_prefix("t_") {
             let (ws_raw, tab_raw) = rest.rsplit_once('_')?;
