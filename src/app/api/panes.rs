@@ -2755,13 +2755,16 @@ impl App {
                 self.shutdown_detached_terminal_runtimes();
             }
             self.schedule_session_save();
-            self.emit_event(EventEnvelope {
-                event: EventKind::PaneClosed,
-                data: EventData::PaneClosed {
-                    pane_id: public_pane_id,
-                    workspace_id: workspace_id.clone(),
+            self.publish_event(
+                EventEnvelope {
+                    event: EventKind::PaneClosed,
+                    data: EventData::PaneClosed {
+                        pane_id: public_pane_id,
+                        workspace_id: workspace_id.clone(),
+                    },
                 },
-            });
+                !workspace_snapshot.private,
+            );
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {

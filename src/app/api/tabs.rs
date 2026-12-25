@@ -261,13 +261,16 @@ impl App {
             self.state.close_selected_workspace_with(Some(by), None);
             self.state.retire_pane_records(pane_ids);
             self.shutdown_detached_terminal_runtimes();
-            self.emit_event(EventEnvelope {
-                event: EventKind::TabClosed,
-                data: EventData::TabClosed {
-                    tab_id,
-                    workspace_id: workspace_id.clone(),
+            self.publish_event(
+                EventEnvelope {
+                    event: EventKind::TabClosed,
+                    data: EventData::TabClosed {
+                        tab_id,
+                        workspace_id: workspace_id.clone(),
+                    },
                 },
-            });
+                !workspace.private,
+            );
             self.emit_event(EventEnvelope {
                 event: EventKind::WorkspaceClosed,
                 data: EventData::WorkspaceClosed {

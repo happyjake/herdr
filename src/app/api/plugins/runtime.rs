@@ -123,6 +123,9 @@ impl App {
             let _installation_lease = installation_lease;
             let child =
                 crate::plugin_command::command_for_argv_in_dir(&program, &args, &plugin_root)
+                    .env_remove("HERDR_WORKSPACE_ID")
+                    .env_remove("HERDR_TAB_ID")
+                    .env_remove("HERDR_PANE_ID")
                     .envs(env)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -226,6 +229,9 @@ impl App {
         // Password requests are exposed to API clients only.
         use crate::api::schema::EventData;
         let mut hook_event = event.clone();
+        if !self.plugin_event_visible(&mut hook_event.data) {
+            return;
+        }
         match &mut hook_event.data {
             EventData::PaneCreated { pane } | EventData::PaneUpdated { pane } => {
                 pane.password_requests.clear();
@@ -237,7 +243,7 @@ impl App {
             _ => {}
         }
         let event_json = serde_json::to_string(&hook_event).ok();
-        let context = self.plugin_context_for_event(event, event_name);
+        let context = self.plugin_context_for_event(&hook_event, event_name);
         for plugin in plugins {
             for hook in plugin.events.clone() {
                 if hook.on != event_name {
