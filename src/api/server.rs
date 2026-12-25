@@ -534,7 +534,7 @@ fn attach_request_peer(method: &mut Method, stream: &LocalStream) -> Option<supe
     // The first child can report as soon as it starts, before the app publishes its workspace.
     let private_report = method.operation().privacy
         == super::schema::operations::Privacy::OwnReport
-        && super::private_panes::held();
+        && super::private_panes::live();
     let slot = match method {
         Method::TabCreate(params) => Some(&mut params.peer),
         Method::PaneSplit(params) => Some(&mut params.peer),
@@ -2289,11 +2289,9 @@ mod tests {
         assert_eq!(response["result"]["type"], "pong");
     }
 
-    #[test]
-    fn first_private_report_keeps_its_peer_before_workspace_registration() {
-        let (mut client, server, path) = local_stream_pair("first-report");
+    fn caller_of_metadata_report(name: &str) -> crate::api::Caller {
+        let (mut client, server, path) = local_stream_pair(name);
         let (api_tx, mut api_rx) = crate::api::request_channel();
-        let _private = super::super::private_panes::PrivatePane::test_new();
         client
             .write_all(b"{\"id\":\"report\",\"method\":\"pane.report_metadata\",\"params\":{\"pane_id\":\"w1:p1\",\"source\":\"test\"}}\n")
             .unwrap();
@@ -2315,9 +2313,31 @@ mod tests {
             .unwrap();
         connection.join().unwrap();
         fs::remove_file(path).unwrap();
-        assert!(
-            matches!(caller, crate::api::Caller::Local(Some(peer)) if peer.pid == std::process::id())
-        );
+        caller
+    }
+
+    #[test]
+    fn a_report_carries_its_sender_only_while_a_private_pane_is_live() {
+        use crate::api::Caller;
+
+        assert!(matches!(
+            caller_of_metadata_report("report-before"),
+            Caller::Local(None)
+        ));
+        // The first child can report before its workspace is registered.
+        let private = super::super::private_panes::PrivatePane::test_new();
+        let copy = private.clone();
+        drop(private);
+        assert!(matches!(
+            caller_of_metadata_report("report-during"),
+            Caller::Local(Some(peer)) if peer.pid == std::process::id()
+        ));
+        drop(copy);
+        assert!(matches!(
+            caller_of_metadata_report("report-after"),
+            Caller::Local(None)
+        ));
+        assert!(super::super::private_panes::held());
     }
 
     #[test]

@@ -1085,10 +1085,12 @@ impl AppState {
             .as_ref()
             .filter(|_| left_private)
             .and_then(|last| {
-                self.workspaces
-                    .iter()
-                    .filter(|ws| !ws.is_private())
-                    .position(|ws| ws.id == *last)
+                let selected = self.workspaces.get(self.selected).map(|ws| &ws.id);
+                let mut public = self.workspaces.iter().filter(|ws| !ws.is_private());
+                public
+                    .clone()
+                    .position(|ws| Some(&ws.id) == selected)
+                    .or_else(|| public.position(|ws| ws.id == *last))
             });
         self.retire_pane_records(pane_ids);
         self.retire_starters(closing_starters);

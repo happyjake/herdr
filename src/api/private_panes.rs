@@ -295,11 +295,35 @@ pub(crate) fn held() -> bool {
     HELD.load(std::sync::atomic::Ordering::Acquire)
 }
 
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a private pane stands or is starting. Requests skip the work of
+/// hiding one while none does.
+pub(crate) fn live() -> bool {
+    LIVE.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+struct Live;
+
+impl Live {
+    fn new() -> std::sync::Arc<Self> {
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        std::sync::Arc::new(Self)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PrivatePane {
     pub(crate) rig: PrivateRig,
     pub(crate) instance: String,
     pub(crate) public_instance: String,
+    _live: std::sync::Arc<Live>,
 }
 
 impl PrivatePane {
@@ -328,6 +352,7 @@ impl PrivatePane {
             rig,
             instance: instance.to_owned(),
             public_instance: format!("{digest:x}"),
+            _live: Live::new(),
         }
     }
 }

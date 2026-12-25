@@ -90,7 +90,7 @@ impl App {
 
     pub(crate) fn has_hidden_workspaces(&self) -> bool {
         self.public_request
-            && crate::api::private_panes::held()
+            && crate::api::private_panes::live()
             && self
                 .state
                 .workspaces
@@ -313,6 +313,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn closing_a_group_behind_a_private_workspace_moves_public_focus_like_an_ordinary_close() {
+        for seen in ["parent", "linked"] {
+            let next = |names: &[&str]| {
+                let mut app = app_with(names);
+                let at = |id: &str| names.iter().position(|name| *name == id).unwrap();
+                app.state.switch_workspace(at(seen));
+                if names.contains(&"private") {
+                    app.state.switch_workspace(at("private"));
+                }
+                app.state.selected = at("parent");
+                app.state
+                    .close_workspaces_with(vec![at("parent"), at("linked")], None, None);
+                seen_focus(&mut app)
+            };
+            let ordinary = next(&["parent", "linked", "b", "c"]);
+            assert_eq!(ordinary.as_deref(), Some("b"));
+            for names in [
+                ["private", "parent", "linked", "b", "c"],
+                ["parent", "private", "linked", "b", "c"],
+                ["parent", "linked", "b", "c", "private"],
+            ] {
+                assert_eq!(next(&names), ordinary, "{seen} in {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_hidden_once_the_last_private_workspace_closed() {
+        let mut app = app_with(&["a", "private"]);
+        assert!(app.with_public_view(true, |app| app.has_hidden_workspaces()));
+        assert!(crate::api::private_panes::live());
+        app.state.close_workspaces_with(vec![1], None, None);
+        assert!(!app.with_public_view(true, |app| app.has_hidden_workspaces()));
+        assert!(!crate::api::private_panes::live());
+        assert!(crate::api::private_panes::held());
     }
 
     #[test]
