@@ -1254,6 +1254,43 @@ passes through unfamiliar words in `asks`, `outcome`, `with`, and `by.tier`.
 It keeps the current record and one older generation, each up to 5 MiB with
 mode 0600 on Unix. The record contains neither the password nor its length.
 
+#### Requests from `herdr secret`
+
+Check for `pong.capabilities.secret_requests: true` before sending the
+`secret` form of `password_request.ask` on a dedicated local socket.
+
+```json
+{"prompt":"","secret":{"kind":"key","name":"APP_KEY","purpose":"Install dependencies","step":1,"steps":2,"run":{"path":"/usr/bin/make","argv":["make","setup"],"cwd":"/project"}}}
+```
+
+Use exactly one target. For `run`, send the resolved absolute executable
+`path`, the full UTF-8 `argv` including its first word, and the absolute
+working directory `cwd`. For `save`, send an absolute `file` under its
+absolute `project` directory, with boolean `replaces` and `creates` fields.
+`replaces` means a line for this name already exists and `creates` means
+the file is new.
+
+`kind` is `key`, `password`, or `code`. A code can only be used with `run`.
+`name` matches `[A-Za-z_][A-Za-z0-9_]{0,63}`. Optional `purpose` has
+1 to 200 characters. Include `step` and `steps` together for multi-value
+runs only, with `steps` from 2 to 5 and `step` from 1 through `steps`.
+Malformed claims return `invalid_params`. The server checks the executable
+of the socket peer and returns `password_request_caller` when it cannot
+identify it as its own. It places that peer in a pane and uses the usual held
+replies with a lifetime of 600 seconds.
+
+The pane and record project `checked: true`, the requested kind in `asks`,
+an empty `prompt`, and a `requester` with `program: "herdr"`, its path, and
+`system: false`. The agent's claim includes `secret.name` and any supplied
+`purpose`. The projection also carries `step` and `steps` when supplied.
+The `run` projection carries `path` and `cwd`, and
+the enclosing `command` shows argv joined by spaces under the usual display
+limit. The `save` projection shows `file` relative to `project` and both
+booleans. Projected paths abbreviate the home directory as `~`, and the
+display escapes control and direction characters in paths and purpose.
+`again` is omitted. An answered save request records delivery of the
+value to the caller.
+
 The server gives each WebSocket message up to five seconds to write. For a
 message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded
 up. A 1 MiB message has a 21-second budget. A write that runs out of time

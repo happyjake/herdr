@@ -2169,6 +2169,7 @@ mod tests {
             &tx,
             Some(ServerCapabilities {
                 password_requests: false,
+                secret_requests: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,

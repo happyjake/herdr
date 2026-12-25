@@ -1,5 +1,6 @@
 //! Runtime-only requests tied to a local helper connection and a terminal.
 
+mod claim;
 mod record;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod requester;
@@ -17,6 +18,9 @@ use crate::ipc::{poll_local_stream_read, LocalStream, LocalStreamRead};
 use crate::platform::password_request::ProcessIdentity;
 use crate::terminal::TerminalId;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use claim::local::Claim;
+pub use claim::SecretRequestInfo;
 pub use record::RecordEntry;
 pub(crate) use record::{Record, RecordPageError, RecordPane};
 pub(crate) use secret::{wipe, Password, SecretBytes};
@@ -51,6 +55,8 @@ pub struct RequestFacts {
     pub command_cut: bool,
     #[serde(default, skip_serializing_if = "super::api::schema::is_false")]
     pub far: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<SecretRequestInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -86,7 +92,7 @@ pub(crate) struct Judgment {
     pub(crate) caller: ProcessIdentity,
     facts: RequestFacts,
     prompt: String,
-    prompt_digest: [u8; 32],
+    prompt_digest: Option<[u8; 32]>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -108,7 +114,7 @@ pub(crate) fn judge_requester(
         caller,
         facts: requester::judge(&observed, prompt),
         prompt: requester::display_prompt(prompt),
-        prompt_digest: Sha256::digest(prompt.as_bytes()).into(),
+        prompt_digest: Some(Sha256::digest(prompt.as_bytes()).into()),
     })
 }
 
@@ -184,7 +190,7 @@ pub(crate) struct OpenRequest {
     peer: ProcessIdentity,
     caller: ProcessIdentity,
     deadline: Duration,
-    prompt_digest: [u8; 32],
+    prompt_digest: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -255,7 +261,8 @@ impl Requests {
                 prompt,
                 asked_at,
                 ends_at: asked_at + lifetime.as_secs(),
-                again: self.answered.contains(&(caller, prompt_digest)),
+                again: prompt_digest
+                    .is_some_and(|digest| self.answered.contains(&(caller, digest))),
                 read: false,
             },
             peer: ask.peer,
@@ -303,9 +310,8 @@ impl Requests {
         let mut request = self.open.remove(index);
         let outcome = request.deliver(outcome, password);
         request.close_reply();
-        if outcome == Outcome::Answered {
-            self.answered
-                .insert((request.caller, request.prompt_digest));
+        if let (Outcome::Answered, Some(digest)) = (outcome, request.prompt_digest) {
+            self.answered.insert((request.caller, digest));
         }
         self.record.append(RecordEntry::ended(
             request.info,
@@ -567,6 +573,7 @@ mod tests {
                         command: None,
                         command_cut: false,
                         far: false,
+                        secret: None,
                     },
                     prompt: String::new(),
                     asked_at: 1,
@@ -577,7 +584,7 @@ mod tests {
                 peer,
                 caller: peer,
                 deadline: request_time().unwrap() + request_lifetime(program),
-                prompt_digest: [0; 32],
+                prompt_digest: Some([0; 32]),
             });
         }
         let projected = requests.for_terminal(terminal.as_str());

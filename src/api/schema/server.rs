@@ -279,6 +279,9 @@ pub struct ServerCapabilities {
     /// Supports connection-scoped password requests and WebSocket answers.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub password_requests: bool,
+    /// Supports the checked `secret` form of `password_request.ask`.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub secret_requests: bool,
     /// Pane input timestamps and `preserve_activity` on agent.prompt, pane.send_text
     /// and pane.send_input. Clients must omit the flag without this capability.
     #[serde(default)]

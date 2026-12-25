@@ -2412,6 +2412,7 @@ fn success_response_round_trips() {
             build_committed_at: std::num::NonZeroU64::new(1700000000),
             capabilities: Some(ServerCapabilities {
                 password_requests: false,
+                secret_requests: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,

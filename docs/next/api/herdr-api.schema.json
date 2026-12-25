@@ -1388,6 +1388,16 @@
             "requester": {
               "$ref": "#/schemas/event/$defs/Requester"
             },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/SecretRequestInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "unknown": {
               "items": {
                 "type": "string"
@@ -1442,6 +1452,100 @@
           "required": [
             "program",
             "system"
+          ],
+          "type": "object"
+        },
+        "SecretRequestInfo": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/SecretRunInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "save": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/SecretSaveInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "step": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "SecretRunInfo": {
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        "SecretSaveInfo": {
+          "properties": {
+            "creates": {
+              "type": "boolean"
+            },
+            "file": {
+              "description": "File path relative to the project directory.",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "replaces": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "file",
+            "project",
+            "replaces",
+            "creates"
           ],
           "type": "object"
         },
@@ -4884,6 +4988,10 @@
           "properties": {
             "prompt": {
               "type": "string"
+            },
+            "secret": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestSecretParams",
+              "description": "Checked requests made by the local Herdr executable."
             }
           },
           "required": [
@@ -4915,6 +5023,109 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "PasswordRequestRunParams": {
+          "properties": {
+            "argv": {
+              "description": "Complete UTF-8 arguments, including the program name.",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "cwd": {
+              "description": "Absolute working directory.",
+              "type": "string"
+            },
+            "path": {
+              "description": "Resolved absolute path of the executable.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "argv",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestSaveParams": {
+          "properties": {
+            "creates": {
+              "type": "boolean"
+            },
+            "file": {
+              "description": "Resolved absolute path of the settings file.",
+              "type": "string"
+            },
+            "project": {
+              "description": "Absolute project directory containing the file.",
+              "type": "string"
+            },
+            "replaces": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "file",
+            "project",
+            "replaces",
+            "creates"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestSecretParams": {
+          "oneOf": [
+            {
+              "required": [
+                "run"
+              ]
+            },
+            {
+              "required": [
+                "save"
+              ]
+            }
+          ],
+          "properties": {
+            "kind": {
+              "$ref": "#/schemas/request/$defs/SecretKind"
+            },
+            "name": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            "purpose": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "run": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestRunParams"
+            },
+            "save": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestSaveParams"
+            },
+            "step": {
+              "description": "One-based index. Include both step fields only on multi-value runs.",
+              "format": "uint8",
+              "maximum": 5,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "steps": {
+              "format": "uint8",
+              "maximum": 5,
+              "minimum": 2,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
           "type": "object"
         },
         "PasswordRequestTarget": {
@@ -5380,6 +5591,14 @@
             "version"
           ],
           "type": "object"
+        },
+        "SecretKind": {
+          "enum": [
+            "key",
+            "password",
+            "code"
+          ],
+          "type": "string"
         },
         "ServerLiveHandoffParams": {
           "properties": {
@@ -9416,6 +9635,16 @@
             "requester": {
               "$ref": "#/schemas/subscription_event/$defs/Requester"
             },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/SecretRequestInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "unknown": {
               "items": {
                 "type": "string"
@@ -9563,6 +9792,100 @@
           "required": [
             "program",
             "system"
+          ],
+          "type": "object"
+        },
+        "SecretRequestInfo": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/SecretRunInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "save": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/SecretSaveInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "step": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "SecretRunInfo": {
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        "SecretSaveInfo": {
+          "properties": {
+            "creates": {
+              "type": "boolean"
+            },
+            "file": {
+              "description": "File path relative to the project directory.",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "replaces": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "file",
+            "project",
+            "replaces",
+            "creates"
           ],
           "type": "object"
         },
@@ -15539,6 +15862,16 @@
             "requester": {
               "$ref": "#/schemas/success_response/$defs/Requester"
             },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretRequestInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "unknown": {
               "items": {
                 "type": "string"
@@ -16654,6 +16987,16 @@
             },
             "requester": {
               "$ref": "#/schemas/success_response/$defs/Requester"
+            },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretRequestInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "unknown": {
               "items": {
@@ -19102,6 +19445,100 @@
           ],
           "type": "string"
         },
+        "SecretRequestInfo": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretRunInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "save": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretSaveInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "step": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "SecretRunInfo": {
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        "SecretSaveInfo": {
+          "properties": {
+            "creates": {
+              "type": "boolean"
+            },
+            "file": {
+              "description": "File path relative to the project directory.",
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            },
+            "replaces": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "file",
+            "project",
+            "replaces",
+            "creates"
+          ],
+          "type": "object"
+        },
         "ServerCapabilities": {
           "properties": {
             "agent_prompt_expectations": {
@@ -19199,6 +19636,10 @@
             "read_continuity": {
               "default": false,
               "description": "`pane.read` honors `continuity` and `continue_from` on ANSI reads of\n`recent` and `recent_unwrapped`. Additive: absent (false) in pongs of\nservers that predate it, which ignore both fields.",
+              "type": "boolean"
+            },
+            "secret_requests": {
+              "description": "Supports the checked `secret` form of `password_request.ask`.",
               "type": "boolean"
             },
             "send_affirm": {

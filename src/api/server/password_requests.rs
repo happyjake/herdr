@@ -180,21 +180,48 @@ fn serve_ask(
 ) -> io::Result<Option<Request>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use crate::password_request::{judge_requester, Ask};
-        use crate::platform::password_request::ProcessIdentity;
+        use crate::password_request::{judge_requester, Ask, Claim};
+        use crate::platform::password_request::{read_own_peer_executable, ProcessIdentity};
         use interprocess::TryClone as _;
+
+        let claim = match params.secret {
+            Some(secret) => {
+                let Some(claim) = Claim::validate(&params.prompt, secret) else {
+                    return invalid_params(stream, id);
+                };
+                Some(claim)
+            }
+            None => None,
+        };
 
         // These facts can involve blocking process inspection and file reads.
         // Resolve them on this connection before contacting the app.
-        let Some((peer, judgment, ancestry)) = crate::ipc::local_stream_peer_pid(stream)
-            .and_then(ProcessIdentity::read)
-            .and_then(|peer| {
-                let server = crate::api::server_executable::running_identity();
-                let judgment = judge_requester(peer, server, &params.prompt)?;
-                let ancestry = crate::platform::password_request_ancestry(judgment.caller.pid)?;
-                Some((peer, judgment, ancestry))
+        let peer = crate::ipc::local_stream_peer_pid(stream).and_then(ProcessIdentity::read);
+        let server = crate::api::server_executable::running_identity();
+        let judged = if let Some(claim) = claim {
+            let verified = peer.and_then(|peer| {
+                read_own_peer_executable(peer, server, crate::askpass::helper_path())
+                    .map(|path| (peer, path))
+            });
+            let Some((peer, path)) = verified else {
+                return refuse(
+                    stream,
+                    id,
+                    "password_request_caller",
+                    "caller is not the server's Herdr executable",
+                );
+            };
+            Some((peer, claim.judgment(peer, &path)))
+        } else {
+            peer.and_then(|peer| {
+                judge_requester(peer, server, &params.prompt).map(|judgment| (peer, judgment))
             })
-        else {
+        };
+        let placed = judged.and_then(|(peer, judgment)| {
+            let ancestry = crate::platform::password_request_ancestry(judgment.caller.pid)?;
+            Some((peer, judgment, ancestry))
+        });
+        let Some((peer, judgment, ancestry)) = placed else {
             return refuse(
                 stream,
                 id,

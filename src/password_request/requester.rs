@@ -38,6 +38,7 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
         command,
         command_cut,
         far: false,
+        secret: None,
     };
     if !facts.own_helper {
         judgment.unknown.push("caller".into());
@@ -280,7 +281,11 @@ pub(super) fn display_prompt(prompt: &str) -> String {
     escape_text(prompt, 400, |value| value.chars().count()).0
 }
 
-fn escape_text(text: &str, mut room: usize, width: impl Fn(&str) -> usize) -> (String, bool) {
+pub(super) fn escape_text(
+    text: &str,
+    mut room: usize,
+    width: impl Fn(&str) -> usize,
+) -> (String, bool) {
     let mut escaped = String::new();
     for ch in text.chars() {
         let mut utf8 = [0; 4];

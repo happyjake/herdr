@@ -236,11 +236,12 @@ fn ask_child() {
     let mut pending = Vec::new();
     for index in 0..count {
         let mut helper = JsonLineReader::connect(&socket);
-        helper.send_line(&call(
-            "ask",
-            "password_request.ask",
-            json!({"prompt": prompt}),
-        ));
+        let params = if mode == "raw" {
+            serde_json::from_str(&prompt).unwrap()
+        } else {
+            json!({"prompt": prompt})
+        };
+        helper.send_line(&call("ask", "password_request.ask", params));
         let opened = helper.read_raw_line(ASK_TIMEOUT);
         fs::write(dir.join(format!("opened-{index}")), &opened).unwrap();
         if serde_json::from_str::<Value>(&opened)
@@ -282,7 +283,21 @@ fn ask_child() {
     for (index, mut helper) in pending {
         let ended = helper.read_raw_line(Duration::from_secs(15));
         fs::write(dir.join("state"), "received end line").unwrap();
-        fs::write(dir.join(format!("ended-{index}")), ended).unwrap();
+        if mode == "raw" {
+            let mut reply: Value = serde_json::from_str(&ended).unwrap();
+            let result = reply["result"].as_object_mut().unwrap();
+            if result["outcome"] == "answered" {
+                let marker = secret_marker(result["request_id"].as_str().unwrap());
+                let delivered = result.remove("password").unwrap();
+                assert!(
+                    delivered.as_str() == Some(&marker),
+                    "wrong answer delivered"
+                );
+            }
+            fs::write(dir.join(format!("ended-{index}")), reply.to_string()).unwrap();
+        } else {
+            fs::write(dir.join(format!("ended-{index}")), ended).unwrap();
+        }
         assert!(helper.buf.is_empty(), "helper received another reply");
         let mut extra = [0];
         helper.stream.set_nonblocking(true).unwrap();
@@ -315,6 +330,252 @@ fn password_request_without_a_pane_is_refused() {
     let reply = fixture.local("password_request.ask", json!({"prompt": "Test prompt"}));
     assert_eq!(reply["error"]["code"], "password_request_unplaced");
     assert!(record_entries(&mut fixture.ws()).is_empty());
+}
+
+#[test]
+fn secret_request_refuses_a_foreign_peer_in_a_pane() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let mut subscriber = fixture.ws();
+    let subscription = subscriber.request(&call(
+        "sub",
+        "events.subscribe",
+        json!({"live_only": true, "subscriptions": [
+            {"type": "pane.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": pane}
+        ]}),
+    ));
+    assert_eq!(subscription["result"]["type"], "subscription_started");
+    let params = json!({"prompt": "", "secret": {
+        "kind": "key", "name": "APP_KEY",
+        "run": {"path": "/usr/bin/true", "argv": ["true"], "cwd": "/"}
+    }});
+    let dir = fixture.launch_with_prompt(&pane, "raw", 1, "foreign", &params.to_string());
+    let reply = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
+    assert_eq!(reply["error"]["code"], "password_request_caller", "{reply}");
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+    assert!(!fixture.record_path().exists());
+    assert!(subscriber
+        .try_read_json(Duration::from_millis(350))
+        .is_none());
+}
+
+#[test]
+fn secret_request_refuses_invalid_shapes_before_placement() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let run = json!({"path": "/usr/bin/true", "argv": ["true"], "cwd": "/"});
+    let save = json!({
+        "file": "/project/.env", "project": "/project", "replaces": false, "creates": true
+    });
+    let valid = json!({"kind": "key", "name": "APP_KEY", "run": run});
+    for (field, bad) in [
+        ("run", Value::Null),
+        ("save", save.clone()),
+        ("kind", json!("passphrase")),
+        ("name", json!("9KEY")),
+        ("name", json!("M".repeat(65))),
+        ("name", json!("CAFÉ")),
+        ("purpose", json!("")),
+        ("purpose", json!("é".repeat(201))),
+        ("purpose", Value::Null),
+        ("step", json!(1)),
+        ("steps", json!(2)),
+        ("run", json!({"path": "true", "argv": ["true"], "cwd": "/"})),
+        ("run", json!({"path": "/bin/true", "argv": [], "cwd": "/"})),
+    ] {
+        let mut secret = valid.clone();
+        secret[field] = bad;
+        let reply = fixture.local(
+            "password_request.ask",
+            json!({"prompt": "", "secret": secret}),
+        );
+        assert_eq!(
+            reply["error"]["code"], "invalid_params",
+            "{secret}: {reply}"
+        );
+    }
+    for secret in [
+        Value::Null,
+        json!({"kind": "key", "name": "APP_KEY"}),
+        json!({"kind": "code", "name": "APP_KEY", "save": save}),
+        json!({"kind": "password", "name": "APP_KEY", "step": 1, "steps": 2, "save": save}),
+        json!({"kind": "key", "name": "APP_KEY", "step": 0, "steps": 2, "run": run}),
+        json!({"kind": "key", "name": "APP_KEY", "step": 1, "steps": 1, "run": run}),
+        json!({"kind": "key", "name": "APP_KEY", "step": 1, "steps": 6, "run": run}),
+        json!({"kind": "key", "name": "APP_KEY", "step": 3, "steps": 2, "run": run}),
+    ] {
+        let reply = fixture.local(
+            "password_request.ask",
+            json!({"prompt": "", "secret": secret}),
+        );
+        assert_eq!(
+            reply["error"]["code"], "invalid_params",
+            "{secret}: {reply}"
+        );
+    }
+    let reply = fixture.local(
+        "password_request.ask",
+        json!({"prompt": "text", "secret": valid}),
+    );
+    assert_eq!(reply["error"]["code"], "invalid_params");
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+}
+
+fn secret_marker(request_id: &str) -> String {
+    format!("fixture-answer-{request_id}-é-\"-\\")
+}
+
+#[test]
+fn secret_request_projects_and_records_run_and_save() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    fixture.install_stand_in_helper();
+    let home = fixture.server().base.join("home");
+    let project = home.join("project\t\u{202e}");
+    let path = project.join("program\n");
+    let file = project.join(".env\u{2067}");
+    let exe = std::env::current_exe().unwrap();
+    let mut ws = fixture.ws();
+    let mut subscriber = fixture.ws();
+    let sub = subscriber.request(&call(
+        "sub",
+        "events.subscribe",
+        json!({"live_only": true, "subscriptions": [
+            {"type": "pane.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": pane}
+        ]}),
+    ));
+    assert_eq!(sub["result"]["type"], "subscription_started");
+    let pong = fixture.local("ping", json!({}));
+    assert_eq!(pong["result"]["capabilities"]["secret_requests"], true);
+    let mut markers = Vec::new();
+    for (index, (kind, saving)) in [
+        ("key", false),
+        ("password", false),
+        ("code", false),
+        ("key", true),
+        ("password", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut secret = json!({"kind": kind, "name": "APP_KEY", "purpose": "for\napp\u{202e}"});
+        let mut projected = json!({"name": "APP_KEY", "purpose": r"for\napp\u{202e}"});
+        if saving {
+            secret["save"] = json!({"file": file, "project": project, "replaces": kind == "key", "creates": kind == "password"});
+            projected["save"] = json!({"file": r".env\u{2067}", "project": r"~/project\t\u{202e}", "replaces": kind == "key", "creates": kind == "password"});
+        } else {
+            let argv = ["program", "with\t\u{202e}", &"x".repeat(4096)];
+            secret["run"] = json!({"path": path, "argv": argv, "cwd": project});
+            secret["step"] = json!(2);
+            secret["steps"] = json!(3);
+            projected["run"] =
+                json!({"path": r"~/project\t\u{202e}/program\n", "cwd": r"~/project\t\u{202e}"});
+            projected["step"] = json!(2);
+            projected["steps"] = json!(3);
+        }
+        let params = json!({"prompt": "", "secret": secret});
+        let dir = fixture.launch_with_prompt(
+            &pane,
+            "raw",
+            1,
+            &format!("claim-{index}"),
+            &params.to_string(),
+        );
+        let opened = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
+        assert_eq!(
+            opened["result"]["type"], "password_request_opened",
+            "{opened}"
+        );
+        assert_eq!(opened["result"]["seconds"], 600);
+        let id = opened["result"]["request_id"].as_str().unwrap();
+        let pane_info = fixture.get(&pane);
+        let requests = pane_info["password_requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let asked_at = request["asked_at"].as_u64().unwrap();
+        let mut expected = json!({
+            "id": id, "asks": kind, "checked": true,
+            "requester": {"program": "herdr", "path": exe, "system": false},
+            "prompt": "", "asked_at": asked_at, "ends_at": asked_at + 600, "secret": projected
+        });
+        if !saving {
+            let prefix = r"program with\t\u{202e} ";
+            expected["command"] = json!(format!("{prefix}{}", "x".repeat(4096 - prefix.len())));
+            expected["command_cut"] = json!(true);
+        }
+        assert_eq!(*request, expected);
+        let observe = |subscriber: &mut WsClient, requests: &Value| {
+            for (kind, pointer) in [
+                ("pane_updated", "/data/pane"),
+                ("pane.agent_status_changed", "/data"),
+            ] {
+                wait_for_event_matching(
+                    &mut |timeout| {
+                        let event = subscriber.read_json(timeout);
+                        assert!(!event.to_string().contains("fixture-answer-"));
+                        event
+                    },
+                    kind,
+                    ASK_TIMEOUT,
+                    |event| {
+                        let projection = event.pointer(pointer).unwrap();
+                        projection["pane_id"] == pane
+                            && projection["password_requests"] == *requests
+                    },
+                );
+            }
+        };
+        observe(&mut subscriber, &json!([expected]));
+        let marker = secret_marker(id);
+        let answer = ws.request(&call(
+            "answer",
+            "password_request.answer",
+            json!({"request_id": id, "password": marker}),
+        ));
+        assert_eq!(answer, json!({"id": "answer", "result": {"type": "ok"}}));
+        let ended = helper_reply(&dir, "ended-0", ASK_TIMEOUT);
+        assert_eq!(
+            ended,
+            json!({"id": "ask", "result": {
+                "type": "password_request_ended", "request_id": id, "outcome": "answered"
+            }})
+        );
+        observe(&mut subscriber, &Value::Null);
+        let entries = record_entries(&mut ws);
+        let mut record = expected;
+        record.as_object_mut().unwrap().remove("ends_at");
+        assert!(entries[0]["ended_at"].as_u64().unwrap() >= asked_at);
+        record["ended_at"] = entries[0]["ended_at"].clone();
+        record["pane_id"] = json!(pane);
+        record["outcome"] = json!("answered");
+        record["with"] = json!("typed");
+        record["by"] = json!({"tier": "managing"});
+        assert_eq!(entries[0], record);
+        let line = fs::read_to_string(fixture.record_path()).unwrap();
+        let last: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+        assert_eq!(last, record);
+        // The prefix survives JSON escaping of the marker's final characters.
+        markers.push(format!("fixture-answer-{id}"));
+    }
+    let stopped = fixture.local("server.stop", json!({}));
+    assert_eq!(stopped["result"]["type"], "ok");
+    wait_for(ASK_TIMEOUT, || {
+        (!fixture.server().socket_path.exists()).then_some(())
+    });
+    let saved = fs::read_to_string(fixture.data_dir.join("session.json")).unwrap();
+    assert!(!saved.contains("password_requests") && !saved.contains("APP_KEY"));
+    for marker in &markers {
+        assert!(!files_contain(&fixture.server().base, marker.as_bytes()));
+    }
+    let control = home.join("scan-control");
+    fs::write(&control, &markers[0]).unwrap();
+    assert!(files_contain(&fixture.server().base, markers[0].as_bytes()));
+    fs::remove_file(control).unwrap();
 }
 
 #[test]
@@ -663,6 +924,12 @@ fn open_read_and_end_publish_without_changing_pane_status() {
         "subscription_started"
     );
     let (dir, request_id) = open_one(&fixture, &pane, "wide", "asker");
+    assert_eq!(
+        fs::read_to_string(dir.join("opened-0")).unwrap(),
+        format!(
+            r#"{{"id":"ask","result":{{"type":"password_request_opened","request_id":"{request_id}","seconds":600}}}}"#
+        )
+    );
     let mut ws = fixture.ws();
     let pong = ws.request(&call("ping", "ping", json!({})));
     assert_eq!(pong["result"]["capabilities"]["password_requests"], true);
@@ -672,6 +939,7 @@ fn open_read_and_end_publish_without_changing_pane_status() {
     assert_eq!(requests[0]["id"], request_id);
     assert_eq!(requests[0]["checked"], false);
     assert_eq!(requests[0]["unknown"], json!(["caller"]));
+    assert!(requests[0].get("secret").is_none());
     assert_eq!(requests[0]["prompt"], "Fixture\\n\\u{202e}prompt");
     assert_eq!(requests[0]["command_cut"], true);
     let command = requests[0]["command"].as_str().unwrap();
@@ -759,6 +1027,12 @@ fn open_read_and_end_publish_without_changing_pane_status() {
     assert_eq!(ended["result"]["outcome"], "declined");
     assert_eq!(ended["result"]["request_id"], request_id);
     assert!(ended["result"].get("password").is_none());
+    assert_eq!(
+        fs::read_to_string(dir.join("ended-0")).unwrap(),
+        format!(
+            r#"{{"id":"ask","result":{{"type":"password_request_ended","request_id":"{request_id}","outcome":"declined"}}}}"#
+        )
+    );
     let record = record_entries(&mut ws);
     let mut expected = read[0].clone();
     let fields = expected.as_object_mut().unwrap();

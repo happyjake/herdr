@@ -125,6 +125,19 @@ pub(crate) mod password_request {
                 Some(ExecutableFileIdentity::new(metadata.dev(), metadata.ino()))
             }
 
+            fn is_own_helper(
+                &self,
+                server: Option<ExecutableFileIdentity>,
+                helper_path: Option<&Path>,
+            ) -> bool {
+                self.identity().is_some_and(|running| {
+                    Some(running) == server
+                        || helper_path
+                            .and_then(|path| crate::platform::executable_file_identity(path).ok())
+                            == Some(running)
+                })
+            }
+
             fn root_owned(&self) -> bool {
                 self.metadata
                     .as_ref()
@@ -134,6 +147,15 @@ pub(crate) mod password_request {
 
         pub(in crate::platform) fn executable_path(pid: u32) -> Option<PathBuf> {
             os::executable(pid).ok().map(|exe| exe.path)
+        }
+
+        pub(crate) fn read_own_peer_executable(
+            peer: ProcessIdentity,
+            server: Option<ExecutableFileIdentity>,
+            helper_path: Option<&Path>,
+        ) -> Option<PathBuf> {
+            let exe = os::executable(peer.pid).ok()?;
+            (exe.is_own_helper(server, helper_path) && peer.is_live()).then_some(exe.path)
         }
 
         /// Read on the connection worker. Process and account reads can block.
@@ -150,14 +172,7 @@ pub(crate) mod password_request {
             let peer_exe = os::executable(peer_identity.pid);
             let own_helper = peer_exe
                 .as_ref()
-                .ok()
-                .and_then(Executable::identity)
-                .is_some_and(|running| {
-                    Some(running) == server
-                        || helper_path
-                            .and_then(|path| crate::platform::executable_file_identity(path).ok())
-                            == Some(running)
-                });
+                .is_ok_and(|exe| exe.is_own_helper(server, helper_path));
             let helper_user = own_helper.then(|| lookup_user(peer.real_uid)).flatten();
             let (caller, executable) = if own_helper {
                 let parent = os::process(peer.parent)?;
@@ -299,7 +314,7 @@ pub(crate) mod password_request {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::platform) use native::executable_path;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) use native::read_requester_facts;
+    pub(crate) use native::{read_own_peer_executable, read_requester_facts};
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(in crate::platform) use native::{Executable, Process};
 

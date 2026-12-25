@@ -3,6 +3,94 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordRequestAskParams {
     pub prompt: String,
+    /// Checked requests made by the local Herdr executable.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PasswordRequestSecretParams")]
+    pub secret: Option<PasswordRequestSecretParams>,
+}
+
+// A missing field is optional. A present field must have its declared type.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretKind {
+    Key,
+    Password,
+    Code,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(extend("oneOf" = serde_json::json!([{"required": ["run"]}, {"required": ["save"]}])))]
+pub struct PasswordRequestSecretParams {
+    pub kind: SecretKind,
+    #[schemars(regex(pattern = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"))]
+    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String", length(min = 1, max = 200))]
+    pub purpose: Option<String>,
+    /// One-based index. Include both step fields only on multi-value runs.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "u8", range(min = 1, max = 5))]
+    pub step: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "u8", range(min = 2, max = 5))]
+    pub steps: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PasswordRequestRunParams")]
+    pub run: Option<PasswordRequestRunParams>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "PasswordRequestSaveParams")]
+    pub save: Option<PasswordRequestSaveParams>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordRequestRunParams {
+    /// Resolved absolute path of the executable.
+    pub path: String,
+    /// Complete UTF-8 arguments, including the program name.
+    #[schemars(length(min = 1))]
+    pub argv: Vec<String>,
+    /// Absolute working directory.
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordRequestSaveParams {
+    /// Resolved absolute path of the settings file.
+    pub file: String,
+    /// Absolute project directory containing the file.
+    pub project: String,
+    pub replaces: bool,
+    pub creates: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
