@@ -238,7 +238,11 @@ mod tests {
         io::{BufRead as _, BufReader, Write as _},
         os::{
             fd::AsRawFd,
-            unix::fs::{symlink, PermissionsExt as _},
+            unix::{
+                ffi::OsStrExt as _,
+                fs::{symlink, PermissionsExt as _},
+                process::CommandExt as _,
+            },
         },
         process::{Child, Command, Stdio},
         sync::atomic::{AtomicI32, Ordering},
@@ -358,6 +362,9 @@ mod tests {
         let Some(script) = env::var_os("SECRET_RUN_TEST_SCRIPT") else {
             return;
         };
+        if let Some(entry) = env::var_os("SECRET_RUN_TEST_RAW_ENV") {
+            reexec_with_raw_environment(&entry);
+        }
         if env::var_os("SECRET_RUN_TEST_EXPECT_TTY").is_some() {
             assert!(File::open("/dev/tty").is_ok());
             assert!(std::io::IsTerminal::is_terminal(&io::stdin()));
@@ -392,6 +399,93 @@ mod tests {
         };
         let path = resolve(&program, &cwd).unwrap();
         std::process::exit(run(&path, &argv, &cwd, values).unwrap());
+    }
+
+    fn reexec_with_raw_environment(entry: &OsStr) -> ! {
+        use std::{ffi::CString, ptr};
+
+        let path = CString::new(env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+        let args: Vec<_> = env::args_os()
+            .map(|arg| CString::new(arg.as_bytes()).unwrap())
+            .collect();
+        let mut environment: Vec<_> = env::vars_os()
+            .filter(|(name, _)| name != "SECRET_RUN_TEST_RAW_ENV")
+            .map(|(name, value)| {
+                let mut assignment = name.into_encoded_bytes();
+                assignment.push(b'=');
+                assignment.extend(value.as_bytes());
+                CString::new(assignment).unwrap()
+            })
+            .collect();
+        environment.push(CString::new(entry.as_bytes()).unwrap());
+        let argv: Vec<_> = args
+            .iter()
+            .map(|arg| arg.as_ptr())
+            .chain([ptr::null()])
+            .collect();
+        let envp: Vec<_> = environment
+            .iter()
+            .map(|entry| entry.as_ptr())
+            .chain([ptr::null()])
+            .collect();
+        // SAFETY: The strings and null-terminated pointer arrays live through execve.
+        unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        panic!("re-executing fixture: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn preserves_an_inherited_environment_entry_that_starts_with_equals() {
+        let entry = format!("=entry={:016x}", getrandom::u64().unwrap());
+        let mut command = wrapper_program(OsStr::new("/usr/bin/env"), &[], Path::new("/"));
+        let fixture_env: Vec<_> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+            .collect();
+        command
+            .env_clear()
+            .envs(fixture_env)
+            .envs(env::vars_os().filter(|(name, _)| {
+                matches!(
+                    name.to_str(),
+                    Some(
+                        "HTTPS_PROXY"
+                            | "HTTP_PROXY"
+                            | "ALL_PROXY"
+                            | "https_proxy"
+                            | "http_proxy"
+                            | "all_proxy"
+                            | "all"
+                            | "NO_PROXY"
+                            | "no_proxy"
+                    )
+                )
+            }))
+            .env("SECRET_RUN_TEST_RAW_ENV", &entry);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "fixture exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.lines().any(|line| line == entry));
+    }
+
+    #[test]
+    fn keeps_an_inherited_ignored_signal_ignored_in_the_program() {
+        let mut command = wrapper("kill -HUP \"$$\"; exit 37", Path::new("/"));
+        // SAFETY: The fixture changes only its own disposition before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
     }
 
     #[test]
@@ -615,10 +709,7 @@ mod tests {
 
     #[test]
     fn detaches_the_controlling_terminal_and_empties_terminal_stdin() {
-        use std::os::{
-            fd::{FromRawFd as _, OwnedFd},
-            unix::process::CommandExt as _,
-        };
+        use std::os::fd::{FromRawFd as _, OwnedFd};
         use std::ptr;
 
         let (mut master, mut slave) = (-1, -1);

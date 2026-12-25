@@ -2,8 +2,7 @@
 
 use crate::password_request::{Password, SecretBytes};
 use std::{
-    env,
-    ffi::{CString, OsStr, OsString},
+    ffi::{CStr, CString, OsString},
     fs::File,
     io::{self, IsTerminal as _, Write as _},
     os::{
@@ -19,6 +18,11 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    static mut environ: *mut *mut libc::c_char;
+}
 
 pub(crate) fn is_executable(path: &Path) -> io::Result<()> {
     if !path.metadata()?.is_file() {
@@ -58,13 +62,10 @@ impl Exec {
             return Err(io::ErrorKind::InvalidInput.into());
         }
 
-        let inherited = env::vars_os()
-            .filter(|(key, _)| !values.iter().any(|(name, _)| key == OsStr::new(name)))
-            .map(|(key, value)| env_entry(key.as_bytes(), value.as_bytes()));
-        let overrides = values
-            .iter()
-            .map(|(name, value)| env_entry(name.as_bytes(), value.bytes()));
-        let environment = inherited.chain(overrides).collect::<io::Result<Vec<_>>>()?;
+        let mut environment = inherited_environment(values)?;
+        for (name, value) in values {
+            environment.push(env_entry(name.as_bytes(), value.bytes())?);
+        }
         let argv: Vec<_> = args
             .iter()
             .map(|arg| arg.as_ptr())
@@ -111,6 +112,36 @@ impl Exec {
         }
         Err(io::Error::last_os_error())
     }
+}
+
+fn inherited_environment(values: &[(String, Password)]) -> io::Result<Vec<SecretBytes>> {
+    let mut entries = Vec::new();
+    // SAFETY: The standalone command reads the C environment before spawning
+    // its program. It has no concurrent environment writers. Each entry and
+    // the array are NUL-terminated by the process environment.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        let mut cursor = *libc::_NSGetEnviron();
+        #[cfg(target_os = "linux")]
+        let mut cursor = environ;
+        while !cursor.is_null() && !(*cursor).is_null() {
+            let entry = CStr::from_ptr(*cursor);
+            let overridden = values.iter().any(|(name, _)| {
+                entry
+                    .to_bytes()
+                    .strip_prefix(name.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"="))
+            });
+            if !overridden {
+                let raw = entry.to_bytes_with_nul();
+                let mut copy = SecretBytes::with_capacity(raw.len());
+                copy.write_all(raw)?;
+                entries.push(copy);
+            }
+            cursor = cursor.add(1);
+        }
+    }
+    Ok(entries)
 }
 
 fn env_entry(name: &[u8], value: &[u8]) -> io::Result<SecretBytes> {
@@ -244,12 +275,18 @@ impl Signals {
             // SAFETY: Both action structures are initialized, with a handler
             // that only sets a bit in a lock-free atomic.
             unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
                 let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, ptr::null(), &mut previous) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if previous.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction =
                     record_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
                 libc::sigemptyset(&mut action.sa_mask);
-                if libc::sigaction(signal, &action, &mut previous) == -1 {
+                if libc::sigaction(signal, &action, ptr::null_mut()) == -1 {
                     return Err(io::Error::last_os_error());
                 }
                 installed.0.push((signal, previous));
