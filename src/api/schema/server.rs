@@ -282,6 +282,9 @@ pub struct ServerCapabilities {
     /// Supports the checked `secret` form of `password_request.ask`.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub secret_requests: bool,
+    /// Supports keeping and reusing answers to eligible password requests.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub password_keep: bool,
     /// Pane input timestamps and `preserve_activity` on agent.prompt, pane.send_text
     /// and pane.send_input. Clients must omit the flag without this capability.
     #[serde(default)]

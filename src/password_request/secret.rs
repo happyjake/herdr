@@ -46,7 +46,14 @@ impl Write for SecretBytes {
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         wipe(&mut self.0);
+        #[cfg(test)]
+        WIPED_ON_DROP.set(!self.0.is_empty() && self.0.iter().all(|byte| *byte == 0));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static WIPED_ON_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl std::fmt::Debug for SecretBytes {
@@ -95,7 +102,7 @@ impl Password {
     }
 
     pub(super) fn encode_reply(
-        self,
+        &self,
         id: &str,
         result: &crate::api::schema::ResponseResult,
     ) -> io::Result<SecretBytes> {

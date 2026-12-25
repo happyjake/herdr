@@ -182,7 +182,7 @@ fn direct_socket_peer_is_the_requester() {
         .unwrap();
     let (caller, facts) = read_requester_facts(peer, None, None).unwrap();
     assert_eq!(caller.pid, std::process::id());
-    let judged = judge(&facts, "Password:");
+    let (judged, _, _) = judge(&facts, "Password:");
     assert_eq!(judged.unknown, ["caller"]);
     let test_exe = std::env::current_exe().unwrap();
     assert_eq!(
@@ -299,7 +299,7 @@ mod macos {
             .and_then(ProcessIdentity::read)
             .unwrap();
         let (caller, facts) = read_requester_facts(peer, None, Some(&helper)).unwrap();
-        let judged = judge(&facts, "Password:");
+        let (judged, _, _) = judge(&facts, "Password:");
         assert_eq!(caller, peer);
         assert_eq!(judged.unknown, ["caller"]);
         assert_eq!(judged.requester.program, "nc");
@@ -310,7 +310,7 @@ mod macos {
         fs::rename(&replacement, &helper).unwrap();
         let (caller, facts) = read_requester_facts(peer, None, Some(&helper)).unwrap();
         assert_eq!(caller.pid, child.0.id());
-        let judged = judge(&facts, "operator@localhost's password: ");
+        let (judged, _, _) = judge(&facts, "operator@localhost's password: ");
         assert!(judged.requester.system);
         assert_eq!(judged.unknown, ["options"]);
         assert_eq!(judged.requester.path.as_deref(), Some(SYSTEM_SSH));
@@ -403,7 +403,7 @@ exit 1
         assert!(matches!(facts.command, Some(CommandLine::Display(_))));
         let prompt = fs::read_to_string(helper.with_extension("prompt")).unwrap();
         assert_eq!(prompt, "Permit this command? ");
-        let judged = judge(&facts, &prompt);
+        let (judged, _, _) = judge(&facts, &prompt);
         assert!(judged.checked, "{judged:?}");
         assert_eq!(judged.asks, "other");
         assert_eq!(judged.requester.account.as_deref(), Some(account));

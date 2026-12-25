@@ -1249,16 +1249,55 @@ Opening, reading, or ending a request publishes `pane.updated`
 and `pane.agent_status_changed` with the existing status, status date,
 completion sequence, and state labels. Requests follow the terminal when its
 pane moves. Saved sessions, handoff manifests, and plugin hooks carry no
-requests. Passwords travel only in the answer call and its reply to the helper.
+requests. Passwords travel only in answer calls and replies to helpers.
 
-Record entries carry the request fields except `ends_at` and `read`, plus `ended_at`
+Record entries carry the request fields except `ends_at`, `read`, and `keep`, plus `ended_at`
 in Unix seconds, `pane_id`, and `outcome`. They include `pane_label` and `agent`
-when present at completion. An answered entry carries `"with":"typed"`.
-Answered and declined entries carry `by.tier` (`managing` or `limited`). A
-limited credential's display label appears as `by.label` when set. The server
+when present at completion. An answered entry carries `with` (`typed`,
+`kept`, or `grace`). Answers and declines from a person carry `by.tier`
+(`managing` or `limited`). A limited credential's display label appears
+as `by.label` when set. The server
 passes through unfamiliar words in `asks`, `outcome`, `with`, and `by.tier`.
 It keeps the current record and one older generation, each up to 5 MiB with
 mode 0600 on Unix. The record contains neither the password nor its length.
+
+#### Kept passwords and password graces
+
+Servers advertise these fields and calls with
+`pong.capabilities.password_keep: true`. Check the capability before sending
+`with`, `grace`, or `password_grace.end`.
+
+- Eligible requests carry `keep` with an opaque `id` and a boolean `grace`.
+  Compare IDs within one paired server. Checked sudo passwords, checked SSH
+  passwords and recognized SSH key passphrases, and key or password requests
+  from `herdr secret` qualify when the server can show the complete request.
+  A remote-worded prompt or an unchecked request has no `keep`.
+  A save request can carry `keep` with `grace: false`.
+- An answer accepts optional `with` (`typed` by default, or `kept`) for
+  the record. Send `grace: true` to let the server reuse the answer for
+  the same `keep.id` in that terminal for 600 seconds. When the request
+  lacks `keep.grace: true`, this returns `invalid_params` and leaves the
+  request open. A terminal can have up to 16 graces. The server still
+  delivers an answer at the limit.
+- A matching ask answered by a grace receives both helper replies without
+  opening a visible request. An ask with `again` ends its matching grace
+  and opens a request. Graces also end at expiry, terminal or shell
+  replacement, server stop, or live handoff. The clock includes time
+  spent asleep. The server overwrites its copy of the password when the
+  grace ends.
+- A pane with active graces carries `password_graces` in expiry order. Each
+  entry has a `pg_` ID, `asks`, `requester`, and Unix-second `opened_at`
+  and `ends_at`. A grace for `herdr secret run` includes `secret.name`
+  and `secret.project`. The server publishes list changes as
+  `pane.updated`. Graces leave the pane's agent status unchanged.
+- `password_grace.end` takes `{"grace_id":"pg_…"}`. It requires a
+  managing or limited WebSocket credential, as an answer does. It
+  returns `{"type":"ok"}`, or `password_grace_closed` if the grace is
+  gone. Local socket callers receive `unsupported_transport`.
+- The record shows `opened_grace: true` on the answer that started a
+  grace. Automatic answers carry `with: "grace"` and `grace_of`, the ID
+  of that answer's request. They have their own request IDs and times,
+  and omit `by`.
 
 #### Requests from `herdr secret`
 
@@ -1290,8 +1329,11 @@ The pane and record project `checked: true`, the requested kind in `asks`,
 an empty `prompt`, and a `requester` with `program: "herdr"`, its path, and
 `system: false`. The agent's claim includes `secret.name` and any supplied
 `purpose`. The projection also carries `step` and `steps` when supplied.
-The `run` projection carries `path` and `cwd`, and
-the enclosing `command` shows argv joined by spaces under the usual display
+The `run` projection carries `path` and `cwd`. With password keep support
+it also carries the resolved `project` when available. This is the nearest
+Git checkout, the main checkout for a linked worktree, or the current
+directory outside Git. A keep ID for `herdr secret` uses the name and
+project folder. The enclosing `command` shows argv joined by spaces under the usual display
 limit. The `save` projection shows `file` relative to `project` and both
 booleans. Its `command` gives older clients a line such as
 `save APP_KEY in ~/project/.env (a new file)`. It uses the same escaping and

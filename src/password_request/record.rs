@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{EndedBy, Outcome, PasswordRequestInfo, RequestFacts};
-use crate::api::schema::PasswordRequestRecordParams;
+use crate::api::schema::{PasswordAnswerSource, PasswordRequestRecordParams};
 use crate::platform::named_file::{open_read, open_readable_log, read_exact_at};
 
 const FILE_NAME: &str = "password-requests.log";
@@ -42,8 +42,20 @@ pub struct RecordEntry {
     outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     with: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::api::schema::is_false")]
+    opened_grace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grace_of: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     by: Option<RecordActor>,
+}
+
+pub(super) enum RecordAnswer {
+    Person {
+        source: PasswordAnswerSource,
+        opened_grace: bool,
+    },
+    Grace(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -72,7 +84,22 @@ impl RecordEntry {
         pane: RecordPane,
         outcome: Outcome,
         by: Option<EndedBy>,
+        answer: Option<RecordAnswer>,
     ) -> Self {
+        let (with, opened_grace, grace_of) = match answer.filter(|_| outcome == Outcome::Answered) {
+            Some(RecordAnswer::Person {
+                source,
+                opened_grace,
+            }) => {
+                let source = match source {
+                    PasswordAnswerSource::Typed => "typed",
+                    PasswordAnswerSource::Kept => "kept",
+                };
+                (Some(source.into()), opened_grace, None)
+            }
+            Some(RecordAnswer::Grace(id)) => (Some("grace".into()), false, Some(id)),
+            None => (None, false, None),
+        };
         Self {
             id: info.id,
             facts: info.facts,
@@ -89,7 +116,9 @@ impl RecordEntry {
                 Outcome::ServerEnded => "server_ended",
             }
             .into(),
-            with: (outcome == Outcome::Answered).then(|| "typed".into()),
+            with,
+            opened_grace,
+            grace_of,
             by: by
                 .filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined))
                 .map(RecordActor::from),

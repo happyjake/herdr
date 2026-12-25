@@ -19,6 +19,8 @@ pub struct SecretRequestInfo {
 pub struct SecretRunInfo {
     pub path: String,
     pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -37,7 +39,9 @@ pub(super) mod local {
         PasswordRequestRunParams, PasswordRequestSaveParams, PasswordRequestSecretParams,
         SecretKind,
     };
-    use crate::password_request::{requester::escape_text, Judgment, RequestFacts, Requester};
+    use crate::password_request::{
+        keep, requester::escape_text, Judgment, RequestFacts, Requester,
+    };
     use crate::platform::password_request::ProcessIdentity;
     use std::path::{Component, Path};
 
@@ -124,6 +128,17 @@ pub(super) mod local {
         }
 
         pub(crate) fn judgment(self, peer: ProcessIdentity, executable: &Path) -> Judgment {
+            let (directory, grace) = match &self.target {
+                Target::Run(run) => (&run.cwd, true),
+                Target::Save(save) => (&save.project, false),
+            };
+            let project =
+                keep::project_folder(Path::new(directory)).filter(|path| path.to_str().is_some());
+            let keep = project
+                .as_deref()
+                .and_then(Path::to_str)
+                .filter(|_| self.kind != SecretKind::Code)
+                .map(|project| keep::identity(&["secret", &self.name, project], grace));
             let home = crate::worktree::home_dir();
             let canonical_home = home.as_ref().and_then(|path| path.canonicalize().ok());
             let abbreviate = |text: &Path| {
@@ -150,6 +165,7 @@ pub(super) mod local {
                     secret.run = Some(SecretRunInfo {
                         path: display(&abbreviate(Path::new(&run.path))),
                         cwd: display(&abbreviate(Path::new(&run.cwd))),
+                        project: project.as_deref().map(|path| display(&abbreviate(path))),
                     });
                     run.argv.join(" ")
                 }
@@ -175,6 +191,7 @@ pub(super) mod local {
             let (command, command_cut) = escape_text(&command, 4096, str::len);
             Judgment {
                 caller: peer,
+                keep: keep.filter(|_| !command_cut),
                 facts: RequestFacts {
                     asks: match self.kind {
                         SecretKind::Key => "key",

@@ -208,6 +208,7 @@ operations::define_operations! {
     PasswordRequestMarkRead(PasswordRequestTarget) => "password_request.mark_read", false, false;
     PasswordRequestRecord(PasswordRequestRecordParams) => "password_request.record", false, false;
     PaneHistory(PaneHistoryParams) => "pane.history", false, false;
+    PasswordGraceEnd(PasswordGraceTarget) => "password_grace.end", false, false;
     @internal {
         InternalPasswordRequestAsk {
             ask: crate::password_request::Transfer<crate::password_request::Ask>,
@@ -215,6 +216,7 @@ operations::define_operations! {
         InternalPasswordRequestResolve {
             resolution: crate::password_request::Transfer<crate::password_request::Resolution>,
         } => "internal.password_request_resolve";
+        InternalPasswordGraceEnd { grace_id: String } => "internal.password_grace_end";
         // In-process only; absent from wire schemas and advertised operations.
         InternalActiveSessions { deadline: std::time::Instant } => "internal.active_sessions";
         InternalPaneFiles {

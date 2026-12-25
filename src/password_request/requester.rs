@@ -1,10 +1,13 @@
-use super::{RequestFacts, Requester};
+use super::{keep, PasswordKeepInfo, RequestFacts, Requester};
 use crate::platform::password_request::{
     CommandLine, HelperUser, RequesterFacts, SYSTEM_SSH, SYSTEM_SUDO,
 };
 use std::path::Path;
 
-pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
+pub(crate) fn judge(
+    facts: &RequesterFacts,
+    prompt: &str,
+) -> (RequestFacts, Option<PasswordKeepInfo>, String) {
     let path = facts.path.as_deref();
     let sudo = (facts.root_owned && path == Some(Path::new(SYSTEM_SUDO)))
         || (path.is_none() && facts.root_sudo_without_path && facts.name == "sudo");
@@ -13,13 +16,6 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
         CommandLine::Words(words) => words.join(" "),
         CommandLine::Display(display) => display.clone(),
     });
-    let (command, command_cut) = match command {
-        Some(command) => {
-            let (display, cut) = escape_text(&command, 4096, str::len);
-            (Some(display), cut)
-        }
-        None => (None, false),
-    };
     let mut judgment = RequestFacts {
         checked: true,
         unknown: Vec::new(),
@@ -35,15 +31,16 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
             host: None,
             key: None,
         },
-        command,
-        command_cut,
+        command: None,
+        command_cut: false,
         far: false,
         secret: None,
     };
+    let mut key_path = None;
     if !facts.own_helper {
         judgment.unknown.push("caller".into());
     } else if sudo {
-        if judgment.command.is_none() {
+        if command.is_none() {
             judgment.unknown.push("command".into());
         } else if let Some(user) = &facts.helper_user {
             if matches!(prompt, "Password:" | "Password: ")
@@ -70,19 +67,40 @@ pub(crate) fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
             judgment.unknown.push("mark".into());
         }
         if let Some((user, host)) = destination.filter(|_| judgment.unknown.is_empty()) {
-            judge_ssh_prompt(
-                &mut judgment,
-                user,
-                host,
-                facts.helper_user.as_ref(),
-                prompt,
-            );
+            key_path = judge_ssh_prompt(&mut judgment, user, host, prompt);
         }
     } else {
         judgment.unknown.push("program".into());
     }
     judgment.checked = judgment.unknown.is_empty();
-    judgment
+    let keep = if judgment.checked && !judgment.far {
+        match (sudo, ssh, judgment.asks.as_str()) {
+            (true, _, "password") => judgment
+                .requester
+                .account
+                .as_deref()
+                .map(|account| keep::identity(&["sudo", account], true)),
+            (_, true, "password") => judgment.requester.host.as_deref().map(|host| {
+                let account = judgment.requester.account.as_deref().unwrap_or_default();
+                keep::identity(&["ssh", account, host], true)
+            }),
+            (_, true, "passphrase") => {
+                key_path.map(|path| keep::identity(&["ssh-key", path], true))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    judgment.requester.key = key_path.map(|path| abbreviate_key(path, facts.helper_user.as_ref()));
+    if let Some(command) = command {
+        let (display, cut) = escape_text(&command, 4096, str::len);
+        judgment.command = Some(display);
+        judgment.command_cut = cut;
+    }
+    let (prompt, prompt_cut) = display_prompt(prompt);
+    let keep = keep.filter(|_| !judgment.command_cut && !prompt_cut);
+    (judgment, keep, prompt)
 }
 
 fn plain_ssh_destination(argv: &[String]) -> Option<(Option<&str>, &str)> {
@@ -214,13 +232,12 @@ fn plain_identity(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn judge_ssh_prompt(
+fn judge_ssh_prompt<'a>(
     judgment: &mut RequestFacts,
     user: Option<&str>,
     host: &str,
-    helper: Option<&HelperUser>,
-    prompt: &str,
-) {
+    prompt: &'a str,
+) -> Option<&'a str> {
     judgment.requester.host = Some(host.to_owned());
     judgment.requester.account = user.map(str::to_owned);
     judgment.far = prompt
@@ -229,7 +246,7 @@ fn judge_ssh_prompt(
         .and_then(|(who, _)| who.rsplit_once('@'))
         .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty());
     if judgment.far {
-        return;
+        return None;
     }
     if let Some(identity) = prompt.strip_suffix("'s password: ") {
         // The prompt can use a host-key alias containing an @. Use the
@@ -258,15 +275,20 @@ fn judge_ssh_prompt(
     {
         judgment.asks = "passphrase".into();
         if path.len() < 100 && path.starts_with('/') && !path.chars().any(needs_escape) {
-            let under_home = helper
-                .and_then(|helper| helper.home.to_str())
-                .and_then(|home| path.strip_prefix(home.trim_end_matches('/')))
-                .filter(|relative| relative.is_empty() || relative.starts_with('/'));
-            judgment.requester.key = Some(match under_home {
-                Some(relative) => format!("~{relative}"),
-                None => path.to_owned(),
-            });
+            return Some(path);
         }
+    }
+    None
+}
+
+fn abbreviate_key(path: &str, helper: Option<&HelperUser>) -> String {
+    let under_home = helper
+        .and_then(|helper| helper.home.to_str())
+        .and_then(|home| path.strip_prefix(home.trim_end_matches('/')))
+        .filter(|relative| relative.is_empty() || relative.starts_with('/'));
+    match under_home {
+        Some(relative) => format!("~{relative}"),
+        None => path.to_owned(),
     }
 }
 
@@ -277,8 +299,8 @@ fn needs_escape(ch: char) -> bool {
         )
 }
 
-pub(super) fn display_prompt(prompt: &str) -> String {
-    escape_text(prompt, 400, |value| value.chars().count()).0
+fn display_prompt(prompt: &str) -> (String, bool) {
+    escape_text(prompt, 400, |value| value.chars().count())
 }
 
 pub(super) fn escape_text(

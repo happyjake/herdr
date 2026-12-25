@@ -1469,6 +1469,49 @@ fn request_record_write_failure_leaves_answers_working_and_warns_once() {
 }
 
 #[test]
+fn answer_metadata_checks_the_wire_and_records_the_client_source() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let (dir, request_id) = open_one(&fixture, &pane, "wait", "answer-source");
+    let mut ws = fixture.ws();
+    let marker = format!("fixture-{}", std::process::id());
+    let answer = |fields: Value| {
+        let mut params = json!({"request_id": request_id, "password": marker});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        call("answer", "password_request.answer", params)
+    };
+    for fields in [
+        json!({"with": "grace"}),
+        json!({"with": null}),
+        json!({"grace": "true"}),
+        json!({"grace": null}),
+        json!({"grace": true}),
+    ] {
+        assert_eq!(
+            ws.request(&answer(fields))["error"]["code"],
+            "invalid_params"
+        );
+        assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], request_id);
+    }
+    assert_eq!(
+        ws.request(&answer(json!({"with": "kept", "grace": false})))["result"]["type"],
+        "ok"
+    );
+    let ended = helper_reply(&dir, "ended-0", ASK_TIMEOUT);
+    assert!(ended["result"]["password"] == marker);
+    let entry = &record_entries(&mut ws)[0];
+    assert_eq!(entry["with"], "kept");
+    assert_eq!(entry["by"]["tier"], "managing");
+    for field in ["keep", "opened_grace", "grace_of"] {
+        assert!(entry.get(field).is_none());
+    }
+}
+
+#[test]
 fn password_request_transport_and_invalid_password_refusals_are_safe() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[("HERDR_LOG", "trace")]);

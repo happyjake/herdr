@@ -841,6 +841,9 @@ pub struct PaneInfo {
     /// Open password requests, soonest expiry first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub password_requests: Vec<crate::password_request::PasswordRequestInfo>,
+    /// Active password graces, soonest expiry first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_graces: Vec<crate::password_request::PasswordGraceInfo>,
     /// Who wrote the standing `label`, when it was not a person.
     ///
     /// Always serialized, like `pinned` and for the same reason: a client

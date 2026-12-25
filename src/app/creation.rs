@@ -327,6 +327,9 @@ impl App {
     ) -> Option<crate::api::schema::PaneInfo> {
         let mut pane = self.pane_metadata_with_status(ws_idx, pane_id, projection)?;
         pane.password_requests = self.password_requests.for_terminal(&pane.terminal_id);
+        pane.password_graces = self
+            .password_requests
+            .graces_for_terminal(&pane.terminal_id);
         let runtime =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id);
@@ -344,7 +347,7 @@ impl App {
 
     /// Internal projection only: runtime fields are placeholders here.
     /// This value must not be serialized as a public response; pane_info
-    /// fills scroll, mouse tracking, active-screen state and password requests
+    /// fills scroll, mouse tracking, active-screen state, requests and graces
     /// for API callers.
     pub(super) fn pane_metadata_with_status(
         &self,
@@ -409,6 +412,7 @@ impl App {
             started_by: terminal.started_by.clone(),
             flag: terminal.flag.clone(),
             password_requests: Vec::new(),
+            password_graces: Vec::new(),
             label_source: terminal.label_source,
             label_at: terminal.label_at,
             name_kept_through: terminal.name_kept_through.clone(),

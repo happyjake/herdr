@@ -223,14 +223,18 @@ impl App {
         if plugins.is_empty() {
             return;
         }
-        // Password requests are exposed to API clients only.
+        // Password requests and graces are exposed to API clients only.
         use crate::api::schema::EventData;
         let mut hook_event = event.clone();
         match &mut hook_event.data {
             EventData::PaneCreated { pane } | EventData::PaneUpdated { pane } => {
                 pane.password_requests.clear();
+                pane.password_graces.clear();
             }
-            EventData::PaneMoved { pane, .. } => pane.password_requests.clear(),
+            EventData::PaneMoved { pane, .. } => {
+                pane.password_requests.clear();
+                pane.password_graces.clear();
+            }
             EventData::PaneAgentStatusChanged {
                 password_requests, ..
             } => password_requests.clear(),

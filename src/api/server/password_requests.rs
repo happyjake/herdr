@@ -12,11 +12,11 @@ use super::{
 };
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    PasswordRequestAskParams, PasswordRequestRecordParams, PasswordRequestTarget, ResponseResult,
-    SuccessResponse,
+    PasswordAnswerSource, PasswordGraceTarget, PasswordRequestAskParams,
+    PasswordRequestRecordParams, PasswordRequestTarget, ResponseResult, SuccessResponse,
 };
 use crate::password_request::{
-    Password, Record, RecordPageError, Resolution, SecretBytes, Transfer,
+    Answer, Password, Record, RecordPageError, Resolution, SecretBytes, Transfer,
 };
 
 /// Inspect one complete JSON object without decoding or copying its params.
@@ -47,10 +47,14 @@ impl Envelope<'_> {
 }
 
 #[derive(Deserialize)]
-struct Answer<'a> {
+struct AnswerParams<'a> {
     request_id: String,
     #[serde(borrow)]
     password: &'a RawValue,
+    #[serde(default)]
+    with: PasswordAnswerSource,
+    #[serde(default)]
+    grace: bool,
 }
 
 fn refuse<T: ApiTransport>(
@@ -164,7 +168,9 @@ pub(super) fn parse_local_request(
             drop(line);
             serve_ask(stream, id, params, api_tx)
         }
-        "password_request.answer" | "password_request.decline" => unsupported(stream, envelope.id),
+        "password_request.answer" | "password_request.decline" | "password_grace.end" => {
+            unsupported(stream, envelope.id)
+        }
         "password_request.mark_read" => mark_read(stream, envelope),
         "password_request.record" => parse_record(stream, envelope),
         method if method.starts_with("password_request.") => malformed(stream, text),
@@ -267,7 +273,7 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
     };
     match envelope.method.as_str() {
         "password_request.ask" => unsupported(transport, envelope.id),
-        "password_request.answer" | "password_request.decline" => {
+        "password_request.answer" | "password_request.decline" | "password_grace.end" => {
             if let Some(refusal) = credentials.revocation_refusal(&envelope.id) {
                 write_message_allow_disconnect(transport, &refusal)?;
                 // The verdict is terminal. End this transport before it can
@@ -277,14 +283,32 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
             let Some(by) = credentials.password_request_actor() else {
                 return unsupported(transport, envelope.id);
             };
-            let (request_id, password) = if envelope.method == "password_request.answer" {
-                let Some(answer) = envelope.params::<Answer>() else {
+            if envelope.method == "password_grace.end" {
+                let Some(target) = envelope.params::<PasswordGraceTarget>() else {
+                    return invalid_params(transport, envelope.id);
+                };
+                return Ok(Some(Request {
+                    id: envelope.id,
+                    method: Method::InternalPasswordGraceEnd {
+                        grace_id: target.grace_id,
+                    },
+                }));
+            }
+            let (request_id, answer) = if envelope.method == "password_request.answer" {
+                let Some(answer) = envelope.params::<AnswerParams>() else {
                     return invalid_params(transport, envelope.id);
                 };
                 let Some(password) = Password::from_json(answer.password) else {
                     return invalid_params(transport, envelope.id);
                 };
-                (answer.request_id, Some(password))
+                (
+                    answer.request_id,
+                    Some(Answer {
+                        password,
+                        with: answer.with,
+                        grace: answer.grace,
+                    }),
+                )
             } else {
                 let Some(target) = envelope.params::<PasswordRequestTarget>() else {
                     return invalid_params(transport, envelope.id);
@@ -296,7 +320,7 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
                 method: Method::InternalPasswordRequestResolve {
                     resolution: Transfer::new(Resolution {
                         request_id,
-                        password,
+                        answer,
                         by,
                     }),
                 },

@@ -2,7 +2,9 @@ use super::responses;
 use crate::api::schema::{EventData, EventEnvelope, EventKind, ResponseResult};
 use crate::app::App;
 use crate::layout::PaneId;
-use crate::password_request::{Ask, EndedBy, Outcome, Password, RecordPane, Resolution, Transfer};
+use crate::password_request::{
+    Answer, Ask, AskDisposition, EndedBy, Outcome, RecordPane, Resolution, Transfer,
+};
 use crate::terminal::TerminalId;
 use std::time::Instant;
 
@@ -46,14 +48,17 @@ impl App {
                 "caller belongs to no pane",
             );
         };
-        match self
-            .password_requests
-            .open(ask, &id, terminal, shell_pid, record_pane)
-        {
-            Ok(_) => {
-                self.publish_password_requests(ws_idx, pane_id);
-                responses::encode_success(id, ResponseResult::Ok {})
-            }
+        let graces_before = self.password_requests.grace_count(&terminal);
+        let result =
+            self.password_requests
+                .open(ask, &id, terminal.clone(), shell_pid, record_pane);
+        if matches!(result, Ok(AskDisposition::Pending)) {
+            self.publish_password_requests(ws_idx, pane_id);
+        } else if self.password_requests.grace_count(&terminal) != graces_before {
+            self.publish_password_pane_update(ws_idx, pane_id);
+        }
+        match result {
+            Ok(_) => responses::encode_success(id, ResponseResult::Ok {}),
             Err(code) => responses::encode_error(id, code, "could not open password request"),
         }
     }
@@ -65,7 +70,7 @@ impl App {
     ) -> String {
         let Some(Resolution {
             request_id,
-            password,
+            answer,
             by,
         }) = resolution.take()
         else {
@@ -78,12 +83,25 @@ impl App {
             self.finish_password_request(index, outcome, None, None);
             return closed(id);
         }
-        let outcome = if password.is_some() {
+        if answer.as_ref().is_some_and(|answer| answer.grace)
+            && self.password_requests.open[index]
+                .info
+                .keep
+                .as_ref()
+                .is_none_or(|keep| !keep.grace)
+        {
+            return responses::encode_error(
+                id,
+                "invalid_params",
+                "this request does not support a password grace",
+            );
+        }
+        let outcome = if answer.is_some() {
             Outcome::Answered
         } else {
             Outcome::Declined
         };
-        if self.finish_password_request(index, outcome, password, Some(by)) != outcome {
+        if self.finish_password_request(index, outcome, answer, Some(by)) != outcome {
             return closed(id);
         }
         responses::encode_success(id, ResponseResult::Ok {})
@@ -112,6 +130,7 @@ impl App {
         if !self.password_requests.poll_due(now) {
             return;
         }
+        self.reap_password_graces();
         for index in (0..self.password_requests.open.len()).rev() {
             if let Some(outcome) = self.password_request_ended(index) {
                 self.finish_password_request(index, outcome, None, None);
@@ -120,8 +139,39 @@ impl App {
     }
 
     pub(crate) fn end_password_requests_for_shutdown(&mut self) {
+        for terminal in self.password_requests.clear_graces() {
+            if let Some((ws_idx, pane)) = self.password_request_pane(&terminal) {
+                self.publish_password_pane_update(ws_idx, pane);
+            }
+        }
         while !self.password_requests.open.is_empty() {
             self.finish_password_request(0, Outcome::ServerEnded, None, None);
+        }
+    }
+
+    pub(super) fn end_password_grace(&mut self, id: String, grace_id: &str) -> String {
+        self.reap_password_graces();
+        let Some(terminal) = self.password_requests.end_grace(grace_id) else {
+            return responses::encode_error(
+                id,
+                "password_grace_closed",
+                "password grace is closed",
+            );
+        };
+        if let Some((ws_idx, pane)) = self.password_request_pane(&terminal) {
+            self.publish_password_pane_update(ws_idx, pane);
+        }
+        responses::encode_success(id, ResponseResult::Ok {})
+    }
+
+    fn reap_password_graces(&mut self) {
+        let changes = self
+            .password_requests
+            .reap_graces(|terminal| self.terminal_runtimes.get(terminal)?.child_pid());
+        for terminal in changes {
+            if let Some((ws_idx, pane)) = self.password_request_pane(&terminal) {
+                self.publish_password_pane_update(ws_idx, pane);
+            }
         }
     }
 
@@ -147,7 +197,7 @@ impl App {
         &mut self,
         index: usize,
         outcome: Outcome,
-        password: Option<Password>,
+        answer: Option<Answer>,
         by: Option<EndedBy>,
     ) -> Outcome {
         let pane = self.password_request_pane(&self.password_requests.open[index].terminal);
@@ -156,7 +206,7 @@ impl App {
         {
             self.password_requests.open[index].record_pane = record_pane;
         }
-        let outcome = self.password_requests.finish(index, outcome, password, by);
+        let outcome = self.password_requests.finish(index, outcome, answer, by);
         if let Some((ws_idx, pane)) = pane {
             self.publish_password_requests(ws_idx, pane);
         }
@@ -204,14 +254,18 @@ impl App {
     }
 
     fn publish_password_requests(&mut self, ws_idx: usize, pane_id: PaneId) {
+        self.publish_password_pane_update(ws_idx, pane_id);
+        if let Some(event) = self.pane_kept_presentation_event(ws_idx, pane_id) {
+            self.event_hub.push(event);
+        }
+    }
+
+    fn publish_password_pane_update(&mut self, ws_idx: usize, pane_id: PaneId) {
         if let Some(pane) = self.pane_info(ws_idx, pane_id) {
             self.event_hub.push(EventEnvelope {
                 event: EventKind::PaneUpdated,
                 data: EventData::PaneUpdated { pane },
             });
-        }
-        if let Some(event) = self.pane_kept_presentation_event(ws_idx, pane_id) {
-            self.event_hub.push(event);
         }
     }
 }
@@ -225,7 +279,7 @@ mod tests {
     use super::*;
     use crate::app::AppPolicy;
     use crate::ipc::LocalStream;
-    use crate::password_request::judge_requester;
+    use crate::password_request::{judge_requester, Password};
     use crate::platform::password_request::ProcessIdentity;
     use crate::terminal::TerminalRuntime;
     use crate::workspace::Workspace;
@@ -297,7 +351,11 @@ mod tests {
             "answer".into(),
             Transfer::new(Resolution {
                 request_id: id.into(),
-                password: Some(Password::from_json(&raw).unwrap()),
+                answer: Some(Answer {
+                    password: Password::from_json(&raw).unwrap(),
+                    with: Default::default(),
+                    grace: false,
+                }),
                 by: EndedBy::Managing,
             }),
         );

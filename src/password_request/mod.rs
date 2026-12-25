@@ -1,11 +1,17 @@
 //! Runtime-only requests tied to a local helper connection and a terminal.
 
 mod claim;
+mod grace;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod grace_tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod keep;
 mod record;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod requester;
 mod secret;
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +19,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::api::schema::{ResponseResult, SuccessResponse};
+use crate::api::schema::{PasswordAnswerSource, ResponseResult, SuccessResponse};
 use crate::ipc::{poll_local_stream_read, LocalStream, LocalStreamRead};
 use crate::platform::password_request::ProcessIdentity;
 use crate::terminal::TerminalId;
@@ -21,6 +27,9 @@ use crate::terminal::TerminalId;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use claim::local::Claim;
 pub use claim::SecretRequestInfo;
+use grace::Graces;
+pub use grace::PasswordGraceInfo;
+use record::RecordAnswer;
 pub use record::RecordEntry;
 pub(crate) use record::{Record, RecordPageError, RecordPane};
 pub(crate) use secret::{wipe, Password, SecretBytes};
@@ -66,6 +75,8 @@ pub struct PasswordRequestInfo {
     pub id: String,
     #[serde(flatten)]
     pub facts: RequestFacts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<PasswordKeepInfo>,
     pub prompt: String,
     pub asked_at: u64,
     pub ends_at: u64,
@@ -73,6 +84,13 @@ pub struct PasswordRequestInfo {
     pub again: bool,
     #[serde(default, skip_serializing_if = "super::api::schema::is_false")]
     pub read: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordKeepInfo {
+    #[schemars(regex(pattern = r"^k1_[A-Za-z0-9_-]{43}$"))]
+    pub id: String,
+    pub grace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -93,6 +111,7 @@ pub(crate) enum EndedBy {
 pub(crate) struct Judgment {
     pub(crate) caller: ProcessIdentity,
     facts: RequestFacts,
+    keep: Option<PasswordKeepInfo>,
     prompt: String,
     prompt_digest: Option<[u8; 32]>,
 }
@@ -112,10 +131,12 @@ pub(crate) fn judge_requester(
         server,
         crate::askpass::helper_path(),
     )?;
+    let (facts, keep, displayed_prompt) = requester::judge(&observed, prompt);
     Some(Judgment {
         caller,
-        facts: requester::judge(&observed, prompt),
-        prompt: requester::display_prompt(prompt),
+        facts,
+        keep,
+        prompt: displayed_prompt,
         prompt_digest: Some(Sha256::digest(prompt.as_bytes()).into()),
     })
 }
@@ -178,8 +199,14 @@ pub struct Ask {
 
 pub struct Resolution {
     pub(crate) request_id: String,
-    pub(crate) password: Option<Password>,
+    pub(crate) answer: Option<Answer>,
     pub(crate) by: EndedBy,
+}
+
+pub(crate) struct Answer {
+    pub(crate) password: Password,
+    pub(crate) with: PasswordAnswerSource,
+    pub(crate) grace: bool,
 }
 
 pub(crate) struct OpenRequest {
@@ -187,6 +214,7 @@ pub(crate) struct OpenRequest {
     envelope_id: String,
     pub(crate) terminal: TerminalId,
     pub(crate) shell_pid: u32,
+    shell_identity: Option<ProcessIdentity>,
     pub(crate) info: PasswordRequestInfo,
     pub(crate) record_pane: RecordPane,
     peer: ProcessIdentity,
@@ -195,11 +223,17 @@ pub(crate) struct OpenRequest {
     prompt_digest: Option<[u8; 32]>,
 }
 
+pub(crate) enum AskDisposition {
+    Pending,
+    Replied,
+}
+
 #[derive(Default)]
 pub(crate) struct Requests {
     pub(crate) open: Vec<OpenRequest>,
     pub(crate) record: Record,
-    answered: std::collections::HashSet<(ProcessIdentity, [u8; 32])>,
+    answered: HashMap<(ProcessIdentity, [u8; 32]), Option<String>>,
+    graces: Graces,
     next_poll: Option<Instant>,
 }
 
@@ -222,28 +256,15 @@ impl Requests {
         terminal: TerminalId,
         shell_pid: u32,
         record_pane: RecordPane,
-    ) -> Result<(), &'static str> {
-        if self
-            .open
-            .iter()
-            .filter(|request| request.terminal == terminal)
-            .count()
-            >= MAX_PER_PANE
-        {
-            return Err("password_request_busy");
-        }
+    ) -> Result<AskDisposition, &'static str> {
         let Judgment {
             caller,
             facts,
+            keep,
             prompt,
             prompt_digest,
         } = ask.judgment;
-        let mut random = [0u8; 12];
-        getrandom::fill(&mut random).map_err(|_| "server_unavailable")?;
-        let id = format!(
-            "pr_{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
-        );
+        let id = new_id("pr")?;
         let lifetime =
             test_lifetime().unwrap_or_else(|| request_lifetime(&facts.requester.program));
         let deadline = request_time()
@@ -251,20 +272,26 @@ impl Requests {
             .and_then(|now| now.checked_add(lifetime))
             .ok_or("server_unavailable")?;
         let asked_at = crate::pane::unix_now_secs();
+        let previous = prompt_digest.and_then(|digest| self.answered.get(&(caller, digest)));
+        let shell_identity = keep
+            .as_ref()
+            .filter(|keep| keep.grace)
+            .and_then(|_| ProcessIdentity::read(shell_pid));
         let mut request = OpenRequest {
             stream: ask.stream,
             envelope_id: envelope_id.into(),
             terminal,
             shell_pid,
+            shell_identity,
             record_pane,
             info: PasswordRequestInfo {
                 id: id.clone(),
                 facts,
+                keep,
                 prompt,
                 asked_at,
                 ends_at: asked_at + lifetime.as_secs(),
-                again: prompt_digest
-                    .is_some_and(|digest| self.answered.contains(&(caller, digest))),
+                again: previous.is_some(),
                 read: false,
             },
             peer: ask.peer,
@@ -281,22 +308,60 @@ impl Requests {
         if !request.connection_live() || !request.caller.is_live() || !request.peer.is_live() {
             return Err("password_request_unplaced");
         }
+        self.graces.prune(&request.terminal, shell_pid);
+        if let Some(previous) = previous {
+            self.graces.end_retry(
+                &request.terminal,
+                previous.as_deref(),
+                request.info.keep.as_ref().map(|keep| keep.id.as_str()),
+            );
+        }
+        let matched = (!request.info.again)
+            .then(|| self.graces.matching(&request))
+            .flatten();
+        let full = self
+            .open
+            .iter()
+            .filter(|other| other.terminal == request.terminal)
+            .count()
+            >= MAX_PER_PANE;
+        if full && matched.is_none() {
+            return Err("password_request_busy");
+        }
         request
             .write_response(&response)
             .map_err(|_| "password_request_closed")?;
+        if let Some((grace, shell)) = matched {
+            let outcome = request.write_answer(&grace.password, Some((shell, grace.deadline)));
+            if let Some(outcome) = outcome {
+                let with = RecordAnswer::Grace(grace.source_request.clone());
+                request.close_reply();
+                self.record_ended(request, outcome, None, Some(with));
+                return Ok(AskDisposition::Replied);
+            }
+            // The grace ended after the opened line was sent. The helper
+            // can wait on that same request if the pane still has room.
+            self.graces.prune(&request.terminal, shell_pid);
+            if full {
+                let outcome = request.deliver(Outcome::CommandEnded, None);
+                request.close_reply();
+                self.record_ended(request, outcome, None, None);
+                return Ok(AskDisposition::Replied);
+            }
+        }
         self.open.push(request);
-        Ok(())
+        Ok(AskDisposition::Pending)
     }
 
     pub(crate) fn poll_due(&mut self, now: Instant) -> bool {
-        if self.open.is_empty() && self.answered.is_empty() {
+        if self.open.is_empty() && self.answered.is_empty() && self.graces.is_empty() {
             return false;
         }
         if self.next_poll.is_some_and(|next| now < next) {
             return false;
         }
         self.next_poll = Some(now + Duration::from_millis(250));
-        self.answered.retain(|(caller, _)| caller.is_live());
+        self.answered.retain(|(caller, _), _| caller.is_live());
         true
     }
 
@@ -306,23 +371,77 @@ impl Requests {
         &mut self,
         index: usize,
         outcome: Outcome,
-        password: Option<Password>,
+        answer: Option<Answer>,
         by: Option<EndedBy>,
     ) -> Outcome {
         let mut request = self.open.remove(index);
-        let outcome = request.deliver(outcome, password);
+        let outcome = request.deliver(outcome, answer.as_ref().map(|answer| &answer.password));
         request.close_reply();
+        let with = answer.map(|answer| RecordAnswer::Person {
+            source: answer.with,
+            opened_grace: outcome == Outcome::Answered
+                && answer.grace
+                && self.graces.open(&request, answer.password),
+        });
+        self.record_ended(request, outcome, by, with);
+        outcome
+    }
+
+    fn record_ended(
+        &mut self,
+        request: OpenRequest,
+        outcome: Outcome,
+        by: Option<EndedBy>,
+        with: Option<RecordAnswer>,
+    ) {
         if let (Outcome::Answered, Some(digest)) = (outcome, request.prompt_digest) {
-            self.answered.insert((request.caller, digest));
+            self.answered.insert(
+                (request.caller, digest),
+                request.info.keep.as_ref().map(|keep| keep.id.clone()),
+            );
         }
         self.record.append(RecordEntry::ended(
             request.info,
             request.record_pane,
             outcome,
             by,
+            with,
         ));
-        outcome
     }
+
+    pub(crate) fn graces_for_terminal(&self, terminal: &str) -> Vec<PasswordGraceInfo> {
+        self.graces.projection(terminal)
+    }
+
+    pub(crate) fn grace_count(&self, terminal: &TerminalId) -> usize {
+        self.graces.count(terminal)
+    }
+
+    pub(crate) fn reap_graces(
+        &mut self,
+        child_pid: impl FnMut(&TerminalId) -> Option<u32>,
+    ) -> Vec<TerminalId> {
+        self.graces.reap(child_pid)
+    }
+
+    pub(crate) fn end_grace(&mut self, id: &str) -> Option<TerminalId> {
+        self.graces.end(id)
+    }
+
+    pub(crate) fn clear_graces_for_terminal(&mut self, terminal: &TerminalId) {
+        self.graces.clear_terminal(terminal);
+    }
+
+    pub(crate) fn clear_graces(&mut self) -> Vec<TerminalId> {
+        self.graces.clear()
+    }
+}
+
+fn new_id(prefix: &str) -> Result<String, &'static str> {
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).map_err(|_| "server_unavailable")?;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
+    Ok(format!("{prefix}_{token}"))
 }
 
 impl OpenRequest {
@@ -335,16 +454,22 @@ impl OpenRequest {
     }
 
     pub(crate) fn ended(&mut self, terminal_live: bool) -> Option<Outcome> {
+        self.checked_time(terminal_live).err()
+    }
+
+    fn checked_time(&mut self, terminal_live: bool) -> Result<Duration, Outcome> {
         if !terminal_live
             || !self.connection_live()
             || !self.peer.is_live()
             || !self.caller.is_live()
         {
-            Some(Outcome::CommandEnded)
-        } else if !request_time().is_ok_and(|now| now < self.deadline) {
-            Some(Outcome::Expired)
+            return Err(Outcome::CommandEnded);
+        }
+        let now = request_time().map_err(|_| Outcome::Expired)?;
+        if now < self.deadline {
+            Ok(now)
         } else {
-            None
+            Err(Outcome::Expired)
         }
     }
 
@@ -367,9 +492,11 @@ impl OpenRequest {
         self.stream.write_all(&line)
     }
 
-    fn deliver(&mut self, outcome: Outcome, password: Option<Password>) -> Outcome {
+    fn deliver(&mut self, outcome: Outcome, password: Option<&Password>) -> Outcome {
         if let Some(password) = password.filter(|_| outcome == Outcome::Answered) {
-            return self.write_answer(password);
+            return self
+                .write_answer(password, None)
+                .unwrap_or(Outcome::CommandEnded);
         }
         let sent = self.write_response(&self.end_result(outcome)).is_ok();
         if !sent && outcome == Outcome::Declined {
@@ -386,22 +513,35 @@ impl OpenRequest {
         }
     }
 
-    fn write_answer(&mut self, password: Password) -> Outcome {
+    /// A stale grace leaves the helper waiting for a regular answer.
+    fn write_answer(
+        &mut self,
+        password: &Password,
+        grace: Option<(ProcessIdentity, Duration)>,
+    ) -> Option<Outcome> {
         let result = self.end_result(Outcome::Answered);
         let Ok(output) = password.encode_reply(&self.envelope_id, &result) else {
             let _ = self.write_response(&self.end_result(Outcome::CommandEnded));
-            return Outcome::CommandEnded;
+            return Some(Outcome::CommandEnded);
         };
+        let shell_live =
+            grace.is_none_or(|(shell, _)| self.shell_identity == Some(shell) && shell.is_live());
         // Check again at the write boundary, after producing the JSON line.
-        if let Some(outcome) = self.ended(true) {
-            drop(output);
-            let _ = self.write_response(&self.end_result(outcome));
-            return outcome;
+        let now = match self.checked_time(true) {
+            Ok(now) => now,
+            Err(outcome) => {
+                drop(output);
+                let _ = self.write_response(&self.end_result(outcome));
+                return Some(outcome);
+            }
+        };
+        if !shell_live || grace.is_some_and(|(_, deadline)| now >= deadline) {
+            return None;
         }
         if self.stream.write_all(output.bytes()).is_ok() {
-            Outcome::Answered
+            Some(Outcome::Answered)
         } else {
-            Outcome::CommandEnded
+            Some(Outcome::CommandEnded)
         }
     }
 }
@@ -553,6 +693,7 @@ mod tests {
                 envelope_id: "ask".into(),
                 terminal: terminal.clone(),
                 shell_pid: peer.pid,
+                shell_identity: None,
                 record_pane: RecordPane {
                     pane_id: "w1:p1".into(),
                     pane_label: None,
@@ -577,6 +718,7 @@ mod tests {
                         far: false,
                         secret: None,
                     },
+                    keep: None,
                     prompt: String::new(),
                     asked_at: 1,
                     ends_at: 1 + request_lifetime(program).as_secs(),

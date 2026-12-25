@@ -98,6 +98,21 @@ pub struct PasswordRequestTarget {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordGraceTarget {
+    pub grace_id: String,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordAnswerSource {
+    #[default]
+    Typed,
+    Kept,
+}
+
 /// Catalog shape only. The credential-bearing input is decoded separately
 /// at the WebSocket boundary and never populates a public API envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -106,6 +121,10 @@ pub struct PasswordRequestAnswerParams {
     #[serde(skip_serializing, deserialize_with = "discard_value")]
     #[schemars(with = "String")]
     password: (),
+    #[serde(default)]
+    pub with: PasswordAnswerSource,
+    #[serde(default)]
+    pub grace: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

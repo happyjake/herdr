@@ -865,6 +865,7 @@ mod tests {
     fn pane_info_with_scroll(scroll: Option<PaneScrollInfo>) -> PaneInfo {
         PaneInfo {
             password_requests: Vec::new(),
+            password_graces: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
