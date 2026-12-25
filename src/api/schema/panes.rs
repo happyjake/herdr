@@ -357,6 +357,23 @@ crate::cli::projection::cli_params! {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+pub struct PaneHistoryParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(max = 500))]
+    pub limit: Option<u32>,
+}
+
+impl PaneHistoryParams {
+    pub(crate) const MAX_LIMIT: u32 = 500;
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
     pub struct PaneCurrentParams => PaneCurrentProjection {
@@ -831,6 +848,12 @@ pub struct PaneInfo {
     /// Open password requests, soonest expiry first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub password_requests: Vec<crate::password_request::PasswordRequestInfo>,
+    /// Active password graces, soonest expiry first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_graces: Vec<crate::password_request::PasswordGraceInfo>,
+    /// The local SSH command when this pane is available for manual password entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_shell: Option<crate::password_prompt::FarShell>,
     /// Who wrote the standing `label`, when it was not a person.
     ///
     /// Always serialized, like `pinned` and for the same reason: a client

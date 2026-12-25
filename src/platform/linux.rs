@@ -777,6 +777,13 @@ pub(super) mod password_request {
         )
     }
 
+    pub(in crate::platform) fn terminal_leader(pid: u32) -> Option<(ProcessIdentity, bool)> {
+        let stat = process_text(pid, "stat")?;
+        let job = process_job_stat_from_stat(&stat)?;
+        let name = stat.split_once('(')?.1.rsplit_once(')')?.0;
+        Some((identity(pid, job)?, name == "ssh"))
+    }
+
     pub(in crate::platform) fn parent(pid: u32) -> Option<u32> {
         process_ppid_and_comm_from_stat(&process_text(pid, "stat")?).map(|(parent, _)| parent)
     }

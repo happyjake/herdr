@@ -71,6 +71,623 @@ fn answer(ws: &mut WsClient, request: &Value, value: &str) {
     assert_eq!(reply["result"]["type"], "ok", "{reply}");
 }
 
+fn make_linked_worktree(base: &Path) {
+    let git = base.join("main/.git");
+    let metadata = git.join("worktrees/linked");
+    fs::create_dir_all(&metadata).unwrap();
+    fs::create_dir_all(base.join("linked/sub")).unwrap();
+    fs::write(
+        base.join("linked/.git"),
+        format!("gitdir: {}\n", metadata.display()),
+    )
+    .unwrap();
+    fs::write(metadata.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        metadata.join("gitdir"),
+        format!("{}\n", base.join("linked/.git").display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn secret_keep_matches_name_and_project_across_commands_and_worktrees() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let base = &fixture.server().base;
+    make_linked_worktree(base);
+    fs::create_dir_all(base.join("other")).unwrap();
+    let keep = |directory: &str, name: &str, args: &str| {
+        launch_in(
+            &fixture,
+            &pane,
+            directory,
+            &format!("run --key {name} {args}"),
+        );
+        let request = request(&fixture, &pane, name);
+        answer(
+            &mut fixture.ws(),
+            &request,
+            &format!("fixture-{}", std::process::id()),
+        );
+        assert_eq!(exit_code(&fixture), 0);
+        request
+    };
+    let first = keep("main", "APP_KEY", "-- /usr/bin/true");
+    let id = first["keep"]["id"]
+        .as_str()
+        .expect("eligible key has a keep id");
+    let token = id.strip_prefix("k1_").unwrap();
+    assert_eq!(token.len(), 43);
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token)
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(first["keep"]["grace"], true);
+    let linked = keep(
+        "linked/sub",
+        "APP_KEY",
+        "--for 'a new purpose' -- /bin/echo ok",
+    );
+    assert_eq!(linked["keep"], first["keep"]);
+    assert_eq!(
+        linked["secret"]["run"]["project"],
+        first["secret"]["run"]["project"]
+    );
+    assert_eq!(
+        first["secret"]["run"]["project"],
+        base.join("main").canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_ne!(
+        keep("main", "SECOND_KEY", "-- /usr/bin/true")["keep"],
+        first["keep"]
+    );
+    assert_ne!(
+        keep("other", "APP_KEY", "-- /usr/bin/true")["keep"],
+        first["keep"]
+    );
+}
+
+#[test]
+fn a_symlink_copy_of_a_linked_worktree_has_its_own_keep_identity() {
+    use std::os::unix::fs::symlink;
+
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let base = &fixture.server().base;
+    make_linked_worktree(base);
+    fs::create_dir_all(base.join("copy/sub")).unwrap();
+    fs::write(base.join("linked/sub/config"), "fixture").unwrap();
+    symlink("../../linked/sub/config", base.join("copy/sub/config")).unwrap();
+    symlink("../linked/.git", base.join("copy/.git")).unwrap();
+
+    let args = "run --key APP_KEY -- /usr/bin/true";
+    launch_in(&fixture, &pane, "linked/sub", args);
+    let original = request(&fixture, &pane, "APP_KEY");
+    assert_eq!(original["keep"]["grace"], true);
+    answer_with_grace(&fixture, &pane, &original);
+    launch_in(&fixture, &pane, "linked/sub", args);
+    assert_eq!(exit_code(&fixture), 0);
+    assert!(fixture.get(&pane).get("password_requests").is_none());
+
+    launch_in(&fixture, &pane, "copy/sub", args);
+    let copied = wait_for(ASK_TIMEOUT, || {
+        assert!(
+            read(&fixture, "cli.status").is_empty(),
+            "the copy was answered without approval"
+        );
+        fixture.get(&pane)["password_requests"].get(0).cloned()
+    });
+    assert_eq!(copied["keep"]["grace"], true);
+    assert_ne!(copied["keep"]["id"], original["keep"]["id"]);
+    assert_eq!(
+        copied["secret"]["run"]["project"],
+        base.join("copy").canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        fixture.ws().request(&call(
+            "decline",
+            "password_request.decline",
+            json!({"request_id": copied["id"]}),
+        ))["result"]["type"],
+        "ok"
+    );
+    assert_eq!(exit_code(&fixture), 3);
+}
+
+fn launch_in(fixture: &Fixture, pane: &str, directory: &str, args: &str) {
+    let base = &fixture.server().base;
+    for file in ["cli.out", "cli.err", "cli.status"] {
+        let _ = fs::remove_file(base.join(file));
+    }
+    let invoke = invocation(&format!("secret {args}"));
+    send(
+        fixture,
+        pane,
+        &format!(
+            "(cd '{directory}' && {invoke}) >cli.out 2>cli.err; printf '%s\n' \"$?\" >cli.status"
+        ),
+    );
+}
+
+#[test]
+fn a_grace_answers_only_the_same_terminal_and_requester() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let other = fixture.pane();
+    let mut ws = fixture.ws();
+    launch(&fixture, &pane, "run --key APP_KEY -- /usr/bin/true");
+    let first = request(&fixture, &pane, "APP_KEY");
+    let marker = secret_marker(first["id"].as_str().unwrap());
+    let reply = ws.request(&call(
+        "answer",
+        "password_request.answer",
+        json!({"request_id": first["id"], "password": marker, "with": "kept", "grace": true}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    assert_eq!(exit_code(&fixture), 0);
+    let after = fixture.get(&pane);
+    let grace = after["password_graces"]
+        .get(0)
+        .expect("the answer opened a grace");
+    assert_eq!(grace["asks"], "key");
+    assert_eq!(grace["requester"], first["requester"]);
+    assert_eq!(
+        grace["secret"],
+        json!({"name": "APP_KEY", "project": first["secret"]["run"]["project"]})
+    );
+    assert_eq!(
+        grace["ends_at"].as_u64().unwrap() - grace["opened_at"].as_u64().unwrap(),
+        600
+    );
+    assert_eq!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(grace["id"].as_str().unwrap().strip_prefix("pg_").unwrap())
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(record_entries(&mut ws)[0]["opened_grace"], true);
+
+    let mut subscriber = fixture.ws();
+    assert_eq!(
+        subscriber.request(&call(
+            "sub",
+            "events.subscribe",
+            json!({"live_only": true, "subscriptions": [
+                {"type": "pane.updated"},
+                {"type": "pane.agent_status_changed", "pane_id": pane},
+            ]}),
+        ))["result"]["type"],
+        "subscription_started",
+    );
+    launch(
+        &fixture,
+        &pane,
+        r#"run --key APP_KEY --for 'another task' -- /bin/sh -c 'printf %s "$APP_KEY"'"#,
+    );
+    wait_for(ASK_TIMEOUT, || {
+        assert!(fixture.get(&pane).get("password_requests").is_none());
+        read(&fixture, "cli.status").trim().parse::<i32>().ok()
+    });
+    assert_eq!(exit_code(&fixture), 0);
+    assert_eq!(read(&fixture, "cli.out"), "••••");
+    assert_eq!(
+        fixture.get(&pane)["password_graces"],
+        after["password_graces"]
+    );
+    assert!(subscriber
+        .try_read_json(Duration::from_millis(300))
+        .is_none());
+
+    let entries = record_entries(&mut ws);
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0]["id"], first["id"]);
+    assert_eq!(entries[0]["with"], "grace");
+    assert_eq!(entries[0]["grace_of"], first["id"]);
+    assert!(entries[0].get("by").is_none() && entries[0].get("keep").is_none());
+    assert_eq!(entries[1]["with"], "kept");
+
+    for (target, name, args) in [
+        (
+            other.as_str(),
+            "APP_KEY",
+            "run --key APP_KEY -- /usr/bin/true",
+        ),
+        (
+            pane.as_str(),
+            "OTHER_KEY",
+            "run --key OTHER_KEY -- /usr/bin/true",
+        ),
+        (pane.as_str(), "APP_KEY", "save --key APP_KEY --file .env"),
+    ] {
+        launch(&fixture, target, args);
+        let open = request(&fixture, target, name);
+        if args.starts_with("save") {
+            assert_eq!(open["keep"]["id"], first["keep"]["id"]);
+            assert_eq!(open["keep"]["grace"], false);
+            assert_eq!(
+                ws.request(&call(
+                    "deny-grace",
+                    "password_request.answer",
+                    json!({"request_id": open["id"], "password": marker, "grace": true}),
+                ))["error"]["code"],
+                "invalid_params"
+            );
+            assert_eq!(
+                fixture.get(target)["password_requests"][0]["id"],
+                open["id"]
+            );
+        }
+        assert_eq!(
+            ws.request(&call(
+                "decline",
+                "password_request.decline",
+                json!({"request_id": open["id"]}),
+            ))["result"]["type"],
+            "ok",
+        );
+        assert_eq!(exit_code(&fixture), 3);
+    }
+}
+
+fn open_grace(fixture: &Fixture, pane: &str, name: &str) -> (Value, String) {
+    launch(fixture, pane, &format!("run --key {name} -- /usr/bin/true"));
+    let open = request(fixture, pane, name);
+    answer_with_grace(fixture, pane, &open)
+}
+
+fn answer_with_grace(fixture: &Fixture, pane: &str, open: &Value) -> (Value, String) {
+    let marker = secret_marker(open["id"].as_str().unwrap());
+    let reply = fixture.ws().request(&call(
+        "answer",
+        "password_request.answer",
+        json!({"request_id": open["id"], "password": marker, "grace": true}),
+    ));
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    assert_eq!(exit_code(fixture), 0);
+    let pane = fixture.get(pane);
+    let grace = pane["password_graces"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(grace["secret"]["name"], open["secret"]["name"]);
+    (grace, marker)
+}
+
+struct StopReplacement<'a>(&'a Path);
+
+impl Drop for StopReplacement<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = UnixStream::connect(self.0) {
+            let _ = writeln!(stream, "{}", call("stop", "server.stop", json!({})));
+        }
+    }
+}
+
+#[test]
+fn managing_and_limited_connections_end_graces_and_publish_the_pane() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let mut managing = fixture.ws();
+    let caps = managing.request(&call("ping", "ping", json!({})));
+    assert_eq!(caps["result"]["capabilities"]["password_keep"], true);
+    let (_, token) = minted_credential(&managing.request(&mint_request("mint", "limited")));
+    let mut limited = WsClient::connect(fixture.server().ws_addr, &token);
+
+    let (one, _) = open_grace(&fixture, &pane, "FIRST_KEY");
+    let (two, _) = open_grace(&fixture, &pane, "SECOND_KEY");
+    let before = fixture.get(&pane);
+    assert_eq!(before["password_graces"], json!([one, two]));
+    let snapshot = fixture.local("session.snapshot", json!({}));
+    let snapshot_pane = snapshot["result"]["snapshot"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["pane_id"] == pane)
+        .unwrap();
+    assert_eq!(snapshot_pane["password_graces"], before["password_graces"]);
+
+    let mut subscriber = fixture.ws();
+    assert_eq!(
+        subscriber.request(&call(
+            "sub",
+            "events.subscribe",
+            json!({"live_only": true, "subscriptions": [
+                {"type": "pane.updated"},
+                {"type": "pane.agent_status_changed", "pane_id": pane},
+            ]}),
+        ))["result"]["type"],
+        "subscription_started",
+    );
+    let params = json!({"grace_id": one["id"]});
+    assert_eq!(
+        fixture.local("password_grace.end", params.clone())["error"]["code"],
+        "unsupported_transport"
+    );
+    assert_eq!(
+        fixture.get(&pane)["password_graces"],
+        before["password_graces"]
+    );
+    for (client, params, expected) in [
+        (&mut limited, params, json!([two])),
+        (&mut managing, json!({"grace_id": two["id"]}), Value::Null),
+    ] {
+        let end = call("end", "password_grace.end", params);
+        assert_eq!(client.request(&end)["result"]["type"], "ok");
+        assert_eq!(
+            client.request(&end)["error"]["code"],
+            "password_grace_closed"
+        );
+        let event = subscriber.read_json(ASK_TIMEOUT);
+        assert_eq!(event["event"], "pane_updated");
+        assert_eq!(event["data"]["pane"]["pane_id"], pane);
+        assert_eq!(event["data"]["pane"]["password_graces"], expected);
+        assert_eq!(fixture.get(&pane)["password_graces"], expected);
+        for field in [
+            "agent_status",
+            "agent_status_changed_at",
+            "completion_seq",
+            "state_labels",
+        ] {
+            assert_eq!(event["data"]["pane"][field], before[field]);
+        }
+    }
+    assert!(subscriber
+        .try_read_json(Duration::from_millis(300))
+        .is_none());
+}
+
+#[test]
+fn replacing_the_shell_and_closing_the_pane_end_its_graces() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let initial = fixture.pane();
+    let tab = fixture.get(&initial)["tab_id"].clone();
+    let applied = fixture.local(
+        "layout.apply",
+        json!({"tab_id": tab, "root": {
+            "type": "pane", "cwd": fixture.server().base, "command": ["/bin/sh"]
+        }}),
+    );
+    let pane = applied["result"]["layout"]["root"]["pane_id"]
+        .as_str()
+        .unwrap();
+    // A restored launch pane respawns its regular shell when the launched
+    // command exits.
+    let socket = &fixture.server().socket_path;
+    let _stop = StopReplacement(socket);
+    let mut handoff = JsonLineReader::connect(socket);
+    handoff.send_line(&call("handoff", "server.live_handoff", json!({})));
+    let reply = handoff.read_json_line(Duration::from_secs(15));
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    wait_for_socket(socket, ASK_TIMEOUT);
+    wait_for_ws_listener(fixture.server().ws_addr, ASK_TIMEOUT);
+
+    let (first, _) = open_grace(&fixture, pane, "APP_KEY");
+    let terminal = fixture.get(pane)["terminal_id"].clone();
+    let mut subscriber = fixture.ws();
+    assert_eq!(
+        subscriber.request(&call(
+            "sub",
+            "events.subscribe",
+            json!({"live_only": true, "subscriptions": [{"type": "pane.updated"}]}),
+        ))["result"]["type"],
+        "subscription_started",
+    );
+    send(&fixture, pane, "exit");
+    let update = wait_for_event_matching(
+        &mut |timeout| subscriber.read_json(timeout),
+        "pane_updated",
+        ASK_TIMEOUT,
+        |event| event["data"]["pane"]["pane_id"] == pane,
+    );
+    assert!(update["data"]["pane"].get("password_graces").is_none());
+    assert_eq!(fixture.get(pane)["terminal_id"], terminal);
+    let mut ws = fixture.ws();
+    let end = |grace: &Value| {
+        call(
+            "end",
+            "password_grace.end",
+            json!({"grace_id": grace["id"]}),
+        )
+    };
+    assert_eq!(
+        ws.request(&end(&first))["error"]["code"],
+        "password_grace_closed"
+    );
+
+    let (second, _) = open_grace(&fixture, pane, "APP_KEY");
+    assert_eq!(
+        fixture.local("pane.close", json!({"pane_id": pane}))["result"]["type"],
+        "ok"
+    );
+    assert_eq!(
+        ws.request(&end(&second))["error"]["code"],
+        "password_grace_closed"
+    );
+}
+
+#[test]
+fn a_grace_survives_a_move_but_is_absent_from_hooks_persistence_and_handoff() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[("HERDR_LOG", "trace")]);
+    let pane = fixture.pane();
+    let plugin = fixture.server().base.join("plugin");
+    fs::create_dir(&plugin).unwrap();
+    let hooks = plugin.join("hooks.jsonl");
+    let hook = format!(
+        r#"printf '%s\n' "$HERDR_PLUGIN_EVENT_JSON" >> '{}'"#,
+        hooks.display()
+    );
+    fs::write(
+        plugin.join("herdr-plugin.toml"),
+        format!(
+            r#"id = "test.grace-events"
+name = "Move hook fixture"
+version = "0.1.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos"]
+
+[[events]]
+on = "pane.moved"
+command = ["/bin/sh", "-c", {}]
+"#,
+            json!(hook)
+        ),
+    )
+    .unwrap();
+    let linked = fixture.local("plugin.link", json!({"path": plugin, "enabled": true}));
+    assert_eq!(linked["result"]["type"], "plugin_linked", "{linked}");
+
+    launch(&fixture, &pane, "run --key APP_KEY -- /usr/bin/true");
+    let open = request(&fixture, &pane, "APP_KEY");
+    let mut subscriber = fixture.ws();
+    assert_eq!(
+        subscriber.request(&call(
+            "sub",
+            "events.subscribe",
+            json!({"live_only": true, "subscriptions": [
+                {"type": "pane.updated"},
+                {"type": "pane.agent_status_changed", "pane_id": pane}
+            ]}),
+        ))["result"]["type"],
+        "subscription_started",
+    );
+    let (grace, marker) = answer_with_grace(&fixture, &pane, &open);
+    let prefix = marker.split("-é").next().unwrap();
+    let mut read_event = |timeout| {
+        let event = subscriber.read_json(timeout);
+        assert!(!event.to_string().contains(prefix));
+        event
+    };
+    let opening = wait_for_event_matching(&mut read_event, "pane_updated", ASK_TIMEOUT, |event| {
+        let updated = &event["data"]["pane"];
+        updated["pane_id"] == pane && updated["password_graces"][0]["id"] == grace["id"]
+    });
+    assert!(opening["data"]["pane"].get("password_requests").is_none());
+    wait_for_event_matching(
+        &mut read_event,
+        "pane.agent_status_changed",
+        ASK_TIMEOUT,
+        |event| {
+            event["data"]["pane_id"] == pane && event["data"].get("password_requests").is_none()
+        },
+    );
+    let snapshot = fixture
+        .ws()
+        .request(&call("snapshot", "session.snapshot", json!({})));
+    assert!(!snapshot.to_string().contains(prefix));
+    let snapshot_pane = snapshot["result"]["snapshot"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["pane_id"] == pane)
+        .unwrap();
+    assert_eq!(snapshot_pane["password_graces"], json!([grace]));
+    let moved = fixture.local(
+        "pane.move",
+        json!({"pane_id": pane, "destination": {"type": "new_workspace"}}),
+    );
+    let moved = &moved["result"]["move_result"]["pane"];
+    let pane = moved["pane_id"].as_str().unwrap();
+    assert_eq!(moved["password_graces"], json!([grace]));
+    let hook = wait_for(ASK_TIMEOUT, || {
+        fs::read_to_string(&hooks)
+            .ok()
+            .filter(|text| !text.is_empty())
+    });
+    assert!(hook.contains(pane));
+    assert!(!hook.contains("password_graces") && !hook.contains(prefix));
+    let label = "persisted while a grace is active";
+    let renamed = fixture.local("pane.rename", json!({"pane_id": pane, "label": label}));
+    assert_eq!(renamed["result"]["pane"]["label"], label);
+    let session = fixture.data_dir.join("session.json");
+    let saved = wait_for(Duration::from_secs(12), || {
+        fs::read_to_string(&session)
+            .ok()
+            .filter(|text| text.contains(label))
+    });
+    assert!(!saved.contains("password_graces") && !saved.contains(prefix));
+    assert!(!files_contain(&fixture.server().base, prefix.as_bytes()));
+
+    let manifest = capture_handoff_manifest(&fixture);
+    assert!(manifest.contains(label));
+    assert!(!manifest.contains("password_graces") && !manifest.contains(prefix));
+    let (_, live_marker) = open_grace(&fixture, pane, "APP_KEY");
+    let live_prefix = live_marker.split("-é").next().unwrap();
+
+    let socket = &fixture.server().socket_path;
+    let _stop = StopReplacement(socket);
+    let mut handoff = JsonLineReader::connect(socket);
+    handoff.send_line(&call("handoff", "server.live_handoff", json!({})));
+    let reply = handoff.read_json_line(Duration::from_secs(15));
+    assert_eq!(reply["result"]["type"], "ok", "{reply}");
+    wait_for_socket(socket, ASK_TIMEOUT);
+    let imported = fixture.get(pane);
+    assert_eq!(imported["pane_id"], pane);
+    assert!(imported.get("password_graces").is_none());
+    assert!(!files_contain(&fixture.server().base, prefix.as_bytes()));
+    assert!(!files_contain(
+        &fixture.server().base,
+        live_prefix.as_bytes()
+    ));
+    // The same scan sees the marker once we deliberately record it as a
+    // correlation ID in this isolated server's trace log.
+    let log = server_log_path(&fixture.server().config_home);
+    let ping = unix_request(socket, &call(prefix, "ping", json!({})));
+    assert_eq!(ping["result"]["type"], "pong");
+    assert!(wait_for_log_contains(&log, prefix, ASK_TIMEOUT));
+    assert!(files_contain(&fixture.server().base, prefix.as_bytes()));
+    assert_eq!(
+        fixture.local("server.stop", json!({}))["result"]["type"],
+        "ok"
+    );
+    wait_for(ASK_TIMEOUT, || (!socket.exists()).then_some(()));
+}
+
+fn capture_handoff_manifest(fixture: &Fixture) -> String {
+    let base = &fixture.server().base;
+    let manifest = base.join("captured-manifest");
+    let script = base.join("capture-import");
+    let exe = std::env::current_exe().unwrap();
+    let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\"'\"'"));
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nFIXTURE_MANIFEST={} FIXTURE_HANDOFF=\"$3\" FIXTURE_TOKEN=\"$4\" \
+             exec {} --ignored --exact password_requests::secret_cli::capture_manifest_child\n",
+            quote(&manifest),
+            quote(&exe),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let reply = fixture.local("server.live_handoff", json!({"import_exe": script}));
+    assert_eq!(reply["error"]["code"], "handoff_failed", "{reply}");
+    fs::read_to_string(manifest).unwrap()
+}
+
+#[test]
+#[ignore = "run as a manifest reader on an isolated handoff socket"]
+fn capture_manifest_child() {
+    let path = PathBuf::from(std::env::var_os("FIXTURE_HANDOFF").unwrap());
+    let mut reader = JsonLineReader::connect(&path);
+    reader.send_line(&std::env::var("FIXTURE_TOKEN").unwrap());
+    let line = reader.read_raw_line(ASK_TIMEOUT);
+    fs::write(std::env::var_os("FIXTURE_MANIFEST").unwrap(), line).unwrap();
+    reader.send_line("fixture capture complete");
+}
+
 fn finished(fixture: &Fixture, exit: i32, stdout: &str, stderr: &str) {
     assert_eq!(exit_code(fixture), exit, "{}", read(fixture, "cli.err"));
     assert_eq!(read(fixture, "cli.out"), stdout);
@@ -230,6 +847,7 @@ fn runs_only_after_all_three_answers_in_argument_order() {
     ] {
         let request = next_request(&fixture, &pane, name, &previous);
         assert_eq!(request["asks"], kind);
+        assert_eq!(request.get("keep").is_some(), kind != "code");
         assert_eq!(request["secret"]["step"], step);
         assert_eq!(request["secret"]["steps"], 3);
         assert_eq!(request["secret"]["purpose"], purpose);

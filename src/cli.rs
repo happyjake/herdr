@@ -24,6 +24,7 @@ mod api;
 mod completion;
 mod file;
 mod integration;
+mod list;
 mod machine;
 pub(crate) mod notification;
 mod pair;

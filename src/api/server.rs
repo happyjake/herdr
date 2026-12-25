@@ -1278,6 +1278,11 @@ fn handle_request(
         Method::ServerSearchSessions(params) => {
             crate::api::search_sessions::handle_search(request.id, &params, api_tx)
         }
+        Method::PaneHistory(params) => super::pane_history::handle_history(
+            request.id,
+            &params,
+            &crate::persist::logbook::path(),
+        ),
         Method::ServerAgentSettings(_) => crate::api::agent_settings::handle_settings(request.id),
         // A trail opens a session record, walks it and parses it. Served
         // here for the same reason, with the app asked only for the pane's
@@ -1955,6 +1960,8 @@ mod tests {
             private_instance: None,
             private_rig: None,
             password_requests: Vec::new(),
+            password_graces: Vec::new(),
+            far_shell: None,
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
@@ -2276,6 +2283,8 @@ mod tests {
             Some(ServerCapabilities {
                 password_requests: false,
                 secret_requests: false,
+                password_keep: false,
+                password_prompts: false,
                 input_activity: false,
                 live_handoff: true,
                 detached_server_daemon: true,
@@ -2478,6 +2487,82 @@ mod tests {
             .apply_reloaded_config(&crate::config::WebSocketApiConfig::default()));
         let withdrawn = ping("req_withdrawn");
         assert!(!withdrawn.contains("advertised_endpoint"), "{withdrawn}");
+    }
+
+    #[test]
+    fn pane_history_is_answered_from_the_session_logbook_on_the_connection_thread() {
+        use crate::api::schema::PaneHistoryParams;
+        use serde_json::{json, Value};
+
+        let _env = env_lock().lock().unwrap();
+        let _config = crate::config::test_config_env_lock().lock().unwrap();
+        let dir = unique_test_path("pane-history");
+        let session = "history-test";
+        let data = dir
+            .join(crate::config::app_dir_name())
+            .join("sessions")
+            .join(session);
+        fs::create_dir_all(&data).unwrap();
+        let event = json!({"type":"pane_closed","pane":"p1","at":42,"session":null});
+        fs::write(data.join("logbook.jsonl"), format!("{event}\n")).unwrap();
+
+        let overrides = [
+            ("XDG_CONFIG_HOME", dir.as_os_str()),
+            (
+                crate::session::SESSION_ENV_VAR,
+                std::ffi::OsStr::new(session),
+            ),
+        ];
+        let previous = overrides.map(|(name, value)| {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            (name, previous)
+        });
+        // There is no app receiver to answer either request.
+        let (tx, _) = crate::api::request_channel();
+        let credentials = crate::api::credentials::CredentialContext::local_socket(
+            crate::api::credentials::SharedCredentialRegistry::open(dir.join("credentials.json")),
+        );
+        let request = |limit| {
+            handle_request(
+                Request {
+                    id: "history".into(),
+                    method: Method::PaneHistory(PaneHistoryParams {
+                        pane_id: Some("p1".into()),
+                        limit,
+                        ..Default::default()
+                    }),
+                },
+                &tx,
+                None,
+                None,
+                None,
+                None,
+                &crate::api::SharedServerName::new("test".into()),
+                &undeclared_server_reach(),
+                &undeclared_advertised_endpoint(),
+                &crate::api::ApiLiveState::default(),
+                &credentials,
+            )
+        };
+        let history = request(Some(1));
+        let invalid = request(Some(501));
+        for (name, value) in previous {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            } else {
+                std::env::remove_var(name);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&history).unwrap(),
+            json!({"id":"history","result":{"type":"pane_history","events":[event]}})
+        );
+        let error: ErrorResponse = serde_json::from_str(&invalid).unwrap();
+        assert_eq!(error.id, "history");
+        assert_eq!(error.error.code, "invalid_params");
+        assert!(error.error.message.contains("500"));
     }
 
     #[test]

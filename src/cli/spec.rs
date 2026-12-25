@@ -762,6 +762,24 @@ mod tests {
     }
 
     #[test]
+    fn list_commands_advertise_only_their_supported_filters() {
+        let command = super::command();
+        for (group, filters) in [
+            ("pane", ["label", "cwd", "agent-session"].as_slice()),
+            ("workspace", ["label"].as_slice()),
+            ("agent", ["cwd", "agent-session"].as_slice()),
+        ] {
+            let list = command_path(&command, &[group, "list"]);
+            for flag in ["brief", "table", "fields"] {
+                assert!(has_option(list, flag), "{group} list --{flag}");
+            }
+            for filter in ["label", "cwd", "agent-session"] {
+                assert_eq!(has_option(list, filter), filters.contains(&filter));
+            }
+        }
+    }
+
+    #[test]
     fn spec_includes_pane_read_raw_flag() {
         let cmd = super::command();
         let pane_read = command_path(&cmd, &["pane", "read"]);

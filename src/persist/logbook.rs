@@ -1,8 +1,8 @@
 //! Append-only session history, owned by the server and kept beside session.json.
 //!
 //! `logbook.jsonl` is never rotated or cleared by layout persistence. Each line
-//! is an [`Event`]. [`read`] supplies the typed file interface; no API method or
-//! harness record is involved. Repeated reports are deduplicated by pane and
+//! is an [`Event`]. [`read`] supplies the typed file interface.
+//! Repeated reports are deduplicated by pane and
 //! session key, while changes to label text or provenance remain separate events.
 
 use std::collections::{HashMap, HashSet};
@@ -148,18 +148,31 @@ pub fn read(path: &Path) -> io::Result<Vec<Event>> {
 }
 
 pub(crate) fn for_each_event(path: &Path, mut visit: impl FnMut(Event)) -> io::Result<()> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+    if let Some(file) = open_for_read(path)? {
+        for_each_event_with_line(BufReader::new(file), |event, _| visit(event))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_for_read(path: &Path) -> io::Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn for_each_event_with_line(
+    reader: impl BufRead,
+    mut visit: impl FnMut(Event, &[u8]),
+) -> io::Result<()> {
+    for (index, line) in reader.split(b'\n').enumerate() {
         let line = line?;
         if line.is_empty() {
             continue;
         }
         match serde_json::from_slice(&line) {
-            Ok(event) => visit(event),
+            Ok(event) => visit(event, &line),
             Err(err) => {
                 tracing::warn!(line = index + 1, %err, "skipping incomplete or invalid logbook event")
             }

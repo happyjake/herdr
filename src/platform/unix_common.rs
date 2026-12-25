@@ -1,5 +1,25 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn terminal_password_input_mode(
+    fd: std::os::fd::RawFd,
+) -> Option<super::password_request::TerminalInputMode> {
+    use super::password_request::TerminalInputMode;
+    let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr initializes the writable termios on success.
+    if unsafe { libc::tcgetattr(fd, attrs.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let flags = unsafe { attrs.assume_init() }.c_lflag;
+    Some(if flags & libc::ECHO != 0 {
+        TerminalInputMode::Echoing
+    } else if flags & libc::ICANON != 0 {
+        TerminalInputMode::HiddenLine
+    } else {
+        TerminalInputMode::Noncanonical
+    })
+}
+
 pub(crate) struct ChildPipe(std::fs::File);
 
 impl ChildPipe {

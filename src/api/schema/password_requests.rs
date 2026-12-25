@@ -98,11 +98,63 @@ pub struct PasswordRequestTarget {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordGraceTarget {
+    pub grace_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordAnswerSource {
+    #[default]
+    Typed,
+    Kept,
+}
+
+impl<'de> Deserialize<'de> for PasswordAnswerSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SourceVisitor;
+
+        impl serde::de::Visitor<'_> for SourceVisitor {
+            type Value = PasswordAnswerSource;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#"the string "typed" or "kept""#)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "typed" => Ok(PasswordAnswerSource::Typed),
+                    "kept" => Ok(PasswordAnswerSource::Kept),
+                    _ => Err(E::custom("invalid password answer source")),
+                }
+            }
+        }
+
+        deserializer.deserialize_str(SourceVisitor)
+    }
+}
+
 /// Catalog shape only. The credential-bearing input is decoded separately
 /// at the WebSocket boundary and never populates a public API envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordRequestAnswerParams {
     pub request_id: String,
+    #[serde(skip_serializing, deserialize_with = "discard_value")]
+    #[schemars(with = "String")]
+    password: (),
+    #[serde(default)]
+    pub with: PasswordAnswerSource,
+    #[serde(default)]
+    pub grace: bool,
+}
+
+/// Catalog shape only. The connection parses the password into wiping storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordEntryTypeParams {
+    pub pane_id: String,
+    /// The `far_shell.command` the caller showed. Another one is refused.
+    pub command: String,
     #[serde(skip_serializing, deserialize_with = "discard_value")]
     #[schemars(with = "String")]
     password: (),

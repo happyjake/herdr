@@ -126,7 +126,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.entries`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.history`, `pane.current`, `pane.get`, `pane.prompt_trail`, `pane.turn_index`, `pane.preface`, `pane.rename`, `pane.set_pinned`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.send_mouse`, `pane.read`, `pane.files`, `pane.changes`, `pane.change.open`, `pane.change.hunks`, `pane.checkouts`, `pane.work`, `pane.work.search`, `pane.commits`, `pane.commits.named`, `pane.commit.card`, `pane.commit.files`, `pane.commit.change`, `pane.line.change`, `pane.file.open`, `pane.file.links`, `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`, `pane.file.info`, `pane.file.entries`, `pane.file.ticket`, `pane.file.ticket.drop`, `pane.file.search`, `pane.tree`, `pane.file.related`, `pane.file.history`, `pane.name.find`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -351,6 +351,12 @@ abandoned upload is swept like any other scratch file. Refusals carry
 one `attachment.create` or `attachment.append` may carry; size chunks from it
 rather than from a hard-coded number. A server without the capability takes
 photos through `attachment.create` only.
+
+`pane.history` reads the server's session logbook. The optional parameters `pane_id`, `label`, and `agent_session` intersect on pane IDs. `label` matches historical labels by case-insensitive substring. `agent_session` applies the same matching to key values in `label_worn` and `session_reported` events and session IDs in `pane_closed` events. Omit all selectors to include parent relationships. The `pane_history` result includes raw logbook event objects in `events`, in file order after taking the newest `limit` matches. The limit defaults to 50 and accepts values from 0 to 500. An absent logbook returns an empty array.
+
+```json
+{"id":"req_history","method":"pane.history","params":{"label":"build","limit":10}}
+```
 
 `server.search_sessions` searches saved Claude, Codex, pi, and Antigravity CLI (`agy`) sessions on this
 server, including Claude, Codex, and Antigravity CLI prompt histories. All parameters are optional:
@@ -1245,9 +1251,11 @@ Servers advertise this API with `pong.capabilities.password_requests: true`.
   returns `internal_error`.
 
 `PaneInfo.password_requests` and both forms of `pane.agent_status_changed`
-carry open requests by earliest expiry, oldest first on a tie. The field is
+carry open requests by earliest expiry, with no-expiry requests last and
+oldest first on a tie. The field is
 omitted when no requests are open. Each entry has an `id`, `asks`, `checked`,
-`requester`, `prompt`, and Unix-second `asked_at` and `ends_at` fields.
+`requester`, `prompt`, and a Unix-second `asked_at` field. Helper requests
+carry a Unix-second `ends_at` field.
 Entries can also carry `unknown`, `command`, `command_cut`, `far`, `again`,
 and `read`. The server checks the requester using local process information.
 An unchecked request asks `other` and omits `account`, `host`, and `key`.
@@ -1265,16 +1273,83 @@ Opening, reading, or ending a request publishes `pane.updated`
 and `pane.agent_status_changed` with the existing status, status date,
 completion sequence, and state labels. Requests follow the terminal when its
 pane moves. Saved sessions, handoff manifests, and plugin hooks carry no
-requests. Passwords travel only in the answer call and its reply to the helper.
+requests. Helper answers travel in the answer call and the reply to the helper.
 
-Record entries carry the request fields except `ends_at` and `read`, plus `ended_at`
+Record entries carry the request fields except `ends_at`, `read`, and `keep`, plus `ended_at`
 in Unix seconds, `pane_id`, and `outcome`. They include `pane_label` and `agent`
-when present at completion. An answered entry carries `"with":"typed"`.
-Answered and declined entries carry `by.tier` (`managing` or `limited`). A
-limited credential's display label appears as `by.label` when set. The server
+when present at completion. An answered entry carries `with` (`typed`,
+`kept`, or `grace`). Answers and declines from a person carry `by.tier`
+(`managing` or `limited`). A limited credential's display label appears
+as `by.label` when set. The server
 passes through unfamiliar words in `asks`, `outcome`, `with`, and `by.tier`.
 It keeps the current record and one older generation, each up to 5 MiB with
 mode 0600 on Unix. The record contains neither the password nor its length.
+
+#### Kept passwords and password graces
+
+Servers advertise these fields and calls with
+`pong.capabilities.password_keep: true`. Check the capability before sending
+`with`, `grace`, or `password_grace.end`.
+
+- Eligible requests carry `keep` with an opaque `id` and a boolean `grace`.
+  Compare IDs within one paired server. Checked sudo passwords, checked SSH
+  passwords and recognized SSH key passphrases, and key or password requests
+  from `herdr secret` qualify when the server can show the complete request.
+  A remote-worded prompt or an unchecked request has no `keep`.
+  A save request can carry `keep` with `grace: false`.
+- An answer accepts optional `with` (`typed` by default, or `kept`) for
+  the record. Send `grace: true` to let the server reuse the answer for
+  the same `keep.id` in that terminal for 600 seconds. When the request
+  lacks `keep.grace: true`, this returns `invalid_params` and leaves the
+  request open. A terminal can have up to 16 graces. The server still
+  delivers an answer at the limit.
+- A matching ask answered by a grace receives both helper replies without
+  opening a visible request. An ask with `again` ends its matching grace
+  and opens a request. Graces also end at expiry, terminal or shell
+  replacement, server stop, or live handoff. The clock includes time
+  spent asleep. The server overwrites its copy of the password when the
+  grace ends.
+- A pane with active graces carries `password_graces` in expiry order. Each
+  entry has a `pg_` ID, `asks`, `requester`, and Unix-second `opened_at`
+  and `ends_at`. A grace for `herdr secret run` includes `secret.name`
+  and `secret.project`. The server publishes list changes as
+  `pane.updated`. Graces leave the pane's agent status unchanged.
+- `password_grace.end` takes `{"grace_id":"pg_…"}`. It requires a
+  managing or limited WebSocket credential, as an answer does. It
+  returns `{"type":"ok"}`, or `password_grace_closed` if the grace is
+  gone. Local socket callers receive `unsupported_transport`.
+- The record shows `opened_grace: true` on the answer that started a
+  grace. Automatic answers carry `with: "grace"` and `grace_of`, the ID
+  of that answer's request. They have their own request IDs and times,
+  and omit `by`.
+
+#### Prompts in panes
+
+Servers on macOS and Linux advertise these features with
+`pong.capabilities.password_prompts: true`.
+
+- When the foreground process reads a hidden canonical line, the server
+  opens a request with `at: "prompt"` and an empty `prompt`. It omits
+  `ends_at` and closes the request as `command_ended` when the read ends.
+  A prompt in the front pane of a focused desktop client waits ten seconds.
+- A checked sudo password at a prompt uses the same keep ID and grace as
+  its helper request. SSH prompts ask `other` and carry no `keep`.
+- An answer checks the foreground process and terminal mode again at the
+  write. If the prompt has gone away, it returns `password_request_closed`.
+  Declining leaves the reader waiting without reopening the same prompt.
+  If the same process keeps asking after an answer, the new request carries
+  `again: true`. The request record carries `at: "prompt"`.
+- When a pane's foreground program is SSH in local noncanonical mode with
+  echo off, the pane can carry `far_shell: { command }`. The
+  escaped command is limited to 4,096 bytes. Changes publish `pane.updated`.
+- With a managing or limited WebSocket credential, call
+  `password_entry.type` with `pane_id`, the `command` from the `far_shell` you
+  showed, and `password` to type a line into that SSH session. It accepts the
+  same password limits as `password_request.answer` and returns
+  `password_entry_refused` if the pane has no eligible SSH foreground process
+  or its `far_shell.command` is now a different one. The call creates no request or
+  request record. Software on the remote side can echo the text onto the
+  pane's screen.
 
 #### Requests from `herdr secret`
 
@@ -1306,8 +1381,11 @@ The pane and record project `checked: true`, the requested kind in `asks`,
 an empty `prompt`, and a `requester` with `program: "herdr"`, its path, and
 `system: false`. The agent's claim includes `secret.name` and any supplied
 `purpose`. The projection also carries `step` and `steps` when supplied.
-The `run` projection carries `path` and `cwd`, and
-the enclosing `command` shows argv joined by spaces under the usual display
+The `run` projection carries `path` and `cwd`. With password keep support
+it also carries the resolved `project` when available. This is the nearest
+Git checkout, the main checkout for a linked worktree, or the current
+directory outside Git. A keep ID for `herdr secret` uses the name and
+project folder. The enclosing `command` shows argv joined by spaces under the usual display
 limit. The `save` projection shows `file` relative to `project` and both
 booleans. Its `command` gives older clients a line such as
 `save APP_KEY in ~/project/.env (a new file)`. It uses the same escaping and

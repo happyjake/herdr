@@ -1031,6 +1031,32 @@
           ],
           "type": "string"
         },
+        "FarShell": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        "GraceSecretInfo": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "project"
+          ],
+          "type": "object"
+        },
         "LabelSource": {
           "description": "Who wrote a pane's label, when it was not a person.\n\nKept beside the label rather than derived, and never shown: it is there\nso a client that names panes by itself can tell its own names from the\nones people and skills gave, and leave those alone.",
           "oneOf": [
@@ -1149,6 +1175,17 @@
                 "null"
               ]
             },
+            "far_shell": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/FarShell"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The local SSH command when this pane is available for manual password entry."
+            },
             "flag": {
               "anyOf": [
                 {
@@ -1222,6 +1259,13 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "password_graces": {
+              "description": "Active password graces, soonest expiry first.",
+              "items": {
+                "$ref": "#/schemas/event/$defs/PasswordGraceInfo"
+              },
+              "type": "array"
             },
             "password_requests": {
               "description": "Open password requests, soonest expiry first.",
@@ -1532,6 +1576,63 @@
           ],
           "description": "The public pane that started this terminal, or a retained closed starter."
         },
+        "PasswordGraceInfo": {
+          "properties": {
+            "asks": {
+              "type": "string"
+            },
+            "ends_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "opened_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requester": {
+              "$ref": "#/schemas/event/$defs/Requester"
+            },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/GraceSecretInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "requester",
+            "opened_at",
+            "ends_at"
+          ],
+          "type": "object"
+        },
+        "PasswordKeepInfo": {
+          "properties": {
+            "grace": {
+              "type": "boolean"
+            },
+            "id": {
+              "pattern": "^k1_[A-Za-z0-9_-]{43}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "grace"
+          ],
+          "type": "object"
+        },
         "PasswordRequestInfo": {
           "properties": {
             "again": {
@@ -1544,6 +1645,16 @@
             },
             "asks": {
               "type": "string"
+            },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "checked": {
               "type": "boolean"
@@ -1561,13 +1672,26 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
             },
             "id": {
               "type": "string"
+            },
+            "keep": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/PasswordKeepInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "prompt": {
               "type": "string"
@@ -1601,8 +1725,7 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
         },
@@ -1623,6 +1746,12 @@
             "stays"
           ],
           "type": "object"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
         },
         "Requester": {
           "properties": {
@@ -1725,6 +1854,12 @@
             },
             "path": {
               "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -4077,6 +4212,38 @@
           ],
           "type": "object"
         },
+        "PaneHistoryParams": {
+          "properties": {
+            "agent_session": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 500,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "PaneInputSetParams": {
           "properties": {
             "pane_id": {
@@ -5212,15 +5379,63 @@
           },
           "type": "object"
         },
+        "PasswordAnswerSource": {
+          "enum": [
+            "typed",
+            "kept"
+          ],
+          "type": "string"
+        },
+        "PasswordEntryTypeParams": {
+          "description": "Catalog shape only. The connection parses the password into wiping storage.",
+          "properties": {
+            "command": {
+              "description": "The `far_shell.command` the caller showed. Another one is refused.",
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "password": {
+              "type": "string",
+              "writeOnly": true
+            }
+          },
+          "required": [
+            "pane_id",
+            "command",
+            "password"
+          ],
+          "type": "object"
+        },
+        "PasswordGraceTarget": {
+          "properties": {
+            "grace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "grace_id"
+          ],
+          "type": "object"
+        },
         "PasswordRequestAnswerParams": {
           "description": "Catalog shape only. The credential-bearing input is decoded separately\nat the WebSocket boundary and never populates a public API envelope.",
           "properties": {
+            "grace": {
+              "default": false,
+              "type": "boolean"
+            },
             "password": {
               "type": "string",
               "writeOnly": true
             },
             "request_id": {
               "type": "string"
+            },
+            "with": {
+              "$ref": "#/schemas/request/$defs/PasswordAnswerSource",
+              "default": "typed"
             }
           },
           "required": [
@@ -9281,6 +9496,54 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.history",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneHistoryParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_grace.end",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordGraceTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "password_entry.type",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PasswordEntryTypeParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -9928,6 +10191,22 @@
           ],
           "type": "object"
         },
+        "PasswordKeepInfo": {
+          "properties": {
+            "grace": {
+              "type": "boolean"
+            },
+            "id": {
+              "pattern": "^k1_[A-Za-z0-9_-]{43}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "grace"
+          ],
+          "type": "object"
+        },
         "PasswordRequestInfo": {
           "properties": {
             "again": {
@@ -9940,6 +10219,16 @@
             },
             "asks": {
               "type": "string"
+            },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "checked": {
               "type": "boolean"
@@ -9957,13 +10246,26 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
             },
             "id": {
               "type": "string"
+            },
+            "keep": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/PasswordKeepInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "prompt": {
               "type": "string"
@@ -9997,8 +10299,7 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
         },
@@ -10092,6 +10393,12 @@
             "recent",
             "recent_unwrapped",
             "detection"
+          ],
+          "type": "string"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
           ],
           "type": "string"
         },
@@ -10196,6 +10503,12 @@
             },
             "path": {
               "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -12329,6 +12642,17 @@
           ],
           "type": "object"
         },
+        "FarShell": {
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
         "FileAttachmentsCapability": {
           "description": "What a chunked upload may carry on this server. Absent from the pong\ncapabilities of a server that predates files, which takes photos only.",
           "properties": {
@@ -12463,6 +12787,21 @@
             "format",
             "title",
             "parts"
+          ],
+          "type": "object"
+        },
+        "GraceSecretInfo": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "project"
           ],
           "type": "object"
         },
@@ -14838,6 +15177,17 @@
                 "null"
               ]
             },
+            "far_shell": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FarShell"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The local SSH command when this pane is available for manual password entry."
+            },
             "flag": {
               "anyOf": [
                 {
@@ -14911,6 +15261,13 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "password_graces": {
+              "description": "Active password graces, soonest expiry first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PasswordGraceInfo"
+              },
+              "type": "array"
             },
             "password_requests": {
               "description": "Open password requests, soonest expiry first.",
@@ -16354,6 +16711,63 @@
           ],
           "type": "object"
         },
+        "PasswordGraceInfo": {
+          "properties": {
+            "asks": {
+              "type": "string"
+            },
+            "ends_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "opened_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "requester": {
+              "$ref": "#/schemas/success_response/$defs/Requester"
+            },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/GraceSecretInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "requester",
+            "opened_at",
+            "ends_at"
+          ],
+          "type": "object"
+        },
+        "PasswordKeepInfo": {
+          "properties": {
+            "grace": {
+              "type": "boolean"
+            },
+            "id": {
+              "pattern": "^k1_[A-Za-z0-9_-]{43}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "grace"
+          ],
+          "type": "object"
+        },
         "PasswordRequestInfo": {
           "properties": {
             "again": {
@@ -16366,6 +16780,16 @@
             },
             "asks": {
               "type": "string"
+            },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "checked": {
               "type": "boolean"
@@ -16383,13 +16807,26 @@
             "ends_at": {
               "format": "uint64",
               "minimum": 0,
-              "type": "integer"
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "far": {
               "type": "boolean"
             },
             "id": {
               "type": "string"
+            },
+            "keep": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PasswordKeepInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "prompt": {
               "type": "string"
@@ -16423,8 +16860,7 @@
             "checked",
             "requester",
             "prompt",
-            "asked_at",
-            "ends_at"
+            "asked_at"
           ],
           "type": "object"
         },
@@ -17503,6 +17939,16 @@
             "asks": {
               "type": "string"
             },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "by": {
               "anyOf": [
                 {
@@ -17534,8 +17980,17 @@
             "far": {
               "type": "boolean"
             },
+            "grace_of": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "type": "string"
+            },
+            "opened_grace": {
+              "type": "boolean"
             },
             "outcome": {
               "type": "string"
@@ -17616,6 +18071,12 @@
             "count"
           ],
           "type": "object"
+        },
+        "RequestAt": {
+          "enum": [
+            "prompt"
+          ],
+          "type": "string"
         },
         "Requester": {
           "properties": {
@@ -20028,6 +20489,24 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "properties": {
+                "events": {
+                  "description": "Raw session logbook objects, including fields added by the writer.",
+                  "items": true,
+                  "type": "array"
+                },
+                "type": {
+                  "const": "pane_history",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "events"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -20170,6 +20649,12 @@
             },
             "path": {
               "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -20280,6 +20765,14 @@
             "pane_pictures": {
               "default": false,
               "description": "ANSI pane reads include Kitty picture placements and support fetching their payloads.",
+              "type": "boolean"
+            },
+            "password_keep": {
+              "description": "Supports keeping and reusing answers to eligible password requests.",
+              "type": "boolean"
+            },
+            "password_prompts": {
+              "description": "Supports password requests detected at the pane PTY and SSH password entry.",
               "type": "boolean"
             },
             "password_requests": {

@@ -8,6 +8,7 @@ use crate::api::schema::workspaces::{
 };
 use crate::api::schema::{EmptyParams, Method, Request, WorkspaceTarget};
 
+use super::list::{ListKind, ListOptions};
 use super::projection::{cli_projection, Field, Input, ParseError};
 
 pub(crate) use super::projection::{boolean, optional_text};
@@ -107,17 +108,29 @@ pub(crate) struct Leaf {
 }
 
 impl Leaf {
-    pub(crate) fn request(&self, args: &[String]) -> Result<Request, ParseError> {
-        let method = super::projection::parse(
+    pub(super) fn request(
+        &self,
+        args: &[String],
+    ) -> Result<(Request, Option<ListOptions>), ParseError> {
+        let (method, list) = super::projection::parse(
             self.command()
                 .bin_name(format!("herdr workspace {}", self.name)),
             args,
-            self.method,
+            |matches| {
+                let method = (self.method)(matches)?;
+                let list = (self.name == "list")
+                    .then(|| ListOptions::from_matches(ListKind::Workspace, matches))
+                    .transpose()?;
+                Ok((method, list))
+            },
         )?;
-        Ok(Request {
-            id: self.id.into(),
-            method,
-        })
+        Ok((
+            Request {
+                id: self.id.into(),
+                method,
+            },
+            list,
+        ))
     }
 
     fn command(&self) -> Command {
@@ -131,7 +144,11 @@ pub(crate) const LEAVES: [Leaf; 7] = [
         about: "List workspaces",
         id: "cli:workspace:list",
         quiet: false,
-        arguments: WorkspaceListProjection::arguments,
+        arguments: || {
+            let mut arguments = WorkspaceListProjection::arguments();
+            arguments.extend(ListKind::Workspace.arguments());
+            arguments
+        },
         method: |matches| WorkspaceListProjection::from_matches(matches).map(Method::WorkspaceList),
     },
     Leaf {
@@ -214,6 +231,7 @@ mod tests {
             .find(|leaf| leaf.name == command)
             .unwrap()
             .request(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+            .map(|(request, _)| request)
     }
 
     #[test]

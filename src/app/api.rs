@@ -831,6 +831,8 @@ impl App {
             }
         };
 
+        self.password_requests
+            .clear_graces_for_terminal(&terminal_id);
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         let updates = self.state.clear_agent_identity_after_respawn(&terminal_id);
         if updates.is_empty() {
@@ -1342,13 +1344,25 @@ impl App {
             Method::InternalPasswordRequestResolve { resolution } => {
                 return self.resolve_password_request(request.id, resolution);
             }
+            Method::InternalPasswordGraceEnd { grace_id } => {
+                return self.end_password_grace(request.id, &grace_id);
+            }
+            Method::InternalPasswordEntryType {
+                pane_id,
+                command,
+                password,
+            } => {
+                return self.type_ssh_password(request.id, &pane_id, &command, password);
+            }
             Method::PasswordRequestMarkRead(target) => {
                 return self.mark_password_request_read(request.id, &target.request_id);
             }
             Method::PasswordRequestAsk(_)
             | Method::PasswordRequestAnswer(_)
             | Method::PasswordRequestDecline(_)
-            | Method::PasswordRequestRecord(_) => {
+            | Method::PasswordRequestRecord(_)
+            | Method::PasswordGraceEnd(_)
+            | Method::PasswordEntryType(_) => {
                 return responses::encode_error(
                     request.id,
                     "unsupported_transport",

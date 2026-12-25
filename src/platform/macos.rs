@@ -1085,6 +1085,18 @@ pub(super) mod password_request {
         }
     }
 
+    pub(in crate::platform) fn terminal_leader(pid: u32) -> Option<(ProcessIdentity, bool)> {
+        if let Some(info) = process_bsdinfo(pid) {
+            return Some((
+                bsd_identity(pid, &info)?,
+                command_name_bytes(&info.pbi_comm) == b"ssh",
+            ));
+        }
+        let identity = privileged_identity(pid)?;
+        let info = short_info(pid)?;
+        Some((identity, command_name_bytes(&info.pbsi_comm) == b"ssh"))
+    }
+
     fn bsd_identity(pid: u32, info: &libc::proc_bsdinfo) -> Option<ProcessIdentity> {
         (info.pbi_pid == pid && info.pbi_status != libc::SZOMB).then(|| ProcessIdentity {
             pid,

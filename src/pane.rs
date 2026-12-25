@@ -4574,6 +4574,42 @@ impl PaneRuntime {
         }
     }
 
+    pub(crate) fn observe_password_terminal(
+        &self,
+    ) -> Option<crate::platform::password_request::TerminalObservation> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        match &self.io {
+            PaneRuntimeIo::Actor(actor) => actor.observe_password_terminal(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => None,
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        None
+    }
+
+    pub(crate) fn write_password_line(
+        &self,
+        destination: crate::platform::password_request::PasswordDestination,
+        password: &crate::password_request::Password,
+    ) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if self.child_pid() != Some(destination.shell.pid) {
+                return false;
+            }
+            match &self.io {
+                PaneRuntimeIo::Actor(actor) => actor.write_password_line(destination, password),
+                #[cfg(test)]
+                PaneRuntimeIo::TestChannel { .. } => false,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (destination, password);
+            false
+        }
+    }
+
     /// Get the current working directory of the process group controlling the pane PTY.
     pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]

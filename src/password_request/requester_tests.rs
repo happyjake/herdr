@@ -1,5 +1,101 @@
 use super::*;
 
+fn judge(facts: &RequesterFacts, prompt: &str) -> RequestFacts {
+    super::judge(facts, prompt).0
+}
+
+fn display_prompt(prompt: &str) -> String {
+    super::display_prompt(prompt).0
+}
+
+#[test]
+fn terminal_requesters_share_sudo_identity_but_never_keep_ssh() {
+    let mut facts = sudo();
+    let helper_keep = super::judge(&facts, "Password:").1;
+    facts.own_helper = false;
+    let (request, keep, prompt) = judge_terminal(&facts);
+    assert!(request.checked);
+    assert_eq!(request.asks, "password");
+    assert_eq!(keep, helper_keep);
+    assert_eq!(prompt, "");
+
+    let mut facts = ssh(&["operator@host"]);
+    facts.own_helper = false;
+    facts.ssh_mark = false;
+    let (request, keep, _) = judge_terminal(&facts);
+    assert!(request.checked);
+    assert_eq!(request.requester.host.as_deref(), Some("host"));
+    assert_eq!(request.requester.account.as_deref(), Some("operator"));
+    assert_eq!(request.asks, "other");
+    assert!(keep.is_none());
+
+    let (request, keep, _) = judge_terminal(&ssh(&["-p", "2222", "host"]));
+    assert_eq!(request.unknown, ["options"]);
+    assert!(keep.is_none());
+}
+
+#[test]
+fn kept_ids_use_the_full_requester_identity() {
+    let id = |facts: &RequesterFacts, prompt: &str| super::judge(facts, prompt).1.unwrap().id;
+    let mut facts = sudo();
+    let first = id(&facts, "Password:");
+    assert_eq!(first, "k1_NYrM2IBqb3Mbmxm4BfjXJ1KAkia85mcnsJtqLkFtbIk");
+    facts.command = Some(CommandLine::Display("sudo another command".into()));
+    assert_eq!(first, id(&facts, "[sudo] password for operator: "));
+    facts.helper_user.as_mut().unwrap().name = "another".into();
+    assert_ne!(first, id(&facts, "Password:"));
+
+    let first = id(&ssh(&["operator@host"]), "operator@host's password: ");
+    assert_eq!(
+        first,
+        id(
+            &ssh(&["-loperator", "host", "other"]),
+            "operator@alias's password: "
+        )
+    );
+    assert_ne!(
+        first,
+        id(&ssh(&["operator@another"]), "operator@host's password: ")
+    );
+    assert_ne!(
+        first,
+        id(&ssh(&["another@host"]), "another@host's password: ")
+    );
+
+    let prompt = "Enter passphrase for key '/home/operator/key': ";
+    let first = id(&ssh(&["operator@host"]), prompt);
+    assert_eq!(first, id(&ssh(&["another@host"]), prompt));
+    let mut facts = ssh(&["host"]);
+    facts.helper_user.as_mut().unwrap().home = "/other".into();
+    let other = "Enter passphrase for key '/other/key': ";
+    assert_eq!(judge(&facts, other).requester.key.as_deref(), Some("~/key"));
+    assert_ne!(first, id(&facts, other));
+}
+
+#[test]
+fn kept_ids_are_omitted_for_unchecked_unknown_and_incomplete_requests() {
+    let mut unchecked = sudo();
+    unchecked.own_helper = false;
+    let user = "a".repeat(401);
+    let host = format!("{user}@host");
+    let password_prompt = format!("{host}'s password: ");
+    let long_command = "a".repeat(4096);
+    let cases = [
+        (unchecked, "Password:"),
+        (sudo(), "Confirm:"),
+        (ssh(&["operator@host"]), "(operator@host) Password:"),
+        (ssh(&["host"]), "Enter passphrase for key 'key': "),
+        (ssh(&[&host]), &password_prompt),
+        (
+            ssh(&["operator@host", &long_command]),
+            "operator@host's password: ",
+        ),
+    ];
+    for (facts, prompt) in cases {
+        assert!(super::judge(&facts, prompt).1.is_none());
+    }
+}
+
 fn sudo() -> RequesterFacts {
     RequesterFacts {
         own_helper: true,

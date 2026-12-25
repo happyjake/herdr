@@ -2655,6 +2655,8 @@ mod tests {
         let server = start_test_server_with_capabilities(Some(ServerCapabilities {
             password_requests: false,
             secret_requests: false,
+            password_keep: false,
+            password_prompts: false,
             pane_name_keep_verdicts: false,
             live_handoff: false,
             detached_server_daemon: false,

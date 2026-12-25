@@ -8,6 +8,7 @@ use crate::api::schema::{
     AgentPromptParams, AgentReadParams, AgentRenameParams, AgentSendKeysParams, AgentStartParams,
     AgentStatus, AgentTarget, AgentWaitParams, ReadFormat, ReadSource, READ_FORMATS, READ_SOURCES,
 };
+use crate::cli::list::{ListKind, ListOptions};
 pub(crate) use crate::cli::projection::optional_text;
 use crate::cli::projection::{
     choices, cli_projection, parse_choice, Choice, Field, Input, ParseError,
@@ -36,7 +37,7 @@ const PROMPT_LEADING_OPTIONS: &[&str] = &[
     "if-status",
 ];
 
-pub(crate) fn parse(args: &[String]) -> Result<Operation, ParseError> {
+pub(super) fn parse(args: &[String]) -> Result<Operation, ParseError> {
     crate::cli::projection::parse_with_leading_options(
         command().bin_name("herdr agent"),
         args,
@@ -313,8 +314,8 @@ cli_projection! {
     }
 }
 
-pub(crate) enum Operation {
-    List,
+pub(super) enum Operation {
+    List(ListOptions),
     Get(AgentTarget),
     Focus(AgentTarget),
     Read(AgentReadParams),
@@ -335,7 +336,7 @@ pub(crate) fn command() -> Command {
     Command::new("agent")
         .about("Control and inspect agent panes")
         .subcommand_required(true)
-        .subcommand(leaf("list", Vec::new(), "List agents"))
+        .subcommand(leaf("list", ListKind::Agent.arguments(), "List agents"))
         .subcommand(leaf("get", TargetProjection::arguments(), "Show an agent"))
         .subcommand(leaf("focus", TargetProjection::arguments(), "Focus an agent"))
         .subcommand(leaf("read", AgentReadProjection::arguments(), "Read agent terminal output")
@@ -361,12 +362,12 @@ pub(crate) fn command() -> Command {
             .group(ArgGroup::new("explain_source").args(["target", "file"]).required(true)))
 }
 
-pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError> {
+fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError> {
     let Some((name, matches)) = matches.subcommand() else {
         return Err(ParseError::Usage("missing agent command".into()));
     };
     Ok(match name {
-        "list" => Operation::List,
+        "list" => Operation::List(ListOptions::from_matches(ListKind::Agent, matches)?),
         "get" => Operation::Get(TargetProjection::from_matches(matches)?),
         "focus" => Operation::Focus(TargetProjection::from_matches(matches)?),
         "read" => {

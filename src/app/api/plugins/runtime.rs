@@ -223,7 +223,7 @@ impl App {
         if plugins.is_empty() {
             return;
         }
-        // Password requests are exposed to API clients only.
+        // Password input metadata is exposed to API clients only.
         use crate::api::schema::EventData;
         let Some(mut hook_event) = self
             .event_hub
@@ -237,8 +237,14 @@ impl App {
         match &mut hook_event.data {
             EventData::PaneCreated { pane } | EventData::PaneUpdated { pane } => {
                 pane.password_requests.clear();
+                pane.password_graces.clear();
+                pane.far_shell = None;
             }
-            EventData::PaneMoved { pane, .. } => pane.password_requests.clear(),
+            EventData::PaneMoved { pane, .. } => {
+                pane.password_requests.clear();
+                pane.password_graces.clear();
+                pane.far_shell = None;
+            }
             EventData::PaneAgentStatusChanged {
                 password_requests, ..
             } => password_requests.clear(),
