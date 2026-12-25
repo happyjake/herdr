@@ -585,6 +585,6 @@ mod tests {
         assert_eq!(ended.request_id, "pr_fixture");
         assert_eq!(ended.outcome, outcome);
         let decoded = ended.password.and_then(Password::from_json);
-        assert!(decoded.as_ref().map(Password::as_bytes) == password.map(str::as_bytes));
+        assert!(decoded.as_ref().map(Password::bytes) == password.map(str::as_bytes));
     }
 }
