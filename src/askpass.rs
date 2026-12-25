@@ -361,8 +361,12 @@ impl ReplyReader {
                 return Ok(line);
             }
             scanned = self.end;
-            self.stream
-                .set_recv_timeout(Some(remaining.min(POLL_INTERVAL)))?;
+            // macOS can reject this adjustment after the peer has closed,
+            // even when reply bytes remain readable. The initial timeout
+            // still bounds the read.
+            let _ = self
+                .stream
+                .set_recv_timeout(Some(remaining.min(POLL_INTERVAL)));
             match self.stream.read(&mut self.bytes[self.end..]) {
                 Ok(0) => return Err(Failure::Unavailable),
                 Ok(count) => self.end += count,
@@ -395,6 +399,7 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
         .wait_mode(interprocess::ConnectWaitMode::Timeout(POLL_INTERVAL))
         .connect_sync()?;
     stream.set_send_timeout(Some(POLL_INTERVAL))?;
+    stream.set_recv_timeout(Some(POLL_INTERVAL))?;
     let mut request = serde_json::to_vec(&serde_json::json!({
         "id": REQUEST_ID, "method": "password_request.ask", "params": {"prompt": prompt},
     }))?;
@@ -453,6 +458,7 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn opening_the_request_does_not_restart_the_call_budget() {
@@ -470,5 +476,78 @@ mod tests {
             call.remaining_at(started + Duration::from_secs(110)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn reads_a_decline_after_the_peer_closes() {
+        check_ending_after_close("declined", None, false);
+    }
+
+    #[test]
+    fn reads_an_answer_after_the_peer_closes() {
+        let marker = marker_password();
+        check_ending_after_close("answered", Some(&marker), false);
+    }
+
+    #[test]
+    fn finishes_a_partial_reply_after_the_peer_closes() {
+        let marker = marker_password();
+        check_ending_after_close("declined", None, true);
+        check_ending_after_close("answered", Some(&marker), true);
+    }
+
+    fn marker_password() -> String {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        u64::from_ne_bytes(random).to_string()
+    }
+
+    fn check_ending_after_close(outcome: &str, password: Option<&str>, split: bool) {
+        let call = Call {
+            caller: Caller::capture(),
+            started: suspend_inclusive_time().unwrap(),
+            limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
+        };
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(POLL_INTERVAL)).unwrap();
+        let mut reader = ReplyReader::new(crate::ipc::LocalStream::UdSocket(stream.into()));
+        let mut opened = br#"{"id":"1","result":{"type":"password_request_opened","request_id":"pr_fixture","seconds":100}}"#.to_vec();
+        opened.push(b'\n');
+        let mut result = serde_json::json!({
+            "type": "password_request_ended", "request_id": "pr_fixture", "outcome": outcome,
+        });
+        if let Some(marker) = password {
+            result["password"] = serde_json::json!(marker);
+        }
+        let ending = format!(
+            "{}\n",
+            serde_json::json!({"id": REQUEST_ID, "result": result})
+        );
+        let prefix = if split { ending.len() / 2 } else { 0 };
+        // Put any prefix in the first read alongside the opened line. The
+        // second read must pick up the rest after the peer has closed.
+        opened.extend_from_slice(&ending.as_bytes()[..prefix]);
+        peer.write_all(&opened).unwrap();
+        let line = reader
+            .line(&call, Failure::Unavailable)
+            .unwrap_or_else(|err| panic!("{}", err.notice()));
+        let opened: Reply<Opened> = serde_json::from_slice(line).unwrap();
+        assert_eq!(opened.result.unwrap().request_id, "pr_fixture");
+        assert_eq!(reader.end - reader.next, prefix);
+        call.opened(100);
+
+        peer.write_all(&ending.as_bytes()[prefix..]).unwrap();
+        drop(peer);
+        let line = reader
+            .line(&call, Failure::Expired)
+            .unwrap_or_else(|err| panic!("buffered {outcome} reply lost: {}", err.notice()));
+        let ended = serde_json::from_slice::<Reply<Ended>>(line)
+            .unwrap()
+            .result()
+            .unwrap_or_else(|err| panic!("{}", err.notice()));
+        assert_eq!(ended.kind, "password_request_ended");
+        assert_eq!(ended.request_id, "pr_fixture");
+        assert_eq!(ended.outcome, outcome);
+        assert!(ended.password.as_ref().map(|value| value.0.as_str()) == password);
     }
 }

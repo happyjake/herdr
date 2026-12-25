@@ -351,14 +351,12 @@ impl OpenRequest {
     }
 
     fn write_response(&mut self, result: &ResponseResult) -> io::Result<()> {
-        serde_json::to_writer(
-            &mut self.stream,
-            &SuccessResponse {
-                id: self.envelope_id.clone(),
-                result: result.clone(),
-            },
-        )?;
-        self.stream.write_all(b"\n")
+        let mut line = serde_json::to_vec(&SuccessResponse {
+            id: self.envelope_id.clone(),
+            result: result.clone(),
+        })?;
+        line.push(b'\n');
+        self.stream.write_all(&line)
     }
 
     fn deliver(&mut self, outcome: Outcome, password: Option<Password>) -> Outcome {

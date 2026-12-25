@@ -288,6 +288,7 @@ fn helper_routes_to_pane_socket_and_writes_only_the_answer() {
     let child = Process::spawn(&mut fixture.helper("Password:"));
     let stream = accept(&listener);
     OpenAsk::new(&stream, "Password:", 100).end("answered", Some(&marker));
+    drop(stream);
     let output = child.output();
     assert!(output.status.success());
     assert!(output.stdout == format!("{marker}\n").as_bytes());
@@ -532,6 +533,7 @@ fn helper_reports_each_failure_on_stderr_and_leaves_non_ssh_caller_alive() {
         let child = Process::spawn(&mut command);
         let stream = accept(&listener);
         OpenAsk::new(&stream, "Password:", 600).end(outcome, None);
+        drop(stream);
         let output = child.output();
         assert!(output.status.success() && marker.is_file());
         assert!(output.stdout.is_empty());
