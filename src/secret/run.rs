@@ -93,6 +93,7 @@ pub(crate) fn run(
                 // have all closed. Let the consumer drain that data.
                 for pipe in streams.iter().filter_map(|stream| stream.pipe.as_ref()) {
                     if secret_run::pipe_has_writer(pipe)? {
+                        finish_ready_output(&mut streams)?;
                         break 'drain;
                     }
                 }
@@ -109,7 +110,9 @@ pub(crate) fn run(
         for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
             match ready {
                 Ready::Read => stream.read()?,
-                Ready::Write => stream.write(index),
+                Ready::Write => {
+                    stream.write(index);
+                }
                 Ready::Closed => stream.close(),
                 Ready::Idle => {}
             }
@@ -117,6 +120,31 @@ pub(crate) fn run(
     }
     drop(streams);
     session.wait()
+}
+
+fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
+    for stream in streams.iter_mut().filter(|stream| stream.pipe.is_some()) {
+        stream.finish();
+    }
+    loop {
+        let ready = secret_run::poll_output(
+            streams
+                .each_ref()
+                .map(|stream| (None, !stream.output.is_empty())),
+            Duration::ZERO,
+        )?;
+        let mut wrote = false;
+        for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
+            match ready {
+                Ready::Write => wrote |= stream.write(index),
+                Ready::Closed => stream.close(),
+                _ => {}
+            }
+        }
+        if !wrote {
+            return Ok(());
+        }
+    }
 }
 
 struct Stream {
@@ -146,10 +174,7 @@ impl Stream {
         };
         let mut buffer = [0; 4096];
         match pipe.read(&mut buffer) {
-            Ok(0) => {
-                self.pipe = None;
-                self.mask.finish(&mut self.output);
-            }
+            Ok(0) => self.finish(),
             Ok(count) => {
                 self.mask.push(&buffer[..count], &mut self.output);
                 wipe(&mut buffer[..count]);
@@ -160,24 +185,35 @@ impl Stream {
         Ok(())
     }
 
-    fn write(&mut self, index: usize) {
+    fn finish(&mut self) {
+        self.pipe = None;
+        self.mask.finish(&mut self.output);
+    }
+
+    fn write(&mut self, index: usize) -> bool {
         match secret_run::write_output(index, &self.output[self.written..]) {
-            Ok(0) => self.close(),
-            Ok(count) => {
+            Ok(count) if count > 0 => {
                 self.written += count;
                 if self.written == self.output.len() {
                     self.output.clear();
                     self.written = 0;
                 }
+                true
             }
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) => {}
+                ) =>
+            {
+                false
+            }
             // Closing only this pipe lets the program see an ordinary EPIPE
             // (or SIGPIPE) and handle it as it normally would.
-            Err(_) => self.close(),
+            _ => {
+                self.close();
+                false
+            }
         }
     }
 
@@ -640,6 +676,36 @@ mod tests {
         assert!(before.elapsed() >= Duration::from_secs(2));
         // The grandchild exits when its input writer goes away.
         drop(running.0.stdin.take());
+    }
+
+    #[test]
+    fn finishes_both_masks_when_inherited_pipes_outlast_the_drain() {
+        let mut running = Running::spawn(&mut wrapper(
+            r#"
+                exec 3<&0
+                ( IFS= read -r line <&3 ) &
+                printf 'stdout ready\nout=test'
+                printf 'stderr ready\nerr=test' >&2
+                exit 29
+            "#,
+            Path::new("/"),
+        ));
+        let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+        let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+        expect_harness_start(&mut stdout);
+        assert_eq!(next_line(&mut stdout), "stdout ready\n");
+        assert_eq!(next_line(&mut stderr), "stderr ready\n");
+        assert_eq!(running.wait(), 29);
+        drop(running.0.stdin.take());
+
+        let mut tail_out = String::new();
+        let mut tail_err = String::new();
+        stdout.read_to_string(&mut tail_out).unwrap();
+        stderr.read_to_string(&mut tail_err).unwrap();
+        assert_eq!(
+            (tail_out.as_str(), tail_err.as_str()),
+            ("out=test", "err=test")
+        );
     }
 
     #[test]
