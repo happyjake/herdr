@@ -990,14 +990,11 @@ impl AppState {
         terminal_runtimes.get(terminal_id)
     }
 
-    pub(crate) fn pane_visible_on_active_surface(
+    pub(crate) fn pane_visible_in_active_tab(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> bool {
-        if self.active != Some(ws_idx) {
-            return false;
-        }
         let Some(tab) = self
             .workspaces
             .get(ws_idx)
