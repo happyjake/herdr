@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: herdr maintainers <maintainers@herdr.dev>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] preserve openpty OS error
+
+`openpty()` formatted `io::Error::last_os_error()` directly into `bail!`,
+discarding the underlying `std::io::Error` and its raw OS error code. Wrap the
+`io::Error` with `.context("failed to openpty")` so callers can inspect the OS
+errno without parsing error strings.
+
+Vendored base: portable-pty 0.9.0
+---
+diff --git a/vendor/portable-pty/src/unix.rs b/vendor/portable-pty/src/unix.rs
+index cc458ce9..64072498 100644
+--- a/vendor/portable-pty/src/unix.rs
++++ b/vendor/portable-pty/src/unix.rs
+@@ -43,7 +43,7 @@ fn openpty(size: PtySize) -> anyhow::Result<(UnixMasterPty, UnixSlavePty)> {
+     };
+ 
+     if result != 0 {
+-        bail!("failed to openpty: {:?}", io::Error::last_os_error());
++        return Err(Error::new(io::Error::last_os_error()).context("failed to openpty"));
+     }
+ 
+     let tty_name = tty_name(slave);

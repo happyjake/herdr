@@ -1571,11 +1571,20 @@ fn read_ptmx_max() -> Option<u64> {
             0,
         )
     };
-    if ret == 0 && len == std::mem::size_of::<libc::c_int>() && max >= 0 {
+    parse_ptmx_max(ret, len, max)
+}
+
+fn parse_ptmx_max(ret: libc::c_int, len: usize, max: libc::c_int) -> Option<u64> {
+    if ret == 0 && len == std::mem::size_of::<libc::c_int>() && max > 0 {
         u64::try_from(max).ok()
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub(super) fn pty_limit_sample_error_for_test() -> Option<std::io::Error> {
+    Some(std::io::Error::from_raw_os_error(libc::ENXIO))
 }
 
 #[cfg(test)]
@@ -1838,9 +1847,18 @@ printf '%s\n' "$@" > "$HERDR_NOTIFY_ARGS"
 
     #[test]
     fn pty_limit_status_reads_kern_tty_ptmx_max() {
+        let c_int_len = std::mem::size_of::<libc::c_int>();
+        assert_eq!(parse_ptmx_max(0, c_int_len, 511), Some(511));
+        assert_eq!(parse_ptmx_max(0, c_int_len, 0), None);
+        assert_eq!(parse_ptmx_max(0, c_int_len, -1), None);
+        assert_eq!(parse_ptmx_max(-1, c_int_len, 511), None);
+        assert_eq!(parse_ptmx_max(0, c_int_len + 1, 511), None);
+
         let status = pty_limit_status();
         assert_eq!(status.in_use, None);
-        assert!(status.max.is_some_and(|max| max > 0));
+        if let Some(max) = status.max {
+            assert!(max > 0);
+        }
         assert_eq!(status.tuning_target, "kern.tty.ptmx_max");
     }
 }

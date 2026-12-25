@@ -133,22 +133,19 @@ mod pty_error_tests {
 
     #[test]
     fn openpty_error_preserves_os_cause_for_limit_and_non_limit_errors() {
-        #[cfg(target_os = "macos")]
-        let limit_errno = libc::ENXIO;
-        #[cfg(target_os = "linux")]
-        let limit_errno = libc::ENOSPC;
-
-        let limit_err = TestOpenPtyError {
-            message: "failed to openpty".to_string(),
-            source: Some(std::io::Error::from_raw_os_error(limit_errno)),
-        };
-        let mapped_limit = map_openpty_error(&limit_err);
-        assert!(
-            mapped_limit
-                .to_string()
-                .starts_with("no pseudo-terminals left"),
-            "unexpected limit message: {mapped_limit}"
-        );
+        if let Some(limit_io_err) = crate::platform::pty_limit_sample_error_for_test() {
+            let expected_suffix = format!("({limit_io_err})");
+            let limit_err = TestOpenPtyError {
+                message: "failed to openpty".to_string(),
+                source: Some(limit_io_err),
+            };
+            let mapped_limit = map_openpty_error(&limit_err).to_string();
+            assert!(
+                mapped_limit.starts_with("no pseudo-terminals left")
+                    && mapped_limit.ends_with(&expected_suffix),
+                "unexpected limit message: {mapped_limit}"
+            );
+        }
 
         let other_io_err = std::io::Error::from_raw_os_error(libc::EACCES);
         let expected_other = format!("failed to openpty: {other_io_err:?}");

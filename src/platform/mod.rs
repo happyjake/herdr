@@ -861,8 +861,11 @@ pub(crate) struct PtyLimitStatus {
 
 #[cfg(unix)]
 impl PtyLimitStatus {
-    pub(crate) fn format_exhausted_message(self) -> String {
-        match (self.in_use, self.max) {
+    pub(crate) fn format_exhausted_message(self, os_error: &std::io::Error) -> String {
+        let summary = match (self.in_use, self.max) {
+            (Some(in_use), Some(max)) if in_use < max => format!(
+                "no pseudo-terminals left: {in_use} of {max} in use system-wide, so a lower limit applies here; close panes or raise the devpts mount's max"
+            ),
             (Some(in_use), Some(max)) => format!(
                 "no pseudo-terminals left: {in_use} of {max} in use; close panes or raise {}",
                 self.tuning_target
@@ -879,7 +882,8 @@ impl PtyLimitStatus {
                 "no pseudo-terminals left; close panes or raise {}",
                 self.tuning_target
             ),
-        }
+        };
+        format!("{summary} ({os_error})")
     }
 }
 
@@ -920,10 +924,26 @@ pub(crate) fn pty_limit_status() -> Option<PtyLimitStatus> {
 pub(crate) fn format_openpty_error(err: &std::io::Error) -> std::io::Error {
     if is_pty_limit_error(err) {
         if let Some(status) = pty_limit_status() {
-            return std::io::Error::new(err.kind(), status.format_exhausted_message());
+            return std::io::Error::new(err.kind(), status.format_exhausted_message(err));
         }
     }
     std::io::Error::new(err.kind(), format!("failed to openpty: {err:?}"))
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn pty_limit_sample_error_for_test() -> Option<std::io::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::pty_limit_sample_error_for_test()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::pty_limit_sample_error_for_test()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// The byte the host terminal sends for Backspace according to the tty's erase
@@ -2316,40 +2336,49 @@ mod tests {
 
     #[test]
     fn pty_limit_status_formats_with_both_numbers_at_limit() {
+        let os_err = std::io::Error::from_raw_os_error(libc::ENXIO);
         let status = PtyLimitStatus {
             in_use: Some(511),
             max: Some(511),
             tuning_target: "kern.tty.ptmx_max",
         };
         assert_eq!(
-            status.format_exhausted_message(),
-            "no pseudo-terminals left: 511 of 511 in use; close panes or raise kern.tty.ptmx_max"
+            status.format_exhausted_message(&os_err),
+            format!(
+                "no pseudo-terminals left: 511 of 511 in use; close panes or raise kern.tty.ptmx_max ({os_err})"
+            )
         );
     }
 
     #[test]
     fn pty_limit_status_formats_with_in_use_below_limit() {
+        let os_err = std::io::Error::from_raw_os_error(libc::ENOSPC);
         let status = PtyLimitStatus {
-            in_use: Some(400),
-            max: Some(511),
+            in_use: Some(12),
+            max: Some(4096),
             tuning_target: "/proc/sys/kernel/pty/max",
         };
         assert_eq!(
-            status.format_exhausted_message(),
-            "no pseudo-terminals left: 400 of 511 in use; close panes or raise /proc/sys/kernel/pty/max"
+            status.format_exhausted_message(&os_err),
+            format!(
+                "no pseudo-terminals left: 12 of 4096 in use system-wide, so a lower limit applies here; close panes or raise the devpts mount's max ({os_err})"
+            )
         );
     }
 
     #[test]
     fn pty_limit_status_omits_unreadable_numbers() {
+        let os_err = std::io::Error::from_raw_os_error(libc::ENXIO);
         let only_max = PtyLimitStatus {
             in_use: None,
             max: Some(511),
             tuning_target: "kern.tty.ptmx_max",
         };
         assert_eq!(
-            only_max.format_exhausted_message(),
-            "no pseudo-terminals left: limit is 511; close panes or raise kern.tty.ptmx_max"
+            only_max.format_exhausted_message(&os_err),
+            format!(
+                "no pseudo-terminals left: limit is 511; close panes or raise kern.tty.ptmx_max ({os_err})"
+            )
         );
 
         let only_in_use = PtyLimitStatus {
@@ -2358,8 +2387,10 @@ mod tests {
             tuning_target: "/proc/sys/kernel/pty/max",
         };
         assert_eq!(
-            only_in_use.format_exhausted_message(),
-            "no pseudo-terminals left: 4096 in use; close panes or raise /proc/sys/kernel/pty/max"
+            only_in_use.format_exhausted_message(&os_err),
+            format!(
+                "no pseudo-terminals left: 4096 in use; close panes or raise /proc/sys/kernel/pty/max ({os_err})"
+            )
         );
 
         let neither = PtyLimitStatus {
@@ -2368,8 +2399,8 @@ mod tests {
             tuning_target: "kern.tty.ptmx_max",
         };
         assert_eq!(
-            neither.format_exhausted_message(),
-            "no pseudo-terminals left; close panes or raise kern.tty.ptmx_max"
+            neither.format_exhausted_message(&os_err),
+            format!("no pseudo-terminals left; close panes or raise kern.tty.ptmx_max ({os_err})")
         );
     }
 

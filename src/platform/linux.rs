@@ -1464,6 +1464,11 @@ fn parse_proc_pty_count(contents: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+pub(super) fn pty_limit_sample_error_for_test() -> Option<std::io::Error> {
+    Some(std::io::Error::from_raw_os_error(libc::ENOSPC))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
