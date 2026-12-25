@@ -67,7 +67,75 @@ pub(super) fn command() -> Command {
         .subcommand(session_command())
         .subcommand(integration_command())
         .subcommand(plugin_command());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let command = command.subcommand(secret_command());
     configure_help(command, 0)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn secret_command() -> Command {
+    use super::secret::{HELP, RUN_USAGE, SAVE_USAGE};
+
+    let run_usage = format!("{RUN_USAGE}\n       {SAVE_USAGE}");
+    let save_usage = format!("{SAVE_USAGE}\n       {RUN_USAGE}");
+    let form = |name, about, usage: String, action: ArgAction| {
+        Command::new(name)
+            .about(about)
+            .override_usage(usage)
+            .after_long_help(HELP)
+            .arg(
+                option("key", "NAME")
+                    .action(action.clone())
+                    .help("Request a key"),
+            )
+            .arg(
+                option("password", "NAME")
+                    .action(action.clone())
+                    .help("Request a password"),
+            )
+            .arg(
+                option("for", "TEXT")
+                    .action(action)
+                    .help("Describe the preceding name"),
+            )
+    };
+    Command::new("secret")
+        .about("Request a value from a person for a command or settings file")
+        .override_usage(run_usage.clone())
+        .after_long_help(HELP)
+        .subcommand(
+            form(
+                "run",
+                "Run a program with approved values",
+                run_usage,
+                ArgAction::Append,
+            )
+            .arg(
+                option("code", "NAME")
+                    .action(ArgAction::Append)
+                    .help("Request a one-time code"),
+            )
+            .arg(
+                Arg::new("program")
+                    .value_name("PROGRAM [ARG…]")
+                    .value_hint(ValueHint::CommandName)
+                    .num_args(1..)
+                    .last(true),
+            ),
+        )
+        .subcommand(
+            form(
+                "save",
+                "Save an approved value in a settings file",
+                save_usage,
+                ArgAction::Set,
+            )
+            .arg(
+                path_option("file", "FILE")
+                    .required(true)
+                    .help("Settings file to write"),
+            ),
+        )
 }
 
 fn configure_help(command: Command, depth: usize) -> Command {

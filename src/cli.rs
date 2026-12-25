@@ -31,6 +31,8 @@ pub(crate) mod pane;
 pub(crate) mod plugin;
 pub(crate) mod projection;
 mod protocol_guard;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod secret;
 mod server;
 mod server_not_running;
 mod spec;
@@ -134,6 +136,8 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
             }
         }
         "api" => api::run_api_command(&args[2..])?,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        "secret" => secret::execute(&args[2..]),
         "file" => file::run_file_command(&args[2..])?,
         "status" => status::run_status_command(&args[2..])?,
         "completion" | "completions" => completion::run_completion_command(&args[2..])?,

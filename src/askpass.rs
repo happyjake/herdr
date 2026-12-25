@@ -472,6 +472,17 @@ pub(crate) fn request_password<T>(
     let limit = match opened.seconds {
         100 if params.secret.is_none() => "100 seconds",
         600 => "10 minutes",
+        // The isolated server can shorten a secret request in debug builds.
+        #[cfg(debug_assertions)]
+        seconds @ 1..=599
+            if params.secret.is_some()
+                && std::env::var("HERDR_TEST_PASSWORD_REQUEST_SECS")
+                    .ok()
+                    .and_then(|seconds| seconds.parse().ok())
+                    == Some(seconds) =>
+        {
+            "10 minutes"
+        }
         _ => return Err(Failure::Unavailable),
     };
     call.opened(opened.seconds);

@@ -2,6 +2,9 @@ use super::*;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod secret_cli;
+
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 const FIXTURE_PROMPT: &str = "Fixture\n\u{202e}prompt";
 
