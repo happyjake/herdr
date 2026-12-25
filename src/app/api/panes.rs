@@ -340,7 +340,7 @@ impl App {
         if self.state.is_private(ws_idx) {
             return super::private_panes::refused(id);
         }
-        let is_focused = self.state.active == Some(ws_idx)
+        let is_focused = self.request_active_workspace() == Some(ws_idx)
             && self
                 .state
                 .workspaces
