@@ -2,6 +2,8 @@
 
 pub mod support;
 
+#[path = "live_handoff/private_launcher.rs"]
+mod private_launcher;
 #[path = "live_handoff/private_pane.rs"]
 mod private_pane;
 

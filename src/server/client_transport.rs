@@ -540,6 +540,11 @@ pub(crate) enum ServerEvent {
         code: &'static str,
         message: String,
     },
+    PrivateEndpointSpawnReady {
+        client_id: u64,
+        request: Box<crate::api::schema::Request>,
+        respond_to: std::sync::mpsc::Sender<String>,
+    },
     /// One chunk of a deferred endpoint operation's final response is ready.
     ClientShellEndpointResponseChunkReady {
         client_id: u64,
@@ -1323,6 +1328,17 @@ fn client_read_loop_with_endpoint_controls(
                 }
                 match decoded {
                     DecodedEndpointRequest::Dispatch(request) => {
+                        #[cfg(unix)]
+                        let request = {
+                            let mut request = request;
+                            if let crate::api::schema::Method::PaneSpawnPrivate(params) =
+                                &mut request.method
+                            {
+                                params.local_caller =
+                                    Some(crate::ipc::LocalCaller::capture(&stream));
+                            }
+                            request
+                        };
                         ServerEvent::ClientShellEndpointRequest {
                             client_id,
                             boot_id,

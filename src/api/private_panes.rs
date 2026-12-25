@@ -1,12 +1,15 @@
+use super::schema::{Method, Request, ResponseResult, SuccessResponse};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-#[derive(Default, Debug, Clone, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LauncherConfig {
     launcher: Option<PathBuf>,
@@ -55,21 +58,173 @@ struct Inventory {
     rigs: Vec<Rig>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct SharedLauncher(std::sync::Arc<std::sync::RwLock<LauncherConfig>>);
+const MAX_LAUNCHER_JOBS: usize = 4;
 
-impl From<LauncherConfig> for SharedLauncher {
-    fn from(config: LauncherConfig) -> Self {
-        Self(std::sync::Arc::new(config.into()))
+#[derive(Clone)]
+pub(crate) struct SharedLauncher {
+    current: Arc<RwLock<Arc<LauncherConfig>>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for SharedLauncher {
+    fn default() -> Self {
+        LauncherConfig::default().into()
     }
 }
 
-impl SharedLauncher {
-    pub(crate) fn config(&self) -> LauncherConfig {
-        self.0.read().unwrap().clone()
+impl From<LauncherConfig> for SharedLauncher {
+    fn from(config: LauncherConfig) -> Self {
+        Self {
+            current: Arc::new(RwLock::new(Arc::new(config))),
+            slots: Arc::new(Semaphore::new(MAX_LAUNCHER_JOBS)),
+        }
     }
+}
+
+pub(crate) fn is_launcher_request(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::ServerPrivateRigs(_) | Method::PaneSpawnPrivate(_)
+    )
+}
+
+impl SharedLauncher {
+    pub(super) fn serve<T: super::server::ApiTransport>(
+        &self,
+        request: Request,
+        transport: &mut T,
+        api_tx: &super::ApiRequestSender,
+        credentials: &super::credentials::CredentialContext,
+        stop: Option<&crate::server::shutdown::ServerStop>,
+    ) -> std::io::Result<String> {
+        let id = request.id.clone();
+        if stop.is_some_and(|s| s.is_requested()) {
+            return Ok(super::server::error_response_json(
+                id,
+                "server_unavailable",
+                "server is shutting down".into(),
+            ));
+        }
+        let Some(job) = self.reserve() else {
+            return Ok(unavailable(id));
+        };
+        let result = job.run(Box::new(request));
+        if let Some(response) = credentials.revocation_refusal(&id) {
+            return Ok(response);
+        }
+        Ok(match result {
+            LauncherOutcome::Reply(response) => response,
+            LauncherOutcome::Spawn(request) if transport.can_publish_private_spawn()? => {
+                super::server::dispatch_to_app_with_timeout(*request, api_tx, None)
+            }
+            LauncherOutcome::Spawn(_) => unavailable(id),
+        })
+    }
+
+    pub(crate) fn config(&self) -> Arc<LauncherConfig> {
+        self.current.read().unwrap().clone()
+    }
+
     pub(crate) fn reload(&self, config: &LauncherConfig) {
-        *self.0.write().unwrap() = config.clone();
+        let mut current = self.current.write().unwrap();
+        if current.as_ref() != config {
+            *current = Arc::new(config.clone());
+        }
+    }
+
+    // An off-and-on reload invalidates an outstanding plan even if the same path returns.
+    pub(crate) fn accepts(&self, plan: &PreparedSpawn) -> bool {
+        Arc::ptr_eq(&self.current.read().unwrap(), &plan.config)
+    }
+
+    pub(crate) fn reserve(&self) -> Option<LauncherJob> {
+        Some(LauncherJob {
+            _permit: self.slots.clone().try_acquire_owned().ok()?,
+            config: self.config(),
+        })
+    }
+}
+
+pub(crate) fn unavailable(id: String) -> String {
+    super::server::error_response_json(
+        id,
+        "private_unavailable",
+        "Private launch is unavailable.".into(),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PreparedSpawn {
+    config: Arc<LauncherConfig>,
+    pub(crate) cwd: PathBuf,
+    pub(crate) plan: Plan,
+}
+
+impl std::fmt::Debug for PreparedSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedSpawn")
+    }
+}
+
+pub(crate) struct LauncherJob {
+    _permit: OwnedSemaphorePermit,
+    config: Arc<LauncherConfig>,
+}
+
+pub(crate) enum LauncherOutcome {
+    Reply(String),
+    Spawn(Box<Request>),
+}
+
+impl LauncherJob {
+    pub(crate) fn run(self, mut request: Box<Request>) -> LauncherOutcome {
+        let response = match &mut request.method {
+            Method::ServerPrivateRigs(_) => match self.config.rigs() {
+                Some(rigs) => serde_json::to_string(&SuccessResponse {
+                    id: request.id,
+                    result: ResponseResult::PrivateRigs { rigs },
+                })
+                .unwrap(),
+                None => unavailable(request.id),
+            },
+            Method::PaneSpawnPrivate(params) => {
+                if self.config.program().is_none() {
+                    return LauncherOutcome::Reply(unavailable(request.id));
+                }
+                let cwd = Path::new(&params.cwd)
+                    .canonicalize()
+                    .ok()
+                    .filter(|p| !params.cwd.is_empty() && p.is_dir());
+                let Some(cwd) = cwd else {
+                    return LauncherOutcome::Reply(super::server::error_response_json(
+                        request.id,
+                        "cwd_not_found",
+                        "The working directory was not found.".into(),
+                    ));
+                };
+                match self
+                    .config
+                    .plan(&params.key, params.permissions.as_deref(), &cwd)
+                {
+                    Ok(plan) => {
+                        params.prepared = Some(Box::new(PreparedSpawn {
+                            config: self.config.clone(),
+                            cwd,
+                            plan,
+                        }));
+                        return LauncherOutcome::Spawn(request);
+                    }
+                    Err(Some(reason)) => super::server::error_response_json(
+                        request.id,
+                        "private_rig_not_ready",
+                        reason.word().into(),
+                    ),
+                    Err(None) => unavailable(request.id),
+                }
+            }
+            _ => unreachable!("launcher job requires a launcher request"),
+        };
+        LauncherOutcome::Reply(response)
     }
 }
 
@@ -79,7 +234,7 @@ pub struct PrivateRig {
     pub stays: Vec<Stay>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Plan {
     pub(crate) argv: Vec<String>,
     pub(crate) env: std::collections::HashMap<String, String>,
@@ -117,7 +272,7 @@ pub(crate) fn invalid_request_message(method: &str) -> Option<&'static str> {
 }
 
 impl LauncherConfig {
-    pub(crate) fn plan(
+    fn plan(
         &self,
         key: &str,
         permissions: Option<&str>,
@@ -165,7 +320,7 @@ impl LauncherConfig {
         }
     }
 
-    pub(crate) fn rigs(&self) -> Option<Vec<Rig>> {
+    fn rigs(&self) -> Option<Vec<Rig>> {
         let mut command = Command::new(self.program()?);
         command.arg("rigs");
         let (status, bytes) = super::listing_cache::run_bounded(command, Duration::from_secs(5))?;

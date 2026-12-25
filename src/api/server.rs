@@ -58,6 +58,11 @@ pub(super) trait ApiTransport {
     /// the stream alive.
     fn pump_inbound(&mut self) -> std::io::Result<PeerState>;
 
+    fn can_publish_private_spawn(&mut self) -> std::io::Result<bool> {
+        // Local requests carry their socket hangup check through to publication.
+        Ok(true)
+    }
+
     /// Optional local-process diagnostics for a direct stop request.
     /// Remote transports have no local process identity to report.
     fn peer_description(&self) -> Option<String> {
@@ -458,6 +463,10 @@ fn handle_connection_with_stop(
         return Ok(());
     };
     attach_request_peer(&mut request.method, &stream);
+    #[cfg(unix)]
+    if let Method::PaneSpawnPrivate(params) = &mut request.method {
+        params.local_caller = Some(crate::ipc::LocalCaller::capture(&stream));
+    }
 
     // An SSH agent registration lives exactly as long as this local
     // connection, so it needs the owned local stream and stays outside the
@@ -786,19 +795,24 @@ fn serve_simple_request<T: ApiTransport>(
     let stop_caller = matches!(&request.method, Method::ServerStop(_))
         .then(|| transport.peer_description())
         .flatten();
-    let response = handle_request(
-        request,
-        api_tx,
-        capabilities,
-        server_stop,
-        stop_caller,
-        Some(response_write_rx),
-        server_name,
-        server_reach,
-        advertised_endpoint,
-        live,
-        credentials,
-    );
+    let response = if super::private_panes::is_launcher_request(&request.method) {
+        live.private_launcher
+            .serve(request, transport, api_tx, credentials, server_stop)?
+    } else {
+        handle_request(
+            request,
+            api_tx,
+            capabilities,
+            server_stop,
+            stop_caller,
+            Some(response_write_rx),
+            server_name,
+            server_reach,
+            advertised_endpoint,
+            live,
+            credentials,
+        )
+    };
     let result = write_and_log_response(transport, &response, &request_id, method, changes_ui);
     let _ = response_write_tx.send(());
     result

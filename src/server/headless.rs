@@ -2589,6 +2589,28 @@ impl HeadlessServer {
                 boot_id,
                 request,
             } => self.handle_client_shell_endpoint_request(client_id, boot_id, request),
+            ServerEvent::PrivateEndpointSpawnReady {
+                client_id,
+                request,
+                respond_to,
+            } => {
+                if !self
+                    .clients
+                    .get(&client_id)
+                    .is_some_and(|c| c.shell_surface_active && c.shell_endpoint_command_in_flight)
+                {
+                    let _ = respond_to.send(crate::api::private_panes::unavailable(request.id));
+                    return false;
+                }
+                self.handle_client_shell_api_request(
+                    client_id,
+                    api::ApiRequestMessage {
+                        request: *request,
+                        respond_to,
+                        response_write_complete: None,
+                    },
+                )
+            }
             ServerEvent::ClientShellEndpointResponseChunkReady {
                 client_id,
                 boot_id,

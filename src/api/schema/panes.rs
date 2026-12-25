@@ -2684,6 +2684,11 @@ impl From<PromptTrailReason> for PrefaceReason {
     Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
 )]
 pub struct PrivateSpawnParams {
+    #[cfg(unix)]
+    #[serde(skip)]
+    pub(crate) local_caller: Option<crate::ipc::LocalCaller>,
+    #[serde(skip)]
+    pub(crate) prepared: Option<Box<crate::api::private_panes::PreparedSpawn>>,
     pub key: String,
     pub cwd: String,
     pub permissions: Option<String>,

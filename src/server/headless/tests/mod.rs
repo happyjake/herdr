@@ -2876,9 +2876,15 @@ async fn focused_private_spawn_moves_the_attached_client_to_its_tab() {
         .private_launcher
         .reload(&toml::from_str(&format!("launcher = {program:?}")).unwrap());
     let (respond_to, rx) = std::sync::mpsc::channel();
+    let request=serde_json::from_value(serde_json::json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"rig","cwd":cwd,"focus":true}})).unwrap();
+    let job = server.app.private_launcher.reserve().unwrap();
+    let api::private_panes::LauncherOutcome::Spawn(ready) = job.run(Box::new(request)) else {
+        panic!("private plan failed")
+    };
     server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
-        request:serde_json::from_value(serde_json::json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"rig","cwd":cwd,"focus":true}})).unwrap(),
-        respond_to,response_write_complete:None,
+        request: *ready,
+        respond_to,
+        response_write_complete: None,
     });
     let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
     let tab = reply["result"]["tab_id"].as_str().unwrap();

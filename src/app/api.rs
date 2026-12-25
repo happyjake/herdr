@@ -1424,12 +1424,7 @@ impl App {
             }
             Method::PaneSpawnPrivate(params) => return self.spawn_private(request.id, params),
             Method::ServerPrivateRigs(_) => {
-                return match self.private_launcher.config().rigs() {
-                    Some(rigs) => {
-                        responses::encode_success(request.id, ResponseResult::PrivateRigs { rigs })
-                    }
-                    None => private_panes::unavailable(request.id),
-                };
+                return crate::api::private_panes::unavailable(request.id)
             }
             Method::AutoClosePlan(_) => {
                 return responses::encode_error(

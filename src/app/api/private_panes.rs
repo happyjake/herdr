@@ -1,12 +1,8 @@
 use super::responses::{encode_error, encode_success};
+use crate::api::private_panes::unavailable;
 use crate::api::private_panes::{PrivatePane, PrivateRig};
 use crate::api::schema::{PrivateSpawnParams, ResponseResult};
 use crate::app::{App, Mode};
-use std::path::Path;
-
-pub(super) fn unavailable(id: String) -> String {
-    encode_error(id, "private_unavailable", "Private launch is unavailable.")
-}
 
 #[cfg(test)]
 mod tests {
@@ -56,21 +52,22 @@ pub(super) fn refused(id: String) -> String {
 
 impl App {
     pub(super) fn spawn_private(&mut self, id: String, params: PrivateSpawnParams) -> String {
-        let launcher = self.private_launcher.config();
-        if launcher.program().is_none() {
+        let Some(prepared) = params.prepared else {
+            return unavailable(id);
+        };
+        #[cfg(unix)]
+        if params
+            .local_caller
+            .as_ref()
+            .is_some_and(|peer| !peer.connected())
+        {
             return unavailable(id);
         }
-        let Ok(cwd) = Path::new(&params.cwd).canonicalize() else {
-            return encode_error(id, "cwd_not_found", "The working directory was not found.");
-        };
-        if !cwd.is_dir() || params.cwd.is_empty() {
-            return encode_error(id, "cwd_not_found", "The working directory was not found.");
+        if !self.private_launcher.accepts(&prepared) {
+            return unavailable(id);
         }
-        let plan = match launcher.plan(&params.key, params.permissions.as_deref(), &cwd) {
-            Ok(plan) => plan,
-            Err(Some(reason)) => return encode_error(id, "private_rig_not_ready", reason.word()),
-            Err(None) => return unavailable(id),
-        };
+        let cwd = prepared.cwd;
+        let plan = prepared.plan;
         let Ok(mut env) = super::env::normalize_launch_env(plan.env) else {
             return unavailable(id);
         };

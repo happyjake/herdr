@@ -10,6 +10,59 @@ use interprocess::local_socket::traits::Stream as _;
 pub(crate) type LocalListener = interprocess::local_socket::Listener;
 pub(crate) type LocalStream = interprocess::local_socket::Stream;
 
+/// A read-only hangup check for handing an admitted request to another thread.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct LocalCaller(Option<std::sync::Arc<std::os::fd::OwnedFd>>);
+
+#[cfg(unix)]
+impl LocalCaller {
+    pub(crate) fn capture(stream: &LocalStream) -> Self {
+        use std::os::fd::AsFd;
+        let LocalStream::UdSocket(socket) = stream;
+        Self(
+            socket
+                .as_fd()
+                .try_clone_to_owned()
+                .ok()
+                .map(std::sync::Arc::new),
+        )
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.0 else { return false };
+        let mut probe = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: the owned descriptor stays open and poll gets one valid entry.
+            let result = unsafe { libc::poll(&mut probe, 1, 0) };
+            if result >= 0 {
+                return probe.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PartialEq for LocalCaller {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+#[cfg(unix)]
+impl Eq for LocalCaller {}
+
 pub(crate) enum LocalStreamRead {
     Data,
     Pending,

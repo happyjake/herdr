@@ -1231,6 +1231,7 @@ struct WsDispatch {
 }
 
 struct WsTransport {
+    pending: std::collections::VecDeque<Message>,
     websocket: WebSocket<WsTcpStream>,
     peer: Option<SocketAddr>,
     liveness: WsLiveness,
@@ -1248,6 +1249,13 @@ struct WsTransport {
 
 impl WsTransport {
     fn read_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(frame);
+        }
+        self.read_socket_unlogged()
+    }
+
+    fn read_socket_unlogged(&mut self) -> Result<Message, tungstenite::Error> {
         // Tungstenite's frame trace formats the payload before method
         // dispatch. Suppress it even when the server log is set to trace.
         tracing::dispatcher::with_default(&tracing::Dispatch::none(), || self.websocket.read())
@@ -1284,6 +1292,7 @@ impl WsTransport {
         Self {
             websocket,
             peer,
+            pending: Default::default(),
             liveness: WsLiveness::new(ws_liveness_timing()),
             dispatch,
             revocation_verdict_sent: false,
@@ -1445,6 +1454,37 @@ impl WsTransport {
 }
 
 impl ApiTransport for WsTransport {
+    fn can_publish_private_spawn(&mut self) -> io::Result<bool> {
+        // A Close can follow a queued request. Keep application frames in order
+        // while checking for it, without dispatching them ahead of this spawn.
+        self.websocket.get_mut().set_nonblocking(true)?;
+        let mut bytes: usize = self.pending.iter().map(|m| m.len()).sum();
+        let result = loop {
+            // Refuse this spawn if checking would require unbounded buffering.
+            // Queued requests still get their normal replies on this connection.
+            if bytes >= MAX_INITIAL_REQUEST_BYTES || self.pending.len() >= 64 {
+                break Ok(false);
+            }
+            match self.read_socket_unlogged() {
+                Ok(Message::Close(_)) => break Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(Message::Ping(_) | Message::Pong(_)) => self.mark_inbound(),
+                Ok(frame) => {
+                    bytes = bytes.saturating_add(frame.len());
+                    self.pending.push_back(frame);
+                }
+                Err(e) => {
+                    break match classify_ws_error(e) {
+                        WsErrorClass::WouldBlock => Ok(true),
+                        WsErrorClass::Closed => Err(io::ErrorKind::ConnectionAborted.into()),
+                        WsErrorClass::Failed(e) => Err(e),
+                    }
+                }
+            }
+        };
+        let restore = configure_established_ws_stream(self.websocket.get_mut());
+        restore_io_result(result, restore)
+    }
+
     fn note_events_lost(&mut self) {
         self.events_lost = true;
     }

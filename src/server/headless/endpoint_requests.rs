@@ -120,6 +120,34 @@ impl HeadlessServer {
             client.shell_deferred_navigation_response = deferred_navigation.then(Vec::new);
         }
         let foreground_changed = self.promote_client_to_foreground(client_id);
+        if api::private_panes::is_launcher_request(&request.method) {
+            use crate::api::private_panes::{unavailable, LauncherOutcome};
+            let Some(job) = self.app.private_launcher.reserve() else {
+                let _ = respond_to.send(unavailable(request.id));
+                return foreground_changed;
+            };
+            let tx = self.server_event_tx.clone();
+            let id = request.id.clone();
+            if let Err((respond_to, _)) = crate::thread_spawn::spawn_named_with(
+                "private-endpoint-request",
+                respond_to,
+                move |reply| match job.run(request) {
+                    LauncherOutcome::Reply(response) => {
+                        let _ = reply.send(response);
+                    }
+                    LauncherOutcome::Spawn(request) => {
+                        let _ = tx.blocking_send(ServerEvent::PrivateEndpointSpawnReady {
+                            client_id,
+                            request,
+                            respond_to: reply,
+                        });
+                    }
+                },
+            ) {
+                let _ = respond_to.send(unavailable(id));
+            }
+            return foreground_changed;
+        }
         foreground_changed
             | self.handle_client_shell_api_request(
                 client_id,
