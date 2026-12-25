@@ -47,7 +47,8 @@ impl App {
     pub(super) fn seed_cwd_from_workspace(&self, ws_idx: usize) -> Option<PathBuf> {
         self.state
             .workspaces
-            .get(ws_idx)?
+            .get(ws_idx)
+            .filter(|ws| !ws.is_private())?
             .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
     }
 
@@ -57,6 +58,9 @@ impl App {
         pane_id: crate::layout::PaneId,
     ) -> Option<PathBuf> {
         let workspace = self.state.workspaces.get(ws_idx)?;
+        if workspace.is_private() {
+            return None;
+        }
         let tab = workspace
             .tabs
             .get(workspace.find_tab_index_for_pane(pane_id)?)?;

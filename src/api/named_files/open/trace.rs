@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, PoisonError,
+    Arc, Mutex, OnceLock, PoisonError,
 };
 
 use serde::Serialize;
@@ -13,18 +13,77 @@ use crate::api::schema::PaneFileKind;
 
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(super) struct Trace {
-    authority: TraceAuthority,
     path: PathBuf,
     max_bytes: u64,
-    write_lock: Mutex<()>,
-    warned: AtomicBool,
+    write_lock: Arc<Mutex<()>>,
+    warned: Arc<AtomicBool>,
 }
 
-enum TraceAuthority {
-    Server(std::sync::OnceLock<crate::api::ApiRequestSender>),
-    #[cfg(test)]
-    Fixture,
+type WriteRow = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+enum Decision {
+    #[default]
+    Waiting,
+    Deferred(WriteRow),
+    Known(bool),
+}
+
+/// A timeout can return to the connection before the app reaches the original
+/// lookup. That lookup alone can release the waiting audit row.
+#[derive(Clone, Default)]
+pub(crate) struct LookupAudit(Arc<Mutex<Decision>>);
+
+impl std::fmt::Debug for LookupAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LookupAudit")
+    }
+}
+impl PartialEq for LookupAudit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for LookupAudit {}
+
+impl LookupAudit {
+    pub(crate) fn confirm(&self, ordinary: bool) {
+        let previous = std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            Decision::Known(ordinary),
+        );
+        if let (true, Decision::Deferred(write)) = (ordinary, previous) {
+            // Classification runs on the app loop. The writer only receives
+            // rows whose original lookup has already finished.
+            static WRITER: OnceLock<Option<std::sync::mpsc::Sender<WriteRow>>> = OnceLock::new();
+            if let Some(writer) = WRITER.get_or_init(|| {
+                let (send, receive) = std::sync::mpsc::channel::<WriteRow>();
+                crate::thread_spawn::spawn_named("file-audit", move || {
+                    for write in receive {
+                        write();
+                    }
+                })
+                .ok()
+                .map(|_| send)
+            }) {
+                let _ = writer.send(write);
+            }
+        }
+    }
+
+    fn defer(&self, write: WriteRow) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            Decision::Known(true) => {
+                drop(state);
+                write();
+            }
+            Decision::Waiting => *state = Decision::Deferred(write),
+            _ => (),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -44,7 +103,8 @@ enum Actor<'a> {
 
 #[derive(Default)]
 pub(super) struct OpenFacts {
-    pub(super) private: bool,
+    pub(super) private: Option<bool>,
+    pub(super) pending: Option<LookupAudit>,
     pub(super) path: Option<PathBuf>,
     pub(super) size: Option<u64>,
     pub(super) kind: Option<PaneFileKind>,
@@ -96,35 +156,15 @@ struct Line<'a> {
 
 impl Trace {
     pub(super) fn for_server() -> Self {
-        Self::at(
-            &crate::session::data_dir(),
-            MAX_TRACE_BYTES,
-            TraceAuthority::Server(Default::default()),
-        )
+        Self::new(&crate::session::data_dir(), MAX_TRACE_BYTES)
     }
 
-    pub(super) fn bind(&self, app: crate::api::ApiRequestSender) {
-        match &self.authority {
-            TraceAuthority::Server(slot) => {
-                let _ = slot.set(app);
-            }
-            #[cfg(test)]
-            TraceAuthority::Fixture => {}
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn new(dir: &Path, max_bytes: u64) -> Self {
-        Self::at(dir, max_bytes, TraceAuthority::Fixture)
-    }
-
-    fn at(dir: &Path, max_bytes: u64, authority: TraceAuthority) -> Self {
         Self {
-            authority,
             path: dir.join("named-files.log"),
             max_bytes,
-            write_lock: Mutex::new(()),
-            warned: AtomicBool::new(false),
+            write_lock: Default::default(),
+            warned: Default::default(),
         }
     }
 
@@ -146,37 +186,22 @@ impl Trace {
         file_id: &str,
         outcome: &'static str,
         credential: &CredentialContext,
-        facts: OpenFacts,
+        mut facts: OpenFacts,
     ) {
-        if facts.private {
-            return;
-        }
-        let app = match &self.authority {
-            TraceAuthority::Server(_) if !crate::api::private_panes::held() => None,
-            TraceAuthority::Server(slot) => match slot.get() {
-                Some(app) => Some(app),
-                None => return,
-            },
-            #[cfg(test)]
-            TraceAuthority::Fixture => None,
-        };
-        if let Some(app) = app {
-            let recordable = std::sync::Arc::new(std::sync::OnceLock::new());
-            let request = crate::api::schema::Request {
-                id: String::new(),
-                method: crate::api::schema::Method::InternalRecordablePane {
-                    pane_id: pane_id.to_owned(),
-                    recordable: recordable.clone(),
-                },
-            };
-            crate::api::server::dispatch_to_app_with_timeout(
-                request,
-                app,
-                Some(std::time::Duration::from_secs(2)),
-            );
-            if recordable.get() != Some(&true) {
-                return;
+        if facts.private != Some(false) {
+            if let (None, Some(audit)) = (facts.private, facts.pending.take()) {
+                let (trace, pane, file, credential) = (
+                    self.clone(),
+                    pane_id.to_owned(),
+                    file_id.to_owned(),
+                    credential.clone(),
+                );
+                audit.defer(Box::new(move || {
+                    facts.private = Some(false);
+                    trace.record(event, &pane, &file, outcome, &credential, facts);
+                }));
             }
+            return;
         }
         let actor = match credential.credential_id() {
             Some(credential_id) => Actor::Remote {
@@ -272,33 +297,6 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn named_file_trace_asks_for_pane_state_once_a_private_pane_was_held() {
-        let dir = std::env::temp_dir().join(format!("unbound-trace-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let trace = Trace {
-            path: dir.join("opened"),
-            ..Trace::for_server()
-        };
-        let credential = CredentialContext::local_socket(
-            crate::api::SharedCredentialRegistry::open(dir.join("registry.json")),
-        );
-        trace.open("pane", "file", "ok", &credential, OpenFacts::default());
-        let before = std::fs::read(&trace.path).unwrap();
-        assert!(!before.is_empty());
-
-        crate::api::private_panes::PrivatePane::new(
-            crate::api::private_panes::PrivateRig {
-                key: "rig".into(),
-                stays: vec![],
-            },
-            "instance",
-        );
-        trace.open("pane", "file", "ok", &credential, OpenFacts::default());
-        assert_eq!(std::fs::read(&trace.path).unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[test]
     fn named_file_trace_rotates_complete_lines_and_keeps_one_earlier_file() {

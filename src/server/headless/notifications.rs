@@ -86,18 +86,31 @@ impl HeadlessServer {
         };
         let workspace_id = workspace.id.clone();
         let tab_id = crate::workspace::public_tab_id_for_number(&workspace_id, tab_number);
-        let workspace_label =
-            workspace.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
-        let context =
-            crate::app::actions::notification_context(workspace, &workspace_label, ws_idx, pane_id);
-        let agent = known_agent
-            .map(crate::detect::agent_label)
-            .map(str::to_owned);
+        let (title, body, agent) = if workspace.is_private() {
+            ("Private pane".into(), Some(event_text.into()), None)
+        } else {
+            let workspace_label =
+                workspace.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
+            let context = crate::app::actions::notification_context(
+                workspace,
+                &workspace_label,
+                ws_idx,
+                pane_id,
+            );
+            let agent = known_agent
+                .map(crate::detect::agent_label)
+                .map(str::to_owned);
+            (
+                format!("{agent_label} {event_text}"),
+                non_empty_body(&context),
+                agent,
+            )
+        };
         self.send_to_client_shells(ServerMessage::SemanticNotification(
             protocol::SemanticNotification {
                 kind: semantic_kind,
-                title: format!("{agent_label} {event_text}"),
-                body: non_empty_body(&context),
+                title,
+                body,
                 sound,
                 agent,
                 workspace_id: Some(workspace_id),
@@ -152,24 +165,28 @@ impl HeadlessServer {
         let Some(agent_label) = update.agent_label.as_deref() else {
             return;
         };
-        let event_text = match kind {
-            crate::app::state::ToastKind::NeedsAttention => "needs attention",
-            crate::app::state::ToastKind::Finished => "finished",
-            crate::app::state::ToastKind::UpdateInstalled => "updated",
+        let event_text = crate::app::actions::toast_event_text(kind);
+        let (title, body) = if ws.is_private() {
+            ("Private pane".into(), Some(event_text.into()))
+        } else {
+            let workspace_label =
+                ws.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
+            let context = crate::app::actions::notification_context(
+                ws,
+                &workspace_label,
+                update.ws_idx,
+                update.pane_id,
+            );
+            (
+                format!("{agent_label} {event_text}"),
+                non_empty_body(&context),
+            )
         };
-        let workspace_label =
-            ws.display_name_from(&self.app.state.terminals, &self.app.terminal_runtimes);
-        let context = crate::app::actions::notification_context(
-            ws,
-            &workspace_label,
-            update.ws_idx,
-            update.pane_id,
-        );
         self.send_notify_to_foreground_client(
             toast_notify_kind(self.app.state.toast_config.delivery)
                 .expect("toast forwarding requires a client notification kind"),
-            format!("{agent_label} {event_text}"),
-            non_empty_body(&context),
+            title,
+            body,
         );
     }
 
@@ -300,6 +317,10 @@ impl HeadlessServer {
     /// Returns true if the event changed visual state (requiring a re-render).
     pub(super) fn handle_internal_event_with_forwarding(&mut self, mut ev: AppEvent) -> bool {
         if self.host_shutdown_requested() {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.app.defer_private_exit(&ev) {
             return false;
         }
         let focus_response = match &mut ev {

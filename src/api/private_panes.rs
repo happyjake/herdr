@@ -1,11 +1,10 @@
 use super::schema::{Method, Request, ResponseResult, SuccessResponse};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -58,7 +57,7 @@ struct Inventory {
     rigs: Vec<Rig>,
 }
 
-const MAX_LAUNCHER_JOBS: usize = 4;
+pub(super) const MAX_LAUNCHER_JOBS: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct SharedLauncher {
@@ -130,11 +129,14 @@ impl SharedLauncher {
     }
 
     pub(crate) fn config(&self) -> Arc<LauncherConfig> {
-        self.current.read().unwrap().clone()
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn reload(&self, config: &LauncherConfig) {
-        let mut current = self.current.write().unwrap();
+        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         if current.as_ref() != config {
             *current = Arc::new(config.clone());
         }
@@ -142,7 +144,7 @@ impl SharedLauncher {
 
     // An off-and-on reload invalidates an outstanding plan even if the same path returns.
     pub(crate) fn accepts(&self, plan: &PreparedSpawn) -> bool {
-        Arc::ptr_eq(&self.current.read().unwrap(), &plan.config)
+        Arc::ptr_eq(&self.config(), &plan.config)
     }
 
     pub(crate) fn reserve(&self) -> Option<LauncherJob> {
@@ -195,10 +197,10 @@ impl LauncherJob {
         let response = match &mut request.method {
             Method::ServerPrivateRigs(_) => match self.config.rigs() {
                 Some(rigs) => serde_json::to_string(&SuccessResponse {
-                    id: request.id,
+                    id: request.id.clone(),
                     result: ResponseResult::PrivateRigs { rigs },
                 })
-                .unwrap(),
+                .unwrap_or_else(|_| unavailable(request.id)),
                 None => unavailable(request.id),
             },
             Method::PaneSpawnPrivate(params) => {
@@ -290,6 +292,17 @@ pub(crate) struct PrivatePane {
 }
 
 impl PrivatePane {
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        Self::new(
+            PrivateRig {
+                key: "fixture".into(),
+                stays: vec![],
+            },
+            "instance",
+        )
+    }
+
     pub(crate) fn new(rig: PrivateRig, instance: &str) -> Self {
         use sha2::{Digest, Sha256};
 
@@ -328,8 +341,7 @@ impl LauncherConfig {
         command.arg("plan");
         let input = serde_json::to_vec(&serde_json::json!({"key":key,"permissions":permissions,"cwd":cwd.to_str().ok_or(None)?})).map_err(|_|None)?;
         let (status, bytes) =
-            super::listing_cache::run_bounded_input(command, Duration::from_secs(5), Some(input))
-                .ok_or(None)?;
+            super::listing_cache::run_launcher(command, Some(input)).ok_or(None)?;
         if status.code() == Some(3) {
             return Err(serde_json::from_slice::<Refusal>(&bytes)
                 .ok()
@@ -350,13 +362,13 @@ impl LauncherConfig {
         Ok(plan)
     }
     pub(crate) fn program(&self) -> Option<&Path> {
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.launcher.as_deref().filter(|p| {
                 p.is_absolute() && crate::platform::secret_run::is_executable(p).is_ok()
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             None
         }
@@ -365,7 +377,7 @@ impl LauncherConfig {
     fn rigs(&self) -> Option<Vec<Rig>> {
         let mut command = Command::new(self.program()?);
         command.arg("rigs");
-        let (status, bytes) = super::listing_cache::run_bounded(command, Duration::from_secs(5))?;
+        let (status, bytes) = super::listing_cache::run_launcher(command, None)?;
         if !status.success() {
             return None;
         }
@@ -388,6 +400,21 @@ impl LauncherConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_launcher_recovers_after_an_interrupted_configuration_write() {
+        let launcher = SharedLauncher::default();
+        let writer = launcher.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = writer.current.write().unwrap();
+            panic!("interrupted configuration write");
+        })
+        .join()
+        .is_err());
+        launcher.reload(&LauncherConfig::default());
+        assert!(launcher.config().program().is_none());
+        assert!(launcher.reserve().is_some());
+    }
 
     #[test]
     fn handoff_instance_keeps_its_public_identity_across_versions() {

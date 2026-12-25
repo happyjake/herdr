@@ -198,7 +198,10 @@ impl Record {
         if !super::SUPPORTED {
             return Self::default();
         }
-        let dir = crate::session::data_dir();
+        Self::at(crate::session::data_dir())
+    }
+
+    pub(crate) fn at(dir: std::path::PathBuf) -> Self {
         let (worker, jobs) = mpsc::channel();
         match std::thread::Builder::new()
             .name("herdr-password-record".into())

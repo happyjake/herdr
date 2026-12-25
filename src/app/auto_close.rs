@@ -324,7 +324,9 @@ fn main_checkout_home<'a>(
         .iter()
         .chain(std::iter::once(pane))
         .filter(|candidate| {
-            candidate.single_pane_workspace && candidate.main_checkout.as_deref() == Some(checkout)
+            !candidate.private
+                && candidate.single_pane_workspace
+                && candidate.main_checkout.as_deref() == Some(checkout)
         })
         .min_by_key(|candidate| {
             // A Debrief's own working and done transitions move status_at; ranking
@@ -371,7 +373,11 @@ fn home_released(pane: &PaneSnapshot, panes: &[PaneSnapshot], config: &Config, n
     if now.saturating_sub(idle_since(pane)) >= config.home_age_secs {
         return true;
     }
-    let count = panes.len() + usize::from(!panes.iter().any(|other| other.pane_id == pane.pane_id));
+    let count = panes
+        .iter()
+        .filter(|other| !other.private && other.pane_id != pane.pane_id)
+        .count()
+        + usize::from(!pane.private);
     let over = count.saturating_sub(usize::try_from(config.pane_cap).unwrap_or(usize::MAX));
     if config.pane_cap == 0 || over == 0 {
         return false;
@@ -2035,6 +2041,24 @@ mod tests {
         assert_eq!(result.spared[0].pane_id, "w2:p1");
         assert_eq!(result.candidates.len(), 1, "{result:?}");
         assert_eq!(result.candidates[0].pane_id, "w10:p1");
+    }
+
+    #[test]
+    fn private_panes_do_not_displace_or_release_checkout_homes() {
+        let ordinary = main_checkout_shell("w1", 100, 100);
+        let mut private = main_checkout_shell("w2", 150, 150);
+        private.private = true;
+        for cap in [0, 1] {
+            let config = Config {
+                plain_shell_age_secs: 0,
+                pane_cap: cap,
+                ..Config::default()
+            };
+            let pass = plan(&[ordinary.clone(), private.clone()], &config, 200);
+            assert_eq!(pass.spared.len(), 1);
+            assert_eq!(pass.spared[0].pane_id, ordinary.pane_id);
+            assert_eq!(pass.candidates[0].pane_id, private.pane_id);
+        }
     }
 
     #[test]

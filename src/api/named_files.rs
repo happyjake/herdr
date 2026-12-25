@@ -41,6 +41,7 @@ pub(crate) use changes::{FamilyPane, PaneChangesCapture};
 pub(super) use files::handle_files;
 pub(crate) use files::PaneFilesCapture;
 pub(crate) use open::archive;
+pub(crate) use open::LookupAudit;
 pub(super) use open::CHUNK_BYTES;
 pub(super) use open::{handle_bytes, handle_chunk, handle_info, handle_open, handle_stat};
 pub(super) use open::{handle_entries, is_entry, unsupported_entry};
@@ -105,9 +106,6 @@ pub(crate) struct SharedNamedFiles {
 }
 
 impl SharedNamedFiles {
-    pub(crate) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
-        self.access.bind_trace(tx)
-    }
     pub(crate) fn new(config: NamedFilesConfig) -> Self {
         Self {
             listing: Arc::new(RwLock::new(Arc::new(Listing {
@@ -876,7 +874,7 @@ impl DiskAnswers {
 
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
-    private: bool,
+    pub(crate) private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,
     entry_ids: Mutex<open::EntryIds>,

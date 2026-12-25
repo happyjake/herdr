@@ -883,14 +883,14 @@ fn restore_tab(
                 if was_imported {
                     failed_imports += 1;
                     error!(
-                        tab = ?snap.custom_name,
+                        tab = number,
                         pane_id = id.raw(),
                         err = %e,
                         "failed to restore imported pane"
                     );
                 }
                 error!(
-                    tab = ?snap.custom_name,
+                    tab = number,
                     pane_id = id.raw(),
                     err = %e,
                     "failed to restore pane"
@@ -909,7 +909,7 @@ fn restore_tab(
 
     if panes.is_empty() {
         warn!(
-            tab = ?snap.custom_name,
+            tab = number,
             "no panes could be restored for tab, dropping it"
         );
         return (None, failed_imports);
@@ -918,7 +918,7 @@ fn restore_tab(
     let surviving: HashSet<PaneId> = panes.keys().copied().collect();
     let Some(node) = prune_restored_node(node, &surviving) else {
         warn!(
-            tab = ?snap.custom_name,
+            tab = number,
             "restored tab lost all panes after pruning missing layout nodes"
         );
         return (None, failed_imports);
@@ -2116,6 +2116,44 @@ mod tests {
             assert_eq!(saved.label, label);
             assert_eq!(saved.name_kept_through.as_deref(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn restore_diagnostics_use_tab_numbers_even_when_the_shell_is_missing() {
+        let (mut snapshot, _) = snapshot_with_saved_pane_history();
+        snapshot.workspaces[0].custom_name = Some("workspace-marker".into());
+        snapshot.workspaces[0].tabs[0].custom_name = Some("tab-marker".into());
+        let path = std::env::temp_dir().join(format!("restore-log-{}", std::process::id()));
+        let sink = std::fs::File::create(&path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(sink))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let (events, _rx) = mpsc::channel(4);
+            let missing = path.join("missing-shell");
+            let (_, _, runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                0,
+                missing.to_str().unwrap(),
+                crate::config::ShellModeConfig::NonLogin,
+                false,
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
+            assert!(runtimes.is_empty());
+        });
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            log.contains("failed to restore pane") && log.contains("tab=1"),
+            "{log}"
+        );
+        assert!(!log.contains("tab-marker") && !log.contains("workspace-marker"));
     }
 
     #[tokio::test]

@@ -9,6 +9,24 @@ impl App {
     ) -> PluginInvocationContext {
         let mut context = self.current_plugin_context(correlation_id);
         if let Some(provided) = provided {
+            if provided
+                .workspace_id
+                .as_deref()
+                .and_then(|id| self.parse_workspace_id(id))
+                .is_some_and(|idx| self.state.is_private(idx))
+                || provided
+                    .tab_id
+                    .as_deref()
+                    .and_then(|id| self.parse_tab_id(id))
+                    .is_some_and(|(idx, _)| self.state.is_private(idx))
+                || provided
+                    .focused_pane_id
+                    .as_deref()
+                    .and_then(|id| self.unique_terminal_target(id))
+                    .is_some_and(|target| self.state.is_private(target.ws_idx))
+            {
+                return empty_plugin_context(correlation_id);
+            }
             context.workspace_id = provided.workspace_id.or(context.workspace_id);
             context.workspace_label = provided.workspace_label.or(context.workspace_label);
             context.workspace_cwd = provided.workspace_cwd.or(context.workspace_cwd);
@@ -306,7 +324,12 @@ impl App {
         ws_idx: usize,
         correlation_id: &str,
     ) -> PluginInvocationContext {
-        let Some(ws) = self.state.workspaces.get(ws_idx) else {
+        let Some(ws) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .filter(|ws| !ws.is_private())
+        else {
             return empty_plugin_context(correlation_id);
         };
         let workspace = self.workspace_info(ws_idx);
@@ -332,6 +355,9 @@ impl App {
         pane_id: crate::layout::PaneId,
         correlation_id: &str,
     ) -> PluginInvocationContext {
+        if self.state.is_private(ws_idx) {
+            return empty_plugin_context(correlation_id);
+        }
         let ws = &self.state.workspaces[ws_idx];
         let workspace = self.workspace_info(ws_idx);
         let tab_idx = ws

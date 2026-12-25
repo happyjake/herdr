@@ -270,10 +270,45 @@ impl App {
         let _ = self.handle_internal_event_with_pane_updates(ev);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn defer_private_exit(&mut self, ev: &AppEvent) -> bool {
+        let AppEvent::PaneDied {
+            pane_id,
+            exit_reason,
+        } = *ev
+        else {
+            return false;
+        };
+        let Some(folder) = self.private_folders.get_mut(&pane_id) else {
+            return false;
+        };
+        if *folder.done.borrow() || folder.done.has_changed().is_err() {
+            return false;
+        }
+        if folder.begin_retirement() {
+            let done = folder.done.clone();
+            let events = self.event_tx.clone();
+            tokio::spawn(async move {
+                crate::platform::private_folder::wait_for_cleanup(done).await;
+                let _ = events
+                    .send(AppEvent::PaneDied {
+                        pane_id,
+                        exit_reason,
+                    })
+                    .await;
+            });
+        }
+        true
+    }
+
     pub(crate) fn handle_internal_event_with_pane_updates(
         &mut self,
         ev: AppEvent,
     ) -> Vec<crate::app::actions::PaneStateUpdate> {
+        #[cfg(unix)]
+        if self.defer_private_exit(&ev) {
+            return Vec::new();
+        }
         let mut worktree_restore_failed = false;
         let ev = match ev {
             AppEvent::WorktreeRuntimeRestoreFailed {
@@ -655,7 +690,7 @@ impl App {
         let Some(ws) = self.state.workspaces.get(update.ws_idx) else {
             return;
         };
-        if ws.id != target.workspace_id {
+        if ws.id != target.workspace_id || ws.is_private() {
             return;
         }
 
@@ -1041,6 +1076,9 @@ impl App {
                 continue;
             };
             let ws = &self.state.workspaces[ws_idx];
+            if ws.is_private() {
+                continue;
+            }
             let workspace_label =
                 ws.display_name_from(&self.state.terminals, &self.terminal_runtimes);
             let context = crate::app::actions::notification_context(
@@ -1422,10 +1460,10 @@ impl App {
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
 
-        if crate::api::attachment::scoped::requires_pane(&request.method) {
-            return self.scoped_attachment(request);
-        }
         let response = match request.method {
+            Method::InternalAttachmentOwner { owner, capture } => {
+                return self.resolve_attachment_owner(request.id, owner, capture)
+            }
             Method::InternalPasswordRequestAsk { ask } => {
                 return self.open_password_request(request.id, ask);
             }
@@ -1734,24 +1772,16 @@ impl App {
             Method::InternalPaneChanges { pane_id, capture } => {
                 return self.handle_pane_changes_lookup(request.id, &pane_id, &capture);
             }
-            Method::InternalRecordablePane {
-                pane_id,
-                recordable,
-            } => {
-                let allowed = self
-                    .parse_pane_id(&pane_id)
-                    .is_some_and(|(idx, _)| !self.state.is_private(idx));
-                let _ = recordable.set(allowed);
-                return responses::encode_success(request.id, ResponseResult::Ok {});
-            }
             Method::InternalNamedFile {
                 pane_id,
                 file_id,
                 found,
+                audit,
             } => {
-                if let Some(file) = self.lookup_named_file(&pane_id, &file_id) {
-                    let _ = found.set(file);
-                }
+                let (private, file) = self.lookup_named_file(&pane_id, &file_id);
+                let private = private.unwrap_or_else(crate::api::private_panes::held);
+                audit.confirm(!private);
+                let _ = found.set((private, file));
                 return responses::encode_success(request.id, ResponseResult::Ok {});
             }
             Method::PaneFiles(_)

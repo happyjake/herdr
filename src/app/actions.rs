@@ -125,7 +125,7 @@ fn toast_agent_label(agent_label: &str) -> &str {
     agent_label
 }
 
-fn toast_event_text(kind: ToastKind) -> &'static str {
+pub(crate) fn toast_event_text(kind: ToastKind) -> &'static str {
     match kind {
         ToastKind::NeedsAttention => "needs attention",
         ToastKind::Finished => "finished",
@@ -2573,17 +2573,32 @@ impl AppState {
         let sound = sound_for_toast_kind(kind, suppress_active_tab_notifications)
             .filter(|_| self.sound.allows(known_agent));
         let build_toast = || {
-            let workspace_label =
-                self.workspaces[ws_idx].display_name_from_terminals(&self.terminals);
-            let context =
-                notification_context(&self.workspaces[ws_idx], &workspace_label, ws_idx, pane_id);
+            let (title, context) = if self.is_private(ws_idx) {
+                (
+                    "Private pane".to_string(),
+                    toast_event_text(kind).to_owned(),
+                )
+            } else {
+                let workspace_label =
+                    self.workspaces[ws_idx].display_name_from_terminals(&self.terminals);
+                let context = notification_context(
+                    &self.workspaces[ws_idx],
+                    &workspace_label,
+                    ws_idx,
+                    pane_id,
+                );
+                (
+                    format!(
+                        "{} {}",
+                        toast_agent_label(&agent_label),
+                        toast_event_text(kind)
+                    ),
+                    context,
+                )
+            };
             ToastNotification {
                 kind,
-                title: format!(
-                    "{} {}",
-                    toast_agent_label(&agent_label),
-                    toast_event_text(kind)
-                ),
+                title,
                 context,
                 position: None,
                 target: Some(ToastTarget {
@@ -4781,6 +4796,36 @@ mod tests {
             notification_sound_for_state_change(false, AgentState::Unknown, AgentState::Idle),
             None
         );
+    }
+
+    #[test]
+    fn private_notifications_only_identify_the_pane_and_status() {
+        for delay in [0, 1] {
+            let mut state = app_with_workspaces(&["active", "background"]);
+            state.active = Some(0);
+            state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+            state.toast_config.delay_seconds = delay;
+            let tab = &mut state.workspaces[1].tabs[0];
+            let pane_id = tab.root_pane;
+            tab.panes.get_mut(&pane_id).unwrap().private_pane =
+                Some(crate::api::private_panes::PrivatePane::test_new());
+            state.handle_app_event(AppEvent::StateChanged {
+                pane_id,
+                agent: Some(Agent::Pi),
+                state: AgentState::Blocked,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: false,
+                observed_at: std::time::Instant::now(),
+                reading: crate::events::StatusReading::Verdict,
+            });
+            if let Some(deadline) = state.next_pending_agent_notification_deadline() {
+                state.drain_due_agent_notifications(deadline);
+            }
+            let toast = state.toast.unwrap();
+            assert_eq!(toast.title, "Private pane");
+            assert_eq!(toast.context, "needs attention");
+        }
     }
 
     #[test]

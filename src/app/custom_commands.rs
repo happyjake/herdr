@@ -93,6 +93,13 @@ impl App {
             return crate::app::api::responses::encode_error(id, code, message);
         }
         let selected_text = if binding.action == crate::config::CustomCommandAction::PluginAction {
+            if self.private_plugin_target() {
+                return crate::app::api::responses::encode_error(
+                    id,
+                    "private_pane",
+                    "This operation is unavailable in a private pane.",
+                );
+            }
             let Some(selection) = params.selection.as_ref() else {
                 return self.execute_custom_command_response(id, &binding, None);
             };
@@ -130,6 +137,12 @@ impl App {
                 crate::app::api::responses::encode_command_error(id, "command_failed", error)
             }
         }
+    }
+
+    pub(super) fn private_plugin_target(&self) -> bool {
+        self.state
+            .active
+            .is_some_and(|ws| self.state.is_private(ws))
     }
 
     fn focus_client_shell_command_target(
@@ -706,6 +719,32 @@ mod tests {
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "command_not_found");
+    }
+
+    #[tokio::test]
+    async fn private_plugin_binding_refuses_the_key_before_resolving_its_action() {
+        let mut app = test_app();
+        let mut workspace = crate::workspace::Workspace::test_new("workspace");
+        let tab = &mut workspace.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        let plugin = binding(crate::config::CustomCommandAction::PluginAction);
+        install(&mut app, plugin);
+        let command_id = app.client_shell_command_manifest()[0].command_id.clone();
+        let response = app.handle_command_invoke(
+            "invoke".into(),
+            crate::api::schema::CommandInvokeParams {
+                command_id,
+                pane_id: None,
+                workspace_id: None,
+                tab_id: None,
+                selection: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "private_pane");
     }
 
     #[tokio::test]

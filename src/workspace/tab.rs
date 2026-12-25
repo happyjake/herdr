@@ -489,6 +489,8 @@ impl Tab {
         })
     }
 
+    // A refused pane goes back to its caller whole.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn insert_existing_pane(
         &mut self,
         target_pane_id: PaneId,

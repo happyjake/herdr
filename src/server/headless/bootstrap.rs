@@ -43,6 +43,9 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
     if loaded_config.config.server.allow_unelevated_clients {
         crate::platform::allow_unelevated_clients();
     }
+    #[cfg(unix)]
+    let recovered = crate::platform::private_folder::sweep();
+    #[cfg(not(unix))]
     crate::platform::private_folder::sweep();
     let (api_tx, api_rx) = crate::api::request_channel();
     let event_hub = api::EventHub::default();
@@ -65,7 +68,6 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         ),
         password_request_record: crate::password_request::Record::for_server(),
     };
-    live.named_files.bind_trace(api_tx.clone());
     live.named_files.start_policy_worker();
 
     // Start the JSON API socket server.
@@ -128,6 +130,8 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
             api_rx,
             event_hub,
         )?;
+        #[cfg(unix)]
+        app.private_cleanups.extend(recovered);
         app.attach_auto_close_status(live.auto_close.clone());
         app.private_launcher = live.private_launcher;
         app.named_files = live.named_files;
@@ -236,7 +240,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         .map_err(io::Error::other)?;
 
     let result = rt.block_on(async {
-        let mut app = app::App::new_from_handoff(
+        let (mut app, missing_directories) = app::App::new_from_handoff(
             &loaded_config.config,
             config::config_diagnostic_summary(&loaded_config.diagnostics),
             api_rx,
@@ -259,6 +263,16 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
                 }
             }
         }
+        let mut retired = Vec::new();
+        let mut retired_uploads = Vec::new();
+        for record in &received.manifest.retired_private {
+            if let Some(folder) = crate::platform::private_folder::Folder::prepare_retired(record)?
+            {
+                retired.push(folder);
+            } else if let Some(name) = record.upload_scope() {
+                retired_uploads.push(name.to_owned());
+            }
+        }
         crate::server::handoff::report_restored(&mut received.stream)?;
         if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("after_restored") {
             return Err(io::Error::other(
@@ -277,7 +291,6 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             named_files: app.named_files.clone(),
             password_request_record: crate::password_request::Record::for_server(),
         };
-        live.named_files.bind_trace(api_tx.clone());
         live.named_files.start_policy_worker();
         app.password_requests.record = live.password_request_record.clone();
         app.set_server_name(Some(server_name.clone()));
@@ -327,6 +340,24 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         crate::platform::defer_server_stop_signals();
         crate::platform::watch_deferred_server_stop();
         server.app.assume_handoff_ownership();
+        for (pane, name) in missing_directories {
+            server.app.retire_exited_private_pane(pane);
+            retired_uploads.push(name);
+        }
+        if !retired_uploads.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                for instance in retired_uploads {
+                    crate::api::attachment::scoped::remove(&instance);
+                }
+            })
+            .await
+            .map_err(io::Error::other)?;
+        }
+        for mut folder in retired {
+            folder.assume_ownership();
+            server.app.private_cleanups.push(folder.receipt());
+        }
+        server.app.wait_for_private_cleanups().await;
         refresh_askpass();
         server.app.unpause_handoff_readers();
         if let Err(err) = crate::server::handoff::report_owned(&mut received.stream) {

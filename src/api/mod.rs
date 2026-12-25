@@ -207,13 +207,15 @@ impl ApiRequestSender {
         request: Request,
         respond_to: std::sync::mpsc::Sender<String>,
         response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
-    ) -> Result<(), mpsc::error::SendError<ApiRequestMessage>> {
-        self.sender.send(ApiRequestMessage {
-            caller: self.caller.clone(),
-            request,
-            respond_to,
-            response_write_complete,
-        })
+    ) -> Result<(), mpsc::error::SendError<()>> {
+        self.sender
+            .send(ApiRequestMessage {
+                caller: self.caller.clone(),
+                request,
+                respond_to,
+                response_write_complete,
+            })
+            .map_err(|_| mpsc::error::SendError(()))
     }
 }
 

@@ -159,6 +159,16 @@ pub(crate) struct Judgment {
     prompt_digest: Option<[u8; 32]>,
 }
 
+impl Judgment {
+    /// A pane that leaves no record also has no kept password and no grace.
+    fn for_record(mut self, record_pane: Option<&RecordPane>) -> Self {
+        if record_pane.is_none() {
+            self.keep = None;
+        }
+        self
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn judge_requester(
     peer: ProcessIdentity,
@@ -258,7 +268,7 @@ pub(crate) struct OpenRequest {
     pub(crate) shell_pid: u32,
     shell_identity: Option<ProcessIdentity>,
     pub(crate) info: PasswordRequestInfo,
-    pub(crate) record_pane: RecordPane,
+    pub(crate) record_pane: Option<RecordPane>,
     caller: ProcessIdentity,
     retry_key: Option<RetryKey>,
 }
@@ -309,9 +319,10 @@ impl Requests {
         terminal: TerminalId,
         shell: ProcessIdentity,
         judgment: Judgment,
-        record_pane: RecordPane,
+        record_pane: Option<RecordPane>,
         write: impl FnOnce(PasswordDestination, &Password) -> bool,
     ) -> Result<AskDisposition, &'static str> {
+        let judgment = judgment.for_record(record_pane.as_ref());
         let caller = judgment.caller;
         let retry = (caller, RetryKey::Prompt);
         let previous = self.answered.get(&retry);
@@ -383,7 +394,7 @@ impl Requests {
         envelope_id: &str,
         terminal: TerminalId,
         shell_pid: u32,
-        record_pane: RecordPane,
+        record_pane: Option<RecordPane>,
     ) -> Result<AskDisposition, &'static str> {
         let Judgment {
             caller,
@@ -391,7 +402,7 @@ impl Requests {
             keep,
             prompt,
             prompt_digest,
-        } = ask.judgment;
+        } = ask.judgment.for_record(record_pane.as_ref());
         let id = new_id("pr")?;
         let lifetime =
             test_lifetime().unwrap_or_else(|| request_lifetime(&facts.requester.program));
@@ -552,13 +563,10 @@ impl Requests {
                 request.info.keep.as_ref().map(|keep| keep.id.clone()),
             );
         }
-        self.record.append(RecordEntry::ended(
-            request.info,
-            request.record_pane,
-            outcome,
-            by,
-            with,
-        ));
+        if let Some(pane) = request.record_pane {
+            self.record
+                .append(RecordEntry::ended(request.info, pane, outcome, by, with));
+        }
     }
 
     pub(crate) fn graces_for_terminal(&self, terminal: &str) -> Vec<PasswordGraceInfo> {
@@ -769,11 +777,11 @@ mod tests {
                 "ask",
                 TerminalId::alloc(),
                 peer.pid,
-                RecordPane {
+                Some(RecordPane {
                     pane_id: "w1:p1".into(),
                     pane_label: None,
                     agent: None,
-                },
+                }),
             )
             .unwrap();
         let scheduler_now = Instant::now();
@@ -871,11 +879,11 @@ mod tests {
                 terminal: terminal.clone(),
                 shell_pid: peer.pid,
                 shell_identity: None,
-                record_pane: RecordPane {
+                record_pane: Some(RecordPane {
                     pane_id: "w1:p1".into(),
                     pane_label: None,
                     agent: None,
-                },
+                }),
                 info: PasswordRequestInfo {
                     id: id.into(),
                     facts: RequestFacts {

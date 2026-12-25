@@ -153,6 +153,10 @@ impl App {
         &mut self,
         params: AgentStartParams,
     ) -> Result<(crate::api::schema::AgentInfo, Vec<String>), AgentStartError> {
+        let target = self.parse_current_public_pane_id(&params.pane_id);
+        if target.is_some_and(|(workspace, _)| self.state.is_private(workspace)) {
+            return Err(AgentStartError::PrivatePane);
+        }
         let name = params.name;
         if !valid_agent_name(&name) {
             return Err(AgentStartError::InvalidName);
@@ -176,7 +180,7 @@ impl App {
                 candidates: conflicts,
             });
         }
-        let Some((ws_idx, pane_id)) = self.parse_current_public_pane_id(&params.pane_id) else {
+        let Some((ws_idx, pane_id)) = target else {
             return Err(AgentStartError::TargetNotFound(params.pane_id));
         };
         let terminal_id = self
@@ -250,6 +254,10 @@ impl App {
             AgentStartError::InvalidName => crate::api::schema::ErrorBody {
                 code: "invalid_agent_name".into(),
                 message: INVALID_AGENT_NAME_MESSAGE.into(),
+            },
+            AgentStartError::PrivatePane => crate::api::schema::ErrorBody {
+                code: "private_pane".into(),
+                message: "This operation is unavailable in a private pane.".into(),
             },
             AgentStartError::UnsupportedKind(kind) => crate::api::schema::ErrorBody {
                 code: "unsupported_agent_kind".into(),
@@ -501,6 +509,7 @@ fn live_pid_agent(child_pid: u32) -> Option<crate::detect::Agent> {
 }
 
 pub(super) enum AgentStartError {
+    PrivatePane,
     InvalidName,
     UnsupportedKind(String),
     InvalidArgument,

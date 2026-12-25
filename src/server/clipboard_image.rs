@@ -15,10 +15,18 @@ pub(crate) fn stage(
     extension: &str,
     data: &[u8],
 ) -> io::Result<StagedClipboardImage> {
-    let extension = sanitize_extension(extension);
     let dir = ensure_staging_dir()?;
     cleanup_stale(&dir);
+    stage_in(&dir, client_id, extension, data)
+}
 
+pub(crate) fn stage_in(
+    dir: &Path,
+    client_id: u64,
+    extension: &str,
+    data: &[u8],
+) -> io::Result<StagedClipboardImage> {
+    let extension = sanitize_extension(extension);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

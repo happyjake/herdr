@@ -79,10 +79,6 @@ impl EventHubState {
     }
 
     fn fork_public_tail(&mut self) -> &mut History {
-        self.fork_public_tail_with_advance(true)
-    }
-
-    fn fork_public_tail_with_advance(&mut self, advance_all: bool) -> &mut History {
         let view = self.public.get_or_insert_with(|| PublicHistory {
             prefix: self.all.clone(),
             tail_start: self.all.sequence,
@@ -102,7 +98,7 @@ impl EventHubState {
         {
             view.prefix.push(event.clone());
         }
-        view.tail_start = self.all.sequence + u64::from(advance_all);
+        view.tail_start = self.all.sequence + 1;
         &mut view.prefix
     }
 }
@@ -185,35 +181,28 @@ impl EventHub {
         self.enqueue(event, completion, public_facts, true);
     }
 
-    pub(crate) fn push_desk_only(&self, mut event: EventEnvelope, completion: Option<(u64, u64)>) {
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        if !state.private_workspaces.is_empty() {
-            stamp(&mut event.data, &state.private_workspaces);
-        }
-        if let Some((all, _)) = completion {
-            set_completion(&mut event.data, all);
-        }
-        state.fork_public_tail();
-        if let EventData::WorkspaceClosed { workspace_id, .. } = &event.data {
-            state.private_workspaces.remove(workspace_id);
-        }
-        state.all.push(event);
-        let sequence = state.all.sequence;
-        if let Some(view) = &mut state.public {
-            if sequence - view.tail_start == Self::MAX_EVENTS as u64 {
-                view.prefix.events = VecDeque::new();
-            }
-        }
+    /// The public view is told nothing: what it shows did not change.
+    pub(crate) fn push_desk_only(&self, event: EventEnvelope, completion: Option<(u64, u64)>) {
+        self.enqueue_as(event, completion, None, true, Some(PublicEvent::Hidden));
     }
 
     fn enqueue(
+        &self,
+        event: EventEnvelope,
+        completion: Option<(u64, u64)>,
+        public_facts: Option<&dyn Fn(&mut EventData)>,
+        local: bool,
+    ) {
+        self.enqueue_as(event, completion, public_facts, local, None);
+    }
+
+    fn enqueue_as(
         &self,
         mut event: EventEnvelope,
         completion: Option<(u64, u64)>,
         public_facts: Option<&dyn Fn(&mut EventData)>,
         local: bool,
+        public: Option<PublicEvent>,
     ) {
         let Ok(mut state) = self.inner.lock() else {
             return;
@@ -224,7 +213,7 @@ impl EventHub {
         if let Some((all, _)) = completion {
             set_completion(&mut event.data, all);
         }
-        let mut public = public_event(&event);
+        let mut public = public.unwrap_or_else(|| public_event(&event));
         if completion.is_some() || public_facts.is_some() {
             if matches!(public, PublicEvent::Same) {
                 public = PublicEvent::Projected(Box::new(event.clone()));
