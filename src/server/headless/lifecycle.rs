@@ -398,6 +398,7 @@ impl HeadlessServer {
             server_reach.clone(),
             advertised_endpoint.clone(),
             api::ApiLiveState {
+                private_launcher: self.app.private_launcher.clone(),
                 auto_close: self.app.auto_close.status.clone(),
                 named_files: self.app.named_files.clone(),
                 password_request_record: self.app.password_requests.record.clone(),
@@ -411,6 +412,7 @@ impl HeadlessServer {
             server_reach,
             advertised_endpoint,
             api::ApiLiveState {
+                private_launcher: self.app.private_launcher.clone(),
                 auto_close: self.app.auto_close.status.clone(),
                 named_files: self.app.named_files.clone(),
                 password_request_record: self.app.password_requests.record.clone(),

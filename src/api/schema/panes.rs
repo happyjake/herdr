@@ -2676,3 +2676,13 @@ impl From<PromptTrailReason> for PrefaceReason {
         }
     }
 }
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+pub struct PrivateSpawnParams {
+    pub key: String,
+    pub cwd: String,
+    pub permissions: Option<String>,
+    #[serde(default)]
+    pub focus: bool,
+}

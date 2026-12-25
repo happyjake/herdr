@@ -202,6 +202,7 @@ pub struct App {
     /// reload replaces or clears it for every subsequent pong.
     pub(crate) advertised_endpoint: Option<crate::api::SharedAdvertisedEndpoint>,
     pub(crate) named_files: crate::api::named_files::SharedNamedFiles,
+    pub(crate) private_launcher: crate::api::private_panes::SharedLauncher,
     named_file_panes:
         HashMap<crate::layout::PaneId, std::sync::Arc<crate::api::named_files::PaneFiles>>,
     pub(crate) pending_pane_cwd_updates: HashMap<crate::layout::PaneId, PendingCwdUpdate>,
@@ -738,6 +739,7 @@ impl App {
             server_reach: None,
             advertised_endpoint: None,
             named_files: crate::api::named_files::SharedNamedFiles::new(config.named_files.clone()),
+            private_launcher: config.private_panes.clone().into(),
             named_file_panes: HashMap::new(),
             pending_pane_cwd_updates: HashMap::new(),
             dirty_workspace_labels: HashMap::new(),
@@ -1127,6 +1129,9 @@ impl App {
 
         if !invalid_section("named_files") {
             self.named_files.apply_reloaded_config(&config.named_files);
+        }
+        if !invalid_section("private_panes") {
+            self.private_launcher.reload(&config.private_panes);
         }
         if !invalid_section("websocket_api") {
             // Only the token and server declarations are live-reloadable; the bind

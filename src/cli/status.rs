@@ -432,6 +432,7 @@ mod tests {
                 stream_multiplex: false,
                 credential_registry: false,
                 named_files: None,
+                private_panes: false,
                 file_attachments: None,
                 agent_report_cancelled: false,
                 agent_prompt_expectations: false,

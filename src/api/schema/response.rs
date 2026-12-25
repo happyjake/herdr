@@ -539,6 +539,9 @@ pub enum ResponseResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },
+    PrivateRigs {
+        rigs: Vec<crate::api::private_panes::Rig>,
+    },
     Ok {},
 }
 

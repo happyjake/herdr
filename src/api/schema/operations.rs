@@ -217,6 +217,7 @@ mod tests {
             "agent.start",
             "agent.prompt",
             "agent.send_keys",
+            "pane.spawn_private",
             "pane.split",
             "pane.swap",
             "pane.move",

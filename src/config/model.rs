@@ -326,6 +326,7 @@ pub struct Config {
     pub remote: RemoteConfig,
     pub websocket_api: WebSocketApiConfig,
     pub named_files: NamedFilesConfig,
+    pub private_panes: crate::api::private_panes::LauncherConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

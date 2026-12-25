@@ -917,6 +917,7 @@ fn handle_request(
     if matches!(&request.method, Method::Ping(_)) {
         let mut capabilities = capabilities;
         if let Some(capabilities) = capabilities.as_mut() {
+            capabilities.private_panes = live.private_launcher.config().program().is_some();
             if !live.named_files.enabled() {
                 capabilities.named_files = None;
             } else if let Some(named_files) = &mut capabilities.named_files {
@@ -2183,6 +2184,7 @@ mod tests {
                 stream_multiplex: true,
                 credential_registry: true,
                 named_files: None,
+                private_panes: false,
                 file_attachments: Some(crate::api::attachment::file_attachments_capability()),
                 agent_report_cancelled: false,
                 agent_prompt_expectations: false,

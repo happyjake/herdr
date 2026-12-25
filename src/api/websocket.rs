@@ -2538,6 +2538,7 @@ mod tests {
             stream_multiplex: true,
             credential_registry: true,
             named_files: None,
+            private_panes: false,
             file_attachments: Some(crate::api::attachment::file_attachments_capability()),
             agent_report_cancelled: false,
             agent_prompt_expectations: false,

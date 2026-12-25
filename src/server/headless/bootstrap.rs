@@ -55,6 +55,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         api::SharedAdvertisedEndpoint::from_config(&loaded_config.config.websocket_api);
 
     let live = api::ApiLiveState {
+        private_launcher: loaded_config.config.private_panes.clone().into(),
         auto_close: crate::app::auto_close::SharedStatus::from_config(
             &loaded_config.config.auto_close,
         ),
@@ -126,6 +127,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
             event_hub,
         )?;
         app.attach_auto_close_status(live.auto_close.clone());
+        app.private_launcher = live.private_launcher;
         app.named_files = live.named_files;
         app.password_requests.record = live.password_request_record;
         app.set_server_name(Some(server_name));
@@ -255,6 +257,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             api::SharedAdvertisedEndpoint::from_config(&loaded_config.config.websocket_api);
         let live = api::ApiLiveState {
             auto_close: app.auto_close.status.clone(),
+            private_launcher: app.private_launcher.clone(),
             named_files: app.named_files.clone(),
             password_request_record: crate::password_request::Record::for_server(),
         };

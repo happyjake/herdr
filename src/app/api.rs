@@ -1415,6 +1415,25 @@ impl App {
                     },
                 );
             }
+            Method::PaneSpawnPrivate(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "private_unavailable",
+                    "Private launch is unavailable.",
+                );
+            }
+            Method::ServerPrivateRigs(_) => {
+                return match self.private_launcher.config().rigs() {
+                    Some(rigs) => {
+                        responses::encode_success(request.id, ResponseResult::PrivateRigs { rigs })
+                    }
+                    None => responses::encode_error(
+                        request.id,
+                        "private_unavailable",
+                        "Private launch is unavailable.",
+                    ),
+                };
+            }
             Method::AutoClosePlan(_) => {
                 return responses::encode_error(
                     request.id,

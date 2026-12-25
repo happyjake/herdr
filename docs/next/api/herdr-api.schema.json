@@ -5551,6 +5551,31 @@
             }
           ]
         },
+        "PrivateSpawnParams": {
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "focus": {
+              "default": false,
+              "type": "boolean"
+            },
+            "key": {
+              "type": "string"
+            },
+            "permissions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "key",
+            "cwd"
+          ],
+          "type": "object"
+        },
         "ProductAnnouncementDismissParams": {
           "properties": {
             "id": {
@@ -8973,6 +8998,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/PasswordRequestRecordParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.spawn_private",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PrivateSpawnParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "server.private_rigs",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
             }
           },
           "required": [
@@ -12628,6 +12685,13 @@
               "type": "object"
             }
           ]
+        },
+        "Level": {
+          "enum": [
+            "ok",
+            "warn"
+          ],
+          "type": "string"
         },
         "NameMatch": {
           "properties": {
@@ -16904,6 +16968,16 @@
           ],
           "type": "string"
         },
+        "Reason": {
+          "enum": [
+            "no_pass",
+            "stale_verdict",
+            "failed",
+            "hook_off",
+            "unsupported"
+          ],
+          "type": "string"
+        },
         "RecordActor": {
           "properties": {
             "label": {
@@ -19409,6 +19483,25 @@
             },
             {
               "properties": {
+                "rigs": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/Rig"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "private_rigs",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "rigs"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "type": {
                   "const": "ok",
                   "type": "string"
@@ -19420,6 +19513,55 @@
               "type": "object"
             }
           ]
+        },
+        "Rig": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "permissions": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ready": {
+              "type": "boolean"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/Reason"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stays": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/Stay"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "key",
+            "agent",
+            "permissions",
+            "ready",
+            "stays"
+          ],
+          "type": "object"
         },
         "SearchSessionKey": {
           "description": "Resume identity without the reporting source. Paths identify pi sessions;\nold Claude history without session ids uses a project-day key.",
@@ -19630,6 +19772,9 @@
             "preface": {
               "default": false,
               "description": "Supports `pane.preface`: a pane's earlier turns quoted from its\nsession record. Additive: absent (false) in pongs of servers that\npredate it.",
+              "type": "boolean"
+            },
+            "private_panes": {
               "type": "boolean"
             },
             "read_alternate_screen": {
@@ -20140,6 +20285,25 @@
             "mode",
             "waiting",
             "closed_24h"
+          ],
+          "type": "object"
+        },
+        "Stay": {
+          "properties": {
+            "keeps": {
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/schemas/success_response/$defs/Level"
+            },
+            "who": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "who",
+            "keeps",
+            "level"
           ],
           "type": "object"
         },

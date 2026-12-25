@@ -73,6 +73,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
         send_affirm: true,
         stream_multiplex: true,
         credential_registry: true,
+        private_panes: false,
         file_attachments: Some(attachment::file_attachments_capability()),
         named_files: Some(named_files::capability()),
         agent_report_cancelled: true,
@@ -90,6 +91,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
 /// Live runtime state shared by both API transports.
 #[derive(Clone, Default)]
 pub struct ApiLiveState {
+    pub(crate) private_launcher: private_panes::SharedLauncher,
     pub(crate) auto_close: crate::app::auto_close::SharedStatus,
     pub(crate) named_files: named_files::SharedNamedFiles,
     pub(crate) password_request_record: crate::password_request::Record,
@@ -290,3 +292,4 @@ mod tests {
         );
     }
 }
+pub(crate) mod private_panes;

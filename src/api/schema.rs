@@ -207,6 +207,8 @@ operations::define_operations! {
     PasswordRequestDecline(PasswordRequestTarget) => "password_request.decline", false, false;
     PasswordRequestMarkRead(PasswordRequestTarget) => "password_request.mark_read", false, false;
     PasswordRequestRecord(PasswordRequestRecordParams) => "password_request.record", false, false;
+    PaneSpawnPrivate(PrivateSpawnParams) => "pane.spawn_private", true, true;
+    ServerPrivateRigs(EmptyParams) => "server.private_rigs", false, true;
     @internal {
         InternalPasswordRequestAsk {
             ask: crate::password_request::Transfer<crate::password_request::Ask>,

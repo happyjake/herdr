@@ -2424,6 +2424,7 @@ fn success_response_round_trips() {
                 stream_multiplex: true,
                 credential_registry: true,
                 named_files: None,
+                private_panes: false,
                 file_attachments: Some(FileAttachmentsCapability {
                     max_bytes: 67_108_864,
                     chunk_bytes: 783_360,

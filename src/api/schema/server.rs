@@ -276,6 +276,8 @@ pub struct FileAttachmentsCapability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerCapabilities {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub private_panes: bool,
     /// Supports connection-scoped password requests and WebSocket answers.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub password_requests: bool,

@@ -11,6 +11,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "keys",
     "named_files",
     "onboarding",
+    "private_panes",
     "remote",
     "server",
     "session",
@@ -412,6 +413,14 @@ fn load_live_config_from_str(content: &str) -> Result<LoadedConfig, Vec<String>>
         |section| config.websocket_api = section,
     );
 
+    load_live_section(
+        table,
+        "private_panes",
+        "private panes config",
+        &mut diagnostics,
+        &mut invalid_sections,
+        |section| config.private_panes = section,
+    );
     load_live_section(
         table,
         "named_files",
