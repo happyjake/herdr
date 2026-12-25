@@ -1439,6 +1439,30 @@ fn process_session_and_state(pid: u32) -> Option<(i32, char)> {
     Some((session, state))
 }
 
+const LINUX_PTY_NR_PATH: &str = "/proc/sys/kernel/pty/nr";
+const LINUX_PTY_MAX_PATH: &str = "/proc/sys/kernel/pty/max";
+
+pub(super) fn is_pty_limit_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOSPC)
+}
+
+pub(super) fn pty_limit_status() -> super::PtyLimitStatus {
+    super::PtyLimitStatus {
+        in_use: read_proc_pty_count(LINUX_PTY_NR_PATH),
+        max: read_proc_pty_count(LINUX_PTY_MAX_PATH),
+        tuning_target: LINUX_PTY_MAX_PATH,
+    }
+}
+
+fn read_proc_pty_count(path: &str) -> Option<u64> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    parse_proc_pty_count(&contents)
+}
+
+fn parse_proc_pty_count(contents: &str) -> Option<u64> {
+    contents.trim().parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2515,5 +2539,37 @@ mod tests {
         assert!(at_line[2].contains("EDITOR:-vi} +42 "), "{}", at_line[2]);
         let first_line = scrollback_editor_argv(path, Some(0)).unwrap();
         assert!(first_line[2].contains(" +1 "), "{}", first_line[2]);
+    }
+
+    #[test]
+    fn pty_limit_error_matches_enospc_only() {
+        assert!(is_pty_limit_error(&std::io::Error::from_raw_os_error(
+            libc::ENOSPC
+        )));
+
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EACCES,
+            libc::EINVAL,
+            libc::ENOENT,
+            libc::EAGAIN,
+        ] {
+            assert!(
+                !is_pty_limit_error(&std::io::Error::from_raw_os_error(code)),
+                "errno {code} must not be classified as PTY limit exhaustion"
+            );
+        }
+        assert!(!is_pty_limit_error(&std::io::Error::other(
+            "No space left on device"
+        )));
+    }
+
+    #[test]
+    fn parse_proc_pty_count_handles_present_absent_and_invalid_values() {
+        assert_eq!(parse_proc_pty_count("4096\n"), Some(4096));
+        assert_eq!(parse_proc_pty_count(" 511 \n"), Some(511));
+        assert_eq!(parse_proc_pty_count(""), None);
+        assert_eq!(parse_proc_pty_count("not-a-number\n"), None);
     }
 }
