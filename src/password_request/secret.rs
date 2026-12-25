@@ -60,6 +60,10 @@ pub(crate) struct Password(SecretBytes);
 const MAX_PASSWORD_BYTES: usize = 1000;
 
 impl Password {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
     /// The envelope parser has already isolated one JSON value. Read the
     /// string directly into wiped storage, including when it has escapes.
     pub(crate) fn from_json(raw: &RawValue) -> Option<Self> {
@@ -108,7 +112,7 @@ impl Password {
             password: &'a str,
         }
 
-        let text = std::str::from_utf8(self.0.bytes()).map_err(io::Error::other)?;
+        let text = std::str::from_utf8(self.as_bytes()).map_err(io::Error::other)?;
         let mut output = SecretBytes::with_capacity(id.len() + 128 + 6 * text.len());
         serde_json::to_writer(
             &mut output,

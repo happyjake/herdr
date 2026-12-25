@@ -1,11 +1,14 @@
 //! The local password helper runs before Herdr initializes CLI or server logging.
 
+use crate::api::schema::PasswordRequestAskParams;
+use crate::password_request::{wipe, Password};
 use crate::platform::askpass::{self, Caller};
 use crate::platform::suspend_inclusive_time;
 use interprocess::local_socket::{
     traits::Stream as _, ConnectOptions, GenericFilePath, ToFsName as _,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -106,19 +109,15 @@ pub(crate) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<i32> 
     launcher::dispatch(&executable, name, args)
 }
 
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
 fn run(prompt: &OsStr) -> bool {
-    let Ok(started) = suspend_inclusive_time() else {
+    let Ok(call) = Call::start(Some(Caller::capture())) else {
         return false;
     };
-    let call = Arc::new(Call {
-        caller: Caller::capture(),
-        started,
-        limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
-    });
+    let call = Arc::new(call);
     let mode = std::env::var("SSH_ASKPASS_PROMPT");
     let prompt = prompt.to_string_lossy();
     if mode.as_deref() == Ok("none") {
@@ -134,7 +133,7 @@ fn run(prompt: &OsStr) -> bool {
         }
         return false;
     }
-    if call.caller.is_git() || mode.as_deref() == Ok("confirm") {
+    if call.caller.as_ref().is_some_and(Caller::is_git) || mode.as_deref() == Ok("confirm") {
         return false;
     }
     if [
@@ -150,28 +149,46 @@ fn run(prompt: &OsStr) -> bool {
     }
 
     if !call.watch(true) {
-        call.caller.terminate_ssh();
+        call.terminate_ssh();
         return false;
     }
     match ask(&call, &prompt) {
         Ok(()) => true,
         Err(failure) => {
-            if call.caller.is_still_parent() {
+            if call.caller_live() {
                 say(failure.notice());
-                call.caller.terminate_ssh();
+                call.terminate_ssh();
             }
             false
         }
     }
 }
 
-struct Call {
-    caller: Caller,
+pub(crate) struct Call {
+    caller: Option<Caller>,
     started: Duration,
     limit_seconds: AtomicU64,
 }
 
 impl Call {
+    pub(crate) fn start(caller: Option<Caller>) -> io::Result<Self> {
+        Ok(Self {
+            caller,
+            started: suspend_inclusive_time()?,
+            limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
+        })
+    }
+
+    fn caller_live(&self) -> bool {
+        self.caller.as_ref().is_none_or(Caller::is_still_parent)
+    }
+
+    fn terminate_ssh(&self) {
+        if let Some(caller) = &self.caller {
+            caller.terminate_ssh();
+        }
+    }
+
     fn remaining_at(&self, now: Duration) -> Duration {
         let limit = Duration::from_secs(self.limit_seconds.load(Ordering::Acquire));
         limit.saturating_sub(now.saturating_sub(self.started))
@@ -193,7 +210,7 @@ impl Call {
             .spawn(move || {
                 let mut expired = false;
                 loop {
-                    if !call.caller.is_still_parent() {
+                    if !call.caller_live() {
                         askpass::exit_blocked_helper();
                     }
                     let reached_deadline = call
@@ -203,7 +220,7 @@ impl Call {
                     // poll interval to write the final notice before forcing exit.
                     if expired && reached_deadline {
                         if end_ssh {
-                            call.caller.terminate_ssh();
+                            call.terminate_ssh();
                         }
                         askpass::exit_blocked_helper();
                     }
@@ -215,18 +232,21 @@ impl Call {
     }
 }
 
-enum Failure {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
     Unavailable,
     Unplaced,
     Declined,
     Expired,
     PaneClosed,
+    OldServer,
+    Caller,
 }
 
 impl Failure {
     fn notice(&self) -> &'static str {
         match self {
-            Self::Unavailable => {
+            Self::Unavailable | Self::OldServer | Self::Caller => {
                 "herdr: the herdr server could not be asked; no password was given"
             }
             Self::Unplaced => {
@@ -265,6 +285,9 @@ impl<T> Reply<T> {
             (REQUEST_ID, None, Some(error)) if error.code == "password_request_unplaced" => {
                 Err(Failure::Unplaced)
             }
+            (REQUEST_ID, None, Some(error)) if error.code == "password_request_caller" => {
+                Err(Failure::Caller)
+            }
             _ => Err(Failure::Unavailable),
         }
     }
@@ -284,48 +307,16 @@ struct Opened {
 }
 
 #[derive(Deserialize)]
-struct Ended {
+struct Ended<'a> {
     #[serde(rename = "type")]
     kind: String,
     request_id: String,
     outcome: String,
-    password: Option<Password>,
+    #[serde(borrow)]
+    password: Option<&'a RawValue>,
 }
 
-#[derive(Deserialize)]
-struct Password(String);
-
-impl Password {
-    fn write(&self) -> Result<(), Failure> {
-        let bytes = self.0.as_bytes();
-        if !(1..=1000).contains(&bytes.len())
-            || bytes.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
-        {
-            return Err(Failure::Unavailable);
-        }
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(bytes)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-        Ok(())
-    }
-}
-
-impl Drop for Password {
-    fn drop(&mut self) {
-        // SAFETY: replacing bytes with zero preserves UTF-8.
-        wipe(unsafe { self.0.as_bytes_mut() });
-    }
-}
-
-fn wipe(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: each byte is writable. A volatile store survives drop.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-}
-
-struct ReplyReader {
+pub(crate) struct ReplyReader {
     stream: crate::ipc::LocalStream,
     bytes: Vec<u8>,
     next: usize,
@@ -342,10 +333,18 @@ impl ReplyReader {
         }
     }
 
+    pub(crate) fn reply<'a, T: Deserialize<'a>>(
+        &'a mut self,
+        call: &Call,
+        timeout: Failure,
+    ) -> Result<T, Failure> {
+        serde_json::from_slice::<Reply<T>>(self.line(call, timeout)?)?.result()
+    }
+
     fn line(&mut self, call: &Call, timeout: Failure) -> Result<&[u8], Failure> {
         let mut scanned = self.next;
         loop {
-            if !call.caller.is_still_parent() {
+            if !call.caller_live() {
                 return Err(Failure::Unavailable);
             }
             let remaining = call.remaining()?;
@@ -391,22 +390,51 @@ impl Drop for ReplyReader {
 
 fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
     let path = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
-    if !call.caller.is_still_parent() || call.remaining()?.is_zero() {
+    let params = PasswordRequestAskParams {
+        prompt: prompt.into(),
+        secret: None,
+    };
+    request_password(
+        call,
+        Path::new(&path),
+        &params,
+        |limit| {
+            say(&format!(
+                "herdr: waiting for a person to enter the password (up to {limit})"
+            ))
+        },
+        |password| {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(password.as_bytes())?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+            Ok(())
+        },
+    )
+}
+
+pub(crate) fn open_request(
+    call: &Call,
+    path: &Path,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<ReplyReader, Failure> {
+    if !call.caller_live() || call.remaining()?.is_zero() {
         return Err(Failure::Unavailable);
     }
     let mut stream = ConnectOptions::new()
-        .name(Path::new(&path).to_fs_name::<GenericFilePath>()?)
+        .name(path.to_fs_name::<GenericFilePath>()?)
         .wait_mode(interprocess::ConnectWaitMode::Timeout(POLL_INTERVAL))
         .connect_sync()?;
     stream.set_send_timeout(Some(POLL_INTERVAL))?;
     stream.set_recv_timeout(Some(POLL_INTERVAL))?;
     let mut request = serde_json::to_vec(&serde_json::json!({
-        "id": REQUEST_ID, "method": "password_request.ask", "params": {"prompt": prompt},
+        "id": REQUEST_ID, "method": method, "params": params,
     }))?;
     request.push(b'\n');
     let mut pending = request.as_slice();
     while !pending.is_empty() {
-        if !call.caller.is_still_parent() || call.remaining()?.is_zero() {
+        if !call.caller_live() || call.remaining()?.is_zero() {
             return Err(Failure::Unavailable);
         }
         match stream.write(pending) {
@@ -416,10 +444,18 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
             Err(err) => return Err(err.into()),
         }
     }
+    Ok(ReplyReader::new(stream))
+}
 
-    let mut reader = ReplyReader::new(stream);
-    let line = reader.line(call, Failure::Unavailable)?;
-    let opened = serde_json::from_slice::<Reply<Opened>>(line)?.result()?;
+pub(crate) fn request_password<T>(
+    call: &Call,
+    path: &Path,
+    params: &PasswordRequestAskParams,
+    notice: impl FnOnce(&str),
+    receive: impl FnOnce(Password) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut reader = open_request(call, path, "password_request.ask", params)?;
+    let opened: Opened = reader.reply(call, Failure::Unavailable)?;
     if opened.kind != "password_request_opened"
         || opened.request_id.is_empty()
         || call.remaining()?.is_zero()
@@ -427,19 +463,16 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
         return Err(Failure::Unavailable);
     }
     let limit = match opened.seconds {
-        100 => "100 seconds",
+        100 if params.secret.is_none() => "100 seconds",
         600 => "10 minutes",
         _ => return Err(Failure::Unavailable),
     };
     call.opened(opened.seconds);
-    say(&format!(
-        "herdr: waiting for a person to enter the password (up to {limit})"
-    ));
-    let ended =
-        serde_json::from_slice::<Reply<Ended>>(reader.line(call, Failure::Expired)?)?.result()?;
+    notice(limit);
+    let ended: Ended<'_> = reader.reply(call, Failure::Expired)?;
     if ended.kind != "password_request_ended"
         || ended.request_id != opened.request_id
-        || !call.caller.is_still_parent()
+        || !call.caller_live()
     {
         return Err(Failure::Unavailable);
     }
@@ -447,7 +480,10 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
         return Err(Failure::Expired);
     }
     match (ended.outcome.as_str(), ended.password) {
-        ("answered", Some(password)) => password.write(),
+        // Keep the socket open if delivery to an askpass caller blocks.
+        ("answered", Some(password)) => {
+            receive(Password::from_json(password).ok_or(Failure::Unavailable)?)
+        }
         ("declined", None) => Err(Failure::Declined),
         ("expired", None) => Err(Failure::Expired),
         ("command_ended", None) => Err(Failure::PaneClosed),
@@ -464,7 +500,7 @@ mod tests {
     fn opening_the_request_does_not_restart_the_call_budget() {
         let started = Duration::from_secs(500);
         let call = Call {
-            caller: Caller::capture(),
+            caller: Some(Caller::capture()),
             started,
             limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
         };
@@ -504,7 +540,7 @@ mod tests {
 
     fn check_ending_after_close(outcome: &str, password: Option<&str>, split: bool) {
         let call = Call {
-            caller: Caller::capture(),
+            caller: Some(Caller::capture()),
             started: suspend_inclusive_time().unwrap(),
             limit_seconds: AtomicU64::new(OPEN_TIMEOUT_SECONDS),
         };
@@ -548,6 +584,7 @@ mod tests {
         assert_eq!(ended.kind, "password_request_ended");
         assert_eq!(ended.request_id, "pr_fixture");
         assert_eq!(ended.outcome, outcome);
-        assert!(ended.password.as_ref().map(|value| value.0.as_str()) == password);
+        let decoded = ended.password.and_then(Password::from_json);
+        assert!(decoded.as_ref().map(Password::as_bytes) == password.map(str::as_bytes));
     }
 }

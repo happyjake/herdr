@@ -1,1 +1,311 @@
 //! Asks the server for a value and waits for a person to give it.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::schema::{
+    PasswordRequestAskParams, PasswordRequestRunParams, PasswordRequestSaveParams,
+    PasswordRequestSecretParams,
+};
+use crate::askpass::{open_request, request_password, say, Call};
+use crate::password_request::Password;
+
+pub(crate) use crate::api::schema::SecretKind as Kind;
+pub(crate) use crate::askpass::Failure;
+
+pub(crate) struct Ask<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) name: &'a str,
+    pub(crate) purpose: Option<&'a str>,
+    pub(crate) step: Option<(u8, u8)>,
+    pub(crate) target: Target<'a>,
+}
+
+pub(crate) enum Target<'a> {
+    Run {
+        path: &'a Path,
+        argv: &'a [OsString],
+        cwd: &'a Path,
+    },
+    Save {
+        file: &'a Path,
+        project: &'a Path,
+        replaces: bool,
+        creates: bool,
+    },
+}
+
+pub(crate) fn ask(ask: &Ask<'_>) -> Result<Password, Failure> {
+    let socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
+    let socket = Path::new(&socket);
+    require_capability(socket)?;
+    let params = ask.params()?;
+    let steps = ask
+        .step
+        .map_or_else(String::new, |(step, steps)| format!(" ({step} of {steps})"));
+    request_password(
+        &Call::start(None)?,
+        socket,
+        &params,
+        |limit| {
+            say(&format!(
+                "herdr: waiting for a person to enter {}{steps} (up to {limit})",
+                ask.name
+            ))
+        },
+        Ok,
+    )
+}
+
+fn require_capability(socket: &Path) -> Result<(), Failure> {
+    #[derive(Deserialize)]
+    struct Pong {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        capabilities: Value,
+    }
+
+    let call = Call::start(None)?;
+    let pong: Pong =
+        open_request(&call, socket, "ping", &json!({}))?.reply(&call, Failure::Unavailable)?;
+    if pong.kind != "pong" {
+        return Err(Failure::Unavailable);
+    }
+    if pong.capabilities["secret_requests"] != true {
+        return Err(Failure::OldServer);
+    }
+    Ok(())
+}
+
+impl Ask<'_> {
+    fn params(&self) -> Result<PasswordRequestAskParams, Failure> {
+        let encode = |path: &Path| path.to_str().map(str::to_owned).ok_or(Failure::Unavailable);
+        let (run, save) = match self.target {
+            Target::Run { path, argv, cwd } => (
+                Some(PasswordRequestRunParams {
+                    path: encode(path)?,
+                    argv: argv
+                        .iter()
+                        .map(|arg| arg.to_str().map(str::to_owned).ok_or(Failure::Unavailable))
+                        .collect::<Result<_, _>>()?,
+                    cwd: encode(cwd)?,
+                }),
+                None,
+            ),
+            Target::Save {
+                file,
+                project,
+                replaces,
+                creates,
+            } => (
+                None,
+                Some(PasswordRequestSaveParams {
+                    file: encode(file)?,
+                    project: encode(project)?,
+                    replaces,
+                    creates,
+                }),
+            ),
+        };
+        Ok(PasswordRequestAskParams {
+            prompt: String::new(),
+            secret: Some(PasswordRequestSecretParams {
+                kind: self.kind,
+                name: self.name.into(),
+                purpose: self.purpose.map(str::to_owned),
+                step: self.step.map(|(step, _)| step),
+                steps: self.step.map(|(_, steps)| steps),
+                run,
+                save,
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+    use std::time::{Duration, Instant};
+
+    struct Socket {
+        path: PathBuf,
+        listener: UnixListener,
+    }
+
+    impl Socket {
+        fn new() -> Self {
+            let mut random = [0; 8];
+            getrandom::fill(&mut random).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("herdr-ask-{:x}", u64::from_ne_bytes(random)));
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Self { path, listener }
+        }
+
+        fn child(&self, mode: &str) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "secret::client::tests::ask_child",
+                    "--nocapture",
+                ])
+                .env(crate::api::SOCKET_PATH_ENV_VAR, &self.path)
+                .env("HERDR_TEST_SECRET_MODE", mode);
+            command
+        }
+
+        fn request(&self) -> (UnixStream, Value) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (stream, _) = loop {
+                match self.listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("could not accept a client request: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (stream, serde_json::from_str(&line).unwrap())
+        }
+
+        fn pong(&self, supported: bool) {
+            let (mut stream, request) = self.request();
+            assert_eq!(
+                request["method"], "ping",
+                "the probe must precede any request"
+            );
+            let capabilities = if supported {
+                json!({"live_handoff": true, "password_requests": true, "secret_requests": true})
+            } else {
+                json!({"live_handoff": true, "password_requests": true})
+            };
+            writeln!(stream, "{}", json!({
+                "id": request["id"], "result": {
+                    "type": "pong", "version": "1.0.0", "protocol": 1, "capabilities": capabilities,
+                }
+            })).unwrap();
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn check_child(output: Output, message: &str) {
+        assert!(
+            output.status.success(),
+            "client child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), message);
+    }
+
+    #[test]
+    fn old_server_is_detected_before_asking() {
+        let socket = Socket::new();
+        std::thread::scope(|scope| {
+            let child = scope.spawn(|| socket.child("old").output().unwrap());
+            socket.pong(false);
+            check_child(child.join().unwrap(), "");
+            assert!(
+                matches!(socket.listener.accept(), Err(err) if err.kind() == io::ErrorKind::WouldBlock)
+            );
+        });
+    }
+
+    #[test]
+    fn answer_is_returned_from_the_held_connection() {
+        let socket = Socket::new();
+        std::thread::scope(|scope| {
+            let child = scope.spawn(|| socket.child("run").output().unwrap());
+            socket.pong(true);
+            let (mut stream, request) = socket.request();
+            assert_eq!(request["method"], "password_request.ask");
+            assert_eq!(
+                request["params"],
+                json!({"prompt": "", "secret": {
+                    "kind": "code", "name": "APP_CODE", "purpose": "sign in", "step": 1, "steps": 2,
+                    "run": {"path": "/usr/bin/true", "argv": ["true", "two words"], "cwd": "/"}
+                }})
+            );
+            let id = &request["id"];
+            let opened = json!({"id": id, "result": {
+                "type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600,
+            }});
+            let ended = json!({"id": id, "result": {
+                "type": "password_request_ended", "request_id": "pr_fixture",
+                "outcome": "answered", "password": marker(&socket.path),
+            }});
+            writeln!(stream, "{opened}\n{ended}").unwrap();
+            drop(stream);
+            let output = child.join().unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(&marker(&socket.path)));
+            check_child(
+                output,
+                "herdr: waiting for a person to enter APP_CODE (1 of 2) (up to 10 minutes)\n",
+            );
+        });
+    }
+
+    fn marker(socket: &Path) -> String {
+        format!(
+            "fixture-{}-é-\"-\\",
+            socket.file_name().unwrap().to_string_lossy()
+        )
+    }
+
+    #[test]
+    #[ignore = "run with a private Unix socket"]
+    fn ask_child() {
+        let mode = std::env::var("HERDR_TEST_SECRET_MODE").unwrap();
+        let argv = ["true".into(), "two words".into()];
+        let result = ask(&Ask {
+            kind: if mode == "old" { Kind::Key } else { Kind::Code },
+            name: "APP_CODE",
+            purpose: Some("sign in"),
+            step: (mode != "old").then_some((1, 2)),
+            target: if mode == "old" {
+                Target::Save {
+                    file: Path::new("/project/.env"),
+                    project: Path::new("/project"),
+                    replaces: false,
+                    creates: true,
+                }
+            } else {
+                Target::Run {
+                    path: Path::new("/usr/bin/true"),
+                    argv: &argv,
+                    cwd: Path::new("/"),
+                }
+            },
+        });
+        if mode == "old" {
+            assert!(matches!(result, Err(Failure::OldServer)));
+        } else {
+            let value = result.unwrap_or_else(|failure| panic!("ask failed: {failure:?}"));
+            let socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).unwrap();
+            assert!(value.as_bytes() == marker(Path::new(&socket)).as_bytes());
+        }
+    }
+}

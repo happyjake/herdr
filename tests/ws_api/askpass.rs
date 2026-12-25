@@ -708,6 +708,9 @@ fn helper_exits_with_caller_when_a_password_or_notice_write_is_blocked() {
         let mut caller = Process(Some(command.spawn().unwrap()));
         drop(command);
         let mut stream = accept(&listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         OpenAsk::new(&stream, "Password:", 600).end("answered", Some(&marker));
         if block_stdout {
             let mut notice = String::new();
@@ -718,14 +721,18 @@ fn helper_exits_with_caller_when_a_password_or_notice_write_is_blocked() {
         }
         // Give the helper a chance to reach the full pipe before its parent dies.
         thread::sleep(Duration::from_millis(150));
+        stream.set_nonblocking(true).unwrap();
+        let before_exit = stream.read(&mut [0]);
+        stream.set_nonblocking(false).unwrap();
         caller.0.as_mut().unwrap().kill().unwrap();
         drop(caller);
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let stopped = stream.read(&mut [0]);
         // Unblock the helper before an assertion fails against an older build.
         let _ = unread.read(&mut [0; 4096]);
+        assert!(
+            matches!(&before_exit, Err(err) if err.kind() == io::ErrorKind::WouldBlock),
+            "the helper closed its socket while blocked on output: {before_exit:?}"
+        );
         assert!(
             socket_read_reports_close(&stopped),
             "helper outlived its caller with a full output pipe: {stopped:?}"
