@@ -61,12 +61,9 @@ impl EventHubState {
                 .filter(|(s, _)| *s > oldest)
                 .cloned()
                 .chain(self.all.events.iter().filter_map(|(s, e)| {
-                    (*s > view.tail_start)
-                        .then(|| {
-                            let seq = view.prefix.sequence + (*s - view.tail_start);
-                            (seq, e.clone())
-                        })
-                        .filter(|(seq, _)| *seq > oldest)
+                    let after_prefix = s.checked_sub(view.tail_start).filter(|n| *n > 0)?;
+                    let seq = view.prefix.sequence + after_prefix;
+                    (seq > oldest).then(|| (seq, e.clone()))
                 }))
                 .collect();
         }
@@ -159,6 +156,11 @@ impl EventHub {
         state
             .private_workspaces
             .retain(|id, _| workspaces.iter().any(|ws| ws.id == *id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_public_history(&self) -> bool {
+        self.inner.lock().unwrap().public.is_some()
     }
 
     #[cfg(test)]

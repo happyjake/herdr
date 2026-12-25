@@ -1184,6 +1184,9 @@ impl App {
             self.run_plugin_event_hooks_with_public(&event, public_workspace.as_ref());
         }
         let completion = self.public_event_completion(&event.data);
+        // Equal facts need no second copy, so the two views keep sharing one history.
+        let public_workspace = public_workspace
+            .filter(|public_ws| Self::event_workspace(&event.data) != Some(public_ws));
         if let Some(public_ws) = public_workspace {
             self.event_hub.push_projected(
                 event,
@@ -1200,6 +1203,18 @@ impl App {
             });
         } else {
             self.event_hub.push_projected(event, completion, None);
+        }
+    }
+
+    fn event_workspace(
+        data: &crate::api::schema::EventData,
+    ) -> Option<&crate::api::schema::WorkspaceInfo> {
+        match data {
+            crate::api::schema::EventData::WorkspaceClosed { workspace, .. }
+            | crate::api::schema::EventData::WorktreeRemoved { workspace, .. } => {
+                workspace.as_ref()
+            }
+            _ => None,
         }
     }
 

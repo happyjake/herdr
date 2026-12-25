@@ -7042,6 +7042,107 @@ fn client_shell_focus_promotes_and_reaches_reporting_pane() {
 }
 
 #[test]
+fn a_public_focus_request_tells_both_panes_when_the_desk_leaves_a_private_one() {
+    with_terminal_session_test_server(|server, ordinary, _, ordinary_pane| {
+        let mut private = crate::workspace::Workspace::test_new("private");
+        private.mark_private_for_test();
+        let hidden = private
+            .terminal_id(private.tabs[0].root_pane)
+            .unwrap()
+            .clone();
+        server.app.state.workspaces.push(private);
+        server.app.state.ensure_test_terminals();
+        let mut inputs = [ordinary, hidden].map(|terminal| {
+            let (runtime, input) =
+                crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                    80,
+                    24,
+                    0,
+                    b"\x1b[?1004h",
+                    4,
+                );
+            server.app.terminal_runtimes.insert(terminal, runtime);
+            input
+        });
+        server.app.state.switch_workspace(0);
+        server.app.state.switch_workspace(1);
+        let _screen = connect_matching_test_shell(server, 1);
+        assert!(server.handle_server_event(ServerEvent::ClientShellFocus {
+            client_id: 1,
+            focused: true,
+        }));
+        assert_eq!(inputs[1].try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert!(inputs[0].try_recv().is_err());
+
+        let (respond_to, response) = std::sync::mpsc::channel();
+        server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+            caller: crate::api::Caller::Local(None),
+            request: api::schema::Request {
+                id: "focus".into(),
+                method: api::schema::Method::PaneFocus(api::schema::PaneTarget {
+                    pane_id: ordinary_pane,
+                }),
+            },
+            respond_to,
+            response_write_complete: None,
+        });
+        assert!(!response.recv().unwrap().contains("error"));
+
+        assert_eq!(server.app.state.active, Some(0));
+        assert_eq!(inputs[1].try_recv().unwrap(), Bytes::from_static(b"\x1b[O"));
+        assert_eq!(inputs[0].try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+    });
+}
+
+#[test]
+fn a_popup_opened_past_a_private_workspace_belongs_to_the_ordinary_one() {
+    with_terminal_session_test_server(|server, _, _, _| {
+        let mut private = crate::workspace::Workspace::test_new("private");
+        private.mark_private_for_test();
+        server.app.state.workspaces.push(private);
+        server.app.state.ensure_test_terminals();
+        server.app.state.switch_workspace(0);
+        server.app.state.switch_workspace(1);
+        server
+            .app
+            .install_test_command(crate::config::CustomCommandKeybind {
+                bindings: crate::config::ActionKeybinds::prefix("z"),
+                label: "prefix+z".into(),
+                command: "sleep 30".into(),
+                action: crate::config::CustomCommandAction::Popup,
+                description: None,
+                width: None,
+                height: None,
+            });
+        let command_id = server.app.client_shell_command_manifest()[0]
+            .command_id
+            .clone();
+        let ordinary = server.app.state.workspaces[0].id.clone();
+        for (method, params) in [
+            (
+                "command.invoke",
+                serde_json::json!({"command_id": command_id}),
+            ),
+            ("tab.create", serde_json::json!({"workspace_id": ordinary})),
+        ] {
+            let request = serde_json::json!({"id": "request", "method": method, "params": params});
+            let (respond_to, response) = std::sync::mpsc::channel();
+            server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                caller: crate::api::Caller::Local(None),
+                request: serde_json::from_value(request).unwrap(),
+                respond_to,
+                response_write_complete: None,
+            });
+            let response = response.recv().unwrap();
+            assert!(!response.contains("\"error\""), "{response}");
+            assert!(server.app.state.popup_pane.is_some());
+            assert_eq!(server.popup_owner_tab_id, server.app.public_tab_id(0, 0));
+        }
+        shutdown_test_runtimes(server);
+    });
+}
+
+#[test]
 fn direct_terminal_streams_child_keyboard_and_mouse_modes() {
     with_terminal_session_test_server(|server, _other_terminal_id, terminal_id, _pane_id| {
         let (client_tx, client_control_rx, _client_rx) = test_client_writer();

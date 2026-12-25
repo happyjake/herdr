@@ -78,6 +78,11 @@ impl App {
             .map(|entry| entry.binding.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_test_command(&mut self, binding: crate::config::CustomCommandKeybind) {
+        self.endpoint_commands = EndpointCommandRegistry::new(&[binding]);
+    }
+
     pub(crate) fn handle_command_invoke(
         &mut self,
         id: String,
@@ -634,7 +639,7 @@ mod tests {
     }
 
     fn install(app: &mut crate::app::App, binding: crate::config::CustomCommandKeybind) {
-        app.endpoint_commands = super::EndpointCommandRegistry::new(&[binding]);
+        app.install_test_command(binding);
     }
 
     #[test]

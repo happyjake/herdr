@@ -258,4 +258,80 @@ mod tests {
         }
         assert_eq!(app.parse_tab_id("2:1"), None);
     }
+
+    fn app_with(names: &[&str]) -> App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = names
+            .iter()
+            .map(|name| {
+                let mut workspace = Workspace::test_new(name);
+                workspace.id = (*name).into();
+                if *name == "private" {
+                    workspace.mark_private_for_test();
+                }
+                workspace
+            })
+            .collect();
+        app.state.ensure_test_terminals();
+        app
+    }
+
+    fn seen_focus(app: &mut App) -> Option<String> {
+        app.with_public_view(true, |app| app.request_active_workspace())
+            .map(|ws| app.state.workspaces[ws].id.clone())
+    }
+
+    #[test]
+    fn closing_the_workspace_behind_a_private_one_moves_public_focus_like_an_ordinary_close() {
+        for (closed, next) in [("a", "b"), ("b", "c"), ("c", "b")] {
+            for names in [
+                ["private", "a", "b", "c"].as_slice(),
+                &["a", "private", "b", "c"],
+                &["a", "b", "c", "private"],
+                &["a", "b", "c"],
+            ] {
+                let mut app = app_with(names);
+                let at = |id: &str| names.iter().position(|name| *name == id);
+                app.state.switch_workspace(at(closed).unwrap());
+                if let Some(private) = at("private") {
+                    app.state.switch_workspace(private);
+                }
+                assert_eq!(seen_focus(&mut app).as_deref(), Some(closed));
+                app.state
+                    .close_workspaces_with(vec![at(closed).unwrap()], None, None);
+                assert_eq!(
+                    seen_focus(&mut app).as_deref(),
+                    Some(next),
+                    "{closed} closed in {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_private_workspace_returns_to_the_one_it_was_opened_from() {
+        let mut app = app_with(&["a", "b", "c", "private"]);
+        app.state.switch_workspace(0);
+        app.state.switch_workspace(3);
+        app.state.close_workspaces_with(vec![3], None, None);
+        assert_eq!(app.state.active, Some(0));
+        assert_eq!(app.state.selected, 0);
+        assert_eq!(seen_focus(&mut app).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_server_without_private_panes_keeps_one_event_history() {
+        let mut app = app_with(&["a", "b"]);
+        let snapshot = app.dual_workspace_info(0);
+        app.emit_workspace_closed("a".into(), snapshot);
+        assert_eq!(app.event_hub.current_sequence(), 1);
+        assert!(!app.event_hub.has_public_history());
+    }
 }

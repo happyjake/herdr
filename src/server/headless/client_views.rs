@@ -903,6 +903,14 @@ impl HeadlessServer {
         let public_focus_succeeded = explicit_focus_succeeded
             || (create_focus_requested && target_changed)
             || pane_move_focus_succeeded;
+        if !popup_before && self.app.state.popup_pane.is_some() {
+            self.popup_owner_tab_id = self.app.request_active_workspace().and_then(|index| {
+                let tab = self.app.state.workspaces.get(index)?.active_tab_index();
+                self.app.public_tab_id(index, tab)
+            });
+        }
+        // The desk's screens show private panes, whoever made the request.
+        self.app.public_request = false;
         if public_focus_succeeded {
             self.focus_all_shell_clients_on_default_target();
         }

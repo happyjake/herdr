@@ -1076,12 +1076,43 @@ impl AppState {
             .active
             .and_then(|idx| self.workspaces.get(idx))
             .map(|ws| ws.id.clone());
+        // While a private workspace is in front, callers that cannot see it take
+        // the last ordinary one for the focused one. Its place passes on below,
+        // the way the desk's own focus does.
+        let left_private = self.active.is_some_and(|idx| self.is_private(idx));
+        let last_public_place = self
+            .last_public_workspace
+            .as_ref()
+            .filter(|_| left_private)
+            .and_then(|last| {
+                self.workspaces
+                    .iter()
+                    .filter(|ws| !ws.is_private())
+                    .position(|ws| ws.id == *last)
+            });
         self.retire_pane_records(pane_ids);
         self.retire_starters(closing_starters);
         for idx in close_indices.iter().rev() {
             self.workspaces.remove(*idx);
         }
         self.remove_unattached_terminal_ids(terminal_ids);
+        if let Some(place) = last_public_place {
+            let public = || {
+                self.workspaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ws)| !ws.is_private())
+            };
+            let next = public()
+                .find(|(_, ws)| Some(&ws.id) == self.last_public_workspace.as_ref())
+                .or_else(|| public().take(place + 1).last())
+                .map(|(idx, ws)| (idx, ws.id.clone()));
+            // A closed private workspace returns to the one it was opened from.
+            if let Some((idx, _)) = &next {
+                self.selected = *idx;
+            }
+            self.last_public_workspace = next.map(|(_, id)| id);
+        }
         if self.workspaces.is_empty() {
             self.active = None;
             self.selected = 0;
