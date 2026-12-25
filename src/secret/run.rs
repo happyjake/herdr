@@ -1,1 +1,574 @@
 //! Starts the approved command with the values in its environment.
+
+use super::mask::Mask;
+use crate::password_request::{wipe, Password};
+use crate::platform::secret_run::{self, Ready, Session};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
+    let candidate = |path: PathBuf| {
+        let path = path.canonicalize()?;
+        secret_run::is_executable(&path)?;
+        Ok(path)
+    };
+    if program.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if program.as_encoded_bytes().contains(&b'/') {
+        return candidate(cwd.join(program));
+    }
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut error = io::ErrorKind::NotFound.into();
+    for dir in env::split_paths(&path) {
+        match candidate(cwd.join(dir).join(program)) {
+            Ok(path) => return Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => error = err,
+        }
+    }
+    Err(error)
+}
+
+/// argv includes the command name as the first word.
+pub(crate) fn run(
+    path: &Path,
+    argv: &[OsString],
+    cwd: &Path,
+    values: Vec<(String, Password)>,
+) -> io::Result<i32> {
+    let passwords: Vec<_> = values.iter().map(|(_, value)| value.bytes()).collect();
+    let masks = [Mask::new(&passwords), Mask::new(&passwords)];
+    let (session, pipes) = Session::spawn(path, argv, cwd, &values)?;
+    drop(values);
+
+    let [stdout, stderr] = pipes;
+    let [stdout_mask, stderr_mask] = masks;
+    let mut streams = [
+        Stream::new(stdout, stdout_mask),
+        Stream::new(stderr, stderr_mask),
+    ];
+    let mut exited = false;
+    let mut drain_until = None;
+    'drain: loop {
+        session.forward_signals();
+        if !exited && session.exited()? {
+            exited = true;
+            drain_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if exited && streams.iter().all(Stream::is_done) {
+            break;
+        }
+        let interval = Duration::from_millis(25);
+        let mut timeout = interval;
+        if let Some(deadline) = drain_until {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // A slow consumer can leave data in pipes whose writers
+                // have all closed. Let the consumer drain that data.
+                for pipe in streams.iter().filter_map(|stream| stream.pipe.as_ref()) {
+                    if secret_run::pipe_has_writer(pipe)? {
+                        break 'drain;
+                    }
+                }
+                drain_until = None;
+            } else {
+                timeout = interval.min(remaining);
+            }
+        }
+        let ready = secret_run::poll_output(
+            [&streams[0], &streams[1]]
+                .map(|stream| (stream.pipe.as_ref(), !stream.output.is_empty())),
+            timeout,
+        )?;
+        for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
+            match ready {
+                Ready::Read => stream.read()?,
+                Ready::Write => stream.write(index),
+                Ready::Closed => stream.close(),
+                Ready::Idle => {}
+            }
+        }
+    }
+    drop(streams);
+    session.wait()
+}
+
+struct Stream {
+    pipe: Option<File>,
+    mask: Mask,
+    output: Vec<u8>,
+    written: usize,
+}
+
+impl Stream {
+    fn new(pipe: File, mask: Mask) -> Self {
+        Self {
+            pipe: Some(pipe),
+            mask,
+            output: Vec::new(),
+            written: 0,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.pipe.is_none() && self.output.is_empty()
+    }
+
+    fn read(&mut self) -> io::Result<()> {
+        let Some(pipe) = &mut self.pipe else {
+            return Ok(());
+        };
+        let mut buffer = [0; 4096];
+        match pipe.read(&mut buffer) {
+            Ok(0) => {
+                self.pipe = None;
+                self.mask.finish(&mut self.output);
+            }
+            Ok(count) => {
+                self.mask.push(&buffer[..count], &mut self.output);
+                wipe(&mut buffer[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, index: usize) {
+        match secret_run::write_output(index, &self.output[self.written..]) {
+            Ok(0) => self.close(),
+            Ok(count) => {
+                self.written += count;
+                if self.written == self.output.len() {
+                    self.output.clear();
+                    self.written = 0;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            // Closing only this pipe lets the program see an ordinary EPIPE
+            // (or SIGPIPE) and handle it as it normally would.
+            Err(_) => self.close(),
+        }
+    }
+
+    fn close(&mut self) {
+        self.pipe = None;
+        self.output.clear();
+        self.written = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env,
+        io::{BufRead as _, BufReader, Write as _},
+        os::fd::AsRawFd,
+        process::{Child, Command, Stdio},
+        sync::atomic::{AtomicI32, Ordering},
+        thread,
+    };
+
+    struct Running(Child);
+
+    impl Running {
+        fn spawn(command: &mut Command) -> Self {
+            Self(
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn wait(&mut self) -> i32 {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status.code().expect("wrapper died by signal");
+                }
+                assert!(Instant::now() < deadline, "wrapper did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    fn next_line<R: io::Read + AsRawFd>(reader: &mut BufReader<R>) -> String {
+        if reader.buffer().is_empty() {
+            let mut fd = libc::pollfd {
+                fd: reader.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd is borrowed from reader, which lives through poll.
+            assert!(
+                unsafe { libc::poll(&mut fd, 1, 5000) } > 0,
+                "no output arrived"
+            );
+        }
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0, "unexpected EOF");
+        line
+    }
+
+    fn expect_harness_start<R: io::Read + AsRawFd>(stdout: &mut BufReader<R>) {
+        assert_eq!(next_line(stdout), "\n");
+        assert_eq!(next_line(stdout), "running 1 test\n");
+    }
+
+    fn wrapper(script: &str, cwd: &Path) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "secret::run::tests::run_in_subprocess",
+                "--nocapture",
+            ])
+            .env("SECRET_RUN_TEST_SCRIPT", script)
+            .env("SECRET_RUN_TEST_CWD", cwd)
+            .env("SECRET_RUN_TEST_INHERITED", "preserved")
+            .env("FIRST_VALUE", "previous")
+            .env("SECOND_VALUE", "previous")
+            .env("SECRET_RUN_TEST_BINARY", env::current_exe().unwrap());
+        command
+    }
+
+    #[test]
+    fn run_in_subprocess() {
+        let Some(script) = env::var_os("SECRET_RUN_TEST_SCRIPT") else {
+            return;
+        };
+        if env::var_os("SECRET_RUN_TEST_EXPECT_TTY").is_some() {
+            assert!(File::open("/dev/tty").is_ok());
+            assert!(std::io::IsTerminal::is_terminal(&io::stdin()));
+        }
+        let cwd = PathBuf::from(env::var_os("SECRET_RUN_TEST_CWD").unwrap());
+        let values = ["FIRST_VALUE", "SECOND_VALUE"]
+            .into_iter()
+            .map(|name| {
+                let word = format!("test-{:016x}", getrandom::u64().unwrap());
+                let raw = serde_json::value::to_raw_value(&word).unwrap();
+                (name.to_owned(), Password::from_json(&raw).unwrap())
+            })
+            .collect();
+        let argv = [
+            "sh".into(),
+            "-c".into(),
+            script,
+            "script".into(),
+            "an argument".into(),
+        ];
+        let path = resolve(OsStr::new("./sh"), Path::new("/bin")).unwrap();
+        std::process::exit(run(&path, &argv, &cwd, values).unwrap());
+    }
+
+    #[test]
+    fn passes_only_environment_values_and_preserves_cwd_arguments_and_exit() {
+        let cwd = env::temp_dir().canonicalize().unwrap();
+        let output = wrapper(
+            r#"
+                [ "$#" = 1 ] && [ "$1" = 'an argument' ] || exit 11
+                [ "$SECRET_RUN_TEST_INHERITED" = preserved ] || exit 12
+                [ "$(pwd -P)" = "$SECRET_RUN_TEST_CWD" ] || exit 13
+                [ -n "$FIRST_VALUE" ] && [ -n "$SECOND_VALUE" ] || exit 14
+                [ "$FIRST_VALUE" != previous ] && [ "$SECOND_VALUE" != previous ] || exit 15
+                printf 'first=%s\n' "$FIRST_VALUE"
+                printf 'second=%s\n' "$SECOND_VALUE" >&2
+                exit 37
+            "#,
+            &cwd,
+        )
+        .output()
+        .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(37), "{stdout}\n{stderr}");
+        assert!(stdout.ends_with("first=••••\n"), "{stdout}");
+        assert_eq!(stderr, "second=••••\n");
+    }
+
+    #[test]
+    fn streams_both_outputs_before_exit_and_passes_pipe_stdin() {
+        let mut running = Running::spawn(&mut wrapper(
+            r#"
+                printf 'first=\n%s' "${FIRST_VALUE%%-*}"
+                IFS= read -r line && [ "$line" = continue ] || exit 17
+                printf -- '-%s\n' "${FIRST_VALUE#*-}"
+                printf 'second=%s\n' "$SECOND_VALUE" >&2
+                IFS= read -r line && [ "$line" = finish ] || exit 18
+                exit 19
+            "#,
+            Path::new("/"),
+        ));
+        let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+        let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+        expect_harness_start(&mut stdout);
+        assert_eq!(next_line(&mut stdout), "first=\n");
+        let mut stdin = running.0.stdin.take().unwrap();
+        writeln!(stdin, "continue").unwrap();
+        assert_eq!(next_line(&mut stdout), "••••\n");
+        assert_eq!(next_line(&mut stderr), "second=••••\n");
+        assert!(running.0.try_wait().unwrap().is_none());
+        writeln!(stdin, "finish").unwrap();
+        assert_eq!(running.wait(), 19);
+    }
+
+    #[test]
+    fn detaches_the_controlling_terminal_and_empties_terminal_stdin() {
+        use std::os::{
+            fd::{FromRawFd as _, OwnedFd},
+            unix::process::CommandExt as _,
+        };
+        use std::ptr;
+
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two open descriptors on success, with
+        // default settings and no device name buffer.
+        let result = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: Both fresh descriptors are now owned by this fixture.
+        let (_master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        // SAFETY: The master stays in this process until the test ends.
+        assert_eq!(
+            unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+        let mut command = wrapper(
+            "( : </dev/tty ) 2>/dev/null && exit 11; [ -t 0 ] && exit 12; read -r line && exit 13; exit 19",
+            Path::new("/"),
+        );
+        command
+            .env("SECRET_RUN_TEST_EXPECT_TTY", "1")
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // SAFETY: Set the child's session and controlling terminal using the
+        // slave descriptor that Command has installed on its stdin.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut running = Running(command.spawn().unwrap());
+        let status = running.wait();
+        let mut stderr = String::new();
+        running
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status, 19, "{stderr}");
+    }
+
+    #[test]
+    fn downstream_closure_delivers_sigpipe_without_a_wrapper_diagnostic() {
+        let mut running = Running::spawn(&mut wrapper("exec yes", Path::new("/")));
+        let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+        expect_harness_start(&mut stdout);
+        assert_eq!(next_line(&mut stdout), "y\n");
+        drop(stdout);
+        assert_eq!(running.wait(), 128 + libc::SIGPIPE);
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut running.0.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+
+    #[test]
+    fn bounds_the_drain_when_a_grandchild_keeps_the_pipes_open() {
+        let before = Instant::now();
+        let mut running = Running::spawn(&mut wrapper(
+            r#"
+                exec 3<&0
+                ( printf 'holding pipes\n'; IFS= read -r line <&3 ) &
+                exit 27
+            "#,
+            Path::new("/"),
+        ));
+        let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+        expect_harness_start(&mut stdout);
+        assert_eq!(next_line(&mut stdout), "holding pipes\n");
+        assert_eq!(running.wait(), 27);
+        assert!(before.elapsed() >= Duration::from_secs(2));
+        // The grandchild exits when its input writer goes away.
+        drop(running.0.stdin.take());
+    }
+
+    #[test]
+    fn preserves_output_under_backpressure_after_the_program_exits() {
+        let (mut sink, mut writer) = io::pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        // SAFETY: This fixture owns both ends of the pipe. Fill its writer
+        // without blocking, then return it to blocking mode before spawning.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let fill = vec![b'x'; libc::PIPE_BUF];
+        loop {
+            match writer.write(&fill) {
+                Ok(count) => assert_eq!(count, fill.len()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling pipe: {error}"),
+            }
+        }
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+        sink.read_exact(&mut vec![0; fill.len()]).unwrap();
+
+        let mut command = wrapper(
+            "printf '%04096d\n' 0; printf 'wrote output\n' >&2; exit 31",
+            Path::new("/"),
+        );
+        let mut running = Running(
+            command
+                .stdout(Stdio::from(writer))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        drop(command);
+        let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+        assert_eq!(next_line(&mut stderr), "wrote output\n");
+        thread::sleep(Duration::from_millis(2300));
+        assert!(
+            running.0.try_wait().unwrap().is_none(),
+            "wrapper discarded queued output"
+        );
+        let mut output = String::new();
+        sink.read_to_string(&mut output).unwrap();
+        assert!(output.ends_with(&format!("{}\n", "0".repeat(4096))));
+        assert_eq!(running.wait(), 31);
+    }
+
+    static PROBE_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn probe_signal(signal: libc::c_int) {
+        PROBE_SIGNAL.store(signal, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn signal_probe() {
+        let Ok(role) = env::var("SECRET_RUN_SIGNAL_PROBE") else {
+            return;
+        };
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: This fixture process receives signals via an atomic.
+            unsafe {
+                libc::signal(
+                    signal,
+                    probe_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+                )
+            };
+        }
+        let mut descendant = (role == "leader").then(|| {
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", "secret::run::tests::signal_probe", "--nocapture"])
+                .env("SECRET_RUN_SIGNAL_PROBE", "descendant")
+                .spawn()
+                .unwrap()
+        });
+        println!("ready {role}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let signal = loop {
+            let signal = PROBE_SIGNAL.load(Ordering::Relaxed);
+            if signal != 0 || Instant::now() >= deadline {
+                break signal;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        eprintln!("{role} received {signal}");
+        if let Some(child) = &mut descendant {
+            assert!(child.wait().unwrap().success());
+            if signal != 0 {
+                // SAFETY: Restore normal delivery in this fixture only and
+                // let the signal determine the actual exit status.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::raise(signal);
+                }
+            }
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn forwards_int_term_and_hup_to_the_group_and_returns_signal_status() {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut running = Running::spawn(&mut wrapper(
+                r#"
+                    export SECRET_RUN_SIGNAL_PROBE=leader
+                    exec "$SECRET_RUN_TEST_BINARY" --exact secret::run::tests::signal_probe --nocapture
+                "#,
+                Path::new("/"),
+            ));
+            let mut stdout = BufReader::new(running.0.stdout.take().unwrap());
+            let mut stderr = BufReader::new(running.0.stderr.take().unwrap());
+            let mut ready = Vec::new();
+            for _ in 0..8 {
+                let line = next_line(&mut stdout);
+                if line.starts_with("ready ") {
+                    ready.push(line);
+                }
+                if ready.len() == 2 {
+                    break;
+                }
+            }
+            ready.sort_unstable();
+            assert_eq!(ready, ["ready descendant\n", "ready leader\n"]);
+            // SAFETY: This is the monitored wrapper child started above.
+            assert_eq!(
+                unsafe { libc::kill(running.0.id() as libc::pid_t, signal) },
+                0
+            );
+            let mut received = [next_line(&mut stderr), next_line(&mut stderr)];
+            received.sort_unstable();
+            assert_eq!(
+                received,
+                [
+                    format!("descendant received {signal}\n"),
+                    format!("leader received {signal}\n"),
+                ]
+            );
+            assert_eq!(running.wait(), 128 + signal);
+        }
+    }
+}
