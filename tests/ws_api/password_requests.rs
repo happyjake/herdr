@@ -429,6 +429,89 @@ fn secret_marker(request_id: &str) -> String {
 }
 
 #[test]
+fn secret_request_rejects_parent_components_in_each_target() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    for (label, target) in [
+        (
+            "shared save prefix",
+            json!({"save": {
+                "file": "/project/../other/.env", "project": "/project/../other",
+                "replaces": false, "creates": true
+            }}),
+        ),
+        (
+            "path",
+            json!({"run": {"path": "/usr/../bin/true", "argv": ["true"], "cwd": "/"}}),
+        ),
+        (
+            "cwd",
+            json!({"run": {"path": "/usr/bin/true", "argv": ["true"], "cwd": "/project/../other"}}),
+        ),
+    ] {
+        let mut claim = json!({"kind": "key", "name": "APP_KEY"});
+        claim
+            .as_object_mut()
+            .unwrap()
+            .extend(target.as_object().unwrap().clone());
+        let reply = fixture.local(
+            "password_request.ask",
+            json!({"prompt": "", "secret": claim}),
+        );
+        assert_eq!(reply["error"]["code"], "invalid_params", "{label}: {reply}");
+    }
+}
+
+#[test]
+fn secret_request_enforces_path_limits_in_bytes() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    // The project is short enough for a settings filename within the limit.
+    let base = format!("/{}", "é".repeat(2045));
+    let at_limit = format!("{base}/.env");
+    let over_limit = format!("{at_limit}x");
+    assert_eq!(at_limit.len(), 4096);
+    assert_eq!(over_limit.len(), 4097);
+    for (path, expected) in [
+        (&at_limit, "password_request_caller"),
+        (&over_limit, "invalid_params"),
+    ] {
+        for (label, target) in [
+            (
+                "path",
+                json!({"run": {"path": path, "argv": ["true"], "cwd": "/"}}),
+            ),
+            (
+                "cwd",
+                json!({"run": {"path": "/usr/bin/true", "argv": ["true"], "cwd": path}}),
+            ),
+            (
+                "file",
+                json!({"save": {
+                    "file": path, "project": base, "replaces": false, "creates": true
+                }}),
+            ),
+        ] {
+            let mut claim = json!({"kind": "key", "name": "APP_KEY"});
+            claim
+                .as_object_mut()
+                .unwrap()
+                .extend(target.as_object().unwrap().clone());
+            let reply = fixture.local(
+                "password_request.ask",
+                json!({"prompt": "", "secret": claim}),
+            );
+            assert_eq!(
+                reply["error"]["code"],
+                expected,
+                "{label} ({} bytes): {reply}",
+                path.len()
+            );
+        }
+    }
+}
+
+#[test]
 fn secret_request_projects_and_records_run_and_save() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -453,21 +536,23 @@ fn secret_request_projects_and_records_run_and_save() {
     let pong = fixture.local("ping", json!({}));
     assert_eq!(pong["result"]["capabilities"]["secret_requests"], true);
     let mut markers = Vec::new();
-    for (index, (kind, saving)) in [
-        ("key", false),
-        ("password", false),
-        ("code", false),
-        ("key", true),
-        ("password", true),
+    for (index, (kind, save)) in [
+        ("key", None),
+        ("password", None),
+        ("code", None),
+        ("key", Some((true, false, " (replaces the one there)"))),
+        ("password", Some((false, true, " (a new file)"))),
+        ("password", Some((false, false, ""))),
     ]
     .into_iter()
     .enumerate()
     {
         let mut secret = json!({"kind": kind, "name": "APP_KEY", "purpose": "for\napp\u{202e}"});
         let mut projected = json!({"name": "APP_KEY", "purpose": r"for\napp\u{202e}"});
-        if saving {
-            secret["save"] = json!({"file": file, "project": project, "replaces": kind == "key", "creates": kind == "password"});
-            projected["save"] = json!({"file": r".env\u{2067}", "project": r"~/project\t\u{202e}", "replaces": kind == "key", "creates": kind == "password"});
+        if let Some((replaces, creates, _)) = save {
+            secret["save"] =
+                json!({"file": file, "project": project, "replaces": replaces, "creates": creates});
+            projected["save"] = json!({"file": r".env\u{2067}", "project": r"~/project\t\u{202e}", "replaces": replaces, "creates": creates});
         } else {
             let argv = ["program", "with\t\u{202e}", &"x".repeat(4096)];
             secret["run"] = json!({"path": path, "argv": argv, "cwd": project});
@@ -503,7 +588,11 @@ fn secret_request_projects_and_records_run_and_save() {
             "requester": {"program": "herdr", "path": exe, "system": false},
             "prompt": "", "asked_at": asked_at, "ends_at": asked_at + 600, "secret": projected
         });
-        if !saving {
+        if let Some((_, _, suffix)) = save {
+            expected["command"] = json!(format!(
+                r"save APP_KEY in ~/project\t\u{{202e}}/.env\u{{2067}}{suffix}"
+            ));
+        } else {
             let prefix = r"program with\t\u{202e} ";
             expected["command"] = json!(format!("{prefix}{}", "x".repeat(4096 - prefix.len())));
             expected["command_cut"] = json!(true);

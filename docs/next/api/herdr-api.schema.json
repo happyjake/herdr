@@ -1360,6 +1360,7 @@
               "type": "boolean"
             },
             "command": {
+              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
               "type": [
                 "string",
                 "null"
@@ -5036,11 +5037,11 @@
               "type": "array"
             },
             "cwd": {
-              "description": "Absolute working directory.",
+              "description": "Absolute working directory, at most 4,096 UTF-8 bytes without parent components.",
               "type": "string"
             },
             "path": {
-              "description": "Resolved absolute path of the executable.",
+              "description": "Resolved absolute path of the executable, at most 4,096 UTF-8 bytes without parent components.",
               "type": "string"
             }
           },
@@ -5057,11 +5058,11 @@
               "type": "boolean"
             },
             "file": {
-              "description": "Resolved absolute path of the settings file.",
+              "description": "Resolved absolute path of the settings file, at most 4,096 UTF-8 bytes without parent components.",
               "type": "string"
             },
             "project": {
-              "description": "Absolute project directory containing the file.",
+              "description": "Absolute project directory containing the file, at most 4,096 UTF-8 bytes without parent components.",
               "type": "string"
             },
             "replaces": {
@@ -9607,6 +9608,7 @@
               "type": "boolean"
             },
             "command": {
+              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
               "type": [
                 "string",
                 "null"
@@ -15834,6 +15836,7 @@
               "type": "boolean"
             },
             "command": {
+              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
               "type": [
                 "string",
                 "null"
@@ -16951,6 +16954,7 @@
               "type": "boolean"
             },
             "command": {
+              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
               "type": [
                 "string",
                 "null"

@@ -109,7 +109,7 @@ pub(crate) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<i32> 
     launcher::dispatch(&executable, name, args)
 }
 
-pub(crate) fn say(line: &str) {
+fn say(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
@@ -201,6 +201,17 @@ impl Call {
     fn opened(&self, seconds: u64) {
         self.limit_seconds
             .store(seconds + END_GRACE_SECONDS, Ordering::Release);
+    }
+
+    fn say_waiting(&self, mut line: String) {
+        if self.caller.is_some() {
+            // The one-shot helper's watchdog bounds its blocking output.
+            say(&line);
+        } else {
+            // A command must keep reading the reply even when stderr is full.
+            line.push('\n');
+            askpass::try_write_stderr(line.as_bytes());
+        }
     }
 
     fn watch(self: &Arc<Self>, end_ssh: bool) -> bool {
@@ -398,11 +409,7 @@ fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
         call,
         Path::new(&path),
         &params,
-        |limit| {
-            say(&format!(
-                "herdr: waiting for a person to enter the password (up to {limit})"
-            ))
-        },
+        |limit| format!("herdr: waiting for a person to enter the password (up to {limit})"),
         |password| {
             let mut stdout = io::stdout().lock();
             stdout.write_all(password.bytes())?;
@@ -451,7 +458,7 @@ pub(crate) fn request_password<T>(
     call: &Call,
     path: &Path,
     params: &PasswordRequestAskParams,
-    notice: impl FnOnce(&str),
+    notice: impl FnOnce(&str) -> String,
     receive: impl FnOnce(Password) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let mut reader = open_request(call, path, "password_request.ask", params)?;
@@ -468,7 +475,7 @@ pub(crate) fn request_password<T>(
         _ => return Err(Failure::Unavailable),
     };
     call.opened(opened.seconds);
-    notice(limit);
+    call.say_waiting(notice(limit));
     let ended: Ended<'_> = reader.reply(call, Failure::Expired)?;
     if ended.kind != "password_request_ended"
         || ended.request_id != opened.request_id
@@ -577,6 +584,10 @@ mod tests {
         let line = reader
             .line(&call, Failure::Expired)
             .unwrap_or_else(|err| panic!("buffered {outcome} reply lost: {}", err.notice()));
+        if password.is_none() {
+            let reply: serde_json::Value = serde_json::from_slice(line).unwrap();
+            assert!(reply["result"].get("password").is_none());
+        }
         let ended = serde_json::from_slice::<Reply<Ended>>(line)
             .unwrap()
             .result()

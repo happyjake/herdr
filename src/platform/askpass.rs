@@ -7,6 +7,27 @@ pub(crate) fn stdout_is_pipe() -> bool {
     }
 }
 
+pub(crate) fn try_write_stderr(bytes: &[u8]) {
+    let fd = libc::STDERR_FILENO;
+    // SAFETY: fcntl and write handle an unavailable descriptor by returning
+    // an error. The buffer stays readable for the duration of the write.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return;
+        }
+        let change = flags & libc::O_NONBLOCK == 0;
+        if change && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return;
+        }
+        libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+        if change {
+            // Other processes can share the inherited descriptor's flags.
+            libc::fcntl(fd, libc::F_SETFL, flags);
+        }
+    }
+}
+
 pub(crate) fn exit_blocked_helper() -> ! {
     // SAFETY: This is the one-shot helper process. It must exit without
     // draining stdio or waiting for the thread that holds its output lock.

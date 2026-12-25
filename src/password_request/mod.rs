@@ -49,6 +49,8 @@ pub struct RequestFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,
     pub requester: Requester,
+    /// Escaped command line or save summary, at most 4,096 bytes.
+    /// Clients that display `secret.save` can omit the save summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "super::api::schema::is_false")]
