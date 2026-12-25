@@ -653,7 +653,7 @@ impl App {
         let Some(ws) = self.state.workspaces.get(update.ws_idx) else {
             return;
         };
-        if ws.id != target.workspace_id {
+        if ws.id != target.workspace_id || ws.is_private() {
             return;
         }
 
@@ -1036,6 +1036,9 @@ impl App {
                 continue;
             };
             let ws = &self.state.workspaces[ws_idx];
+            if ws.is_private() {
+                continue;
+            }
             let workspace_label =
                 ws.display_name_from(&self.state.terminals, &self.terminal_runtimes);
             let context = crate::app::actions::notification_context(

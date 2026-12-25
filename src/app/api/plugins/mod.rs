@@ -227,6 +227,9 @@ impl App {
         action_id: String,
         selected_text: Option<String>,
     ) -> Result<(), String> {
+        if self.private_plugin_target() {
+            return Err("private_pane".into());
+        }
         self.refresh_installed_plugins()
             .map_err(|err| format!("failed to load plugin registry: {err}"))?;
         let (plugin, action) = self

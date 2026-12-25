@@ -2711,6 +2711,31 @@ mod tests {
     }
 
     #[test]
+    fn private_workspace_is_never_an_implicit_launch_directory() {
+        let mut app = test_app();
+        let mut workspace = Workspace::test_new("marked");
+        workspace.identity_cwd = std::path::PathBuf::from("marked");
+        let tab = &mut workspace.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::new(
+                crate::api::private_panes::PrivateRig {
+                    key: "rig".into(),
+                    stays: vec![],
+                },
+                "instance",
+            ));
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.state.new_terminal_cwd = crate::config::NewTerminalCwdConfig::Follow;
+        assert_eq!(
+            app.resolved_new_workspace_cwd_from_tab(0, Some(0)),
+            app.resolve_new_terminal_cwd(None)
+        );
+        assert!(app.focused_pane_cwd_in_workspace(0).is_none());
+        assert!(app.seed_cwd_from_workspace(0).is_none());
+    }
+
+    #[test]
     fn workspace_creation_in_navigate_mode_uses_selected_workspace_seed_cwd() {
         let mut app = test_app();
         let mut first = Workspace::test_new("herdr");

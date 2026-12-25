@@ -188,7 +188,7 @@ pub(crate) struct OpenRequest {
     pub(crate) terminal: TerminalId,
     pub(crate) shell_pid: u32,
     pub(crate) info: PasswordRequestInfo,
-    pub(crate) record_pane: RecordPane,
+    pub(crate) record_pane: Option<RecordPane>,
     peer: ProcessIdentity,
     caller: ProcessIdentity,
     deadline: Duration,
@@ -221,7 +221,7 @@ impl Requests {
         envelope_id: &str,
         terminal: TerminalId,
         shell_pid: u32,
-        record_pane: RecordPane,
+        record_pane: Option<RecordPane>,
     ) -> Result<(), &'static str> {
         if self
             .open
@@ -315,12 +315,10 @@ impl Requests {
         if let (Outcome::Answered, Some(digest)) = (outcome, request.prompt_digest) {
             self.answered.insert((request.caller, digest));
         }
-        self.record.append(RecordEntry::ended(
-            request.info,
-            request.record_pane,
-            outcome,
-            by,
-        ));
+        if let Some(pane) = request.record_pane {
+            self.record
+                .append(RecordEntry::ended(request.info, pane, outcome, by));
+        }
         outcome
     }
 }
@@ -456,11 +454,11 @@ mod tests {
                 "ask",
                 TerminalId::alloc(),
                 peer.pid,
-                RecordPane {
+                Some(RecordPane {
                     pane_id: "w1:p1".into(),
                     pane_label: None,
                     agent: None,
-                },
+                }),
             )
             .unwrap();
         let scheduler_now = Instant::now();
@@ -553,11 +551,11 @@ mod tests {
                 envelope_id: "ask".into(),
                 terminal: terminal.clone(),
                 shell_pid: peer.pid,
-                record_pane: RecordPane {
+                record_pane: Some(RecordPane {
                     pane_id: "w1:p1".into(),
                     pane_label: None,
                     agent: None,
-                },
+                }),
                 info: PasswordRequestInfo {
                     id: id.into(),
                     facts: RequestFacts {

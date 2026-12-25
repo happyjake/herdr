@@ -7491,6 +7491,46 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
 }
 
 #[test]
+fn private_semantic_notifications_omit_the_agent_and_workspace_name() {
+    let mut server = test_headless_server();
+    let mut workspace = crate::workspace::Workspace::test_new("workspace-marker");
+    let tab = &mut workspace.tabs[0];
+    let pane = tab.root_pane;
+    tab.panes.get_mut(&pane).unwrap().private_pane =
+        Some(api::private_panes::PrivatePane::test_new());
+    server.app.state.workspaces = vec![workspace];
+    let (writer, control, _render) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new_with_mode(
+            ClientConnectionMode::ClientShell,
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    assert!(server.forward_semantic_agent_transition(
+        0,
+        pane,
+        crate::detect::AgentState::Working,
+        crate::detect::AgentState::Idle,
+        Some("previous"),
+        Some("agent-marker"),
+        Some(crate::detect::Agent::Pi)
+    ));
+    let ServerMessage::SemanticNotification(notification) =
+        read_server_message(control.recv_timeout(Duration::from_secs(1)).unwrap())
+    else {
+        panic!("missing notification")
+    };
+    assert_eq!(notification.title, "Private pane");
+    assert_eq!(notification.body.as_deref(), Some("finished"));
+    assert_eq!(notification.agent, None);
+}
+
+#[test]
 fn semantic_notifications_broadcast_only_to_client_shells() {
     let mut server = test_headless_server();
     let (shell_one_tx, shell_one_control, _shell_one_frames) = test_client_writer();

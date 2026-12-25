@@ -277,6 +277,13 @@ fn private_pane_session_is_omitted_from_results_and_counts() {
         1
     );
     pane["private"] = true.into();
+    pane["workspace_id"] = "w2".into();
+    let both = home.search_all(
+        json!({}),
+        vec![pane.clone(), live_pane("claude", "id", "session-a")],
+    );
+    assert_eq!(both["result"]["scanned"], 1);
+    assert_eq!(by_key(&both, "session-a")["live_pane_id"], "w1:p1");
     let result = home.search_all(json!({}), vec![pane]);
     assert_eq!(result["result"]["scanned"], 0);
     assert_eq!(result["result"]["sessions"], json!([]));

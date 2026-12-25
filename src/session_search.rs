@@ -54,7 +54,7 @@ impl Catalog {
         );
         let private: std::collections::HashSet<_> = panes
             .iter()
-            .filter(|pane| pane.private)
+            .filter(|pane| pane.private && !live.contains_key(&pane.key))
             .map(|p| &p.key)
             .collect();
         let visible: std::borrow::Cow<'_, [_]> = if private.is_empty() {
