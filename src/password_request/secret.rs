@@ -60,6 +60,11 @@ pub(crate) struct Password(SecretBytes);
 const MAX_PASSWORD_BYTES: usize = 1000;
 
 impl Password {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
     /// The envelope parser has already isolated one JSON value. Read the
     /// string directly into wiped storage, including when it has escapes.
     pub(crate) fn from_json(raw: &RawValue) -> Option<Self> {
