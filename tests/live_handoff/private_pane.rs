@@ -44,6 +44,151 @@ pub(super) fn wait_for_text(address: SocketAddr, token: &str, pane: &str, needle
 }
 
 #[test]
+fn direct_terminal_socket_treats_private_targets_as_missing() {
+    const ATTACH: u32 = 5;
+    const OBSERVE: u32 = 7;
+    const CONTROL: u32 = 8;
+    const TERMINAL_FRAME: u32 = 1;
+    const MARKER: &str = "terminal-ready-marker";
+
+    let base = unique_test_dir();
+    fs::create_dir(&base).unwrap();
+    let launcher = base.join("launcher");
+    let command = ["/bin/sh", "-c", "echo terminal-ready-marker; exec /bin/cat"];
+    let plan = json!({"argv":command,"env":{},"stays":[]});
+    fs::write(
+        &launcher,
+        format!("#!/bin/sh\n[ \"$1\" = plan ] || exit 1\ncat >/dev/null\necho '{plan}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = base.join("r");
+    let socket = runtime.join("s");
+    let client_socket = runtime.join("s-client.sock");
+    let port = unused_local_port();
+    let address = ([127, 0, 0, 1], port).into();
+    let config = format!(
+        "{}\n[private_panes]\nlauncher = {launcher:?}\n",
+        websocket_config(port, TOKEN)
+    );
+    let home = base.to_str().unwrap();
+    let server = spawn_server_with_config_and_env(
+        &base,
+        &runtime,
+        &socket,
+        &config,
+        &[
+            ("HOME", home),
+            ("TMPDIR", home),
+            ("PATH", "/usr/bin:/bin"),
+            ("XDG_STATE_HOME", home),
+            ("XDG_DATA_HOME", home),
+            ("XDG_CACHE_HOME", home),
+        ],
+    );
+    wait_for_api(&socket, Duration::from_secs(10));
+    wait_for_websocket_listener(address, Duration::from_secs(5));
+    wait_for_socket(&client_socket, Duration::from_secs(5));
+    let version = ok(address, "ping", json!({}))["protocol"].as_u64().unwrap() as u32;
+    let ordinary = ok(address, "workspace.create", json!({"cwd":base}));
+    let layout = ok(
+        address,
+        "layout.apply",
+        json!({
+            "tab_id": ordinary["tab"]["tab_id"],
+            "root": {"type":"pane", "command": command, "cwd":base}
+        }),
+    );
+    let ordinary_pane = layout["layout"]["root"]["pane_id"].as_str().unwrap();
+    let ordinary_info = ok(address, "pane.get", json!({"pane_id":ordinary_pane}));
+    let private = ok(
+        address,
+        "pane.spawn_private",
+        json!({"key":"rig","cwd":base}),
+    );
+    let private_pane = private["pane_id"].as_str().unwrap();
+    let private_info = ok(address, "pane.get", json!({"pane_id":private_pane}));
+
+    let terminal_reply = |tag, target: &str| {
+        let mut client = UnixStream::connect(&client_socket).unwrap();
+        assert_eq!(
+            support::client_handshake(&mut client, version, 80, 24).unwrap(),
+            (version, None)
+        );
+        let codec = bincode::config::standard();
+        let payload = if tag == OBSERVE {
+            bincode::serde::encode_to_vec((tag, target), codec).unwrap()
+        } else {
+            bincode::serde::encode_to_vec((tag, target, false), codec).unwrap()
+        };
+        client
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        client.write_all(&payload).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (kind, payload) = support::read_server_message(&mut client).unwrap();
+            if kind == SERVER_MESSAGE_SERVER_SHUTDOWN
+                || (kind == TERMINAL_FRAME
+                    && payload
+                        .windows(MARKER.len())
+                        .any(|bytes| bytes == MARKER.as_bytes()))
+            {
+                return (kind, payload);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no direct terminal reply for {target}"
+            );
+        }
+    };
+    wait_for_text(address, TOKEN, ordinary_pane, MARKER);
+    wait_for_text(address, TOKEN, private_pane, MARKER);
+    let ordinary_terminal = ordinary_info["pane"]["terminal_id"].as_str().unwrap();
+    let private_terminal = private_info["pane"]["terminal_id"].as_str().unwrap();
+    let public_targets = [
+        (ATTACH, ordinary_terminal),
+        (OBSERVE, ordinary_pane),
+        (CONTROL, ordinary_pane),
+    ];
+    for (tag, target) in public_targets {
+        assert_eq!(
+            terminal_reply(tag, target).0,
+            TERMINAL_FRAME,
+            "public target for {tag}"
+        );
+    }
+
+    let private_targets = [
+        (ATTACH, private_terminal),
+        (OBSERVE, private_terminal),
+        (CONTROL, private_terminal),
+        (ATTACH, private_pane),
+        (OBSERVE, private_pane),
+        (CONTROL, private_pane),
+    ];
+    let refused = private_targets.map(|(tag, target)| terminal_reply(tag, target));
+    ok(address, "pane.close", json!({"pane_id":private_pane}));
+    for ((tag, target), response) in private_targets.into_iter().zip(refused) {
+        assert_eq!(
+            response.0, SERVER_MESSAGE_SERVER_SHUTDOWN,
+            "private target accepted for {tag}"
+        );
+        assert_eq!(
+            response,
+            terminal_reply(tag, target),
+            "missing target for {tag}"
+        );
+    }
+    assert_ok(request(
+        &socket,
+        json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    drop(server);
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn private_launcher_access_belongs_to_the_connection() {
     let home = std::env::temp_dir().join(format!("device-{}", std::process::id()));
     fs::create_dir(&home).unwrap();
