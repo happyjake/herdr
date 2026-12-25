@@ -128,6 +128,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_pane_starter_uses_the_privacy_of_the_callers_agent_pane() {
+        use crate::api::private_panes::{PrivatePane, PrivateRig};
+
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut private = Workspace::test_new("private");
+        let private_pane = private.tabs[0].root_pane;
+        private.pane_state_mut(private_pane).unwrap().private_pane = Some(PrivatePane::new(
+            PrivateRig {
+                key: "rig".into(),
+                stays: vec![],
+            },
+            "instance",
+        ));
+        let ordinary = Workspace::test_new("ordinary");
+        let ordinary_pane = ordinary.tabs[0].root_pane;
+        app.state.workspaces = vec![private, ordinary];
+        app.state.ensure_test_terminals();
+        for (index, pane, shell) in [(0, private_pane, 100), (1, ordinary_pane, 200)] {
+            attach_runtime(&mut app, index, pane, shell);
+            let terminal = app.state.workspaces[index].terminal_id(pane).unwrap();
+            app.state
+                .terminals
+                .get_mut(terminal)
+                .unwrap()
+                .detected_agent = Some(Agent::Pi);
+        }
+
+        let private_id = app.public_pane_id(0, private_pane).unwrap();
+        let ordinary_id = app.public_pane_id(1, ordinary_pane).unwrap();
+        let starters = |caller: &RequestPeer| {
+            [&private_id, &ordinary_id].map(|claim| {
+                app.verified_pane_starter(Some(claim), Some(caller))
+                    .map(|link| link.started_by)
+            })
+        };
+        let ordinary_starter = Some(PaneStartedBy::Pane {
+            pane_id: ordinary_id.clone(),
+        });
+        assert_eq!(
+            starters(&peer_descending_from(200)),
+            [ordinary_starter.clone(), ordinary_starter]
+        );
+        assert_eq!(starters(&peer_descending_from(100)), [None, None]);
+    }
+
+    #[tokio::test]
     async fn verified_pane_starter_derives_agent_pane_from_peer_when_claimed_pane_fails() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
