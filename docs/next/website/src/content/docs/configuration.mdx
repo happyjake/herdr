@@ -653,12 +653,22 @@ On Windows, support is currently limited to the Korean IME. With an IME for any 
 ## Environment variables
 
 New panes on Unix default `SSH_ASKPASS` and `SUDO_ASKPASS` to the session's
-password helper, and `DISPLAY` to `herdr`. Each session replaces inherited Herdr
+password helper. Each session replaces inherited Herdr
 helper paths with its own. Existing custom values and explicit launch environment
 values take precedence. The defaults apply when the server can install the
-helper. A pane that is already open keeps its old environment. Programs that
-interpret `DISPLAY` as an available screen may try to open a window. Herdr
-leaves `GIT_ASKPASS` under Git's control.
+helper. A pane that is already open keeps its old environment. Herdr leaves
+`GIT_ASKPASS` under Git's control.
+
+On macOS, new panes also default `DISPLAY` to `herdr`. On Linux, Herdr
+preserves the pane's `DISPLAY` and prepends the session's launcher directory to
+the pane's `PATH`, including a `PATH` supplied at launch. The `ssh` and `sudo`
+launchers set `DISPLAY=herdr` for that invocation if `DISPLAY` is empty or
+unset and `/dev/tty` cannot be opened, then exec the command found on `PATH`.
+Sudo keeps `DISPLAY` by default for the command it runs, so limiting the
+placeholder to invocations without a controlling terminal limits that
+inheritance. Absolute command paths and shell startup files that replace
+`PATH` can bypass the launchers. Without an available display or terminal,
+those invocations can fail to prompt as they would outside Herdr.
 
 SSH with its own terminal asks there. An agent that gives commands a terminal
 of their own must use `sudo -A` to send a password request through the helper.

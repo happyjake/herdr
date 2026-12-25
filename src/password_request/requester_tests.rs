@@ -107,6 +107,33 @@ fn ssh_requires_the_system_executable_and_its_mark() {
 }
 
 #[test]
+fn ssh_argv_zero_is_for_display_and_does_not_choose_the_requester() {
+    let prompt = "operator@host's password: ";
+    let mut facts = ssh(&["operator@host", "printf", "two words"]);
+    let direct = judge(&facts, prompt);
+    assert!(direct.checked);
+    facts.command = Some(CommandLine::Words(
+        ["/opt/tools/ssh", "operator@host", "printf", "two words"]
+            .map(str::to_owned)
+            .into(),
+    ));
+    let via_path = judge(&facts, prompt);
+    assert_eq!(
+        via_path.command.as_deref(),
+        Some("/opt/tools/ssh operator@host printf two words")
+    );
+    assert_eq!(
+        via_path,
+        RequestFacts {
+            command: via_path.command.clone(),
+            ..direct
+        }
+    );
+    facts.path = Some("/opt/tools/ssh".into());
+    assert_unchecked(&judge(&facts, prompt), &["program"]);
+}
+
+#[test]
 fn ssh_parses_both_option_runs_and_keeps_the_first_user() {
     let cases: &[(&[&str], &str)] = &[
         (&["operator@host"], "operator"),

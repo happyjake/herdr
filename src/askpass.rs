@@ -15,7 +15,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
+mod launcher;
+pub(crate) use launcher::apply_pane_path;
+
 const NAME: &str = "herdr-askpass";
+const USE_LAUNCHERS: bool = cfg!(target_os = "linux");
 const REQUEST_ID: &str = "1";
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const OPEN_TIMEOUT_SECONDS: u64 = 5;
@@ -28,18 +32,28 @@ pub(crate) fn helper_path() -> Option<&'static Path> {
 }
 
 pub(crate) fn install() -> io::Result<()> {
+    let path = std::path::absolute(crate::session::data_dir().join(NAME))?;
+    install_link(&path, &crate::platform::launch_executable()?)?;
+    if USE_LAUNCHERS {
+        if let Err(err) = launcher::install(&path.with_file_name(launcher::DIRECTORY)) {
+            tracing::warn!(%err, "could not install the password command launchers");
+        }
+    }
+    INSTALLED_HELPER.get_or_init(|| path);
+    Ok(())
+}
+
+fn install_link(path: &Path, target: &Path) -> io::Result<()> {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    let path = std::path::absolute(crate::session::data_dir().join(NAME))?;
-    let executable = crate::platform::launch_executable()?;
-    match fs::read_link(&path) {
-        Ok(target) if target == executable => {}
+    match fs::read_link(path) {
+        Ok(existing) if existing == target => {}
         Ok(_) => {
             // Panes retain this path for life. Replace an existing link atomically.
-            let staging = path.with_file_name(format!(".{NAME}-{}", std::process::id()));
-            symlink(executable, &staging)?;
-            if let Err(err) = crate::platform::replace_file(&staging, &path) {
+            let staging = path.with_extension(format!("link-{}", std::process::id()));
+            symlink(target, &staging)?;
+            if let Err(err) = crate::platform::replace_file(&staging, path) {
                 let _ = fs::remove_file(staging);
                 return Err(err);
             }
@@ -49,7 +63,7 @@ pub(crate) fn install() -> io::Result<()> {
                 .parent()
                 .ok_or_else(|| io::Error::other("helper has no data directory"))?;
             fs::create_dir_all(directory)?;
-            symlink(executable, &path)?;
+            symlink(target, path)?;
         }
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
             return Err(io::Error::new(
@@ -59,7 +73,6 @@ pub(crate) fn install() -> io::Result<()> {
         }
         Err(err) => return Err(err),
     }
-    INSTALLED_HELPER.get_or_init(|| path);
     Ok(())
 }
 
@@ -77,19 +90,20 @@ pub(crate) fn apply_pane_env(cmd: &mut portable_pty::CommandBuilder) {
             }
         }
     }
-    if installed.is_some() && cmd.get_env("DISPLAY").is_none() {
+    if !USE_LAUNCHERS && installed.is_some() && cmd.get_env("DISPLAY").is_none() {
         cmd.env("DISPLAY", "herdr");
     }
 }
 
 pub(crate) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<i32> {
     let executable = args.next()?;
-    if Path::new(&executable).file_name()? != NAME {
-        return None;
+    let name = Path::new(&executable).file_name()?;
+    if name == NAME {
+        let prompt = args.next();
+        let success = args.next().is_none() && prompt.is_some_and(|prompt| run(&prompt));
+        return Some(i32::from(!success));
     }
-    let prompt = args.next();
-    let success = args.next().is_none() && prompt.is_some_and(|prompt| run(&prompt));
-    Some(i32::from(!success))
+    launcher::dispatch(&executable, name, args)
 }
 
 fn say(line: &str) {
