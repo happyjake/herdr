@@ -220,6 +220,7 @@ operations::define_operations! {
         InternalPasswordGraceEnd { grace_id: String } => "internal.password_grace_end";
         InternalPasswordEntryType {
             pane_id: String,
+            command: String,
             password: crate::password_request::Transfer<crate::password_request::Password>,
         } => "internal.password_entry_type";
         // In-process only; absent from wire schemas and advertised operations.

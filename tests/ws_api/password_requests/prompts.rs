@@ -182,7 +182,7 @@ fn password_entry_refuses_a_plain_shell_and_the_local_socket() {
     let fixture = Fixture::start(&[("SHELL", "/bin/bash")]);
     let pane = fixture.pane();
     let value = marker(&fixture);
-    let params = json!({"pane_id": pane, "password": value});
+    let params = json!({"pane_id": pane, "command": "ssh host", "password": value});
     let mut ws = fixture.ws();
     let pong = ws.request(&call("ping", "ping", json!({})));
     assert_eq!(pong["result"]["capabilities"]["password_prompts"], true);
@@ -218,7 +218,7 @@ fn password_entry_reaches_an_ssh_terminal_without_opening_a_request() {
     });
     thread::sleep(Duration::from_millis(600));
     assert!(fixture.get(&pane).get("far_shell").is_none());
-    let params = json!({"pane_id": pane, "password": value});
+    let mut params = json!({"pane_id": pane, "command": "./ssh", "password": value});
     let reply = ws.request(&call("echo", "password_entry.type", params.clone()));
     assert_eq!(reply["error"]["code"], "password_entry_refused");
     fixture.local(
@@ -232,6 +232,10 @@ fn password_entry_reaches_an_ssh_terminal_without_opening_a_request() {
     });
     assert!(far.contains("./ssh"));
     assert!(fixture.get(&pane).get("password_requests").is_none());
+    // Another command than the one that runs now reaches nothing.
+    let reply = ws.request(&call("other", "password_entry.type", params.clone()));
+    assert_eq!(reply["error"]["code"], "password_entry_refused", "{reply}");
+    params["command"] = json!(far);
     let reply = ws.request(&call("type", "password_entry.type", params.clone()));
     assert_eq!(reply["result"]["type"], "ok", "{reply}");
     wait_for(ASK_TIMEOUT, || {

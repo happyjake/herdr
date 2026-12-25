@@ -153,6 +153,8 @@ pub struct PasswordRequestAnswerParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordEntryTypeParams {
     pub pane_id: String,
+    /// The `far_shell.command` the caller showed. Another one is refused.
+    pub command: String,
     #[serde(skip_serializing, deserialize_with = "discard_value")]
     #[schemars(with = "String")]
     password: (),

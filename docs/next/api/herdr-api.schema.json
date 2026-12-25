@@ -5145,6 +5145,10 @@
         "PasswordEntryTypeParams": {
           "description": "Catalog shape only. The connection parses the password into wiping storage.",
           "properties": {
+            "command": {
+              "description": "The `far_shell.command` the caller showed. Another one is refused.",
+              "type": "string"
+            },
             "pane_id": {
               "type": "string"
             },
@@ -5155,6 +5159,7 @@
           },
           "required": [
             "pane_id",
+            "command",
             "password"
           ],
           "type": "object"

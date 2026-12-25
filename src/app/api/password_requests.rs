@@ -260,10 +260,11 @@ impl App {
         &self,
         id: String,
         pane_id: &str,
+        command: &str,
         password: Transfer<Password>,
     ) -> String {
         let delivered = password.take().is_some_and(|password| {
-            self.type_ssh_password_in_pane(pane_id, &password)
+            self.type_ssh_password_in_pane(pane_id, command, &password)
                 .unwrap_or(false)
         });
         if delivered {
@@ -277,10 +278,20 @@ impl App {
         }
     }
 
-    fn type_ssh_password_in_pane(&self, pane_id: &str, password: &Password) -> Option<bool> {
+    fn type_ssh_password_in_pane(
+        &self,
+        pane_id: &str,
+        command: &str,
+        password: &Password,
+    ) -> Option<bool> {
         let (ws, pane) = self.parse_pane_id(pane_id)?;
         let terminal = self.state.workspaces.get(ws)?.terminal_id(pane)?;
-        let foreground = self.password_requests.prompts.far_shell_process(terminal)?;
+        // The person chose the SSH they were shown, not whichever runs now.
+        let prompts = &self.password_requests.prompts;
+        if prompts.far_shell(terminal.as_str())?.command != command {
+            return Some(false);
+        }
+        let foreground = prompts.far_shell_process(terminal)?;
         let runtime = self.terminal_runtimes.get(terminal)?;
         let shell = ProcessIdentity::read(runtime.child_pid()?)?;
         Some(runtime.write_password_line(

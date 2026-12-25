@@ -1321,10 +1321,11 @@ Servers on macOS and Linux advertise these features with
   echo off, the pane can carry `far_shell: { command }`. The
   escaped command is limited to 4,096 bytes. Changes publish `pane.updated`.
 - With a managing or limited WebSocket credential, call
-  `password_entry.type` with `pane_id` and `password` to type a line into
-  that SSH session. It accepts the same password limits as
-  `password_request.answer` and returns `password_entry_refused` if the pane
-  has no eligible SSH foreground process. The call creates no request or
+  `password_entry.type` with `pane_id`, the `command` from the `far_shell` you
+  showed, and `password` to type a line into that SSH session. It accepts the
+  same password limits as `password_request.answer` and returns
+  `password_entry_refused` if the pane has no eligible SSH foreground process
+  or its `far_shell.command` is now a different one. The call creates no request or
   request record. Software on the remote side can echo the text onto the
   pane's screen.
 

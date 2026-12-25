@@ -60,6 +60,7 @@ struct AnswerParams<'a> {
 #[derive(Deserialize)]
 struct EntryParams<'a> {
     pane_id: String,
+    command: String,
     #[serde(borrow)]
     password: &'a RawValue,
 }
@@ -304,7 +305,12 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
                 if !crate::password_request::SUPPORTED {
                     return unsupported(transport, envelope.id);
                 }
-                let Some(EntryParams { pane_id, password }) = envelope.params() else {
+                let Some(EntryParams {
+                    pane_id,
+                    command,
+                    password,
+                }) = envelope.params()
+                else {
                     return invalid_params(transport, envelope.id);
                 };
                 let Some(password) = Password::from_json(password) else {
@@ -314,6 +320,7 @@ pub(in crate::api) fn parse_websocket_request<T: ApiTransport>(
                     id: envelope.id,
                     method: Method::InternalPasswordEntryType {
                         pane_id,
+                        command,
                         password: Transfer::new(password),
                     },
                 }));

@@ -1288,8 +1288,12 @@ impl App {
             Method::InternalPasswordGraceEnd { grace_id } => {
                 return self.end_password_grace(request.id, &grace_id);
             }
-            Method::InternalPasswordEntryType { pane_id, password } => {
-                return self.type_ssh_password(request.id, &pane_id, password);
+            Method::InternalPasswordEntryType {
+                pane_id,
+                command,
+                password,
+            } => {
+                return self.type_ssh_password(request.id, &pane_id, &command, password);
             }
             Method::PasswordRequestMarkRead(target) => {
                 return self.mark_password_request_read(request.id, &target.request_id);
