@@ -8,15 +8,34 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
 pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     let candidate = |path: PathBuf| {
-        let path = path.canonicalize()?;
         secret_run::is_executable(&path)?;
-        Ok(path)
+        let absolute = std::path::absolute(path)?;
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            if component == Component::ParentDir {
+                if normalized.parent().is_none() {
+                    continue;
+                }
+                // A link's target can have a different parent. Remove '..'
+                // only after a directory whose final component is not a link.
+                if normalized.file_name().is_some()
+                    && normalized
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_dir())
+                {
+                    normalized.pop();
+                    continue;
+                }
+            }
+            normalized.push(component);
+        }
+        Ok(normalized)
     };
     if program.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -175,7 +194,10 @@ mod tests {
     use std::{
         env, fs,
         io::{BufRead as _, BufReader, Write as _},
-        os::fd::AsRawFd,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{symlink, PermissionsExt as _},
+        },
         process::{Child, Command, Stdio},
         sync::atomic::{AtomicI32, Ordering},
         thread,
@@ -276,6 +298,19 @@ mod tests {
         command
     }
 
+    fn wrapper_program(program: &OsStr, args: &[&str], cwd: &Path) -> Command {
+        let mut command = wrapper("", cwd);
+        command
+            .env("SECRET_RUN_TEST_PROGRAM", program)
+            .env("SECRET_RUN_TEST_ARGS", serde_json::to_string(args).unwrap());
+        command
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn run_in_subprocess() {
         let Some(script) = env::var_os("SECRET_RUN_TEST_SCRIPT") else {
@@ -294,14 +329,26 @@ mod tests {
                 (name.to_owned(), Password::from_json(&raw).unwrap())
             })
             .collect();
-        let argv = [
-            "sh".into(),
-            "-c".into(),
-            script,
-            "script".into(),
-            "an argument".into(),
-        ];
-        let path = resolve(OsStr::new("./sh"), Path::new("/bin")).unwrap();
+        let (program, argv) = if let Some(program) = env::var_os("SECRET_RUN_TEST_PROGRAM") {
+            let args: Vec<String> =
+                serde_json::from_str(&env::var("SECRET_RUN_TEST_ARGS").unwrap()).unwrap();
+            let argv = std::iter::once(program.clone())
+                .chain(args.into_iter().map(OsString::from))
+                .collect::<Vec<_>>();
+            (program, argv)
+        } else {
+            (
+                "/bin/sh".into(),
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    script,
+                    "script".into(),
+                    "an argument".into(),
+                ],
+            )
+        };
+        let path = resolve(&program, &cwd).unwrap();
         std::process::exit(run(&path, &argv, &cwd, values).unwrap());
     }
 
@@ -328,6 +375,68 @@ mod tests {
         assert_eq!(output.status.code(), Some(37), "{stdout}\n{stderr}");
         assert!(stdout.ends_with("first=••••\n"), "{stdout}");
         assert_eq!(stderr, "second=••••\n");
+    }
+
+    #[test]
+    fn starts_the_path_found_on_path_and_preserves_parent_components_after_links() {
+        let scratch = Scratch::new();
+        let target = scratch.0.join("target");
+        write_executable(&target, "#!/bin/sh\nprintf '%s\\n' \"$0\"\n");
+        let commands = scratch.0.join("commands");
+        fs::create_dir(&commands).unwrap();
+        symlink(&target, commands.join("runner")).unwrap();
+
+        let output = wrapper_program(OsStr::new("runner"), &[], &scratch.0)
+            .env("PATH", "./commands/../commands")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().last(), commands.join("runner").to_str());
+
+        let child_dir = commands.join("child");
+        fs::create_dir(&child_dir).unwrap();
+        symlink(&child_dir, scratch.0.join("hop")).unwrap();
+        let through_link = OsStr::new("./hop/../runner");
+        let expected = scratch.0.join("hop/../runner");
+        assert_eq!(resolve(through_link, &scratch.0).unwrap(), expected);
+        let output = wrapper_program(through_link, &[], &scratch.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().last(), expected.to_str());
+    }
+
+    #[test]
+    fn runs_python_with_its_virtual_environment_prefix() {
+        let scratch = Scratch::new();
+        let python = match resolve(OsStr::new("python3"), &scratch.0) {
+            Ok(python) => python,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => panic!("resolving python3: {error}"),
+        };
+        let setup = Command::new(python)
+            .current_dir(&scratch.0)
+            .args(["-m", "venv", "--without-pip", "--symlinks", "environment"])
+            .env_remove("PYTHONHOME")
+            .output()
+            .unwrap();
+        assert!(setup.status.success(), "{setup:?}");
+        let output = wrapper_program(
+            OsStr::new("./environment/bin/python"),
+            &["-c", "import sys; print(sys.prefix)"],
+            &scratch.0,
+        )
+        .env_remove("PYTHONHOME")
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().last(),
+            scratch.0.join("environment").to_str()
+        );
     }
 
     #[test]
