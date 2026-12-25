@@ -4,45 +4,6 @@ use crate::api::private_panes::{PrivatePane, PrivateRig};
 use crate::api::schema::{PrivateSpawnParams, ResponseResult};
 use crate::app::{App, Mode};
 
-#[cfg(test)]
-mod tests {
-    use crate::{
-        api::private_panes::{PrivatePane, PrivateRig},
-        app::AppState,
-        workspace::{Workspace, WorktreeSpaceMembership},
-    };
-
-    #[test]
-    fn worktree_group_close_preserves_other_panes_at_a_private_place() {
-        for private_index in [0, 1] {
-            let mut state = AppState::test_new();
-            for idx in 0..2 {
-                let mut ws = Workspace::test_new("checkout");
-                ws.worktree_space = Some(WorktreeSpaceMembership {
-                    key: "repo".into(),
-                    label: "repo".into(),
-                    repo_root: "repo".into(),
-                    checkout_path: "checkout".into(),
-                    is_linked_worktree: idx == 1,
-                });
-                if idx == private_index {
-                    let tab = &mut ws.tabs[0];
-                    tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-                        Some(PrivatePane::new(
-                            PrivateRig {
-                                key: "test".into(),
-                                stays: vec![],
-                            },
-                            "test",
-                        ));
-                }
-                state.workspaces.push(ws);
-            }
-            assert_eq!(state.workspace_group_close_indices(0), [0]);
-        }
-    }
-}
-
 pub(super) fn refused(id: String) -> String {
     encode_error(
         id,
@@ -246,5 +207,44 @@ impl App {
                 pane_id,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        api::private_panes::{PrivatePane, PrivateRig},
+        app::AppState,
+        workspace::{Workspace, WorktreeSpaceMembership},
+    };
+
+    #[test]
+    fn worktree_group_close_preserves_other_panes_at_a_private_place() {
+        for private_index in [0, 1] {
+            let mut state = AppState::test_new();
+            for idx in 0..2 {
+                let mut ws = Workspace::test_new("checkout");
+                ws.worktree_space = Some(WorktreeSpaceMembership {
+                    key: "repo".into(),
+                    label: "repo".into(),
+                    repo_root: "repo".into(),
+                    checkout_path: "checkout".into(),
+                    is_linked_worktree: idx == 1,
+                });
+                if idx == private_index {
+                    let tab = &mut ws.tabs[0];
+                    tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+                        Some(PrivatePane::new(
+                            PrivateRig {
+                                key: "test".into(),
+                                stays: vec![],
+                            },
+                            "test",
+                        ));
+                }
+                state.workspaces.push(ws);
+            }
+            assert_eq!(state.workspace_group_close_indices(0), [0]);
+        }
     }
 }

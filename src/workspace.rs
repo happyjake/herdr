@@ -940,6 +940,8 @@ impl Workspace {
         })
     }
 
+    // A refused pane goes back to its caller whole.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn insert_moved_pane_into_tab(
         &mut self,
         tab_idx: usize,

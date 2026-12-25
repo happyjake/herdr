@@ -215,6 +215,8 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
+    // The group under test reaps the child.
+    #[allow(clippy::zombie_processes)]
     #[test]
     fn transfer_finishes_an_exited_session_before_commit_and_preserves_the_status_on_rollback() {
         let child = std::process::Command::new("/bin/sh")

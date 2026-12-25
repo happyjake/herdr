@@ -107,7 +107,7 @@ impl PendingCleanup {
         let meta = held.metadata()?;
         Ok(Some(RetiredDirectory {
             instance: self.instance.clone(),
-            directory_id: (meta.dev() as u64, meta.ino()),
+            directory_id: (meta.dev(), meta.ino()),
             session,
             remove_uploads: self.uploads.is_some(),
         }))
@@ -140,7 +140,7 @@ impl Folder {
 
     pub(crate) fn directory_id(&self) -> io::Result<(u64, u64)> {
         let held = self.lock.metadata()?;
-        Ok((held.dev() as u64, held.ino()))
+        Ok((held.dev(), held.ino()))
     }
 
     pub(crate) fn receipt(&self) -> PendingCleanup {
@@ -169,7 +169,7 @@ impl Folder {
         }
         let path = root.join(&record.instance);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if (meta.dev() as u64, meta.ino()) != record.directory_id => return Ok(None),
+            Ok(meta) if (meta.dev(), meta.ino()) != record.directory_id => return Ok(None),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
             Ok(_) => (),
@@ -401,12 +401,11 @@ fn end_imported_session(sid: u32, identity: Option<ProcessIdentity>) -> bool {
     while authorized() {
         if let Ok(jobs) = super::live_session_members(sid) {
             super::private_process::kill_jobs(sid, &jobs, authorized);
-            if authorized() {
-                if unsafe { libc::killpg(sid as _, libc::SIGKILL) } < 0
-                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-                {
-                    break;
-                }
+            if authorized()
+                && unsafe { libc::killpg(sid as _, libc::SIGKILL) } < 0
+                && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            {
+                break;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -455,7 +454,7 @@ pub(crate) fn sweep() -> Vec<PendingCleanup> {
 
 fn sweep_root(root: &Path) -> Vec<PendingCleanup> {
     let mut pending = Vec::new();
-    let Ok(gate) = directory(&root) else {
+    let Ok(gate) = directory(root) else {
         return pending;
     };
     if gate.lock().is_err() {
@@ -477,7 +476,7 @@ fn sweep_root(root: &Path) -> Vec<PendingCleanup> {
                     let Ok(meta) = lock.metadata() else { continue };
                     let record = RetiredDirectory {
                         instance: entry.file_name().to_string_lossy().into_owned(),
-                        directory_id: (meta.dev() as u64, meta.ino()),
+                        directory_id: (meta.dev(), meta.ino()),
                         session: sid,
                         remove_uploads: false,
                     };

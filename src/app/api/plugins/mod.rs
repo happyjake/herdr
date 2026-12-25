@@ -361,6 +361,13 @@ impl App {
         url: &str,
         pane_id: crate::layout::PaneId,
     ) -> Result<bool, String> {
+        // A link in a private pane goes to the opener, not to a plugin and its log.
+        if self
+            .find_pane(pane_id)
+            .is_some_and(|(ws_idx, _)| self.state.is_private(ws_idx))
+        {
+            return Ok(false);
+        }
         self.refresh_installed_plugins()
             .map_err(|err| format!("failed to load plugin registry: {err}"))?;
         let Some((plugin, handler)) = self.find_plugin_link_handler(url) else {
@@ -3414,6 +3421,21 @@ action = "open"
             finished.stdout.as_deref(),
             Some("github-issue|https://github.com/herdrdev/herdr/issues/398")
         );
+
+        let logs = app.state.plugin_command_logs.len();
+        app.state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&pane_id)
+            .unwrap()
+            .private_pane = Some(crate::api::private_panes::PrivatePane::test_new());
+        let handled = app
+            .invoke_plugin_link_handler_for_url(
+                "https://github.com/herdrdev/herdr/issues/398",
+                pane_id,
+            )
+            .unwrap();
+        assert!(!handled);
+        assert_eq!(app.state.plugin_command_logs.len(), logs);
 
         let _ = std::fs::remove_dir_all(root);
     }

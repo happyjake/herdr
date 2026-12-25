@@ -468,7 +468,7 @@ fn spawn_fixture_private(f: &Fixture, cwd: &Path, argv: Value) -> Value {
     )
     .unwrap();
     let response = ask(
-        &f,
+        f,
         json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"rig","cwd":cwd}}),
     );
     let pane = &response["result"]["pane_id"];
