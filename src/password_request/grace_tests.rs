@@ -281,13 +281,16 @@ async fn an_idle_grace_is_wiped_and_withdrawn_by_the_scheduled_poll() {
 
     let sequence = events.current_sequence();
     let now = Instant::now();
-    app.poll_password_requests(now);
+    assert!(app.password_request_poll_due(now));
+    app.poll_password_requests(now, &[]);
     assert_eq!(app.password_requests.grace_count(&terminal), 1);
     assert!(events.events_after(sequence).is_empty());
 
     SIMULATED_SUSPEND.set(Duration::from_secs(601));
     secret::WIPED_ON_DROP.set(false);
-    app.poll_password_requests(now + Duration::from_millis(250));
+    let next_poll = now + Duration::from_millis(250);
+    assert!(app.password_request_poll_due(next_poll));
+    app.poll_password_requests(next_poll, &[]);
     SIMULATED_SUSPEND.set(Duration::ZERO);
     assert!(
         secret::WIPED_ON_DROP.get(),
