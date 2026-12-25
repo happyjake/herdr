@@ -455,7 +455,10 @@ fn open_ticket_with_admission<'a>(
         .map_err(|_| TicketReadError::Busy)?;
     let mut trace = OpenFacts {
         kind: Some(binding.kind),
-        private: binding.pane.upgrade().is_none_or(|pane| pane.private),
+        private: binding
+            .pane
+            .upgrade()
+            .map_or_else(crate::api::private_panes::held, |pane| pane.private),
         ..OpenFacts::default()
     };
     let file = (|| {

@@ -555,7 +555,10 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let listed = lookup()?.ok_or(Failure::Unknown)?;
-        trace.private = listed.pane.upgrade().is_none_or(|p| p.private);
+        trace.private = listed
+            .pane
+            .upgrade()
+            .map_or_else(crate::api::private_panes::held, |pane| pane.private);
         trace.archive_id = listed
             .entry
             .as_ref()

@@ -275,6 +275,14 @@ impl Reason {
     }
 }
 
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this server has held a private pane since it started. Until then
+/// every pane is ordinary, a closed one included.
+pub(crate) fn held() -> bool {
+    HELD.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) struct PrivatePane {
     pub(crate) rig: PrivateRig,
     pub(crate) instance: String,
@@ -285,6 +293,7 @@ impl PrivatePane {
     pub(crate) fn new(rig: PrivateRig, instance: &str) -> Self {
         use sha2::{Digest, Sha256};
 
+        HELD.store(true, std::sync::atomic::Ordering::Release);
         // This derivation is part of live handoff compatibility. Only the random
         // storage instance travels in the manifest, including older manifests.
         let digest = Sha256::new()
