@@ -607,9 +607,8 @@ fn main() -> io::Result<()> {
         }
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if local_secret {
-        // The arguments and socket must stay as supplied by the local caller.
-        return finish_cli(cli::maybe_run(&raw_args));
+    if let Some(outcome) = cli::secret::maybe_run(&raw_args) {
+        return finish_cli(outcome);
     }
     // A child that reads one file for its parent, before any launch setup.
     if raw_args.get(1).map(String::as_str) == Some(file_info::helper::COMMAND) {

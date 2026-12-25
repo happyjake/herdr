@@ -136,8 +136,6 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
             }
         }
         "api" => api::run_api_command(&args[2..])?,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        "secret" => secret::execute(&args[2..]),
         "file" => file::run_file_command(&args[2..])?,
         "status" => status::run_status_command(&args[2..])?,
         "completion" | "completions" => completion::run_completion_command(&args[2..])?,

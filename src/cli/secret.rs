@@ -8,6 +8,8 @@ use crate::secret::{
     save::{self, Plan, Refusal, SaveError},
 };
 
+use super::CommandOutcome;
+
 pub(super) const RUN_USAGE: &str =
     "herdr secret run (--key|--password|--code) NAME [--for TEXT] … -- PROGRAM [ARG…]";
 pub(super) const SAVE_USAGE: &str =
@@ -17,8 +19,9 @@ pub(super) const HELP: &str = "Examples
   herdr secret run --key API_KEY --for 'service setup' -- setup-tool --check
   herdr secret save --key API_KEY --for 'local development' --file .env
 
-Run this inside a pane on the local herdr server. The person answers on a
-connected device. Allow 10 minutes per value plus time for the program to run.
+Place secret immediately after herdr. Run it inside a pane on the local server.
+The person answers on a connected device. Allow 10 minutes per value plus time
+for the program to run.
 Keep values out of chat and shell arguments. The answer must be 1 to 1,000
 UTF-8 bytes on a single line, with no NUL character.
 
@@ -43,7 +46,9 @@ Status lines go to stderr. Run returns the program's exit code (128 + signal
 number if signalled). Save returns 0 after writing. Herdr uses these exit codes
 on failure.
   2  Wrong use or a refusal before asking.
-  3  No answer was given. The program did not start or the file was not written.
+  3  Not every value was given, or the server could not be asked.
+     Values already given are dropped. The program did not start or the file
+     was not written.
   4  An answer was given and herdr could not run the program or save the file.
 Herdr's own failure line distinguishes these from a program exiting 2, 3 or 4.";
 
@@ -159,7 +164,39 @@ pub(crate) fn usage_error(message: &str) -> i32 {
     2
 }
 
-pub(super) fn execute(args: &[String]) -> i32 {
+pub(crate) fn maybe_run(args: &[String]) -> Option<std::io::Result<CommandOutcome>> {
+    let (_, words) = args.split_first()?;
+    if command_after_launch_options(words) != Some("secret") {
+        return None;
+    }
+    if words[0] != "secret" {
+        return Some(Ok(CommandOutcome::Handled(usage_error(
+            "secret must be herdr's first argument",
+        ))));
+    }
+
+    Some(
+        super::spec::print_requested_help(args)
+            .map(|help| CommandOutcome::Handled(if help { 0 } else { execute(&words[1..]) })),
+    )
+}
+
+fn command_after_launch_options(words: &[String]) -> Option<&str> {
+    let mut words = words.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        match word {
+            "--session" | "--remote" | "--remote-keybindings" | "--machine" => {
+                words.next();
+            }
+            "--" => return words.next(),
+            option if option.starts_with('-') => {}
+            _ => return Some(word),
+        }
+    }
+    None
+}
+
+fn execute(args: &[String]) -> i32 {
     let invocation = match parse(args) {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(message),

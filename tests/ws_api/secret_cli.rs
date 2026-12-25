@@ -13,10 +13,15 @@ fn launch(fixture: &Fixture, pane: &str, args: &str) {
 }
 
 fn command(args: &str) -> String {
+    let invoke = invocation(&format!("secret {args}"));
+    format!("{invoke} >cli.out 2>cli.err; printf '%s\\n' \"$?\" >cli.status")
+}
+
+fn invocation(args: &str) -> String {
     let executable = env!("CARGO_BIN_EXE_herdr").replace('\'', "'\"'\"'");
     format!(
         "PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-         '{executable}' secret {args} >cli.out 2>cli.err; printf '%s\\n' \"$?\" >cli.status"
+         '{executable}' {args}"
     )
 }
 
@@ -78,21 +83,72 @@ fn exit_code(fixture: &Fixture) -> i32 {
     })
 }
 
-#[test]
-fn runs_with_one_value_and_distinguishes_the_program_exit_code() {
+fn refuses_launch_prefix(prefix: &str) {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
-    launch(
+    let invoke = invocation(&format!(
+        "{prefix} secret run --key K -- /usr/bin/true --version"
+    ));
+    send(
         &fixture,
         &pane,
-        r#"run --key APP_KEY --for 'launch check' -- /bin/sh -c 'printf "%s/%s\n" "$APP_KEY" "$1"; exit 2' sh --help"#,
+        &format!("{invoke} >cli.out 2>cli.err; printf '%s\\n' \"$?\" >cli.status"),
+    );
+    let status = wait_for(ASK_TIMEOUT, || {
+        assert!(
+            fixture.get(&pane).get("password_requests").is_none(),
+            "{prefix} opened a password request"
+        );
+        read(&fixture, "cli.status").trim().parse::<i32>().ok()
+    });
+    assert_eq!(status, 2, "{prefix}: {}", read(&fixture, "cli.err"));
+    let stderr = read(&fixture, "cli.err");
+    assert!(
+        stderr.contains("secret must be herdr's first argument"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("herdr: usage:"), "{stderr}");
+    assert!(read(&fixture, "cli.out").is_empty());
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+}
+
+#[test]
+fn remote_prefix_cannot_ask_in_the_local_pane() {
+    refuses_launch_prefix("--remote=example");
+}
+
+#[test]
+fn session_prefix_cannot_use_the_inherited_socket() {
+    refuses_launch_prefix("--session=other");
+}
+
+#[test]
+fn handoff_prefix_cannot_become_a_program_argument() {
+    refuses_launch_prefix("--handoff");
+}
+
+#[test]
+fn runs_with_one_value_and_distinguishes_the_program_exit_code() {
+    let _lock = test_lock();
+    let mut fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let invoke = invocation(
+        r#"secret run --key APP_KEY --for 'launch check' -- /bin/sh -c 'printf "%s/%s\n" "$APP_KEY" "$1"; exit 2' sh --help"#,
+    );
+    send(
+        &fixture,
+        &pane,
+        &format!(
+            "{{ {invoke} 2>cli.err; printf '%s\\n' \"$?\" >cli.exit; }} | /usr/bin/tee cli.out; \
+             /bin/mv cli.exit cli.status"
+        ),
     );
     let request = request(&fixture, &pane, "APP_KEY");
     assert_eq!(request["asks"], "key");
     assert_eq!(request["secret"]["purpose"], "launch check");
     assert!(request["secret"].get("step").is_none());
-    let marker = secret_marker(request["id"].as_str().unwrap());
+    let marker = format!("run-answer-{}", request["id"].as_str().unwrap());
     answer(&mut fixture.ws(), &request, &marker);
     finished(
         &fixture,
@@ -103,6 +159,33 @@ fn runs_with_one_value_and_distinguishes_the_program_exit_code() {
             "herdr: APP_KEY was received\n",
         ),
     );
+    let rendered = wait_for(ASK_TIMEOUT, || {
+        let read = fixture.local("pane.read", json!({"pane_id": pane, "source": "recent"}));
+        assert_eq!(read["result"]["type"], "pane_read");
+        let text = read["result"]["read"]["text"].as_str().unwrap();
+        text.lines()
+            .any(|line| line.trim() == "••••/--help")
+            .then(|| text.to_owned())
+    });
+    stop(&mut fixture);
+    assert_eq!(
+        (
+            rendered.contains(&marker),
+            files_contain(&fixture.server().base, marker.as_bytes())
+        ),
+        (false, false),
+        "marker found in pane or isolated files"
+    );
+}
+
+fn stop(fixture: &mut Fixture) {
+    assert_eq!(
+        fixture.local("server.stop", json!({}))["result"]["type"],
+        "ok"
+    );
+    let server = fixture.server.as_mut().unwrap();
+    let status = wait_for(ASK_TIMEOUT, || server.child.child.try_wait().unwrap());
+    assert!(status.success());
 }
 
 #[test]
@@ -130,7 +213,7 @@ fn a_program_that_disappears_after_approval_was_not_started() {
     )));
 }
 
-const THREE: &str = r#"run --key FIRST --for 'first API' --password SECOND --code THIRD --for 'sign in' -- /bin/sh -c ': > started; printf "%s|%s|%s\n" "$FIRST" "$SECOND" "$THIRD"'"#;
+const THREE: &str = r#"run --key FIRST --for 'first API' --password SECOND --code THIRD --for 'sign in' -- /bin/sh -c ': > started; case "$FIRST:$SECOND:$THIRD" in first-*:second-*:third-*) printf "matched\n";; *) printf "mismatch\n";; esac'"#;
 
 #[test]
 fn runs_only_after_all_three_answers_in_argument_order() {
@@ -140,10 +223,10 @@ fn runs_only_after_all_three_answers_in_argument_order() {
     launch(&fixture, &pane, THREE);
     let mut ws = fixture.ws();
     let mut previous = Value::Null;
-    for (step, name, kind, purpose) in [
-        (1, "FIRST", "key", json!("first API")),
-        (2, "SECOND", "password", Value::Null),
-        (3, "THIRD", "code", json!("sign in")),
+    for (step, name, kind, purpose, prefix) in [
+        (1, "FIRST", "key", json!("first API"), "first"),
+        (2, "SECOND", "password", Value::Null, "second"),
+        (3, "THIRD", "code", json!("sign in"), "third"),
     ] {
         let request = next_request(&fixture, &pane, name, &previous);
         assert_eq!(request["asks"], kind);
@@ -151,14 +234,17 @@ fn runs_only_after_all_three_answers_in_argument_order() {
         assert_eq!(request["secret"]["steps"], 3);
         assert_eq!(request["secret"]["purpose"], purpose);
         assert!(!fixture.server().base.join("started").exists());
-        let marker = secret_marker(request["id"].as_str().unwrap());
+        let marker = format!(
+            "{prefix}-{}",
+            secret_marker(request["id"].as_str().unwrap())
+        );
         answer(&mut ws, &request, &marker);
         previous = request["id"].clone();
     }
     finished(
         &fixture,
         0,
-        "••••|••••|••••\n",
+        "matched\n",
         concat!(
             "herdr: waiting for a person to enter FIRST (1 of 3) (up to 10 minutes)\n",
             "herdr: FIRST was received\n",
@@ -511,22 +597,42 @@ fn an_unplaced_command_is_refused_and_a_missing_socket_cannot_ask() {
     );
 }
 
+fn cli(args: &[&str]) -> String {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_herdr"))
+        .args(args)
+        .env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_CLIENT_SOCKET_PATH")
+        .env_remove("HERDR_CONFIG_PATH")
+        .env_remove("HERDR_SESSION")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn help_explains_exit_three_after_partial_answers() {
+    let help = cli(&["secret", "run", "--help"]);
+    for text in [
+        "3  Not every value was given, or the server could not be asked.",
+        "Values already given are dropped. The program did not start",
+    ] {
+        assert!(help.contains(text), "help needs to say {text:?}");
+    }
+}
+
+#[test]
+fn run_help_lists_the_program_as_required() {
+    let help = cli(&["secret", "run", "--help"]);
+    let (_, arguments) = help.split_once("\nArguments:\n").unwrap();
+    assert_eq!(arguments.lines().next().unwrap().trim(), "<PROGRAM>...");
+}
+
 #[test]
 fn help_explains_both_forms_and_shell_completion_lists_their_options() {
-    let cli = |args: &[&str]| {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_herdr"))
-            .args(args)
-            .env_remove("HERDR_SOCKET_PATH")
-            .env_remove("HERDR_CLIENT_SOCKET_PATH")
-            .env_remove("HERDR_CONFIG_PATH")
-            .env_remove("HERDR_SESSION")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        String::from_utf8(output.stdout).unwrap()
-    };
     assert!(cli(&["--help"]).contains("herdr secret <run|save>"));
+    assert!(cli(&["--session", "secret", "--help"]).contains("Usage: herdr [options]"));
     for args in [
         &["secret", "--help"][..],
         &["secret", "run", "--help"],

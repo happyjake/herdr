@@ -117,9 +117,11 @@ fn secret_command() -> Command {
             )
             .arg(
                 Arg::new("program")
-                    .value_name("PROGRAM [ARG…]")
+                    .value_name("PROGRAM")
+                    .help("Program followed by its arguments")
                     .value_hint(ValueHint::CommandName)
                     .num_args(1..)
+                    .required(true)
                     .last(true),
             ),
         )
