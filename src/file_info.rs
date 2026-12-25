@@ -38,6 +38,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use base64::Engine as _;
 use serde::Serialize;
 
+use crate::api::named_files::archive::tar;
 use crate::api::schema::{FormatInfo, InfoPart};
 
 use listing::EntryPath;
@@ -258,6 +259,9 @@ fn formats() -> impl Iterator<Item = &'static Format> {
 /// The format a file of `size` bytes has, by its name's ending and then its
 /// first bytes. The whole file can still turn out not to read as it.
 pub(crate) fn recognize(name: &str, head: &[u8], size: u64) -> Option<&'static Format> {
+    if tar::valid_header_prefix(head) {
+        return recognize_archive(name, head);
+    }
     let formats = formats().filter(|format| size <= format.max_bytes());
     recognize_among(formats, name, head)
 }
@@ -648,6 +652,30 @@ mod tests {
         let len = sent(&info);
         assert!(cut_to_fit(&mut info, len).unwrap());
         assert!(!cut_to_fit(&mut info, len - 1).unwrap());
+    }
+
+    #[test]
+    fn a_tar_is_no_file_that_its_first_member_is_named_like() {
+        let mut block = [0; 512];
+        block[..8].copy_from_slice(b"dex\n035\0");
+        assert_eq!(recognize("a", &block, 1024).unwrap().name, "dex");
+        block[148..156].fill(b' ');
+        let sum: u32 = block.iter().map(|&byte| u32::from(byte)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert!(recognize("a.tar", &block, 1024).is_none());
+        assert!(recognize("a", &block, 1024).is_none());
+
+        // Bytes that add up to nothing beside an empty sum are no tar.
+        let mut block = [0; 512];
+        block[..8].copy_from_slice(b"\0asm\x01\0\0\0");
+        let sum: i32 = block.iter().map(|&byte| i32::from(byte as i8)).sum();
+        for at in 0..256 + sum {
+            block[200 + at as usize % 300] = block[200 + at as usize % 300].wrapping_sub(1);
+        }
+        assert_eq!(recognize("a", &block, 1024).unwrap().name, "wasm");
+        // Old writers added signed bytes, which can make nothing: the writer says so.
+        block[148..156].copy_from_slice(b"000000\0 ");
+        assert!(recognize("a", &block, 1024).is_none());
     }
 
     #[test]

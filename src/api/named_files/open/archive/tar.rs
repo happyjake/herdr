@@ -281,6 +281,9 @@ pub(crate) fn valid_header_prefix(prefix: &[u8]) -> bool {
 }
 
 fn check_header(header: &[u8; BLOCK as usize]) -> Parsed<()> {
+    if header[148..156] == [0; 8] {
+        return Err(Stop::Invalid);
+    }
     let expected = number(&header[148..156]).ok_or(Stop::Invalid)?;
     let unsigned: i128 = header[..148]
         .iter()
