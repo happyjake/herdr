@@ -57,6 +57,10 @@ mod release_notes;
 mod remote;
 mod render_prof;
 mod render_signal;
+// The command that uses it is wired last.
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod secret;
 mod selection;
 mod server;
 mod session;
