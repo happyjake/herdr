@@ -6,6 +6,8 @@ pub mod support;
 mod private_launcher;
 #[path = "live_handoff/private_pane.rs"]
 mod private_pane;
+#[path = "live_handoff/private_visibility.rs"]
+mod private_visibility;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
