@@ -732,9 +732,12 @@ impl App {
     }
 
     fn runtime_exit_action(&self, pane_id: crate::layout::PaneId) -> RuntimeExitAction {
-        let Some((_, pane_state)) = self.find_pane(pane_id) else {
+        let Some((ws_idx, pane_state)) = self.find_pane(pane_id) else {
             return RuntimeExitAction::ClosePane;
         };
+        if self.state.is_private(ws_idx) {
+            return RuntimeExitAction::ClosePane;
+        }
         let Some(terminal) = self.state.terminals.get(&pane_state.attached_terminal_id) else {
             return RuntimeExitAction::ClosePane;
         };
@@ -1425,11 +1428,7 @@ impl App {
                     Some(rigs) => {
                         responses::encode_success(request.id, ResponseResult::PrivateRigs { rigs })
                     }
-                    None => responses::encode_error(
-                        request.id,
-                        "private_unavailable",
-                        "Private launch is unavailable.",
-                    ),
+                    None => private_panes::unavailable(request.id),
                 };
             }
             Method::AutoClosePlan(_) => {

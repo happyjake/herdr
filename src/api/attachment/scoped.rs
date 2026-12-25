@@ -73,7 +73,7 @@ impl App {
             _ => None,
         };
         let private = if let Some(id) = target {
-            let Some((idx, _)) = self.parse_pane_id(id) else {
+            let Some((idx, _)) = self.parse_current_public_pane_id(id) else {
                 return super::super::server::error_response_json(
                     request.id,
                     "pane_not_found",

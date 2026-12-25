@@ -235,6 +235,7 @@ impl HeadlessServer {
                 | Method::TabClose(_)
                 | Method::TabCreate(_)
                 | Method::WorkspaceClose(_)
+                | Method::PaneSpawnPrivate(_)
                 | Method::WorkspaceCreate(_)
                 | Method::WorktreeCreate(_)
                 | Method::WorktreeOpen(_)
@@ -272,6 +273,7 @@ impl HeadlessServer {
                 | Method::TabMove(_)
                 | Method::TabRename(_)
                 | Method::WorkspaceClose(_)
+                | Method::PaneSpawnPrivate(_)
                 | Method::WorkspaceCreate(_)
                 | Method::WorkspaceFocus(_)
                 | Method::WorkspaceMove(_)
@@ -303,6 +305,7 @@ impl HeadlessServer {
                 | Method::TabCreate(_)
                 | Method::TabFocus(_)
                 | Method::WorkspaceClose(_)
+                | Method::PaneSpawnPrivate(_)
                 | Method::WorkspaceCreate(_)
                 | Method::WorkspaceFocus(_)
                 | Method::WorktreeCreate(_)
@@ -851,6 +854,7 @@ impl HeadlessServer {
         };
         let create_focus_requested = match &msg.request.method {
             api::schema::Method::WorkspaceCreate(params) => params.focus,
+            api::schema::Method::PaneSpawnPrivate(params) => params.focus,
             api::schema::Method::TabCreate(params) => params.focus,
             _ => false,
         };

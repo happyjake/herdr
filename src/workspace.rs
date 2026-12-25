@@ -367,7 +367,15 @@ impl Workspace {
         extra_env: Vec<(String, String)>,
         private_pane: Option<crate::api::private_panes::PrivatePane>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
-        let id = generate_workspace_id();
+        // Disk snapshots cannot reserve an old private handle after a restart.
+        // A longer handle keeps late requests out of the ordinary ID sequence.
+        let id = if private_pane.is_some() {
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+            format!("w{:032X}", u128::from_be_bytes(random))
+        } else {
+            generate_workspace_id()
+        };
         let mut launch_env = PaneLaunchEnv::from_extra(extra_env).with_identity(
             id.clone(),
             public_tab_id_for_number(&id, 1),

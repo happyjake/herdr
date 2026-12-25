@@ -15,7 +15,110 @@ fn ok(socket: &Path, method: &str, params: Value) -> Value {
     response["result"].clone()
 }
 
-pub(super) fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
+#[test]
+fn private_spawn_requires_a_launcher() {
+    let base = std::env::temp_dir().join(format!("priv-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let runtime = base.join("r");
+    let socket = runtime.join("s");
+    let home = base.to_str().unwrap();
+    let port = unused_local_port();
+    let ws_config = websocket_config(port, "local-test-token");
+    let mut server = spawn_server_with_config_and_env(
+        &base.join("config"),
+        &runtime,
+        &socket,
+        &ws_config,
+        &[
+            ("HOME", home),
+            ("TMPDIR", home),
+            ("PATH", "/usr/bin:/bin"),
+            ("XDG_STATE_HOME", home),
+            ("XDG_DATA_HOME", home),
+            ("XDG_CACHE_HOME", home),
+        ],
+    );
+    wait_for_api(&socket, Duration::from_secs(10));
+    let response = request(
+        &socket,
+        serde_json::json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"test","cwd":home}}),
+    );
+    assert_eq!(response["error"]["code"], "private_unavailable");
+    let launcher = base.join("launcher");
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nprintf '%s\\n' '{\"version\":1,\"rigs\":[]}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    write_config_everywhere(
+        &base.join("config"),
+        &format!("{ws_config}\n[private_panes]\nlauncher = {launcher:?}\n"),
+    );
+    assert_ok(request(
+        &socket,
+        serde_json::json!({"id":"reload","method":"server.reload_config","params":{}}),
+    ));
+    let inventory = request(
+        &socket,
+        serde_json::json!({"id":"rigs","method":"server.private_rigs","params":{}}),
+    );
+    let ping = request(
+        &socket,
+        serde_json::json!({"id":"ping","method":"ping","params":{}}),
+    );
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    wait_for_websocket_listener(address, Duration::from_secs(5));
+    let mut ws = websocket_connect(address, "local-test-token");
+    let ws_call = |ws: &mut WebSocket<TcpStream>, method: &str, params: Value| {
+        ws.send(Message::text(
+            json!({"id":"ws","method":method,"params":params}).to_string(),
+        ))
+        .unwrap();
+        let Message::Text(reply) = ws.read().unwrap() else {
+            panic!("missing reply")
+        };
+        serde_json::from_str::<Value>(reply.as_str()).unwrap()
+    };
+    assert_eq!(
+        ws_call(&mut ws, "server.private_rigs", json!({}))["result"],
+        inventory["result"]
+    );
+    let plan = json!({"argv":["/bin/cat"],"env":{},"stays":[]});
+    fs::write(
+        &launcher,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n", plan),
+    )
+    .unwrap();
+    let spawned = ws_call(
+        &mut ws,
+        "pane.spawn_private",
+        json!({"key":"test","cwd":base,"focus":true}),
+    );
+    let id = spawned["result"]["pane_id"].as_str().unwrap();
+    assert_eq!(
+        ok(&socket, "session.snapshot", json!({}))["snapshot"]["focused_pane_id"],
+        id
+    );
+    ok(&socket, "pane.close", json!({"pane_id":id}));
+    ws.close(None).unwrap();
+    check_rejected_launches(&socket, &launcher, &base);
+    assert_ok(request(
+        &socket,
+        serde_json::json!({"id":"stop","method":"server.stop","params":{}}),
+    ));
+    server.child.wait().unwrap();
+    drop(server);
+    fs::remove_dir_all(base).unwrap();
+    assert_eq!(
+        inventory["result"],
+        serde_json::json!({"type":"private_rigs","rigs":[]})
+    );
+    assert_eq!(ping["result"]["capabilities"]["private_panes"], true);
+}
+
+fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
     let before = ok(socket, "session.snapshot", json!({}))["snapshot"].clone();
     let place = base.join("rejected-place-mark");
     fs::create_dir(&place).unwrap();
@@ -93,6 +196,147 @@ fn disk_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         }
     }
     files
+}
+
+#[test]
+fn cold_start_reaps_an_orphan_and_leaves_its_upload_to_expire() {
+    let base = std::env::temp_dir().join(format!("c{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let launcher = base.join("launcher");
+    let plan = json!({"argv":["/bin/sh","-c","trap '' HUP; echo ready-for-restart; exec /bin/sleep 45"],"env":{},"stays":[]});
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n",
+            plan.to_string().replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = base.join("r");
+    let socket = runtime.join("s");
+    let config = format!("onboarding=false\n[private_panes]\nlauncher={launcher:?}\n");
+    let home = base.to_str().unwrap();
+    let start = || {
+        let server = spawn_server_with_config_and_env(
+            &base,
+            &runtime,
+            &socket,
+            &config,
+            &[
+                ("HOME", home),
+                ("TMPDIR", home),
+                ("PATH", "/usr/bin:/bin"),
+                ("XDG_STATE_HOME", home),
+                ("XDG_DATA_HOME", home),
+                ("XDG_CACHE_HOME", home),
+            ],
+        );
+        wait_for_api(&socket, Duration::from_secs(10));
+        server
+    };
+    let mut old = start();
+    let pane = ok(
+        &socket,
+        "pane.spawn_private",
+        json!({"key":"test","cwd":base}),
+    )["pane_id"]
+        .clone();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let read = ok(
+            &socket,
+            "pane.read",
+            json!({"pane_id":pane,"source":"recent"}),
+        );
+        if read["read"]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("ready-for-restart"))
+        {
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(30));
+    }
+    let folder = base
+        .join(format!("herdr-private-{}", unsafe { libc::geteuid() }))
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = fs::read_to_string(folder.join("leader")).unwrap();
+    let pid = record
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let upload = ok(
+        &socket,
+        "attachment.create",
+        json!({"for_pane":pane,"name":"file","bytes_b64":"eA=="}),
+    );
+    let file = PathBuf::from(upload["path"].as_str().unwrap());
+    let partial = ok(
+        &socket,
+        "attachment.begin",
+        json!({"for_pane":pane,"name":"unfinished","size":2}),
+    );
+    let old_pid = old.child.process_id().unwrap();
+    // Only the server owned by this test is stopped. Its child ignores the PTY hangup.
+    assert_eq!(unsafe { libc::kill(old_pid as i32, libc::SIGKILL) }, 0);
+    old.child.wait().unwrap();
+    drop(old);
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(folder.exists());
+    let mut replacement = start();
+    assert!(!folder.exists());
+    let until = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < until, "orphan process survived");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"x");
+    assert!(ok(&socket, "pane.list", json!({}))["panes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    ok(&socket, "workspace.create", json!({"cwd":base}));
+    assert_eq!(
+        call(
+            &socket,
+            "attachment.create",
+            json!({"for_pane":pane,"name":"old-target","bytes_b64":"eA=="})
+        )["error"]["code"],
+        "pane_not_found"
+    );
+    assert_eq!(
+        call(
+            &socket,
+            "attachment.commit",
+            json!({"upload_id":partial["upload_id"],"size":0})
+        )["error"]["code"],
+        "attachment_unknown_upload"
+    );
+    ok(&socket, "server.stop", json!({}));
+    replacement.child.wait().unwrap();
+    drop(replacement);
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let mut sweeping = start();
+    let until = Instant::now() + Duration::from_secs(5);
+    while file.exists() {
+        assert!(Instant::now() < until, "expired attachment survived");
+        thread::sleep(Duration::from_millis(30));
+    }
+    ok(&socket, "server.stop", json!({}));
+    sweeping.child.wait().unwrap();
+    drop(sweeping);
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
@@ -274,6 +518,23 @@ fn trace_arm(private: bool) {
     ok(&socket, "server.stop", json!({}));
     server.child.wait().unwrap();
     drop(server);
+    let opened = fs::read_to_string(config_dir.join("named-files.log")).unwrap_or_default();
+    assert_eq!(opened.contains("opened-mark-812"), !private);
+    let journal = fs::read_to_string(config_dir.join("logbook.jsonl")).unwrap();
+    let entries: Vec<_> = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| e["pane"] == pane)
+        .collect();
+    assert_eq!(entries.is_empty(), private);
+    if !private {
+        for kind in ["session_reported", "label_worn", "pane_closed"] {
+            assert!(
+                entries.iter().any(|e| e["type"] == kind),
+                "{kind}: {entries:?}"
+            );
+        }
+    }
     let files = disk_files(&home);
     assert!(files
         .iter()
@@ -457,6 +718,18 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         "pane.rename",
         json!({"pane_id":pane,"label":"handoff-label-23"}),
     );
+    let sibling = ok(
+        &socket,
+        "pane.spawn_private",
+        json!({"key":"rig","cwd":cwd}),
+    );
+    let sibling = &sibling["pane_id"];
+    let sibling_file = ok(
+        &socket,
+        "attachment.create",
+        json!({"for_pane":sibling,"name":"sibling","bytes_b64":"eA=="}),
+    );
+    let sibling_file = PathBuf::from(sibling_file["path"].as_str().unwrap());
     let _stop_replacement = StopTestServerOnDrop(socket.clone());
     let importer = base.join("importer");
     fs::write(
@@ -497,6 +770,14 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         json!({"upload_id":handle,"size":6}),
     );
     let committed = PathBuf::from(committed["path"].as_str().unwrap());
+    fs::remove_file(&launcher).unwrap();
+    assert!(ok(&socket, "ping", json!({}))["capabilities"]
+        .get("private_panes")
+        .is_none());
+    assert_eq!(
+        ok(&socket, "pane.get", json!({"pane_id":pane}))["pane"]["private"],
+        true
+    );
     assert_eq!(fs::read(&committed).unwrap(), b"abcdef");
     let begin = ok(
         &socket,
@@ -507,6 +788,24 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     ok(&socket, "pane.close", json!({"pane_id":pane}));
     assert!(!file.exists());
     assert!(!committed.exists());
+    assert_eq!(fs::read(&sibling_file).unwrap(), b"x");
+    ok(
+        &socket,
+        "pane.send_keys",
+        json!({"pane_id":sibling,"keys":["ctrl+d"]}),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while call(&socket, "pane.get", json!({"pane_id":sibling}))
+        .get("result")
+        .is_some()
+    {
+        assert!(
+            Instant::now() < until,
+            "a private command was replaced by another process"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(!sibling_file.exists());
     assert_eq!(
         call(
             &socket,

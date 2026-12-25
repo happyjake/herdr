@@ -2838,6 +2838,55 @@ async fn public_api_focus_replaces_every_client_shell_projection() {
     shutdown_test_runtimes(&mut server);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn focused_private_spawn_moves_the_attached_client_to_its_tab() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut server = test_headless_server();
+    server
+        .app
+        .state
+        .workspaces
+        .push(crate::workspace::Workspace::test_new("initial"));
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    let (writer, _control, _render) = test_client_writer();
+    server.handle_server_event(ServerEvent::ClientShellConnected {
+        surface_reuse: false,
+        surface_delta: false,
+        surface_scroll: false,
+        client_id: 9,
+        surface_cols: 80,
+        surface_rows: 24,
+        cell_width_px: 0,
+        cell_height_px: 0,
+        pixel_mouse: false,
+        direct_graphics: false,
+        endpoint_keybindings: false,
+        mouse_capture: false,
+        surface_active: true,
+        writer,
+    });
+    let cwd = std::env::temp_dir();
+    let program = cwd.join(format!("rig-{}", std::process::id()));
+    fs::write(&program,"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"argv\":[\"/bin/cat\"],\"env\":{},\"stays\":[]}'\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    server
+        .app
+        .private_launcher
+        .reload(&toml::from_str(&format!("launcher = {program:?}")).unwrap());
+    let (respond_to, rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        request:serde_json::from_value(serde_json::json!({"id":"spawn","method":"pane.spawn_private","params":{"key":"rig","cwd":cwd,"focus":true}})).unwrap(),
+        respond_to,response_write_complete:None,
+    });
+    let reply: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    let tab = reply["result"]["tab_id"].as_str().unwrap();
+    fs::remove_file(program).unwrap();
+    assert_eq!(server.shell_tab_id_for_client(9).as_deref(), Some(tab));
+    shutdown_test_runtimes(&mut server);
+}
+
 #[tokio::test]
 async fn client_shell_input_targets_runtime_without_server_shell_classification() {
     let mut server = test_headless_server();
