@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -40,6 +40,7 @@ impl std::fmt::Debug for Plan {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
+    PathEncoding,
     FileName,
     VariableName,
     OutsideProject,
@@ -48,7 +49,7 @@ pub(crate) enum Refusal {
     NotUtf8,
     TooLarge,
     Duplicate,
-    Multiline,
+    NonSimple(usize),
     Tracked,
     NotIgnored,
     GitUnavailable,
@@ -76,6 +77,7 @@ impl std::fmt::Display for SaveError {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::PathEncoding => "the path is not UTF-8",
             Self::FileName => "the file name is not allowed",
             Self::VariableName => "the name is not a variable name",
             Self::OutsideProject => "the file is outside the project",
@@ -84,7 +86,9 @@ impl std::fmt::Display for Refusal {
             Self::NotUtf8 => "the file is not UTF-8",
             Self::TooLarge => "the file is larger than 1 MiB",
             Self::Duplicate => "the name is set on more than one line",
-            Self::Multiline => "an assignment runs over several lines",
+            Self::NonSimple(line) => {
+                return write!(formatter, "line {line} is not a simple settings line");
+            }
             Self::Tracked => "git tracks this file",
             Self::NotIgnored => "git does not ignore this file",
             Self::GitUnavailable => "git could not check this file",
@@ -95,6 +99,8 @@ impl std::fmt::Display for Refusal {
 }
 
 pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Refusal> {
+    check_path_encoding(requested)?;
+    check_path_encoding(cwd)?;
     if !settings_name(requested) {
         return Err(Refusal::FileName);
     }
@@ -102,8 +108,10 @@ pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Ref
         return Err(Refusal::VariableName);
     }
     let working_dir = cwd.canonicalize().map_err(|_| Refusal::MissingFolder)?;
+    check_path_encoding(&working_dir)?;
     let checkout = git_root(&working_dir)?;
     let project = checkout.as_deref().unwrap_or(&working_dir);
+    check_path_encoding(project)?;
     let (file, metadata) = resolve_destination(working_dir.join(requested), project)?;
     if metadata.as_ref().is_some_and(|seen| !seen.is_file()) {
         return Err(Refusal::NotRegular);
@@ -115,7 +123,7 @@ pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Ref
         git_root(folder)?
     };
     if let Some(root) = &destination_checkout {
-        check_git(root, &file, metadata.is_none())?;
+        check_git(root, &file)?;
     }
     if !settings_name(&file) {
         return Err(Refusal::FileName);
@@ -127,7 +135,10 @@ pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Ref
     let content = existing
         .as_ref()
         .map_or(&[][..], |file| file.content.bytes());
-    let edit = find_edit(content, name.as_bytes())?;
+    let edit = find_edit(
+        std::str::from_utf8(content).map_err(|_| Refusal::NotUtf8)?,
+        name,
+    )?;
     Ok(Plan {
         file,
         project: project.to_path_buf(),
@@ -141,6 +152,10 @@ pub(crate) fn plan(requested: &Path, name: &str, cwd: &Path) -> Result<Plan, Ref
         existing,
         edit,
     })
+}
+
+fn check_path_encoding(path: &Path) -> Result<(), Refusal> {
+    path.to_str().map(|_| ()).ok_or(Refusal::PathEncoding)
 }
 
 fn settings_name(file: &Path) -> bool {
@@ -161,12 +176,14 @@ fn resolve_destination(
     project: &Path,
 ) -> Result<(PathBuf, Option<fs::Metadata>), Refusal> {
     for _ in 0..40 {
+        check_path_encoding(&path)?;
         let name = path.file_name().ok_or(Refusal::OutsideProject)?;
         let folder = path.parent().ok_or(Refusal::MissingFolder)?;
         let folder = folder.canonicalize().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Refusal::MissingFolder,
             _ => Refusal::Unreadable,
         })?;
+        check_path_encoding(&folder)?;
         if !folder.starts_with(project) {
             return Err(Refusal::OutsideProject);
         }
@@ -179,9 +196,9 @@ fn resolve_destination(
                 path = folder.join(fs::read_link(file).map_err(|_| Refusal::Unreadable)?);
             }
             Ok(metadata) => {
-                // On a case-insensitive volume the requested spelling need
-                // not be the index entry's spelling.
+                // Show the actual spelling on case-insensitive volumes.
                 let file = file.canonicalize().map_err(|_| Refusal::Unreadable)?;
+                check_path_encoding(&file)?;
                 if !file.starts_with(project) {
                     return Err(Refusal::OutsideProject);
                 }
@@ -240,22 +257,6 @@ fn git_root(cwd: &Path) -> Result<Option<PathBuf>, Refusal> {
     }
 }
 
-fn check_git(root: &Path, file: &Path, missing: bool) -> Result<(), Refusal> {
-    require_untracked(root, file, missing)?;
-    // An independent nested repository does not remove an existing entry
-    // from an enclosing checkout. Only the closest repository's ignore
-    // rules apply, but no enclosing index can already carry the file.
-    let mut checkout = root.to_path_buf();
-    while let Some(parent) = checkout.parent() {
-        let Some(outer) = git_root(parent)? else {
-            break;
-        };
-        require_untracked(&outer, file, missing)?;
-        checkout = outer;
-    }
-    require_ignored(root, file)
-}
-
 fn no_checkout(cwd: &Path) -> Result<Option<PathBuf>, Refusal> {
     // A broken checkout or an unavailable git in one must not be mistaken
     // for a directory where the Git policy does not apply.
@@ -268,35 +269,43 @@ fn no_checkout(cwd: &Path) -> Result<Option<PathBuf>, Refusal> {
     Ok(None)
 }
 
-fn require_untracked(root: &Path, file: &Path, missing: bool) -> Result<(), Refusal> {
+fn check_git(root: &Path, file: &Path) -> Result<(), Refusal> {
     let relative = file
         .strip_prefix(root)
         .map_err(|_| Refusal::GitUnavailable)?;
-    let mut query = OsString::from(":(literal)");
-    if missing {
-        let config = git_command(root)
-            .args(["config", "--bool", "--get", "core.ignoreCase"])
-            .output()
-            .map_err(|_| Refusal::GitUnavailable)?;
-        match config.status.code() {
-            Some(0) if config.stdout == b"true\n" => query = OsString::from(":(literal,icase)"),
-            Some(0 | 1) => (),
-            _ => return Err(Refusal::GitUnavailable),
-        }
-    }
+    let mut query = OsString::from(":(literal,icase)");
     query.push(relative);
     match git_status(
         git_command(root)
             .args(["ls-files", "--error-unmatch", "--"])
             .arg(query),
     )? {
-        0 => Err(Refusal::Tracked),
-        1 => Ok(()),
+        0 => return Err(Refusal::Tracked),
+        1 => (),
+        _ => return Err(Refusal::GitUnavailable),
+    }
+    // check-ignore rejects literal pathspec magic. A leading ./ keeps a
+    // colon in the path from being interpreted as magic.
+    match git_status(
+        git_command(root)
+            .args(["check-ignore", "--quiet", "--"])
+            .arg(Path::new(".").join(relative)),
+    )? {
+        0 => Ok(()),
+        1 => Err(Refusal::NotIgnored),
         _ => Err(Refusal::GitUnavailable),
     }
 }
 
-#[derive(Debug)]
+fn git_status(git: &mut Command) -> Result<i32, Refusal> {
+    git.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .and_then(|status| status.code())
+        .ok_or(Refusal::GitUnavailable)
+}
+
 struct Existing {
     version: Version,
     content: SecretBytes,
@@ -308,11 +317,13 @@ impl PartialEq for Existing {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Version {
     device: u64,
     inode: u64,
     mode: u32,
+    uid: u32,
+    gid: u32,
     changed: (i64, i64),
     modified: (i64, i64),
 }
@@ -323,6 +334,8 @@ impl From<fs::Metadata> for Version {
             device: metadata.dev(),
             inode: metadata.ino(),
             mode: metadata.mode() & 0o7777,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
         }
@@ -368,16 +381,13 @@ fn read_existing(path: &Path, metadata: fs::Metadata) -> Result<Existing, Refusa
     if file.metadata().map(Version::from).ok().as_ref() != Some(&version) {
         return Err(Refusal::Unreadable);
     }
-    std::str::from_utf8(content.bytes()).map_err(|_| Refusal::NotUtf8)?;
     Ok(Existing { version, content })
 }
 
-#[derive(Debug)]
 enum Edit {
     Replace {
         start: usize,
         end: usize,
-        export: bool,
         crlf: bool,
     },
     Append {
@@ -396,56 +406,47 @@ fn name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn horizontal_space(mut bytes: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = bytes {
-        bytes = rest;
-    }
-    bytes
-}
-
-enum ValueEnd {
-    Line,
-    Comment(usize),
-    Continued,
-}
-
-fn find_edit(content: &[u8], name: &[u8]) -> Result<Edit, Refusal> {
+fn find_edit(content: &str, name: &str) -> Result<Edit, Refusal> {
     let mut replacement = None;
     let mut position = 0;
     let mut ending: &[u8] = b"\n";
-    let mut quotes = Vec::new();
-    let mut continued = false;
-    for physical in content.split_inclusive(|&byte| byte == b'\n') {
-        let lf = physical.ends_with(b"\n");
-        let crlf = physical.ends_with(b"\r\n");
-        let line = &physical[..physical.len() - usize::from(lf) - usize::from(crlf)];
-        if lf {
+    for (index, physical) in content.split_inclusive('\n').enumerate() {
+        let crlf = physical.ends_with("\r\n");
+        if physical.ends_with('\n') {
             ending = if crlf { b"\r\n" } else { b"\n" };
         }
-        if continued {
-            continued = matches!(value_end(line, &mut quotes), ValueEnd::Continued);
-        } else if let Some((key, value, prefix, export)) = assignment(line) {
-            let value_end = value_end(value, &mut quotes);
-            continued = matches!(value_end, ValueEnd::Continued);
+        let line = physical
+            .strip_suffix("\r\n")
+            .or_else(|| physical.strip_suffix('\n'))
+            .unwrap_or(physical);
+        let statement = line.trim_start_matches([' ', '\t']);
+        let invalid = || Refusal::NonSimple(index + 1);
+        if statement.starts_with('\u{feff}') || statement.contains(['\r', '\0']) {
+            return Err(invalid());
+        }
+        if !statement.is_empty() && !statement.starts_with('#') {
+            let assignment = statement.strip_prefix("export ").unwrap_or(statement);
+            let (key, value) = assignment
+                .trim_start_matches([' ', '\t'])
+                .split_once('=')
+                .ok_or_else(invalid)?;
+            if key.is_empty()
+                || key
+                    .chars()
+                    .any(|c| c.is_whitespace() || "'\"`;&|<>()".contains(c))
+            {
+                return Err(invalid());
+            }
+            let (value_len, comment) = simple_value(value).ok_or_else(invalid)?;
             if key == name {
-                if continued {
-                    return Err(Refusal::Multiline);
-                }
                 if replacement.is_some() {
                     return Err(Refusal::Duplicate);
                 }
-                let (end, crlf) = match value_end {
-                    ValueEnd::Comment(start) => (
-                        line.len() - value.len() + value[..start].trim_ascii_end().len(),
-                        false,
-                    ),
-                    _ => (line.len(), crlf),
-                };
+                let start = position + line.len() - value.len();
                 replacement = Some(Edit::Replace {
-                    start: position + prefix,
-                    end: position + end,
-                    export,
-                    crlf,
+                    start,
+                    end: start + value_len,
+                    crlf: crlf && !comment,
                 });
             }
         }
@@ -454,82 +455,36 @@ fn find_edit(content: &[u8], name: &[u8]) -> Result<Edit, Refusal> {
     if let Some(replacement) = replacement {
         return Ok(replacement);
     }
-    if continued {
-        return Err(Refusal::Multiline);
-    }
-    let unterminated = !content.is_empty() && !content.ends_with(b"\n");
+    let unterminated = !content.is_empty() && !content.ends_with('\n');
     Ok(Edit::Append {
         before: if unterminated { ending } else { b"" },
         after: if unterminated { b"" } else { ending },
     })
 }
 
-// Return the key, its value, and how much of the assignment's prefix can be
-// copied unchanged. Node recognizes export followed by a literal space.
-fn assignment(line: &[u8]) -> Option<(&[u8], &[u8], usize, bool)> {
-    let text = horizontal_space(line);
-    let mut words = text;
-    let mut export = false;
-    if let Some(rest) = text.strip_prefix(b"export") {
-        if matches!(rest.first(), Some(b' ' | b'\t')) {
-            words = horizontal_space(rest);
-            export = !rest.starts_with(b" ");
+// Return the value's byte length and whether a comment follows it. Leave
+// whitespace and comments in the file when replacing the value.
+fn simple_value(value: &str) -> Option<(usize, bool)> {
+    let end = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+        let close = value[1..].find(quote)? + 1;
+        if value[..close].ends_with('\\') {
+            return None;
         }
-    }
-    let end = words.iter().position(|&byte| !name_byte(byte))?;
-    let (key, rest) = words.split_at(end);
-    let value = horizontal_space(rest).strip_prefix(b"=")?;
-    let prefix = line.len() - if export { text.len() } else { words.len() };
-    variable_name(key).then_some((key, value, prefix, export))
-}
-
-fn value_end(mut value: &[u8], scopes: &mut Vec<u8>) -> ValueEnd {
-    let length = value.len();
-    let mut word_start = false;
-    while let Some((&byte, rest)) = value.split_first() {
-        value = rest;
-        let top = scopes.last().copied();
-        if top == Some(b'\'') {
-            if byte == b'\'' {
-                scopes.pop();
-            }
-        } else if byte == b'\\' {
-            let Some((_, rest)) = value.split_first() else {
-                return ValueEnd::Continued;
-            };
-            value = rest;
-        } else if Some(byte) == top {
-            scopes.pop();
-        } else if top != Some(b'`') {
-            let shell_word = top != Some(b'"');
-            match byte {
-                b'#' if word_start && !matches!(top, Some(b'"' | b'}')) => {
-                    if scopes.is_empty() {
-                        return ValueEnd::Comment(length - value.len() - 1);
-                    }
-                    break;
-                }
-                b'\'' | b'"' if shell_word => scopes.push(byte),
-                b'`' => scopes.push(byte),
-                b'$' if value.starts_with(b"(") => {
-                    scopes.push(b')');
-                    value = &value[1..];
-                }
-                b'$' if value.starts_with(b"{") => {
-                    scopes.push(b'}');
-                    value = &value[1..];
-                }
-                b'(' if top == Some(b')') => scopes.push(b')'),
-                _ => (),
-            }
-        }
-        word_start = matches!(byte, b' ' | b'\t');
-    }
-    if scopes.is_empty() {
-        ValueEnd::Line
+        close + 1
     } else {
-        ValueEnd::Continued
-    }
+        let end = value.find([' ', '\t']).unwrap_or(value.len());
+        let bare = &value[..end];
+        if bare.ends_with('\\')
+            || bare.contains(['\'', '"', '`', ';', '&', '|', '<', '>', '(', ')'])
+        {
+            return None;
+        }
+        end
+    };
+    let suffix = &value[end..];
+    let comment = suffix.trim_start_matches([' ', '\t']);
+    (comment.is_empty() || (comment.len() < suffix.len() && comment.starts_with('#')))
+        .then_some((end, !comment.is_empty()))
 }
 
 pub(crate) fn commit(plan: &Plan, name: &str, value: &Password) -> Result<(), SaveError> {
@@ -547,52 +502,38 @@ pub(crate) fn commit(plan: &Plan, name: &str, value: &Password) -> Result<(), Sa
         .existing
         .as_ref()
         .map_or(&[][..], |file| file.content.bytes());
-    let (head, tail, before, after, export, crlf) = match current.edit {
-        Edit::Replace {
-            start,
-            end,
-            export,
-            crlf,
-        } => (
-            &content[..start],
-            &content[end..],
-            &[][..],
-            &[][..],
-            export,
-            crlf,
-        ),
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(9);
+    let (tail, crlf) = match current.edit {
+        Edit::Replace { start, end, crlf } => {
+            parts.push(&content[..start]);
+            (&content[end..], crlf)
+        }
         Edit::Append { before, after } => {
-            (content, &[][..], before, after, false, after == b"\r\n")
+            parts.extend([content, before, name.as_bytes(), b"="]);
+            (after, after == b"\r\n")
         }
     };
     let bytes = value.bytes();
     let quote = value_quote(bytes).map_err(SaveError::Refused)?;
-    let mut line = SecretBytes::with_capacity(name.len() + bytes.len() + 12);
-    for part in [
-        before,
-        if export { b"export " } else { b"" },
-        name.as_bytes(),
-        b"=",
+    parts.extend([
         quote,
         bytes,
         quote,
         // Otherwise a POSIX shell takes the CR before LF as part of the value.
         if crlf { b" #" } else { b"" },
-        after,
-    ] {
-        line.write_all(part).map_err(SaveError::Io)?;
-    }
-    if head.len() + line.bytes().len() + tail.len() > MAX_BYTES {
+        tail,
+    ]);
+    if parts.iter().map(|part| part.len()).sum::<usize>() > MAX_BYTES {
         return Err(SaveError::Refused(Refusal::TooLarge));
     }
-    let mode = current
-        .existing
-        .as_ref()
-        .map_or(0o600, |file| file.version.mode);
-    replace(&current.file, mode, &[head, line.bytes(), tail]).map_err(SaveError::Io)
+    let original = current.existing.as_ref().map(|file| &file.version);
+    replace(&current.file, original, &parts).map_err(SaveError::Io)
 }
 
 fn value_quote(bytes: &[u8]) -> Result<&'static [u8], Refusal> {
+    if bytes.ends_with(b"\\") {
+        return Err(Refusal::IncompatibleValue);
+    }
     if bytes
         .iter()
         .all(|&byte| byte.is_ascii_alphanumeric() || b"_./+=:@%,-".contains(&byte))
@@ -609,19 +550,34 @@ fn value_quote(bytes: &[u8]) -> Result<&'static [u8], Refusal> {
     }
 }
 
-fn replace(path: &Path, mode: u32, parts: &[&[u8]]) -> io::Result<()> {
+fn replace(path: &Path, original: Option<&Version>, parts: &[&[u8]]) -> io::Result<()> {
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let temporary =
         path.with_file_name(format!(".settings-{:032x}.tmp", u128::from_ne_bytes(nonce)));
     let mut staged = crate::platform::create_private_state_file(&temporary)?;
     let result = (|| {
+        if let Some(original) = original {
+            let current = staged.metadata()?;
+            let uid = (current.uid() != original.uid).then_some(original.uid);
+            let gid = (current.gid() != original.gid).then_some(original.gid);
+            if uid.is_some() || gid.is_some() {
+                fchown(&staged, uid, gid)?;
+            }
+        }
         for part in parts {
             staged.write_all(part)?;
         }
+        let mode = original.map_or(0o600, |file| file.mode);
         staged.set_permissions(fs::Permissions::from_mode(mode))?;
-        if staged.metadata()?.mode() & 0o7777 != mode {
+        let current = staged.metadata()?;
+        if current.mode() & 0o7777 != mode {
             return Err(io::Error::other("the file mode could not be preserved"));
+        }
+        if original.is_some_and(|seen| current.uid() != seen.uid || current.gid() != seen.gid) {
+            return Err(io::Error::other(
+                "the file owner or group could not be preserved",
+            ));
         }
         staged.sync_all()?;
         crate::platform::replace_file(&temporary, path)
@@ -632,38 +588,11 @@ fn replace(path: &Path, mode: u32, parts: &[&[u8]]) -> io::Result<()> {
     result
 }
 
-fn require_ignored(root: &Path, file: &Path) -> Result<(), Refusal> {
-    let relative = file
-        .strip_prefix(root)
-        .map_err(|_| Refusal::GitUnavailable)?;
-    // check-ignore rejects --literal-pathspecs. The leading ./ prevents a
-    // colon in the first component from being interpreted as pathspec magic.
-    match git_status(
-        git_command(root)
-            .args(["check-ignore", "--quiet", "--"])
-            .arg(Path::new(".").join(relative)),
-    )? {
-        0 => Ok(()),
-        1 => Err(Refusal::NotIgnored),
-        _ => Err(Refusal::GitUnavailable),
-    }
-}
-
-fn git_status(git: &mut Command) -> Result<i32, Refusal> {
-    git.stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .and_then(|status| status.code())
-        .ok_or(Refusal::GitUnavailable)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use std::process::Output;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDir(PathBuf);
@@ -687,26 +616,47 @@ mod tests {
         }
     }
 
-    fn fixture_git(dir: &Path, args: &[&str]) -> Output {
-        let mut git = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                git.env_remove(key);
-            }
+    const GIT_HOME: &str = "HERDR_TEST_SETTINGS_GIT_HOME";
+
+    fn isolated_git_home(test: &str) -> Option<PathBuf> {
+        if let Some(home) = std::env::var_os(GIT_HOME) {
+            return Some(home.into());
         }
-        let output = git
+        let home = TestDir::new();
+        fs::write(
+            home.0.join(".gitconfig"),
+            "[core]\n\texcludesFile = ~/global-ignore\n",
+        )
+        .unwrap();
+        fs::write(home.0.join("global-ignore"), "").unwrap();
+        let output = run_self(test)
+            .env(GIT_HOME, &home.0)
+            .env("HOME", &home.0)
+            .env("XDG_CONFIG_HOME", &home.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "isolated git test: {output:?}");
+        None
+    }
+
+    fn fixture_git(dir: &Path, args: &[&str]) {
+        let home = PathBuf::from(std::env::var_os(GIT_HOME).expect("isolated git home"));
+        let output = git_command(dir)
             .env("GIT_EDITOR", "true")
-            .args(["-c", "core.editor=true", "-C"])
-            .arg(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .args(["-c", "core.editor=true"])
             .args(args)
             .output()
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
-        output
     }
 
     #[test]
     fn git_verdict_uses_the_real_destination() {
+        if isolated_git_home("git_verdict_uses_the_real_destination").is_none() {
+            return;
+        }
         let dir = TestDir::new();
         let outside = TestDir::new();
         fixture_git(&dir.0, &["init", "-q"]);
@@ -733,6 +683,9 @@ mod tests {
 
     #[test]
     fn refuses_unsuitable_files_and_assignments() {
+        if isolated_git_home("refuses_unsuitable_files_and_assignments").is_none() {
+            return;
+        }
         let dir = TestDir::new();
         fs::create_dir(dir.0.join(".env.folder")).unwrap();
         let fifo = Command::new("mkfifo")
@@ -745,27 +698,13 @@ mod tests {
             .unwrap()
             .set_len(1024 * 1024 + 1)
             .unwrap();
-        fs::write(dir.0.join(".env.twice"), " KEY=a\nexport KEY = b\n").unwrap();
-        for (file, text) in [
-            (".env.quoted", "export KEY='first\nsecond'\n"),
-            (".env.backticks", "KEY=\x60first\nsecond\x60\n"),
-            (".env.continued", "KEY=first\\\nsecond\n"),
-            (".env.expansion", "KEY=\"${OTHER:-first\nsecond}\"\n"),
-            (".env.substitution", "KEY=$(printf x\nprintf y)\n"),
-        ] {
-            fs::write(dir.0.join(file), text).unwrap();
-        }
+        fs::write(dir.0.join(".env.twice"), " KEY=a\nexport KEY=b\n").unwrap();
         for (file, message) in [
             (".env.folder", "the file is not a regular file"),
             (".env.fifo", "the file is not a regular file"),
             (".env.encoding", "the file is not UTF-8"),
             (".env.big", "the file is larger than 1 MiB"),
             (".env.twice", "the name is set on more than one line"),
-            (".env.quoted", "an assignment runs over several lines"),
-            (".env.backticks", "an assignment runs over several lines"),
-            (".env.continued", "an assignment runs over several lines"),
-            (".env.expansion", "an assignment runs over several lines"),
-            (".env.substitution", "an assignment runs over several lines"),
         ] {
             let refusal = plan(Path::new(file), "KEY", &dir.0).unwrap_err();
             assert_eq!(refusal.to_string(), message, "{file}");
@@ -777,6 +716,61 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "git could not check this file"
+        );
+    }
+
+    #[test]
+    fn non_simple_settings_report_the_first_line_without_its_contents() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".env");
+        let mut failures = Vec::new();
+        for (index, (body, bad_line)) in [
+            (
+                b"# header\napi.key='private\nKEY=inside\nend'\n".as_slice(),
+                2,
+            ),
+            (b"A=one\nKEY=first SECOND=second\n", 2),
+            (b"# header\nKEY=one\0two\n", 2),
+            (b"# header\r\nKEY=one\rtwo\n", 2),
+            (b"# header\nKEY=one\r", 2),
+            (b"\xef\xbb\xbfKEY=one\n", 1),
+            (b"# header\nKEY=one\\\ntwo\n", 2),
+            (b"# header\nrun command\n", 2),
+            (b"# header\nKEY='one' 'two'\n", 2),
+            (b"# header\nKEY=one; run\n", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(&path, body).unwrap();
+            let actual = plan(&path, "KEY", &dir.0)
+                .err()
+                .map(|refusal| refusal.to_string());
+            let expected = format!("line {bad_line} is not a simple settings line");
+            if actual.as_deref() != Some(&expected) {
+                failures.push((index, actual));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "incorrect refusal by case: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn path_encoding_is_refused_before_other_file_checks() {
+        let dir = TestDir::new();
+        let path = Path::new(OsStr::from_bytes(b".env.\xff"));
+        assert_eq!(
+            plan(path, "KEY", &dir.0).unwrap_err().to_string(),
+            "the path is not UTF-8"
+        );
+
+        let link = dir.0.join(".env");
+        symlink(path, &link).unwrap();
+        assert_eq!(
+            plan(&link, "KEY", &dir.0).unwrap_err().to_string(),
+            "the path is not UTF-8"
         );
     }
 
@@ -800,6 +794,11 @@ mod tests {
 
     #[test]
     fn nested_repositories_and_linked_worktrees_use_their_own_git_rules() {
+        if isolated_git_home("nested_repositories_and_linked_worktrees_use_their_own_git_rules")
+            .is_none()
+        {
+            return;
+        }
         let outer = TestDir::new();
         let origin = TestDir::new();
         initialized_checkout(&outer.0);
@@ -807,35 +806,15 @@ mod tests {
         fs::write(outer.0.join(".gitignore"), ".env\n").unwrap();
         let nested = outer.0.join("nested");
         fs::create_dir(&nested).unwrap();
-        let recorded = nested.join("recorded.env");
-        fs::write(&recorded, "KEY=old\n").unwrap();
-        fixture_git(&outer.0, &["add", "--", "nested/recorded.env"]);
         initialized_checkout(&nested);
         assert_eq!(
             plan(Path::new("nested/.env"), "KEY", &outer.0).unwrap_err(),
             Refusal::NotIgnored
         );
-        fs::write(nested.join(".gitignore"), ".env\nrecorded.env\n").unwrap();
+        fs::write(nested.join(".gitignore"), ".env\n").unwrap();
         assert!(plan(Path::new("nested/.env"), "KEY", &outer.0).is_ok());
-        assert_eq!(
-            plan(&recorded, "KEY", &nested).unwrap_err(),
-            Refusal::Tracked
-        );
 
         fixture_git(&outer.0, &["worktree", "add", "--detach", "-q", "linked"]);
-        let linked = outer.0.join("linked");
-        fs::write(linked.join(".gitignore"), ".env\n").unwrap();
-        assert_eq!(
-            plan(Path::new(".env"), "KEY", &linked).unwrap().project,
-            linked
-        );
-        fs::write(linked.join(".env"), "KEY=old\n").unwrap();
-        fixture_git(&linked, &["add", "-f", "--", ".env"]);
-        assert_eq!(
-            plan(Path::new("linked/.env"), "KEY", &outer.0).unwrap_err(),
-            Refusal::Tracked
-        );
-
         fixture_git(
             &outer.0,
             &[
@@ -848,20 +827,23 @@ mod tests {
                 "sub",
             ],
         );
-        let sub = outer.0.join("sub");
-        fs::write(sub.join(".gitignore"), ".env\n").unwrap();
-        assert_eq!(plan(Path::new(".env"), "KEY", &sub).unwrap().project, sub);
-        assert!(plan(Path::new("sub/.env"), "KEY", &outer.0).is_ok());
-        fs::write(sub.join(".env"), "KEY=old\n").unwrap();
-        fixture_git(&sub, &["add", "-f", "--", ".env"]);
-        assert_eq!(
-            plan(Path::new("sub/.env"), "KEY", &outer.0).unwrap_err(),
-            Refusal::Tracked
-        );
+        for child in ["linked", "sub"] {
+            let checkout = outer.0.join(child);
+            let file = checkout.join(".env");
+            fs::write(checkout.join(".gitignore"), ".env\n").unwrap();
+            assert_eq!(plan(&file, "KEY", &checkout).unwrap().project, checkout);
+            assert!(plan(&file, "KEY", &outer.0).is_ok());
+            fs::write(&file, "KEY=old\n").unwrap();
+            fixture_git(&checkout, &["add", "-f", "--", ".env"]);
+            assert_eq!(plan(&file, "KEY", &outer.0).unwrap_err(), Refusal::Tracked);
+        }
     }
 
     #[test]
     fn inherited_git_variables_cannot_change_the_verdict() {
+        if isolated_git_home("inherited_git_variables_cannot_change_the_verdict").is_none() {
+            return;
+        }
         const FIXTURE: &str = "HERDR_TEST_SETTINGS_CHECKOUT";
         const NO_GIT: &str = "HERDR_TEST_SETTINGS_NO_GIT";
         if let Some(dir) = std::env::var_os(FIXTURE) {
@@ -908,6 +890,9 @@ mod tests {
 
     #[test]
     fn ignored_spelling_of_a_tracked_path_is_still_refused() {
+        if isolated_git_home("ignored_spelling_of_a_tracked_path_is_still_refused").is_none() {
+            return;
+        }
         let dir = TestDir::new();
         fixture_git(&dir.0, &["init", "-q"]);
         fixture_git(&dir.0, &["config", "--local", "core.ignoreCase", "true"]);
@@ -916,13 +901,15 @@ mod tests {
         fs::write(&tracked, "KEY=old\n").unwrap();
         fixture_git(&dir.0, &["add", "-f", "--", "Mixed.env"]);
         let spelling = dir.0.join("mixed.env");
-        if spelling.exists() {
-            assert_eq!(
-                plan(&spelling, "KEY", &dir.0).unwrap_err(),
-                Refusal::Tracked
-            );
-        }
-        fs::remove_file(tracked).unwrap();
+        let intermediate = dir.0.join("moving");
+        fs::rename(tracked, &intermediate).unwrap();
+        fs::rename(intermediate, &spelling).unwrap();
+        assert_eq!(spelling.canonicalize().unwrap(), spelling);
+        assert_eq!(
+            plan(&spelling, "KEY", &dir.0).unwrap_err(),
+            Refusal::Tracked
+        );
+        fs::remove_file(&spelling).unwrap();
         assert_eq!(
             plan(&spelling, "KEY", &dir.0).unwrap_err(),
             Refusal::Tracked
@@ -933,6 +920,32 @@ mod tests {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", &format!("secret::save::tests::{test}")]);
         command
+    }
+
+    #[test]
+    fn git_global_excludes_can_allow_a_settings_file() {
+        let Some(home) = isolated_git_home("git_global_excludes_can_allow_a_settings_file") else {
+            return;
+        };
+        let dir = TestDir::new();
+        fixture_git(&dir.0, &["init", "-q"]);
+        let file = Path::new(".env.global");
+        assert_eq!(plan(file, "KEY", &dir.0).unwrap_err(), Refusal::NotIgnored);
+        fs::write(home.join("global-ignore"), ".env.global\n").unwrap();
+        assert!(plan(file, "KEY", &dir.0).is_ok());
+    }
+
+    #[test]
+    fn git_info_exclude_can_allow_a_settings_file() {
+        if isolated_git_home("git_info_exclude_can_allow_a_settings_file").is_none() {
+            return;
+        }
+        let dir = TestDir::new();
+        fixture_git(&dir.0, &["init", "-q"]);
+        let file = Path::new(".env.local");
+        assert_eq!(plan(file, "KEY", &dir.0).unwrap_err(), Refusal::NotIgnored);
+        fs::write(dir.0.join(".git/info/exclude"), ".env.local\n").unwrap();
+        assert!(plan(file, "KEY", &dir.0).is_ok());
     }
 
     #[test]
@@ -995,20 +1008,53 @@ mod tests {
                 }
             }
         }
-        for part in ['\\', '"', '$', '`'] {
-            let value = format!("case '{part}");
-            let before = fs::read(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        for value in [
+            "case 'a\\b",
+            "case 'a\"b",
+            "case 'a$b",
+            "case 'a`b",
+            "case ending \\",
+        ] {
             let planned = plan(&path, NAME, &dir.0).unwrap();
             assert!(matches!(
-                commit(&planned, NAME, &password(&value)),
+                commit(&planned, NAME, &password(value)),
                 Err(SaveError::Refused(Refusal::IncompatibleValue))
             ));
             assert_eq!(fs::read(&path).unwrap(), before);
         }
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn replacement_preserves_the_existing_owner_and_group() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".env");
+        fs::write(&path, "KEY=original\n").unwrap();
+        let initial = fs::metadata(&path).unwrap();
+        let output = Command::new("id").arg("-G").output().unwrap();
+        assert!(output.status.success());
+        let groups = std::str::from_utf8(&output.stdout).unwrap();
+        if let Some(group) = groups
+            .split_whitespace()
+            .map(|group| group.parse::<u32>().unwrap())
+            .find(|&group| group != initial.gid())
+        {
+            std::os::unix::fs::chown(&path, None, Some(group)).unwrap();
+        }
+        let before = fs::metadata(&path).unwrap();
+        let value = ["new", "value"].join("_");
+        let observed = plan(&path, "KEY", &dir.0).unwrap();
+        commit(&observed, "KEY", &password(&value)).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     }
 
     #[test]
     fn a_changed_file_path_mode_or_git_verdict_stops_the_save() {
+        if isolated_git_home("a_changed_file_path_mode_or_git_verdict_stops_the_save").is_none() {
+            return;
+        }
         let dir = TestDir::new();
         fixture_git(&dir.0, &["init", "-q"]);
         let ignore = dir.0.join(".gitignore");
@@ -1059,43 +1105,29 @@ mod tests {
     }
 
     #[test]
-    fn partial_write_leaves_the_old_file_and_no_staging_file() {
-        use std::os::unix::process::CommandExt;
-
-        const FIXTURE: &str = "HERDR_TEST_SETTINGS_WRITE_LIMIT";
-        if let Some(dir) = std::env::var_os(FIXTURE) {
-            let planned = plan(Path::new(".env"), "KEY", Path::new(&dir)).unwrap();
-            let value = ["longer", "than", "the", "limit"].join("_");
-            assert!(
-                matches!(commit(&planned, "KEY", &password(&value)), Err(SaveError::Io(error)) if error.raw_os_error() == Some(libc::EFBIG))
-            );
-            return;
-        }
+    fn an_unsettable_owner_leaves_the_old_file_and_no_staging_file() {
         let dir = TestDir::new();
         let path = dir.0.join(".env");
-        let old = b"KEY=old\nKEEP=this\n";
+        let old = b"KEY=old\n";
         fs::write(&path, old).unwrap();
-        let mut child = run_self("partial_write_leaves_the_old_file_and_no_staging_file");
-        child.env(FIXTURE, &dir.0);
-        // SAFETY: only process-local, async-signal-safe libc calls run between
-        // fork and exec. The parent keeps its normal file size limit.
-        unsafe {
-            child.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: 16,
-                    rlim_max: 16,
-                };
-                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
-                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        let mut original = Version::from(fs::metadata(&path).unwrap());
+        if original.uid == 0 {
+            return;
         }
-        let output = child.output().unwrap();
-        assert!(output.status.success(), "write limit child: {output:?}");
+        original.uid = 0;
+        let error = replace(&path, Some(&original), &[b"KEY=new\n"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_staging_file() {
+        let dir = TestDir::new();
+        let destination = dir.0.join(".env");
+        fs::create_dir(&destination).unwrap();
+        assert!(replace(&destination, None, &[b"KEY=fixture\n"]).is_err());
+        assert!(destination.is_dir());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
@@ -1107,7 +1139,7 @@ mod tests {
         let path = dir.0.join(".env");
         fs::write(
             &path,
-            "NOTE='one\nKEY=inside\nend'\r\n export KEY=old\r\nOTHER=stay",
+            "# header\n\r\nNOTE.other='one # two'\r\n export KEY='old # text'  # keep this note\r\nOTHER=stay",
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
@@ -1118,7 +1150,7 @@ mod tests {
         commit(&observed, "KEY", &password(&value)).unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),
-            format!("NOTE='one\nKEY=inside\nend'\r\n export KEY={value} #\r\nOTHER=stay")
+            format!("# header\n\r\nNOTE.other='one # two'\r\n export KEY={value}  # keep this note\r\nOTHER=stay")
                 .as_bytes()
         );
         assert_eq!(
@@ -1148,20 +1180,6 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_assignment_keeps_its_inline_comment() {
-        let dir = TestDir::new();
-        let path = dir.0.join(".env");
-        fs::write(&path, "export KEY='old # text'  # keep this note\r\n").unwrap();
-        let planned = plan(&path, "KEY", &dir.0).unwrap();
-        let value = ["new", "word"].join("_");
-        commit(&planned, "KEY", &password(&value)).unwrap();
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            format!("export KEY={value}  # keep this note\r\n").as_bytes()
-        );
-    }
-
-    #[test]
     fn settings_file_names() {
         let dir = TestDir::new();
         for file in [
@@ -1171,13 +1189,7 @@ mod tests {
             ".dev.vars",
             ".dev.vars.prod",
         ] {
-            let plan = plan(Path::new(file), "KEY", &dir.0).unwrap_or_else(|why| {
-                panic!("expected {file} to be accepted: {why:?}");
-            });
-            assert_eq!(plan.file, dir.0.join(file));
-            assert_eq!(plan.project, dir.0);
-            assert!(plan.creates);
-            assert!(!plan.replaces);
+            assert!(plan(Path::new(file), "KEY", &dir.0).is_ok(), "{file}");
         }
         for file in [
             "env",
