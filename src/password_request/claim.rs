@@ -81,8 +81,8 @@ pub(super) mod local {
                         (Some(step), Some(steps @ 2..=5)) => (1..=steps).contains(&step),
                         _ => false,
                     };
-                    if !absolute(&run.path)
-                        || !absolute(&run.cwd)
+                    if !valid_path(&run.path)
+                        || !valid_path(&run.cwd)
                         || run.argv.is_empty()
                         || run.argv.iter().any(|arg| arg.contains('\0'))
                         || !valid_steps
@@ -94,8 +94,8 @@ pub(super) mod local {
                 (None, Some(mut save))
                     if kind != SecretKind::Code && step.is_none() && steps.is_none() =>
                 {
-                    if !absolute(&save.file)
-                        || !absolute(&save.project)
+                    if !valid_path(&save.file)
+                        || !valid_path(&save.project)
                         || (save.replaces && save.creates)
                     {
                         return None;
@@ -126,15 +126,15 @@ pub(super) mod local {
         pub(crate) fn judgment(self, peer: ProcessIdentity, executable: &Path) -> Judgment {
             let home = crate::worktree::home_dir();
             let canonical_home = home.as_ref().and_then(|path| path.canonicalize().ok());
-            let path = |text: &Path| {
+            let abbreviate = |text: &Path| {
                 let relative = home
                     .as_deref()
                     .and_then(|home| text.strip_prefix(home).ok())
                     .or_else(|| text.strip_prefix(canonical_home.as_deref()?).ok());
                 match relative {
                     Some(relative) if relative.as_os_str().is_empty() => "~".into(),
-                    Some(relative) => format!("~/{}", display(&relative.to_string_lossy())),
-                    None => display(&text.to_string_lossy()),
+                    Some(relative) => format!("~/{}", relative.display()),
+                    None => text.to_string_lossy().into_owned(),
                 }
             };
             let mut secret = SecretRequestInfo {
@@ -145,25 +145,34 @@ pub(super) mod local {
                 run: None,
                 save: None,
             };
-            let (command, command_cut) = match self.target {
+            let command = match self.target {
                 Target::Run(run) => {
                     secret.run = Some(SecretRunInfo {
-                        path: path(Path::new(&run.path)),
-                        cwd: path(Path::new(&run.cwd)),
+                        path: display(&abbreviate(Path::new(&run.path))),
+                        cwd: display(&abbreviate(Path::new(&run.cwd))),
                     });
-                    let (command, cut) = escape_text(&run.argv.join(" "), 4096, str::len);
-                    (Some(command), cut)
+                    run.argv.join(" ")
                 }
                 Target::Save(save) => {
+                    let project = Path::new(&save.project);
                     secret.save = Some(SecretSaveInfo {
                         file: display(&save.file),
-                        project: path(Path::new(&save.project)),
+                        project: display(&abbreviate(project)),
                         replaces: save.replaces,
                         creates: save.creates,
                     });
-                    (None, false)
+                    let suffix = if save.replaces {
+                        " (replaces the one there)"
+                    } else if save.creates {
+                        " (a new file)"
+                    } else {
+                        ""
+                    };
+                    let file = abbreviate(&project.join(&save.file));
+                    format!("save {} in {file}{suffix}", secret.name)
                 }
             };
+            let (command, command_cut) = escape_text(&command, 4096, str::len);
             Judgment {
                 caller: peer,
                 facts: RequestFacts {
@@ -177,13 +186,13 @@ pub(super) mod local {
                     unknown: Vec::new(),
                     requester: Requester {
                         program: "herdr".into(),
-                        path: Some(path(executable)),
+                        path: Some(display(&abbreviate(executable))),
                         system: false,
                         account: None,
                         host: None,
                         key: None,
                     },
-                    command,
+                    command: Some(command),
                     command_cut,
                     far: false,
                     secret: Some(secret),
@@ -201,8 +210,12 @@ pub(super) mod local {
                     && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'))
     }
 
-    fn absolute(text: &str) -> bool {
-        Path::new(text).is_absolute() && !text.contains('\0')
+    fn valid_path(text: &str) -> bool {
+        let path = Path::new(text);
+        text.len() <= 4096
+            && path.is_absolute()
+            && !text.contains('\0')
+            && !path.components().any(|part| part == Component::ParentDir)
     }
 
     fn display(text: &str) -> String {

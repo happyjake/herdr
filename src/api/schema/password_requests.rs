@@ -74,20 +74,20 @@ pub struct PasswordRequestSecretParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordRequestRunParams {
-    /// Resolved absolute path of the executable.
+    /// Resolved absolute path of the executable, at most 4,096 UTF-8 bytes without parent components.
     pub path: String,
     /// Complete UTF-8 arguments, including the program name.
     #[schemars(length(min = 1))]
     pub argv: Vec<String>,
-    /// Absolute working directory.
+    /// Absolute working directory, at most 4,096 UTF-8 bytes without parent components.
     pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PasswordRequestSaveParams {
-    /// Resolved absolute path of the settings file.
+    /// Resolved absolute path of the settings file, at most 4,096 UTF-8 bytes without parent components.
     pub file: String,
-    /// Absolute project directory containing the file.
+    /// Absolute project directory containing the file, at most 4,096 UTF-8 bytes without parent components.
     pub project: String,
     pub replaces: bool,
     pub creates: bool,

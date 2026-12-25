@@ -1267,6 +1267,7 @@ Use exactly one target. For `run`, send the resolved absolute executable
 `path`, the full UTF-8 `argv` including its first word, and the absolute
 working directory `cwd`. For `save`, send an absolute `file` under its
 absolute `project` directory, with boolean `replaces` and `creates` fields.
+Each path can have at most 4,096 UTF-8 bytes and contains no `..` component.
 `replaces` means a line for this name already exists and `creates` means
 the file is new.
 
@@ -1286,7 +1287,12 @@ an empty `prompt`, and a `requester` with `program: "herdr"`, its path, and
 The `run` projection carries `path` and `cwd`, and
 the enclosing `command` shows argv joined by spaces under the usual display
 limit. The `save` projection shows `file` relative to `project` and both
-booleans. Projected paths abbreviate the home directory as `~`, and the
+booleans. Its `command` gives older clients a line such as
+`save APP_KEY in ~/project/.env (a new file)`. It uses the same escaping and
+display limit as a command line. A replacement adds
+` (replaces the one there)`, and a save that appends to an existing file has
+no suffix. Clients that display `secret.save` omit this line.
+Projected paths abbreviate the home directory as `~`, and the
 display escapes control and direction characters in paths and purpose.
 `again` is omitted. An answered save request records delivery of the
 value to the caller.
