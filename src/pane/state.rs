@@ -147,6 +147,7 @@ impl PaneDeliverySnapshot {
 ///
 /// Terminal identity, cwd, labels, and agent metadata live in TerminalState.
 pub struct PaneState {
+    pub(crate) private_pane: Option<crate::api::private_panes::PrivatePane>,
     pub attached_terminal_id: TerminalId,
     /// Whether the user has seen this pane since its last state change to Idle.
     /// False = "Done" (agent finished while user was in another workspace).
@@ -197,6 +198,7 @@ impl PaneState {
             attached_terminal_id,
             seen: true,
             right_click_passthrough: false,
+            private_pane: None,
             // A pane with no detected agent reports Unknown, and it has
             // reported it since the moment it existed.
             agent_status: AgentStatus::Unknown,
@@ -287,6 +289,7 @@ impl PaneState {
             attached_terminal_id,
             seen: true,
             right_click_passthrough: false,
+            private_pane: None,
             agent_status: claim.status,
             observed_agent_status: AgentStatus::Unknown,
             agent_status_changed_at: changed_at,

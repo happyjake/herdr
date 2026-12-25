@@ -224,6 +224,8 @@ fn reply_to_probe_with_flag(
     let result = match request.request.method {
         Method::PaneGet(_) => ResponseResult::PaneInfo {
             pane: PaneInfo {
+                private: false,
+                private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,
                 input_or_command_at: None,

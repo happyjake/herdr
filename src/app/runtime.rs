@@ -37,7 +37,7 @@ impl App {
         // Internal events and explicit layout mutations converge here after
         // applying state. Persist their queued history before detaching runtimes.
         self.flush_logbook();
-        self.release_retired_named_files();
+        self.release_retired_pane_resources();
         let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
         let removed_terminals = !terminal_ids.is_empty();
         for terminal_id in terminal_ids {
@@ -49,8 +49,9 @@ impl App {
         }
     }
 
-    pub(crate) fn release_retired_named_files(&mut self) {
+    pub(crate) fn release_retired_pane_resources(&mut self) {
         for pane in self.state.retired_pane_records.drain(..) {
+            self.private_folders.remove(&pane);
             if let Some(table) = self.named_file_panes.remove(&pane) {
                 table.retire();
             }
@@ -65,7 +66,7 @@ impl App {
         let pane = crate::layout::PaneId::alloc();
         self.named_file_panes.insert(pane, table);
         self.state.retire_pane_records([pane]);
-        self.release_retired_named_files();
+        self.release_retired_pane_resources();
     }
 
     /// Classify every pane whose restored status claim has run out, dating

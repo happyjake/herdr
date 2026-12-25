@@ -390,21 +390,33 @@ pub fn capture(
     active: Option<usize>,
     selected: usize,
 ) -> SessionSnapshot {
+    let index = |original: usize| {
+        workspaces
+            .get(original)
+            .filter(|w| !w.is_private())
+            .map(|_| {
+                workspaces[..original]
+                    .iter()
+                    .filter(|w| !w.is_private())
+                    .count()
+            })
+    };
     SessionSnapshot {
         version: SNAPSHOT_VERSION,
         workspaces: workspaces
             .iter()
+            .filter(|w| !w.is_private())
             .map(|workspace| capture_workspace(workspace, terminals, terminal_runtimes))
             .collect(),
-        active,
-        selected,
+        active: active.and_then(index),
+        selected: index(selected).unwrap_or(0),
         sidebar_width: None,
         sidebar_section_split: None,
         collapsed_space_keys: std::collections::HashSet::new(),
     }
 }
 
-fn capture_workspace(
+pub(crate) fn capture_workspace(
     ws: &Workspace,
     terminals: &std::collections::HashMap<
         crate::terminal::TerminalId,
@@ -584,6 +596,7 @@ pub fn capture_history(
         layout_fingerprint: layout_fingerprint(snapshot),
         workspaces: workspaces
             .iter()
+            .filter(|w| !w.is_private())
             .map(|workspace| WorkspaceHistorySnapshot {
                 tabs: workspace
                     .tabs

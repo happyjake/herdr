@@ -19,6 +19,11 @@ use tracing::{info, warn};
 #[cfg(unix)]
 const HANDOFF_VERSION: u32 = 1;
 #[cfg(unix)]
+pub(crate) const PRIVATE_HANDOFF_VERSION: u32 = 2;
+#[cfg(unix)]
+pub(crate) type PrivatePanes =
+    std::collections::BTreeMap<String, (crate::api::private_panes::PrivateRig, String)>;
+#[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const OWNED_ACK_TIMEOUT: Duration = Duration::from_millis(500);
@@ -170,6 +175,8 @@ pub(crate) struct HandoffManifest {
     pub expected_version: Option<String>,
     pub expected_protocol: Option<u32>,
     pub snapshot: crate::persist::SessionSnapshot,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub private_panes: PrivatePanes,
     pub panes: Vec<crate::handoff_runtime::HandoffRuntimeState>,
     /// Includes sequences allocated to terminals that have since closed.
     #[serde(default)]
@@ -515,7 +522,13 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     let mut manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
     drop(manifest_line);
-    if manifest.version != HANDOFF_VERSION {
+    if manifest.version
+        != (if manifest.private_panes.is_empty() {
+            HANDOFF_VERSION
+        } else {
+            PRIVATE_HANDOFF_VERSION
+        })
+    {
         return Err(io::Error::other(format!(
             "unsupported handoff version {}",
             manifest.version
@@ -610,6 +623,7 @@ pub(crate) fn manifest_for(
 ) -> HandoffManifest {
     HandoffManifest {
         version: HANDOFF_VERSION,
+        private_panes: Default::default(),
         source_version: crate::build_info::version(),
         source_protocol: crate::protocol::PROTOCOL_VERSION,
         expected_version,

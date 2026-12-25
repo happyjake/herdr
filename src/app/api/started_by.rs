@@ -27,7 +27,12 @@ impl App {
             .parse_pane_id(caller_pane_id)
             .filter(|&(ws_idx, pane_id)| self.pane_contains_peer(ws_idx, pane_id, peer))
             .or_else(|| self.pane_containing_peer(peer))?;
-        let pane = self.state.workspaces.get(ws_idx)?.pane_state(pane_id)?;
+        let pane = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .filter(|w| !w.is_private())?
+            .pane_state(pane_id)?;
         let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
         terminal.effective_agent_label()?;
         Some(StarterLink {

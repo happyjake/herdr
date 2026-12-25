@@ -32,6 +32,7 @@ impl AppState {
         let terminal_id = self
             .workspaces
             .iter()
+            .filter(|ws| !ws.is_private())
             .find_map(|ws| ws.terminal_id(pane_id))?;
         terminal_session_key(self.terminals.get(terminal_id)?)
     }
@@ -49,7 +50,7 @@ impl AppState {
         ws_idx: usize,
         pane_id: PaneId,
     ) -> Option<(String, &crate::terminal::TerminalState)> {
-        let ws = self.workspaces.get(ws_idx)?;
+        let ws = self.workspaces.get(ws_idx).filter(|w| !w.is_private())?;
         let pane =
             crate::workspace::public_pane_id_for_number(&ws.id, ws.public_pane_number(pane_id)?);
         let terminal = self.terminals.get(ws.terminal_id(pane_id)?)?;
@@ -148,7 +149,7 @@ impl AppState {
         age_secs: Option<u64>,
     ) -> Option<Event> {
         self.logbook_events.as_ref()?;
-        let ws = self.workspaces.get(ws_idx)?;
+        let ws = self.workspaces.get(ws_idx).filter(|w| !w.is_private())?;
         let number = ws.public_pane_number(pane_id)?;
         let session = ws
             .terminal_id(pane_id)
@@ -209,6 +210,9 @@ impl App {
         let mut seed = Vec::new();
         let mut live_panes = std::collections::HashSet::new();
         for ws_idx in 0..self.state.workspaces.len() {
+            if self.state.is_private(ws_idx) {
+                continue;
+            }
             for pane_id in self.state.pane_ids_for_workspace(ws_idx) {
                 if let Some(pane) = self.public_pane_id(ws_idx, pane_id) {
                     live_panes.insert(pane);

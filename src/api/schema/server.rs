@@ -219,6 +219,8 @@ pub struct AgyAgentSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentCreateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_pane: Option<String>,
     /// Attachment bytes encoded as standard base64 (RFC 4648, padding
     /// accepted). At most `capabilities.file_attachments.chunk_bytes`
     /// decoded, so the request still fits the unchanged message cap.
@@ -233,6 +235,8 @@ pub struct AttachmentCreateParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AttachmentBeginParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_pane: Option<String>,
     /// The file's own name, sanitized by the server into the stored name.
     pub name: String,
     /// Total bytes the upload will carry. Refused up front when it is over

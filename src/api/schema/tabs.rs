@@ -70,6 +70,8 @@ pub struct TabMoveParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TabInfo {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub private: bool,
     pub tab_id: String,
     pub workspace_id: String,
     pub number: usize,

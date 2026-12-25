@@ -1,7 +1,7 @@
 mod advertised_endpoint;
 mod agent_settings;
 mod agy_models;
-mod attachment;
+pub(crate) mod attachment;
 pub mod client;
 pub(crate) mod credentials;
 mod event_hub;

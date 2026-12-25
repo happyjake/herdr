@@ -12,6 +12,7 @@
 //! file I/O on the connection thread: no app state, so behavior is identical
 //! over every transport.
 
+pub(crate) mod scoped;
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -861,6 +862,10 @@ fn sweep_expired(dir: &Path) {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
+        if metadata.is_dir() && scoped::is_scope(&entry.file_name()) {
+            scoped::sweep(&path);
+            continue;
+        }
         if !metadata.is_file() {
             continue;
         }
@@ -897,6 +902,7 @@ mod tests {
     /// The photo contract's shape: bytes with no client name.
     fn photo(bytes_b64: &str) -> AttachmentCreateParams {
         AttachmentCreateParams {
+            for_pane: None,
             bytes_b64: bytes_b64.to_string(),
             name: None,
         }
@@ -904,6 +910,7 @@ mod tests {
 
     fn named(bytes_b64: &str, name: &str) -> AttachmentCreateParams {
         AttachmentCreateParams {
+            for_pane: None,
             bytes_b64: bytes_b64.to_string(),
             name: Some(name.to_string()),
         }
@@ -1446,6 +1453,7 @@ mod tests {
 
     fn begin_params(name: &str, size: u64) -> AttachmentBeginParams {
         AttachmentBeginParams {
+            for_pane: None,
             name: name.to_string(),
             size,
         }

@@ -203,6 +203,7 @@ pub struct App {
     pub(crate) advertised_endpoint: Option<crate::api::SharedAdvertisedEndpoint>,
     pub(crate) named_files: crate::api::named_files::SharedNamedFiles,
     pub(crate) private_launcher: crate::api::private_panes::SharedLauncher,
+    private_folders: HashMap<crate::layout::PaneId, crate::platform::private_folder::Folder>,
     named_file_panes:
         HashMap<crate::layout::PaneId, std::sync::Arc<crate::api::named_files::PaneFiles>>,
     pub(crate) pending_pane_cwd_updates: HashMap<crate::layout::PaneId, PendingCwdUpdate>,
@@ -741,6 +742,7 @@ impl App {
             named_files: crate::api::named_files::SharedNamedFiles::new(config.named_files.clone()),
             private_launcher: config.private_panes.clone().into(),
             named_file_panes: HashMap::new(),
+            private_folders: HashMap::new(),
             pending_pane_cwd_updates: HashMap::new(),
             dirty_workspace_labels: HashMap::new(),
             last_emitted_pane_cwds: HashMap::new(),
@@ -764,6 +766,7 @@ impl App {
         api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
         event_hub: crate::api::EventHub,
         snapshot: &crate::persist::SessionSnapshot,
+        private_panes: &crate::server::handoff::PrivatePanes,
         imports: &mut std::collections::HashMap<
             u32,
             crate::handoff_runtime::ImportedHandoffRuntime,
@@ -787,7 +790,7 @@ impl App {
         ) {
             app.plugin_installation_cleanup_allowed = false;
         }
-        let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
+        let (mut workspaces, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
             &config.terminal.default_shell,
@@ -797,6 +800,36 @@ impl App {
             app.render_notify.clone(),
             app.render_dirty.clone(),
         )?;
+        for (id, (rig, instance)) in private_panes {
+            let ws = workspaces
+                .iter_mut()
+                .find(|w| &w.id == id)
+                .ok_or_else(|| io::Error::other("missing private workspace"))?;
+            app.named_file_panes.insert(
+                ws.tabs[0].root_pane,
+                std::sync::Arc::new(crate::api::named_files::PaneFiles::private()),
+            );
+            let tab = &mut ws.tabs[0];
+            let root = tab.root_pane;
+            let pane = tab
+                .panes
+                .get_mut(&root)
+                .ok_or_else(|| io::Error::other("missing private pane"))?;
+            app.private_folders.insert(
+                root,
+                crate::platform::private_folder::Folder::adopt(
+                    instance,
+                    runtimes
+                        .get(&pane.attached_terminal_id)
+                        .and_then(|r| r.child_pid())
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                )?,
+            );
+            pane.private_pane = Some(crate::api::private_panes::PrivatePane {
+                rig: rig.clone(),
+                instance: instance.clone(),
+            });
+        }
         let pane_id_aliases = crate::persist::handoff_pane_aliases(snapshot, &workspaces);
 
         app.state.pane_id_aliases = pane_id_aliases;

@@ -241,6 +241,8 @@ pub struct CommandBuilder {
     raw_args: Vec<OsString>,
     envs: BTreeMap<OsString, EnvEntry>,
     cwd: Option<OsString>,
+    #[cfg_attr(feature = "serde_support", serde(default))]
+    require_cwd: bool,
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
@@ -256,6 +258,7 @@ impl CommandBuilder {
             raw_args: Vec::new(),
             envs: get_base_env(),
             cwd: None,
+            require_cwd: false,
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
@@ -270,6 +273,7 @@ impl CommandBuilder {
             raw_args: Vec::new(),
             envs: get_base_env(),
             cwd: None,
+            require_cwd: false,
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
@@ -299,6 +303,7 @@ impl CommandBuilder {
             raw_args: Vec::new(),
             envs: get_base_env(),
             cwd: None,
+            require_cwd: false,
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
@@ -397,6 +402,10 @@ impl CommandBuilder {
     {
         self.cwd = Some(dir.as_ref().to_owned());
     }
+
+    /// Require the specified working directory to be usable when starting the process.
+    #[cfg(unix)]
+    pub fn require_cwd(&mut self) { self.require_cwd = true; }
 
     pub fn clear_cwd(&mut self) {
         self.cwd.take();
@@ -555,7 +564,7 @@ impl CommandBuilder {
             .cwd
             .as_ref()
             .map(|dir| dir.as_os_str())
-            .filter(|dir| std::path::Path::new(dir).is_dir())
+            .filter(|dir| self.require_cwd || std::path::Path::new(dir).is_dir())
             .unwrap_or(home.as_ref());
         let shell = self.get_shell();
 

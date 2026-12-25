@@ -42,6 +42,7 @@ impl Catalog {
     ) -> std::io::Result<()> {
         let live: HashMap<_, _> = panes
             .iter()
+            .filter(|pane| !pane.private)
             .map(|pane| (pane.key.clone(), pane.pane_id.clone()))
             .collect();
         // Leave time to search the published rows even while a cold index is
@@ -51,20 +52,34 @@ impl Catalog {
                 .checked_sub(Duration::from_millis(100))
                 .unwrap_or(deadline),
         );
+        let private: std::collections::HashSet<_> = panes
+            .iter()
+            .filter(|pane| pane.private)
+            .map(|p| &p.key)
+            .collect();
+        let visible: std::borrow::Cow<'_, [_]> = if private.is_empty() {
+            (&snapshot.sessions[..]).into()
+        } else {
+            snapshot
+                .sessions
+                .iter()
+                .filter(|s| !private.contains(&s.key))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        };
         let outside = self.outside_sessions()?;
         let query = matching::Query::new(params);
         let limit = params.limit.unwrap_or(50).min(200) as usize;
-        let Some(folding) = folding::Folding::new(&snapshot.sessions, &live, &|| now() < deadline)
-        else {
+        let Some(folding) = folding::Folding::new(&visible, &live, &|| now() < deadline) else {
             return Ok(());
         };
-        let sessions: HashMap<_, _> = snapshot
-            .sessions
+        let sessions: HashMap<_, _> = visible
             .iter()
             .map(|session| (&session.key, session.as_ref()))
             .collect();
         let include_headless = params.include_headless.unwrap_or(false);
-        for source in &snapshot.sessions {
+        for source in visible.iter() {
             if now() >= deadline {
                 break;
             }

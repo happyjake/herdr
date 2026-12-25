@@ -902,6 +902,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Pane, tab and workspace targets resolve to their owning workspace before
+    /// access checks, including aliases and the current target.
+    pub(crate) fn is_private(&self, workspace_index: usize) -> bool {
+        self.workspaces
+            .get(workspace_index)
+            .is_some_and(Workspace::is_private)
+    }
     pub(crate) fn mark_session_dirty(&mut self) {
         self.session_dirty = true;
     }

@@ -65,6 +65,9 @@ impl App {
         } else {
             return encode_error(id, "workspace_not_found", "no active workspace");
         };
+        if self.state.is_private(ws_idx) {
+            return super::private_panes::refused(id);
+        }
         if let Err(message) = validate_layout_tree(&params.root) {
             return encode_error(id, "invalid_layout", message);
         }

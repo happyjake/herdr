@@ -162,6 +162,9 @@ impl App {
         let Some((ws_idx, target_pane_id)) = target else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
+        if self.state.is_private(ws_idx) {
+            return super::private_panes::refused(id);
+        }
         let extra_env = match super::env::normalize_launch_env(params.env) {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
@@ -332,6 +335,9 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        if self.state.is_private(ws_idx) {
+            return super::private_panes::refused(id);
+        }
         let is_focused = self.state.active == Some(ws_idx)
             && self
                 .state
@@ -1077,6 +1083,21 @@ impl App {
         else {
             return encode_error(id, "pane_not_found", "source pane not found");
         };
+        let target_ws = match &destination {
+            PaneMoveDestination::Tab { tab_id, .. } => {
+                self.parse_tab_id(tab_id).map(|(idx, _)| idx)
+            }
+            PaneMoveDestination::NewTab {
+                workspace_id: Some(id),
+                ..
+            } => self.parse_workspace_id(id),
+            _ => None,
+        };
+        if self.state.is_private(source_ws_idx)
+            || target_ws.is_some_and(|idx| self.state.is_private(idx))
+        {
+            return super::private_panes::refused(id);
+        }
         let previous_pane_id = self
             .public_pane_id(source_ws_idx, source_pane_id)
             .unwrap_or_else(|| pane_id.clone());

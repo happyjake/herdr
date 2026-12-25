@@ -79,7 +79,7 @@ impl HeadlessServer {
 
         // The replacement replays this file before accepting new reports.
         self.app.drain_logbook();
-        let snapshot = crate::persist::capture(
+        let mut snapshot = crate::persist::capture(
             &self.app.state.workspaces,
             &self.app.state.terminals,
             &self.app.terminal_runtimes,
@@ -87,6 +87,25 @@ impl HeadlessServer {
             self.app.state.selected,
         );
 
+        let mut private_panes = std::collections::BTreeMap::new();
+        for (index, ws) in self.app.state.workspaces.iter().enumerate() {
+            if let Some(private) = ws.private_pane() {
+                snapshot.workspaces.insert(
+                    index,
+                    crate::persist::capture_workspace(
+                        ws,
+                        &self.app.state.terminals,
+                        &self.app.terminal_runtimes,
+                    ),
+                );
+                private_panes.insert(
+                    ws.id.clone(),
+                    (private.rig.clone(), private.instance.clone()),
+                );
+            }
+        }
+        snapshot.active = self.app.state.active;
+        snapshot.selected = self.app.state.selected;
         // Divide the aggregate replay budget fairly so the one-line manifest
         // stays under the importer's frame limit even at max pane count.
         let replay_budget = crate::server::handoff::MAX_REPLAY_BYTES_PER_PANE
@@ -121,6 +140,10 @@ impl HeadlessServer {
             self.api_window_title.clone(),
             self.host_shutdown_intent.get(),
         );
+        if !private_panes.is_empty() {
+            manifest.version = crate::server::handoff::PRIVATE_HANDOFF_VERSION;
+            manifest.private_panes = private_panes;
+        }
         manifest.next_agent_state_change_seq = self.app.state.next_agent_state_change_seq;
         let mut import_child = match crate::server::handoff::spawn_handoff_import(
             import_exe.as_deref(),

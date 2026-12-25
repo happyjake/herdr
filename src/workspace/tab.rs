@@ -82,6 +82,7 @@ impl Tab {
             render_notify,
             render_dirty,
             None,
+            None,
         )
     }
 
@@ -115,11 +116,12 @@ impl Tab {
             render_notify,
             render_dirty,
             Some(argv),
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_runtime(
+    pub(super) fn new_with_runtime(
         number: usize,
         initial_cwd: PathBuf,
         rows: u16,
@@ -133,8 +135,12 @@ impl Tab {
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
         argv: Option<&[String]>,
+        private_pane: Option<crate::api::private_panes::PrivatePane>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let (layout, root_id) = TileLayout::new();
+        let terminal_id = TerminalId::alloc();
+        let mut pane = PaneState::new(terminal_id.clone());
+        pane.private_pane = private_pane;
         let runtime = if let Some(argv) = argv {
             TerminalRuntime::spawn_argv_command(
                 root_id,
@@ -169,7 +175,6 @@ impl Tab {
         };
 
         let initial_cwd = runtime.cwd().unwrap_or(initial_cwd);
-        let terminal_id = TerminalId::alloc();
         let terminal = match argv {
             Some(argv) => {
                 TerminalState::new(terminal_id.clone(), initial_cwd).with_launch_argv(argv.to_vec())
@@ -177,7 +182,7 @@ impl Tab {
             None => TerminalState::new(terminal_id.clone(), initial_cwd),
         };
         let mut panes = HashMap::new();
-        panes.insert(root_id, PaneState::new(terminal_id));
+        panes.insert(root_id, pane);
 
         Ok((
             Self {

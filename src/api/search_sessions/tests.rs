@@ -63,6 +63,17 @@ impl FixtureHome {
             let pane: crate::api::schema::PaneInfo = serde_json::from_value(pane).unwrap();
             let mut workspace = crate::workspace::Workspace::test_new("project");
             workspace.id = pane.workspace_id;
+            if pane.private {
+                let tab = &mut workspace.tabs[0];
+                tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+                    Some(crate::api::private_panes::PrivatePane {
+                        rig: crate::api::private_panes::PrivateRig {
+                            key: "rig".into(),
+                            stays: vec![],
+                        },
+                        instance: "instance".into(),
+                    });
+            }
             let terminal_id = workspace.tabs[0]
                 .terminal_id(workspace.tabs[0].root_pane)
                 .unwrap()
@@ -244,6 +255,31 @@ fn live_pane(agent: &str, kind: &str, value: &str) -> Value {
         "label": "A pane label is not folded into search",
         "agent_session": {"agent": agent, "source": format!("herdr:{agent}"), "kind": kind, "value": value}
     })
+}
+
+#[test]
+fn private_pane_session_is_omitted_from_results_and_counts() {
+    let home = FixtureHome::new();
+    let cwd = home.dir("work");
+    home.write(
+        ".claude/projects/work/session-a.jsonl",
+        &[claude_prompt(
+            "session-a",
+            &cwd,
+            "marked prompt",
+            "2026-10-03T00:00:00Z",
+        )],
+    );
+    home.catalog.refresh();
+    let mut pane = live_pane("claude", "id", "session-a");
+    assert_eq!(
+        home.search_all(json!({}), vec![pane.clone()])["result"]["scanned"],
+        1
+    );
+    pane["private"] = true.into();
+    let result = home.search_all(json!({}), vec![pane]);
+    assert_eq!(result["result"]["scanned"], 0);
+    assert_eq!(result["result"]["sessions"], json!([]));
 }
 
 #[test]

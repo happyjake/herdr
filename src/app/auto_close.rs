@@ -164,6 +164,7 @@ enum Composer {
 /// Facts are captured once; eligibility itself reads no process, filesystem or clock.
 #[derive(Debug, Clone)]
 struct PaneSnapshot {
+    private: bool,
     probe: Option<probes::Request>,
     probe_ready: bool,
     pane_id: String,
@@ -575,7 +576,12 @@ fn debrief_waits(
         {
             continue;
         }
-        if candidate.kind != Kind::Dormant || !config.debrief {
+        if candidate.kind != Kind::Dormant
+            || !config.debrief
+            || panes
+                .iter()
+                .any(|p| p.pane_id == candidate.pane_id && p.private)
+        {
             continue;
         }
         let agent = panes
@@ -640,7 +646,8 @@ async fn evaluate(
                     .iter()
                     .find(|pane| pane.pane_id == candidate.pane_id)
                     .is_some_and(|pane| {
-                        matches!(pane.agent.as_deref(), Some("claude" | "codex" | "pi"))
+                        !pane.private
+                            && matches!(pane.agent.as_deref(), Some("claude" | "codex" | "pi"))
                             && pane
                                 .debrief
                                 .as_ref()
@@ -792,7 +799,7 @@ fn candidate_ready_to_close(
 
 impl App {
     pub(crate) fn shutdown_auto_closed_runtimes(&mut self) {
-        self.release_retired_named_files();
+        self.release_retired_pane_resources();
         if self.auto_close.shutdowns.is_none() {
             let (sender, receiver) = std::sync::mpsc::channel::<crate::terminal::TerminalRuntime>();
             if let Err(error) =
@@ -1077,6 +1084,7 @@ impl App {
                         _ => Composer::NotRead,
                     };
                     panes.push(PaneSnapshot {
+                        private: ws.is_private(),
                         probe: Some(probe),
                         probe_ready: facts.is_some(),
                         debrief,
@@ -1393,6 +1401,9 @@ impl App {
                 let Some(pane) = panes.iter().find(|pane| pane.pane_id == candidate.pane_id) else {
                     continue;
                 };
+                if pane.private {
+                    continue;
+                }
                 let key = ReportKey {
                     reason: candidate.reason.clone(),
                     since: at.saturating_sub(candidate.age_secs),
@@ -1519,6 +1530,7 @@ mod tests {
 
     fn shell() -> PaneSnapshot {
         PaneSnapshot {
+            private: false,
             probe: None,
             probe_ready: true,
             pane_id: "pane-1".into(),
@@ -2068,6 +2080,19 @@ mod tests {
                 .as_deref(),
             Some("skill-missing")
         );
+        pane.private = true;
+        assert_eq!(
+            debrief_waits(
+                plan(&[pane.clone()], &config, 200),
+                &[pane.clone()],
+                &config,
+                true
+            )
+            .candidates[0]
+                .action,
+            Action::Close
+        );
+        pane.private = false;
         config.debrief = false;
         assert_eq!(
             debrief_waits(plan(&[pane.clone()], &config, 200), &[pane], &config, false).candidates

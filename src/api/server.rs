@@ -1021,6 +1021,16 @@ fn handle_request(
         );
     }
     match request.method {
+        method if super::attachment::scoped::requires_pane(&method) => {
+            dispatch_to_app_with_timeout(
+                Request {
+                    id: request.id,
+                    method,
+                },
+                api_tx,
+                None,
+            )
+        }
         Method::PasswordRequestRecord(params) => {
             password_requests::read_record(request.id, params, &live.password_request_record)
         }
@@ -1851,6 +1861,8 @@ mod tests {
         agent_status: crate::api::schema::AgentStatus,
     ) -> crate::api::schema::PaneInfo {
         crate::api::schema::PaneInfo {
+            private: false,
+            private_rig: None,
             password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,
@@ -1926,6 +1938,7 @@ mod tests {
             event: crate::api::schema::EventKind::WorkspaceCreated,
             data: crate::api::schema::EventData::WorkspaceCreated {
                 workspace: crate::api::schema::WorkspaceInfo {
+                    private: false,
                     workspace_id: workspace_id.into(),
                     number: 1,
                     label: workspace_id.into(),
@@ -2392,6 +2405,7 @@ mod tests {
                 Request {
                     id: id.into(),
                     method: Method::AttachmentCreate(crate::api::schema::AttachmentCreateParams {
+                        for_pane: None,
                         bytes_b64,
                         name: None,
                     }),

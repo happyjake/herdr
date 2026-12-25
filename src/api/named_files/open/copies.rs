@@ -318,6 +318,7 @@ impl OpenState {
             return;
         };
         let line = OpenFacts {
+            private: facts.private,
             path: facts.path.clone(),
             archive_id: facts.archive_id.clone(),
             container: Some(made.container),

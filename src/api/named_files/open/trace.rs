@@ -14,6 +14,7 @@ use crate::api::schema::PaneFileKind;
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
 pub(super) struct Trace {
+    pub(super) app: Option<crate::api::ApiRequestSender>,
     path: PathBuf,
     max_bytes: u64,
     write_lock: Mutex<()>,
@@ -37,6 +38,7 @@ enum Actor<'a> {
 
 #[derive(Default)]
 pub(super) struct OpenFacts {
+    pub(super) private: bool,
     pub(super) path: Option<PathBuf>,
     pub(super) size: Option<u64>,
     pub(super) kind: Option<PaneFileKind>,
@@ -93,6 +95,7 @@ impl Trace {
 
     pub(super) fn new(dir: &Path, max_bytes: u64) -> Self {
         Self {
+            app: None,
             path: dir.join("named-files.log"),
             max_bytes,
             write_lock: Mutex::new(()),
@@ -120,6 +123,27 @@ impl Trace {
         credential: &CredentialContext,
         facts: OpenFacts,
     ) {
+        if facts.private {
+            return;
+        }
+        if let Some(app) = &self.app {
+            let recordable = std::sync::Arc::new(std::sync::OnceLock::new());
+            let request = crate::api::schema::Request {
+                id: String::new(),
+                method: crate::api::schema::Method::InternalRecordablePane {
+                    pane_id: pane_id.to_owned(),
+                    recordable: recordable.clone(),
+                },
+            };
+            crate::api::server::dispatch_to_app_with_timeout(
+                request,
+                app,
+                Some(std::time::Duration::from_secs(2)),
+            );
+            if recordable.get() != Some(&true) {
+                return;
+            }
+        }
         let actor = match credential.credential_id() {
             Some(credential_id) => Actor::Remote {
                 credential_id,

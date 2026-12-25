@@ -77,6 +77,14 @@ pub(super) struct OpenState {
     copies: copies::Copies,
 }
 
+impl OpenState {
+    pub(super) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
+        let mut trace = Trace::for_server();
+        trace.app = Some(tx);
+        let _ = self.trace.set(trace);
+    }
+}
+
 impl Default for OpenState {
     fn default() -> Self {
         #[cfg(debug_assertions)]
@@ -549,6 +557,7 @@ impl OpenState {
             return Err(Failure::Off);
         }
         let listed = lookup()?.ok_or(Failure::Unknown)?;
+        trace.private = listed.pane.upgrade().is_none_or(|p| p.private);
         trace.archive_id = listed
             .entry
             .as_ref()

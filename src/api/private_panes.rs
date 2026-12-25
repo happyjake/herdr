@@ -73,7 +73,72 @@ impl SharedLauncher {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrivateRig {
+    pub key: String,
+    pub stays: Vec<Stay>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Plan {
+    pub(crate) argv: Vec<String>,
+    pub(crate) env: std::collections::HashMap<String, String>,
+    pub(crate) stays: Vec<Stay>,
+}
+
+impl Reason {
+    pub(crate) fn word(&self) -> &'static str {
+        match self {
+            Self::NoPass => "no_pass",
+            Self::StaleVerdict => "stale_verdict",
+            Self::Failed => "failed",
+            Self::HookOff => "hook_off",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+pub(crate) struct PrivatePane {
+    pub(crate) rig: PrivateRig,
+    pub(crate) instance: String,
+}
+
 impl LauncherConfig {
+    pub(crate) fn plan(
+        &self,
+        key: &str,
+        permissions: Option<&str>,
+        cwd: &Path,
+    ) -> Result<Plan, Option<Reason>> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            reason: Reason,
+        }
+        let mut command = Command::new(self.program().ok_or(None)?);
+        command.arg("plan");
+        let input = serde_json::to_vec(&serde_json::json!({"key":key,"permissions":permissions,"cwd":cwd.to_str().ok_or(None)?})).map_err(|_|None)?;
+        let (status, bytes) =
+            super::listing_cache::run_bounded_input(command, Duration::from_secs(5), Some(input))
+                .ok_or(None)?;
+        if status.code() == Some(3) {
+            return Err(serde_json::from_slice::<Refusal>(&bytes)
+                .ok()
+                .map(|r| r.reason));
+        }
+        if !status.success() {
+            return Err(None);
+        }
+        let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| None)?;
+        if !plan
+            .argv
+            .first()
+            .is_some_and(|s| Path::new(s).is_absolute())
+            || plan.argv.iter().any(|s| s.contains('\0'))
+        {
+            return Err(None);
+        }
+        Ok(plan)
+    }
     pub(crate) fn program(&self) -> Option<&Path> {
         #[cfg(unix)]
         {

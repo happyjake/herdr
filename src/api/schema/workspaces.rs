@@ -88,6 +88,8 @@ cli_params! {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkspaceInfo {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub private: bool,
     pub workspace_id: String,
     pub number: usize,
     pub label: String,

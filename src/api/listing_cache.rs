@@ -138,13 +138,22 @@ where
 /// been quiet for [LINGER]; and what is left of its session then gets the
 /// hangup a closed terminal sends. At the deadline the whole session is
 /// killed.
-pub(super) fn run_bounded(
+pub(super) fn run_bounded(command: Command, deadline: Duration) -> Option<(ExitStatus, Vec<u8>)> {
+    run_bounded_input(command, deadline, None)
+}
+
+pub(super) fn run_bounded_input(
     mut command: Command,
     deadline: Duration,
+    input: Option<Vec<u8>>,
 ) -> Option<(ExitStatus, Vec<u8>)> {
     let started = Instant::now();
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
@@ -152,6 +161,20 @@ pub(super) fn run_bounded(
     let mut child = command.spawn().ok()?;
     #[cfg(unix)]
     let _in_flight = InFlight::track(&child);
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A launcher that never reads its request must still meet the same deadline.
+        if std::thread::Builder::new()
+            .name("launcher-input".into())
+            .spawn(move || {
+                use std::io::Write;
+                let _ = pipe.write_all(&bytes);
+            })
+            .is_err()
+        {
+            kill(&mut child);
+            return None;
+        }
+    }
     let Some(chunks) = child.stdout.take().and_then(read_in_background) else {
         kill(&mut child);
         return None;

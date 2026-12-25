@@ -539,6 +539,11 @@ pub enum ResponseResult {
         #[serde(skip_serializing_if = "Option::is_none")]
         next: Option<String>,
     },
+    PrivatePaneSpawned {
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+    },
     PrivateRigs {
         rigs: Vec<crate::api::private_panes::Rig>,
     },

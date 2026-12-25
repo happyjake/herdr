@@ -6,6 +6,8 @@ use crate::app::AppState;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ActiveSession {
+    #[serde(default)]
+    pub private: bool,
     pub pane_id: String,
     pub key: SearchSessionKey,
 }
@@ -39,6 +41,7 @@ pub(crate) fn active_sessions(state: &AppState) -> Vec<ActiveSession> {
                     continue;
                 };
                 sessions.push(ActiveSession {
+                    private: workspace.is_private(),
                     pane_id: crate::workspace::public_pane_id_for_number(&workspace.id, number),
                     key: SearchSessionKey {
                         agent: agent.into(),

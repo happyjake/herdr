@@ -226,6 +226,7 @@ operations::define_operations! {
             pane_id: String,
             capture: crate::api::named_files::PaneChangesCapture,
         } => "internal.pane_changes";
+        InternalRecordablePane { pane_id: String, recordable: std::sync::Arc<std::sync::OnceLock<bool>> } => "internal.recordable_pane";
         InternalNamedFile {
             pane_id: String,
             file_id: String,

@@ -897,6 +897,13 @@
             }
           ]
         },
+        "Level": {
+          "enum": [
+            "ok",
+            "warn"
+          ],
+          "type": "string"
+        },
         "PaneFlag": {
           "description": "A user-kept to-do. Dates are whole unix seconds.",
           "properties": {
@@ -1083,6 +1090,19 @@
               "default": false,
               "description": "Whether the user has pinned this pane, as `pane.set_pinned` and\n`herdr pane pin` set it.\n\nAlways serialized, unlike the optional presentation fields: a client\nreads the absence of this key as a server that predates the pin and\noffers no pinning at all, so `false` has to stay distinguishable from\n\"this server has no such notion\".\n\nThe pin is the user's own mark. It is theirs to set: read it freely,\nand write it only when the user asks for it.",
               "type": "boolean"
+            },
+            "private": {
+              "type": "boolean"
+            },
+            "private_rig": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/PrivateRig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "restore_error": {
               "type": [
@@ -1417,6 +1437,24 @@
           ],
           "type": "object"
         },
+        "PrivateRig": {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "stays": {
+              "items": {
+                "$ref": "#/schemas/event/$defs/Stay"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "key",
+            "stays"
+          ],
+          "type": "object"
+        },
         "Requester": {
           "properties": {
             "account": {
@@ -1557,6 +1595,25 @@
           ],
           "type": "string"
         },
+        "Stay": {
+          "properties": {
+            "keeps": {
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/schemas/event/$defs/Level"
+            },
+            "who": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "who",
+            "keeps",
+            "level"
+          ],
+          "type": "object"
+        },
         "TabInfo": {
           "properties": {
             "agent_status": {
@@ -1577,6 +1634,9 @@
               "format": "uint",
               "minimum": 0,
               "type": "integer"
+            },
+            "private": {
+              "type": "boolean"
             },
             "tab_id": {
               "type": "string"
@@ -1619,6 +1679,9 @@
               "format": "uint",
               "minimum": 0,
               "type": "integer"
+            },
+            "private": {
+              "type": "boolean"
             },
             "tab_count": {
               "format": "uint",
@@ -2281,6 +2344,12 @@
         },
         "AttachmentBeginParams": {
           "properties": {
+            "for_pane": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
               "description": "The file's own name, sanitized by the server into the stored name.",
               "type": "string"
@@ -2322,6 +2391,12 @@
             "bytes_b64": {
               "description": "Attachment bytes encoded as standard base64 (RFC 4648, padding\naccepted). At most `capabilities.file_attachments.chunk_bytes`\ndecoded, so the request still fits the unchanged message cap.",
               "type": "string"
+            },
+            "for_pane": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "name": {
               "description": "The file's own name, as the client knows it. Absent keeps the photo\ncontract exactly: the bytes must sniff as JPEG, PNG, or WebP, and the\nserver names the file alone. Present accepts any bytes verbatim and\ncarries the sanitized name into the stored file's name.",
@@ -14500,6 +14575,19 @@
               "description": "Whether the user has pinned this pane, as `pane.set_pinned` and\n`herdr pane pin` set it.\n\nAlways serialized, unlike the optional presentation fields: a client\nreads the absence of this key as a server that predates the pin and\noffers no pinning at all, so `false` has to stay distinguishable from\n\"this server has no such notion\".\n\nThe pin is the user's own mark. It is theirs to set: read it freely,\nand write it only when the user asks for it.",
               "type": "boolean"
             },
+            "private": {
+              "type": "boolean"
+            },
+            "private_rig": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PrivateRig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "restore_error": {
               "type": [
                 "string",
@@ -16816,6 +16904,24 @@
             "at",
             "start",
             "end"
+          ],
+          "type": "object"
+        },
+        "PrivateRig": {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "stays": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/Stay"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "key",
+            "stays"
           ],
           "type": "object"
         },
@@ -19483,6 +19589,30 @@
             },
             {
               "properties": {
+                "pane_id": {
+                  "type": "string"
+                },
+                "tab_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "private_pane_spawned",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "workspace_id",
+                "tab_id",
+                "pane_id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "rigs": {
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/Rig"
@@ -20328,6 +20458,9 @@
               "minimum": 0,
               "type": "integer"
             },
+            "private": {
+              "type": "boolean"
+            },
             "tab_id": {
               "type": "string"
             },
@@ -20874,6 +21007,9 @@
               "format": "uint",
               "minimum": 0,
               "type": "integer"
+            },
+            "private": {
+              "type": "boolean"
             },
             "tab_count": {
               "format": "uint",

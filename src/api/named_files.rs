@@ -105,6 +105,9 @@ pub(crate) struct SharedNamedFiles {
 }
 
 impl SharedNamedFiles {
+    pub(crate) fn bind_trace(&self, tx: crate::api::ApiRequestSender) {
+        self.access.bind_trace(tx)
+    }
     pub(crate) fn new(config: NamedFilesConfig) -> Self {
         Self {
             listing: Arc::new(RwLock::new(Arc::new(Listing {
@@ -873,6 +876,7 @@ impl DiskAnswers {
 
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
+    private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,
     entry_ids: Mutex<open::EntryIds>,
@@ -920,6 +924,12 @@ impl PartialEq for FileLookup {
 }
 
 impl PaneFiles {
+    pub(crate) fn private() -> Self {
+        Self {
+            private: true,
+            ..Self::default()
+        }
+    }
     pub(crate) fn retire(self: &Arc<Self>) {
         self.retired.store(true, Ordering::Release);
         self.named_commits.retire();

@@ -710,6 +710,10 @@ impl PaneCloseParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInfo {
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_rig: Option<crate::api::private_panes::PrivateRig>,
     /// Unix seconds of the last delivered input or observed foreground-job change.
     /// Output and terminal-generated responses do not advance this clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]

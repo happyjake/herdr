@@ -164,6 +164,7 @@ fn live_pane_dirs(api_tx: &ApiRequestSender) -> Vec<PathBuf> {
     };
     panes
         .into_iter()
+        .filter(|pane| !pane.private)
         .flat_map(|pane| [pane.cwd, pane.foreground_cwd])
         .flatten()
         .map(PathBuf::from)
@@ -288,6 +289,8 @@ mod tests {
 
     fn pane(cwd: &str, foreground_cwd: Option<&str>) -> PaneInfo {
         PaneInfo {
+            private: false,
+            private_rig: None,
             password_requests: Vec::new(),
             ended_agent: None,
             input_or_command_at: None,

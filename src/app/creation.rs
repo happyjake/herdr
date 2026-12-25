@@ -225,6 +225,7 @@ impl App {
         let tab = ws.tabs.get(tab_idx)?;
         let agent_status = tab.agent_status_from(&self.state.terminals, projection);
         Some(crate::api::schema::TabInfo {
+            private: ws.is_private(),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             workspace_id: self.public_workspace_id(ws_idx),
             number: tab.number,
@@ -370,6 +371,8 @@ impl App {
             crate::pane::unix_now_secs(),
         );
         Some(crate::api::schema::PaneInfo {
+            private: ws.is_private(),
+            private_rig: ws.private_pane().map(|p| p.rig.clone()),
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
             workspace_id: self.public_workspace_id(ws_idx),
@@ -459,6 +462,7 @@ impl App {
         let ws = &self.state.workspaces[index];
         let agent_status = ws.agent_status_from(&self.state.terminals, projection);
         crate::api::schema::WorkspaceInfo {
+            private: ws.is_private(),
             workspace_id: self.public_workspace_id(index),
             number: index + 1,
             label,

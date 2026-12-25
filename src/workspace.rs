@@ -302,6 +302,7 @@ impl Workspace {
             render_dirty,
             None,
             Vec::new(),
+            None,
         )
     }
 
@@ -346,11 +347,12 @@ impl Workspace {
             render_dirty,
             None,
             extra_env,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_tab(
+    pub(crate) fn new_with_tab(
         initial_cwd: PathBuf,
         rows: u16,
         cols: u16,
@@ -363,44 +365,31 @@ impl Workspace {
         render_dirty: Arc<RenderSignal>,
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
+        private_pane: Option<crate::api::private_panes::PrivatePane>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let id = generate_workspace_id();
-        let launch_env = PaneLaunchEnv::from_extra(extra_env).with_identity(
+        let mut launch_env = PaneLaunchEnv::from_extra(extra_env).with_identity(
             id.clone(),
             public_tab_id_for_number(&id, 1),
             public_pane_id_for_number(&id, 1),
         );
-        let (tab, terminal, runtime) = if let Some(argv) = argv {
-            Tab::new_argv_command(
-                1,
-                initial_cwd.clone(),
-                rows,
-                cols,
-                argv,
-                scrollback_limit_bytes,
-                host_terminal_theme,
-                host_terminal_appearance,
-                &launch_env,
-                events,
-                render_notify,
-                render_dirty,
-            )?
-        } else {
-            Tab::new(
-                1,
-                initial_cwd.clone(),
-                rows,
-                cols,
-                scrollback_limit_bytes,
-                host_terminal_theme,
-                host_terminal_appearance,
-                shell_config,
-                &launch_env,
-                events,
-                render_notify,
-                render_dirty,
-            )?
-        };
+        launch_env.private = private_pane.is_some();
+        let (tab, terminal, runtime) = Tab::new_with_runtime(
+            1,
+            initial_cwd,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            &launch_env,
+            events,
+            render_notify,
+            render_dirty,
+            argv,
+            private_pane,
+        )?;
         let mut public_pane_numbers = HashMap::new();
         public_pane_numbers.insert(tab.root_pane, 1);
         let initial_cwd = terminal.cwd.clone();
@@ -431,6 +420,16 @@ impl Workspace {
             terminal,
             runtime,
         ))
+    }
+
+    /// A private workspace contains exactly its original tab and pane.
+    pub(crate) fn is_private(&self) -> bool {
+        self.private_pane().is_some()
+    }
+
+    pub(crate) fn private_pane(&self) -> Option<&crate::api::private_panes::PrivatePane> {
+        let tab = self.tabs.first()?;
+        tab.panes.get(&tab.root_pane)?.private_pane.as_ref()
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -526,6 +525,9 @@ impl Workspace {
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
     ) -> std::io::Result<(usize, TerminalState, TerminalRuntime)> {
+        if self.is_private() {
+            return Err(std::io::Error::other("private_pane"));
+        }
         let number = self.next_public_tab_number;
         self.next_public_tab_number += 1;
         let pane_number = self.next_public_pane_number;
@@ -638,6 +640,9 @@ impl Workspace {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
     ) -> std::io::Result<crate::workspace::tab::NewPane> {
+        if self.is_private() {
+            return Err(std::io::Error::other("private_pane"));
+        }
         let pane_number = self.next_public_pane_number;
         let tab_number = self
             .active_tab()
@@ -810,6 +815,9 @@ impl Workspace {
         focus_new_pane: bool,
         argv: Option<&[String]>,
     ) -> Option<std::io::Result<(usize, crate::workspace::tab::NewPane)>> {
+        if self.is_private() {
+            return Some(Err(std::io::Error::other("private_pane")));
+        }
         let tab_idx = self.find_tab_index_for_pane(pane_id)?;
         let pane_number = self.next_public_pane_number;
         let tab_number = self.tabs[tab_idx].number;

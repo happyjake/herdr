@@ -2,6 +2,9 @@
 
 pub mod support;
 
+#[path = "live_handoff/private_pane.rs"]
+mod private_pane;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -383,6 +386,7 @@ fn private_spawn_requires_a_launcher() {
         &socket,
         serde_json::json!({"id":"ping","method":"ping","params":{}}),
     );
+    private_pane::check_rejected_launches(&socket, &launcher, &base);
     assert_ok(request(
         &socket,
         serde_json::json!({"id":"stop","method":"server.stop","params":{}}),

@@ -145,6 +145,7 @@ fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PaneLaunchEnv {
+    pub(crate) private: bool,
     extra: Vec<(String, String)>,
     identity: PaneLaunchIdentity,
 }
@@ -165,6 +166,7 @@ impl PaneLaunchEnv {
     pub(crate) fn from_extra(extra: Vec<(String, String)>) -> Self {
         Self {
             extra,
+            private: false,
             identity: PaneLaunchIdentity::Inherit,
         }
     }
@@ -239,6 +241,7 @@ struct PendingAgentRelease {
 
 #[derive(Clone, Copy, Default)]
 struct SpawnInitialState<'a> {
+    private: bool,
     detected_agent: Option<Agent>,
     history_ansi: Option<&'a str>,
     windows_powershell_prompt_cwd_reporting: bool,
@@ -2815,6 +2818,7 @@ impl PaneRuntime {
             cmd,
             "failed to spawn shell",
             SpawnInitialState {
+                private: false,
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
@@ -2885,6 +2889,10 @@ impl PaneRuntime {
             ));
         };
         let mut cmd = CommandBuilder::new(program);
+        #[cfg(unix)]
+        if launch_env.private {
+            cmd.require_cwd();
+        }
         for arg in args {
             cmd.arg(arg);
         }
@@ -2903,7 +2911,10 @@ impl PaneRuntime {
             render_dirty,
             cmd,
             "failed to spawn argv command pane",
-            SpawnInitialState::default(),
+            SpawnInitialState {
+                private: launch_env.private,
+                ..Default::default()
+            },
             agent_detection,
         )
     }
@@ -3176,8 +3187,14 @@ impl PaneRuntime {
         let content_write_lock = Arc::new(Mutex::new(()));
 
         let size = crate::pty::window_size(rows, cols, cell_width_px, cell_height_px);
-        let spawned = crate::pty::backend::spawn_with_portable_pty(size, cmd)
-            .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
+        let spawned =
+            crate::pty::backend::spawn_with_portable_pty(size, cmd).inspect_err(|err| {
+                if initial_state.private {
+                    error!(pane = pane_id.raw(), "{spawn_error_message}");
+                } else {
+                    error!(pane=pane_id.raw(), err=%err,"{spawn_error_message}");
+                }
+            })?;
 
         // --- Child watcher task ---
         let child_pid = Arc::new(AtomicU32::new(0));

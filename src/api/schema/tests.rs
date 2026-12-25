@@ -1080,6 +1080,7 @@ fn request_round_trips_for_attachment_create() {
     let request = Request {
         id: "req_attach".into(),
         method: Method::AttachmentCreate(AttachmentCreateParams {
+            for_pane: None,
             bytes_b64: "aGVyZHI=".into(),
             name: None,
         }),
@@ -1114,6 +1115,7 @@ fn request_round_trips_for_attachment_create_with_a_name() {
     let request = Request {
         id: "req_attach_named".into(),
         method: Method::AttachmentCreate(AttachmentCreateParams {
+            for_pane: None,
             bytes_b64: "aGVyZHI=".into(),
             name: Some("crash log.txt".into()),
         }),
@@ -1133,6 +1135,7 @@ fn an_attachment_create_without_a_name_carries_no_name_field() {
     let request = Request {
         id: "req_attach".into(),
         method: Method::AttachmentCreate(AttachmentCreateParams {
+            for_pane: None,
             bytes_b64: "aGVyZHI=".into(),
             name: None,
         }),
@@ -1150,6 +1153,7 @@ fn request_round_trips_for_the_chunked_upload_verbs() {
     let begin = Request {
         id: "req_attach_begin".into(),
         method: Method::AttachmentBegin(AttachmentBeginParams {
+            for_pane: None,
             name: "session.log".into(),
             size: 52_428_800,
         }),
@@ -2537,6 +2541,7 @@ fn worktree_request_and_response_round_trip() {
         id: "req_worktree".into(),
         result: ResponseResult::WorktreeCreated {
             workspace: WorkspaceInfo {
+                private: false,
                 workspace_id: "w_1".into(),
                 number: 2,
                 label: "herdr".into(),
@@ -2555,6 +2560,7 @@ fn worktree_request_and_response_round_trip() {
                 }),
             },
             tab: TabInfo {
+                private: false,
                 tab_id: "w_1:1".into(),
                 workspace_id: "w_1".into(),
                 number: 1,
@@ -2564,6 +2570,8 @@ fn worktree_request_and_response_round_trip() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                private: false,
+                private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,
                 input_or_command_at: None,
@@ -2638,6 +2646,7 @@ fn worktree_lifecycle_events_round_trip() {
     assert_eq!(restored, subscription);
 
     let workspace = WorkspaceInfo {
+        private: false,
         workspace_id: "w_2".into(),
         number: 2,
         label: "herdr".into(),
@@ -2999,6 +3008,7 @@ fn create_response_round_trips_with_root_pane() {
         id: "req_2".into(),
         result: ResponseResult::TabCreated {
             tab: TabInfo {
+                private: false,
                 tab_id: "w_1:2".into(),
                 workspace_id: "w_1".into(),
                 number: 2,
@@ -3008,6 +3018,8 @@ fn create_response_round_trips_with_root_pane() {
                 agent_status: AgentStatus::Unknown,
             },
             root_pane: PaneInfo {
+                private: false,
+                private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,
                 input_or_command_at: None,

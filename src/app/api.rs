@@ -9,6 +9,7 @@ mod panes;
 mod password_requests;
 mod pictures;
 pub(crate) mod plugins;
+mod private_panes;
 mod read_continuity;
 pub(super) mod responses;
 mod session;
@@ -1276,6 +1277,9 @@ impl App {
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
         };
 
+        if crate::api::attachment::scoped::requires_pane(&request.method) {
+            return self.scoped_attachment(request);
+        }
         let response = match request.method {
             Method::InternalPasswordRequestAsk { ask } => {
                 return self.open_password_request(request.id, ask);
@@ -1415,13 +1419,7 @@ impl App {
                     },
                 );
             }
-            Method::PaneSpawnPrivate(_) => {
-                return responses::encode_error(
-                    request.id,
-                    "private_unavailable",
-                    "Private launch is unavailable.",
-                );
-            }
+            Method::PaneSpawnPrivate(params) => return self.spawn_private(request.id, params),
             Method::ServerPrivateRigs(_) => {
                 return match self.private_launcher.config().rigs() {
                     Some(rigs) => {
@@ -1587,6 +1585,16 @@ impl App {
             }
             Method::InternalPaneChanges { pane_id, capture } => {
                 return self.handle_pane_changes_lookup(request.id, &pane_id, &capture);
+            }
+            Method::InternalRecordablePane {
+                pane_id,
+                recordable,
+            } => {
+                let allowed = self
+                    .parse_pane_id(&pane_id)
+                    .is_some_and(|(idx, _)| !self.state.is_private(idx));
+                let _ = recordable.set(allowed);
+                return responses::encode_success(request.id, ResponseResult::Ok {});
             }
             Method::InternalNamedFile {
                 pane_id,

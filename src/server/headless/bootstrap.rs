@@ -43,6 +43,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
     if loaded_config.config.server.allow_unelevated_clients {
         crate::platform::allow_unelevated_clients();
     }
+    crate::platform::private_folder::sweep();
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
@@ -64,6 +65,7 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         ),
         password_request_record: crate::password_request::Record::for_server(),
     };
+    live.named_files.bind_trace(api_tx.clone());
     live.named_files.start_policy_worker();
 
     // Start the JSON API socket server.
@@ -240,6 +242,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             api_rx,
             event_hub.clone(),
             &received.manifest.snapshot,
+            &received.manifest.private_panes,
             &mut imports,
             received.manifest.next_agent_state_change_seq,
         )?;
@@ -261,6 +264,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             named_files: app.named_files.clone(),
             password_request_record: crate::password_request::Record::for_server(),
         };
+        live.named_files.bind_trace(api_tx.clone());
         live.named_files.start_policy_worker();
         app.password_requests.record = live.password_request_record.clone();
         app.set_server_name(Some(server_name.clone()));
