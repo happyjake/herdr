@@ -543,6 +543,7 @@ pub enum ResponseResult {
         workspace_id: String,
         tab_id: String,
         pane_id: String,
+        private_instance: String,
     },
     PrivateRigs {
         rigs: Vec<crate::api::private_panes::Rig>,

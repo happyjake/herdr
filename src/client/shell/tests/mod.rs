@@ -177,6 +177,7 @@ fn pane_scroll_result(
     crate::api::schema::ResponseResult::PaneInfo {
         pane: crate::api::schema::PaneInfo {
             private: false,
+            private_instance: None,
             private_rig: None,
             password_requests: Vec::new(),
             ended_agent: None,

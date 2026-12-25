@@ -2571,6 +2571,7 @@ fn worktree_request_and_response_round_trip() {
             },
             root_pane: PaneInfo {
                 private: false,
+                private_instance: None,
                 private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,
@@ -3019,6 +3020,7 @@ fn create_response_round_trips_with_root_pane() {
             },
             root_pane: PaneInfo {
                 private: false,
+                private_instance: None,
                 private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,

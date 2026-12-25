@@ -1094,6 +1094,13 @@
             "private": {
               "type": "boolean"
             },
+            "private_instance": {
+              "description": "Opaque identity for the lifetime of a private pane, including live upgrades.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "private_rig": {
               "anyOf": [
                 {
@@ -14578,6 +14585,13 @@
             "private": {
               "type": "boolean"
             },
+            "private_instance": {
+              "description": "Opaque identity for the lifetime of a private pane, including live upgrades.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "private_rig": {
               "anyOf": [
                 {
@@ -19592,6 +19606,9 @@
                 "pane_id": {
                   "type": "string"
                 },
+                "private_instance": {
+                  "type": "string"
+                },
                 "tab_id": {
                   "type": "string"
                 },
@@ -19607,7 +19624,8 @@
                 "type",
                 "workspace_id",
                 "tab_id",
-                "pane_id"
+                "pane_id",
+                "private_instance"
               ],
               "type": "object"
             },

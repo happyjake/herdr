@@ -225,6 +225,7 @@ fn reply_to_probe_with_flag(
         Method::PaneGet(_) => ResponseResult::PaneInfo {
             pane: PaneInfo {
                 private: false,
+                private_instance: None,
                 private_rig: None,
                 password_requests: Vec::new(),
                 ended_agent: None,

@@ -370,9 +370,11 @@ impl App {
             pane_agent_status(terminal.state, pane.seen),
             crate::pane::unix_now_secs(),
         );
+        let private = ws.private_pane();
         Some(crate::api::schema::PaneInfo {
-            private: ws.is_private(),
-            private_rig: ws.private_pane().map(|p| p.rig.clone()),
+            private: private.is_some(),
+            private_rig: private.map(|p| p.rig.clone()),
+            private_instance: private.map(|p| p.public_instance.clone()),
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
             workspace_id: self.public_workspace_id(ws_idx),

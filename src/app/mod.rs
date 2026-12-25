@@ -825,10 +825,10 @@ impl App {
                         .ok_or(io::ErrorKind::InvalidData)?,
                 )?,
             );
-            pane.private_pane = Some(crate::api::private_panes::PrivatePane {
-                rig: rig.clone(),
-                instance: instance.clone(),
-            });
+            pane.private_pane = Some(crate::api::private_panes::PrivatePane::new(
+                rig.clone(),
+                instance,
+            ));
         }
         let pane_id_aliases = crate::persist::handoff_pane_aliases(snapshot, &workspaces);
 

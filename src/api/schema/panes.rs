@@ -714,6 +714,9 @@ pub struct PaneInfo {
     pub private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_rig: Option<crate::api::private_panes::PrivateRig>,
+    /// Opaque identity for the lifetime of a private pane, including live upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_instance: Option<String>,
     /// Unix seconds of the last delivered input or observed foreground-job change.
     /// Output and terminal-generated responses do not advance this clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -108,6 +108,11 @@ fn private_spawn_requires_a_launcher() {
         json!({"key":"test","cwd":base,"focus":true}),
     );
     let id = spawned["result"]["pane_id"].as_str().unwrap();
+    let instance = spawned["result"]["private_instance"].as_str().unwrap();
+    assert_eq!(
+        ok(&socket, "pane.get", json!({"pane_id":id}))["pane"]["private_instance"],
+        instance
+    );
     assert_eq!(
         ok(&socket, "session.snapshot", json!({}))["snapshot"]["focused_pane_id"],
         id
@@ -242,6 +247,7 @@ fn check_rejected_launches(socket: &Path, launcher: &Path, base: &Path) {
         assert_eq!(object[&id], spawned[&id]);
         if kind == "pane" {
             assert_eq!(object["private_rig"], json!({"key":"control","stays":[]}));
+            assert_eq!(object["private_instance"], spawned["private_instance"]);
         }
     }
     ok(socket, "pane.close", json!({"pane_id":spawned["pane_id"]}));
@@ -670,6 +676,10 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         json!({"key":"rig","cwd":cwd}),
     );
     assert_eq!(spawned["type"], "private_pane_spawned");
+    let instance = spawned["private_instance"]
+        .as_str()
+        .expect("spawn returned a private instance");
+    assert!(!instance.is_empty());
     let input: Value = serde_json::from_slice(&fs::read(base.join("stdin")).unwrap()).unwrap();
     assert_eq!(
         input,
@@ -678,6 +688,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     let pane = &spawned["pane_id"];
     let info = ok(&socket, "pane.get", json!({"pane_id":pane}));
     assert_eq!(info["pane"]["private"], true);
+    assert_eq!(info["pane"]["private_instance"], instance);
     assert_eq!(
         info["pane"]["private_rig"],
         json!({"key":"rig","stays":plan["stays"]})
@@ -718,6 +729,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
         fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    assert_ne!(folder.file_name().unwrap().to_str().unwrap(), instance);
     let upload = ok(
         &socket,
         "attachment.create",
@@ -737,6 +749,7 @@ fn private_spawn_marks_the_process_and_its_workspace_before_publication() {
     );
     assert_eq!(fs::read(&file).unwrap(), b"works");
     let ordinary = ok(&socket, "workspace.create", json!({"cwd":base}));
+    assert!(ordinary["root_pane"].get("private_instance").is_none());
     let other = &ordinary["root_pane"]["pane_id"];
     let plugin = base.join("plugin");
     fs::create_dir(&plugin).unwrap();
@@ -816,6 +829,8 @@ command = ["/bin/cat"]
         "pane.spawn_private",
         json!({"key":"rig","cwd":cwd}),
     );
+    let sibling_instance = sibling["private_instance"].as_str().unwrap();
+    assert_ne!(sibling_instance, instance);
     let sibling = &sibling["pane_id"];
     let sibling_file = ok(
         &socket,
@@ -860,10 +875,17 @@ command = ["/bin/cat"]
     );
     server.child.wait().unwrap();
     wait_for_api(&socket, Duration::from_secs(10));
-    assert_eq!(
-        ok(&socket, "pane.get", json!({"pane_id":pane}))["pane"]["private_rig"],
-        info["pane"]["private_rig"]
-    );
+    let restored = ok(&socket, "pane.get", json!({"pane_id":pane}));
+    assert_eq!(restored["pane"]["private_rig"], info["pane"]["private_rig"]);
+    assert_eq!(restored["pane"]["private_instance"], instance);
+    let snapshot = ok(&socket, "session.snapshot", json!({}));
+    let panes = snapshot["snapshot"]["panes"].as_array().unwrap();
+    for (id, expected) in [(pane, instance), (sibling, sibling_instance)] {
+        assert_eq!(
+            panes.iter().find(|entry| entry["pane_id"] == *id).unwrap()["private_instance"],
+            expected
+        );
+    }
     assert!(folder.is_dir());
     assert_eq!(fs::read(&file).unwrap(), b"works");
     ok(
@@ -926,7 +948,12 @@ command = ["/bin/cat"]
     } else {
         "herdr"
     })) {
-        for mark in ["handoff-label-23", "handoff-note-82"] {
+        for mark in [
+            "handoff-label-23",
+            "handoff-note-82",
+            instance,
+            sibling_instance,
+        ] {
             assert!(!bytes.windows(mark.len()).any(|w| w == mark.as_bytes()));
         }
     }

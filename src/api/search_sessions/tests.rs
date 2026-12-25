@@ -66,13 +66,13 @@ impl FixtureHome {
             if pane.private {
                 let tab = &mut workspace.tabs[0];
                 tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-                    Some(crate::api::private_panes::PrivatePane {
-                        rig: crate::api::private_panes::PrivateRig {
+                    Some(crate::api::private_panes::PrivatePane::new(
+                        crate::api::private_panes::PrivateRig {
                             key: "rig".into(),
                             stays: vec![],
                         },
-                        instance: "instance".into(),
-                    });
+                        "instance",
+                    ));
             }
             let terminal_id = workspace.tabs[0]
                 .terminal_id(workspace.tabs[0].root_pane)

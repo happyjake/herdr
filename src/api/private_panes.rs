@@ -264,6 +264,25 @@ impl Reason {
 pub(crate) struct PrivatePane {
     pub(crate) rig: PrivateRig,
     pub(crate) instance: String,
+    pub(crate) public_instance: String,
+}
+
+impl PrivatePane {
+    pub(crate) fn new(rig: PrivateRig, instance: &str) -> Self {
+        use sha2::{Digest, Sha256};
+
+        // This derivation is part of live handoff compatibility. Only the random
+        // storage instance travels in the manifest, including older manifests.
+        let digest = Sha256::new()
+            .chain_update(b"herdr-private-pane-instance-v1\0")
+            .chain_update(instance.as_bytes())
+            .finalize();
+        Self {
+            rig,
+            instance: instance.to_owned(),
+            public_instance: format!("{digest:x}"),
+        }
+    }
 }
 
 pub(crate) fn invalid_request_message(method: &str) -> Option<&'static str> {
@@ -340,5 +359,25 @@ impl LauncherConfig {
             return None;
         }
         Some(inventory.rigs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_instance_keeps_its_public_identity_across_versions() {
+        let pane = PrivatePane::new(
+            PrivateRig {
+                key: "rig".into(),
+                stays: vec![],
+            },
+            "0123456789abcdef0123456789abcdef",
+        );
+        assert_eq!(
+            pane.public_instance,
+            "c64f1e5755dd444b4dd39de696ef09e96370ddee818d8b484093be2e1baef989"
+        );
     }
 }

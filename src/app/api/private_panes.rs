@@ -27,13 +27,14 @@ mod tests {
                 });
                 if idx == private_index {
                     let tab = &mut ws.tabs[0];
-                    tab.panes.get_mut(&tab.root_pane).unwrap().private_pane = Some(PrivatePane {
-                        rig: PrivateRig {
-                            key: "test".into(),
-                            stays: vec![],
-                        },
-                        instance: "test".into(),
-                    });
+                    tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+                        Some(PrivatePane::new(
+                            PrivateRig {
+                                key: "test".into(),
+                                stays: vec![],
+                            },
+                            "test",
+                        ));
                 }
                 state.workspaces.push(ws);
             }
@@ -74,13 +75,14 @@ impl App {
         let Ok(mut folder) = crate::platform::private_folder::Folder::create() else {
             return unavailable(id);
         };
-        let private = PrivatePane {
-            rig: PrivateRig {
+        let private = PrivatePane::new(
+            PrivateRig {
                 key: params.key,
                 stays: plan.stays,
             },
-            instance: folder.name.clone(),
-        };
+            &folder.name,
+        );
+        let private_instance = private.public_instance.clone();
         let Some(tmp) = folder.path.to_str() else {
             return unavailable(id);
         };
@@ -132,6 +134,7 @@ impl App {
         encode_success(
             id,
             ResponseResult::PrivatePaneSpawned {
+                private_instance,
                 workspace_id,
                 tab_id,
                 pane_id,

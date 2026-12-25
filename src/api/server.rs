@@ -1884,6 +1884,7 @@ mod tests {
     ) -> crate::api::schema::PaneInfo {
         crate::api::schema::PaneInfo {
             private: false,
+            private_instance: None,
             private_rig: None,
             password_requests: Vec::new(),
             ended_agent: None,

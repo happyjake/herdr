@@ -290,6 +290,7 @@ mod tests {
     fn pane(cwd: &str, foreground_cwd: Option<&str>) -> PaneInfo {
         PaneInfo {
             private: false,
+            private_instance: None,
             private_rig: None,
             password_requests: Vec::new(),
             ended_agent: None,
