@@ -284,6 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn pane_history_accepts_hyphen_leading_selector_values() {
+        let separate = request("history", &["--label", "-r1", "--agent-session", "-3c48"]).unwrap();
+        let inline = request("history", &["--label=-r1", "--agent-session=-3c48"]).unwrap();
+        assert_eq!(separate, inline);
+        assert_eq!(
+            serde_json::to_value(separate).unwrap()["params"],
+            serde_json::json!({
+                "label":"-r1", "agent_session":"-3c48"
+            })
+        );
+    }
+
+    #[test]
+    fn bare_pane_list_sends_empty_params() {
+        assert_eq!(
+            serde_json::to_value(request("list", &[]).unwrap()).unwrap(),
+            serde_json::json!({"id":"cli:pane:list","method":"pane.list","params":{}})
+        );
+    }
+
+    #[test]
     fn pin_commands_preserve_request_identity_and_require_one_target() {
         for (command, pinned) in [("pin", true), ("unpin", false)] {
             let actual = request(command, &["opaque"]).unwrap();

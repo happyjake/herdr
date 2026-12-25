@@ -119,7 +119,8 @@ impl Leaf {
             |matches| {
                 let method = (self.method)(matches)?;
                 let list = (self.name == "list")
-                    .then(|| ListOptions::from_matches(ListKind::Workspace, matches));
+                    .then(|| ListOptions::from_matches(ListKind::Workspace, matches))
+                    .transpose()?;
                 Ok((method, list))
             },
         )?;

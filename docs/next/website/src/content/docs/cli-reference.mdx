@@ -186,13 +186,13 @@ herdr workspace close <workspace_id> [--group]
 
 The pane, workspace, and agent list commands return JSON by default. Use `--brief` for one tab-separated row per item with no header, or `--table` for aligned columns with a header. Choose one layout. With zero matches, brief output is empty and table output contains only the header.
 
-Use `--fields` with either layout to select and order comma-separated item keys. Dotted paths select nested keys such as `agent_session.value` or `worktree.checkout_path`. Missing and null values produce empty cells. Tabs and line breaks within cells are escaped. Unknown fields cause a usage error. Each command has its own default columns.
+Use `--fields` with either layout to select and order comma-separated keys from the local CLI schema. Dotted paths select nested keys such as `agent_session.value`, `worktree.checkout_path`, or `tokens.branch`. Missing and null values produce empty cells. Control characters within cells are escaped. Unknown fields cause a usage error. Each command has its own default columns.
 
 - `pane list` uses `pane_id,agent_status,agent,label,cwd`.
 - `workspace list` uses `workspace_id,number,label,pane_count,tab_count,agent_status`.
 - `agent list` uses `name,agent,agent_status,pane_id,workspace_id,cwd`.
 
-`pane list` and `workspace list` accept `--label` for a case-insensitive substring match. `pane list` and `agent list` accept `--cwd` to match `cwd` or `foreground_cwd` at or below a directory, with a leading `~/` expanded on the client. They also accept `--agent-session` for a case-insensitive substring of `agent_session.value` or `agent_session.record_path`. Filters combine with AND, including `pane list --workspace`, and apply to JSON and text layouts. Layouts and filters work with `--machine`.
+`pane list` and `workspace list` accept `--label` for a case-insensitive substring match. `pane list` and `agent list` accept `--cwd` to match `cwd` or `foreground_cwd` at or below a directory. The client expands `~` and resolves relative paths for local commands. Use an absolute directory on the target for `--machine`. The same lists accept `--agent-session` for a case-insensitive substring of `agent_session.value` or `agent_session.record_path`. Filters combine with AND, including `pane list --workspace`, and apply to JSON and text layouts over both transports.
 
 Create a workspace without stealing focus:
 
@@ -261,7 +261,7 @@ herdr pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--f
 herdr pane close <pane_id>
 ```
 
-`pane history` reads the server's session logbook, including events for closed panes. Supply a pane ID, a case-insensitive substring of any historical label, or a case-insensitive substring of any recorded session ID or key value. When combined, the selectors must all match the same pane. With no selectors, the command includes all event types, including parent relationships. The JSON response's `.result.events` array contains the newest matching events in logbook order. The limit defaults to 50 and accepts values from 0 to 500.
+`pane history` reads the server's session logbook, including events for closed panes. Supply a pane ID or a case-insensitive substring of any historical label. `--agent-session` matches case-insensitive substrings of session key values in `label_worn` and `session_reported` events or session IDs in `pane_closed` events. When combined, the selectors must all match the same pane. With no selectors, the command includes all event types, including parent relationships. The JSON response's `.result.events` array contains the newest matching events in logbook order. The limit defaults to 50 and accepts values from 0 to 500.
 
 For pane commands that accept `--current`, Herdr uses the calling pane's
 `HERDR_PANE_ID` when the command runs inside a Herdr pane. For `pane split`,

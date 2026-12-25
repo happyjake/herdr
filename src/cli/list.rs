@@ -1,5 +1,4 @@
-use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, ValueHint};
 use serde_json::Value;
@@ -69,6 +68,7 @@ impl ListKind {
             Arg::new("fields")
                 .long("fields")
                 .value_name("LIST")
+                .allow_hyphen_values(true)
                 .requires("list-layout")
                 .help("Select comma-separated fields, including dotted paths"),
         ];
@@ -77,14 +77,17 @@ impl ListKind {
                 Arg::new("label")
                     .long("label")
                     .value_name("TEXT")
+                    .allow_hyphen_values(true)
                     .help("Match a label by case-insensitive substring"),
             );
         }
         if !matches!(self, Self::Workspace) {
             args.extend([
                 Arg::new("cwd").long("cwd").value_name("PATH").value_hint(ValueHint::DirPath)
+                    .allow_hyphen_values(true)
                     .help("Match a working directory at or below this path"),
                 Arg::new("agent-session").long("agent-session").value_name("TEXT")
+                    .allow_hyphen_values(true)
                     .help("Match the agent session value or record path by case-insensitive substring"),
             ]);
         }
@@ -102,12 +105,12 @@ pub(super) struct ListOptions {
     layout: Option<Layout>,
     fields: Option<Vec<String>>,
     label: Option<String>,
-    cwd: Option<PathBuf>,
+    cwd: Option<Directory>,
     agent_session: Option<String>,
 }
 
 impl ListOptions {
-    pub(super) fn from_matches(kind: ListKind, matches: &ArgMatches) -> Self {
+    pub(super) fn from_matches(kind: ListKind, matches: &ArgMatches) -> Result<Self, ParseError> {
         let get = |id| {
             matches
                 .try_get_one::<String>(id)
@@ -122,40 +125,47 @@ impl ListOptions {
         } else {
             None
         };
-        Self {
-            kind,
-            layout,
-            fields: get("fields").map(|fields| {
+        let fields = get("fields")
+            .map(|fields| {
+                let schema = kind.item_schema();
+                let root = schema.as_value();
                 fields
                     .split(',')
-                    .map(|field| field.trim().to_owned())
-                    .collect()
-            }),
+                    .map(str::trim)
+                    .map(|field| {
+                        if field.split('.').any(str::is_empty)
+                            || !schema_has_field(root, root, field)
+                        {
+                            return Err(ParseError::Usage(format!("unknown field: {field:?}")));
+                        }
+                        Ok(field.to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            kind,
+            layout,
+            fields,
             label: get("label").map(str::to_lowercase),
-            cwd: get("cwd").map(expand_home),
+            cwd: get("cwd").map(Directory::from_argument).transpose()?,
             agent_session: get("agent-session").map(str::to_lowercase),
-        }
+        })
     }
 
     pub(super) fn print(&self, mut response: Value) -> std::io::Result<i32> {
-        match self.render(&mut response) {
-            Ok(Some(output)) => {
+        match self.render(&mut response)? {
+            Some(output) => {
                 if !output.is_empty() {
                     print!("{output}");
                 }
                 Ok(0)
             }
-            Ok(None) => super::print_response(&response),
-            Err(ParseError::Usage(message)) => {
-                eprintln!("{message}");
-                Ok(2)
-            }
-            Err(ParseError::Io(error)) => Err(error),
-            Err(ParseError::Clap(error)) => super::print_clap_error(&error),
+            None => super::print_response(&response),
         }
     }
 
-    fn render(&self, response: &mut Value) -> Result<Option<String>, ParseError> {
+    fn render(&self, response: &mut Value) -> std::io::Result<Option<String>> {
         let has_filters =
             self.label.is_some() || self.cwd.is_some() || self.agent_session.is_some();
         if response.get("error").is_some() || (!has_filters && self.layout.is_none()) {
@@ -172,30 +182,16 @@ impl ListOptions {
                     format!("list response is missing a {key} array"),
                 )
             })?;
-        // Optional fields can be absent even before filtering. The local schema
-        // describes those keys, and the returned rows can expose newer keys.
-        let fields = match &self.fields {
-            Some(fields) => {
-                let schema = OnceCell::new();
-                for field in fields {
-                    if !rows.iter().any(|row| field_value(row, field).is_some()) {
-                        let root = schema.get_or_init(|| self.kind.item_schema()).as_value();
-                        if !schema_has_field(root, root, field) {
-                            return Err(ParseError::Usage(format!("unknown field: {field:?}")));
-                        }
-                    }
-                }
-                fields.iter().map(String::as_str).collect::<Vec<_>>()
-            }
-            None => self.kind.default_fields().to_vec(),
-        };
         if has_filters {
             rows.retain(|row| self.includes(row));
         }
-        Ok(self
-            .layout
-            .as_ref()
-            .map(|layout| format_rows(layout, &fields, rows)))
+        Ok(self.layout.as_ref().map(|layout| {
+            let fields = match &self.fields {
+                Some(fields) => fields.iter().map(String::as_str).collect(),
+                None => self.kind.default_fields().to_vec(),
+            };
+            format_rows(layout, &fields, rows)
+        }))
     }
 
     fn includes(&self, row: &Value) -> bool {
@@ -208,9 +204,11 @@ impl ListOptions {
             .as_ref()
             .is_none_or(|label| contains(&row["label"], label))
             && self.cwd.as_ref().is_none_or(|path| {
-                ["cwd", "foreground_cwd"]
-                    .iter()
-                    .any(|key| row[*key].as_str().is_some_and(|cwd| cwd_matches(cwd, path)))
+                ["cwd", "foreground_cwd"].iter().any(|key| {
+                    row[*key]
+                        .as_str()
+                        .is_some_and(|cwd| path.contains(Path::new(cwd)))
+                })
             })
             && self.agent_session.as_ref().is_none_or(|session| {
                 let reference = &row["agent_session"];
@@ -220,29 +218,86 @@ impl ListOptions {
     }
 }
 
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(relative) = path.strip_prefix("~/") {
-        if let Some(home) = crate::worktree::home_dir() {
-            return home.join(relative.trim_start_matches('/'));
+enum Directory {
+    Native(PathBuf),
+    Windows { root: String, path: PathBuf },
+}
+
+impl Directory {
+    fn from_argument(value: &str) -> std::io::Result<Self> {
+        let path = crate::worktree::expand_tilde_path(value);
+        match Self::from_path(&path) {
+            Self::Native(path) if !path.has_root() && !super::target::is_remote() => {
+                Ok(Self::from_path(&std::env::current_dir()?.join(path)))
+            }
+            directory => Ok(directory),
         }
     }
-    PathBuf::from(path)
-}
 
-fn cwd_matches(cwd: &str, directory: &Path) -> bool {
-    // A forwarded list can contain Windows paths on a Unix client.
-    if let Some(directory) = directory
-        .to_str()
-        .filter(|path| windows_path(path) && windows_path(cwd))
-    {
-        return Path::new(&cwd.replace('\\', "/")).starts_with(directory.replace('\\', "/"));
+    fn from_path(path: &Path) -> Self {
+        if let Some(text) = path.to_str() {
+            let bytes = text.as_bytes();
+            let drive =
+                matches!(bytes, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+            if drive || text.starts_with(r"\\") || text.starts_with("//") {
+                let slashes = text.replace('\\', "/");
+                if let Some((root, tail)) = windows_root(&slashes, drive) {
+                    return Self::Windows {
+                        root: if drive {
+                            root.to_ascii_uppercase()
+                        } else {
+                            root.to_owned()
+                        },
+                        path: clean_path(Path::new(if tail.is_empty() { "/" } else { tail })),
+                    };
+                }
+            }
+        }
+        Self::Native(clean_path(path))
     }
-    Path::new(cwd).starts_with(directory)
+
+    fn contains(&self, candidate: &Path) -> bool {
+        match (self, Self::from_path(candidate)) {
+            (Self::Native(directory), Self::Native(path)) => {
+                path.has_root() == directory.has_root() && path.starts_with(directory)
+            }
+            (
+                Self::Windows { root, path },
+                Self::Windows {
+                    root: candidate_root,
+                    path: candidate,
+                },
+            ) => *root == candidate_root && candidate.starts_with(path),
+            _ => false,
+        }
+    }
 }
 
-fn windows_path(path: &str) -> bool {
-    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
-        || path.starts_with(r"\\")
+// Keep the drive or UNC share separate so a foreign path stays rooted on any client.
+fn windows_root(path: &str, drive: bool) -> Option<(&str, &str)> {
+    if drive {
+        return Some(path.split_at(2));
+    }
+    let (host, rest) = path.strip_prefix("//")?.split_once('/')?;
+    let share = rest.split('/').next()?;
+    (!host.is_empty() && !share.is_empty()).then(|| path.split_at(3 + host.len() + share.len()))
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(clean.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                clean.pop();
+            }
+            Component::ParentDir if clean.has_root() => {}
+            _ => clean.push(component.as_os_str()),
+        }
+    }
+    clean
 }
 
 fn field_value<'a>(row: &'a Value, field: &str) -> Option<&'a Value> {
@@ -250,6 +305,9 @@ fn field_value<'a>(row: &'a Value, field: &str) -> Option<&'a Value> {
 }
 
 fn schema_has_field(root: &Value, schema: &Value, path: &str) -> bool {
+    if schema.as_bool() == Some(true) {
+        return true;
+    }
     if let Some(target) = schema
         .get("$ref")
         .and_then(Value::as_str)
@@ -270,9 +328,18 @@ fn schema_has_field(root: &Value, schema: &Value, path: &str) -> bool {
     let (key, remaining) = path
         .split_once('.')
         .map_or((path, None), |(key, rest)| (key, Some(rest)));
-    schema["properties"]
-        .get(key)
-        .is_some_and(|property| remaining.is_none_or(|rest| schema_has_field(root, property, rest)))
+    let property = schema["properties"].get(key).or_else(|| {
+        let pattern = schema["propertyNames"]["pattern"].as_str();
+        if pattern.is_some_and(|pattern| {
+            !regex::Regex::new(pattern).is_ok_and(|regex| regex.is_match(key))
+        }) {
+            return None;
+        }
+        schema
+            .get("additionalProperties")
+            .filter(|value| value.as_bool() != Some(false))
+    });
+    property.is_some_and(|schema| remaining.is_none_or(|rest| schema_has_field(root, schema, rest)))
 }
 
 fn format_rows(layout: &Layout, fields: &[&str], rows: &[Value]) -> String {
@@ -291,7 +358,8 @@ fn format_rows(layout: &Layout, fields: &[&str], rows: &[Value]) -> String {
         return output;
     }
 
-    let mut widths: Vec<_> = fields.iter().map(|field| field.width()).collect();
+    let headers: Vec<_> = fields.iter().map(|field| escape_controls(field)).collect();
+    let mut widths: Vec<_> = headers.iter().map(|field| field.width()).collect();
     let rows: Vec<_> = rows.iter().map(cells).collect();
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -308,7 +376,7 @@ fn format_rows(layout: &Layout, fields: &[&str], rows: &[Value]) -> String {
         }
         output.push('\n');
     };
-    write_row(fields);
+    write_row(&headers.iter().map(String::as_str).collect::<Vec<_>>());
     for row in &rows {
         write_row(&row.iter().map(String::as_str).collect::<Vec<_>>());
     }
@@ -318,12 +386,23 @@ fn format_rows(layout: &Layout, fields: &[&str], rows: &[Value]) -> String {
 fn cell(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r"),
-        Some(value) => value.to_string(),
+        Some(Value::String(text)) => escape_controls(text),
+        Some(value) => escape_controls(&value.to_string()),
     }
+}
+
+fn escape_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            ch if ch.is_control() => escaped.extend(ch.escape_unicode()),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -333,13 +412,15 @@ mod tests {
     use super::*;
 
     fn options(kind: ListKind, name: &str, args: &[&str]) -> ListOptions {
-        let matches = crate::cli::spec::command()
-            .try_get_matches_from(
-                ["herdr", name, "list"]
-                    .into_iter()
-                    .chain(args.iter().copied()),
-            )
-            .unwrap();
+        try_options(kind, name, args).unwrap()
+    }
+
+    fn try_options(kind: ListKind, name: &str, args: &[&str]) -> Result<ListOptions, ParseError> {
+        let matches = crate::cli::spec::command().try_get_matches_from(
+            ["herdr", name, "list"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
         ListOptions::from_matches(
             kind,
             matches
@@ -496,27 +577,35 @@ mod tests {
                 Some(expected)
             );
         }
-        let invalid = options(
+        let invalid = try_options(
             ListKind::Workspace,
             "workspace",
             &["--brief", "--fields", "worktree.typo"],
         );
-        assert!(
-            matches!(invalid.render(&mut response), Err(ParseError::Usage(message))
-            if message.contains("worktree.typo"))
+        assert!(matches!(invalid, Err(ParseError::Usage(message))
+            if message.contains("worktree.typo")));
+        assert_eq!(
+            crate::cli::workspace::run_workspace_command(
+                &["list", "--brief", "--fields", "worktree.typo"].map(str::to_owned)
+            )
+            .unwrap(),
+            2
         );
-        assert_eq!(invalid.print(response).unwrap(), 2);
 
         let mut response = json!({"result":{"panes":[
-            {"pane_id":"p1","label":"line one\nline two\tend","future":{"flag":true}}
+            {"pane_id":"p1","label":"line one\nline two\tend","focused":true,"future":{"flag":true}}
         ]}});
+        assert!(matches!(
+            try_options(ListKind::Pane, "pane", &["--brief", "--fields", "future.flag"]),
+            Err(ParseError::Usage(message)) if message.contains("future.flag")
+        ));
         let list = options(
             ListKind::Pane,
             "pane",
             &[
                 "--brief",
                 "--fields",
-                "future.flag,agent_session.record_path,label",
+                "focused,agent_session.record_path,label",
             ],
         );
         assert_eq!(
@@ -546,6 +635,202 @@ mod tests {
     }
 
     #[test]
+    fn unknown_list_fields_fail_before_transport() {
+        use crate::api::client::{ApiClient, ConnectionTarget};
+
+        let socket = std::env::temp_dir()
+            .join(crate::terminal::TerminalId::alloc().as_str())
+            .join("api.sock");
+        let client = ApiClient::for_target(ConnectionTarget::SocketPath(socket));
+        crate::cli::target::with_test_client(client, || {
+            for (run, field) in [
+                (
+                    crate::cli::pane::run_pane_command as fn(&[String]) -> std::io::Result<i32>,
+                    "pane_id.typo",
+                ),
+                (
+                    crate::cli::workspace::run_workspace_command,
+                    "worktree.typo",
+                ),
+                (crate::cli::agent::run_agent_command, "agent_session.typo"),
+            ] {
+                let args = ["list", "--brief", "--fields", field].map(str::to_owned);
+                assert_eq!(run(&args).unwrap(), 2, "{field}");
+            }
+        });
+        for field in [
+            "-unknown",
+            "tokens.bad key",
+            "state_labels.working.deeper",
+            "tokens.",
+        ] {
+            assert!(
+                matches!(
+                    try_options(ListKind::Pane, "pane", &["--brief", "--fields", field]),
+                    Err(ParseError::Usage(message)) if message.contains(field)
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_map_fields_are_valid_without_matching_rows_or_keys() {
+        let flags = [
+            "--table",
+            "--fields",
+            "tokens.branch,tokens.pr,state_labels.working",
+        ];
+        let list = options(ListKind::Pane, "pane", &flags);
+        let mut empty = json!({"result":{"panes":[]}});
+        assert_eq!(
+            list.render(&mut empty).unwrap().as_deref(),
+            Some("tokens.branch  tokens.pr  state_labels.working\n")
+        );
+        let flags = [
+            "--brief",
+            "--fields",
+            "tokens.branch,tokens.pr,state_labels.working",
+        ];
+        let list = options(ListKind::Pane, "pane", &flags);
+        let mut panes = json!({"result":{"panes":[
+            {"tokens":{"branch":"feature"}}, {"state_labels":{"working":"running"}}, {}
+        ]}});
+        assert_eq!(
+            list.render(&mut panes).unwrap().as_deref(),
+            Some("feature\t\t\n\t\trunning\n\t\t\n")
+        );
+    }
+
+    #[test]
+    fn list_text_options_accept_hyphen_leading_values() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut panes = json!({"result":{"panes":[
+            {"pane_id":"p1","label":"api -v2",
+             "agent_session":{"value":"run-3c48"}, "cwd":cwd.join("-build"),
+             "tokens":{"-label":"marker"}}
+        ]}});
+        let list = options(
+            ListKind::Pane,
+            "pane",
+            &[
+                "--brief",
+                "--fields",
+                "tokens.-label",
+                "--label",
+                "-v2",
+                "--agent-session",
+                "-3c48",
+                "--cwd",
+                "-build",
+            ],
+        );
+        assert_eq!(
+            list.render(&mut panes).unwrap().as_deref(),
+            Some("marker\n")
+        );
+    }
+
+    #[test]
+    fn table_measures_escaped_terminal_controls() {
+        let mut panes = json!({"result":{"panes":[
+            {"label":"\u{1b}[32m猫\u{1b}[0m\u{85}\u{7f}\u{0}", "pane_id":"p1"},
+            {"label":"plain", "pane_id":"p2"}
+        ]}});
+        let list = options(
+            ListKind::Pane,
+            "pane",
+            &["--table", "--fields", "label,pane_id"],
+        );
+        let escaped = r"\u{1b}[32m猫\u{1b}[0m\u{85}\u{7f}\u{0}";
+        let label_width = 38;
+        assert_eq!(
+            list.render(&mut panes).unwrap().unwrap(),
+            format!(
+                "{:<label_width$}  pane_id\n{escaped}  p1     \n{:<label_width$}  p2     \n",
+                "label", "plain"
+            )
+        );
+
+        let mut agents = json!({"result":{"agents":[{"state_labels":{"working":"run\u{9b}"}}]}});
+        let list = options(
+            ListKind::Agent,
+            "agent",
+            &["--brief", "--fields", "state_labels"],
+        );
+        assert_eq!(
+            list.render(&mut agents).unwrap().as_deref(),
+            Some(concat!(r#"{"working":"run\u{9b}"}"#, "\n"))
+        );
+    }
+
+    #[test]
+    fn list_cwd_resolves_local_relative_paths_and_cleans_parent_components() {
+        let cwd = std::env::current_dir().unwrap();
+        let sibling = cwd.with_file_name(format!(
+            "{}-other",
+            cwd.file_name().unwrap().to_string_lossy()
+        ));
+        let mut response = json!({"result":{"panes":[
+            {"pane_id":"root","cwd":cwd},
+            {"pane_id":"child","cwd":cwd.join("child")},
+            {"pane_id":"sibling","cwd":sibling},
+            {"pane_id":"reported-relative","cwd":"child"}
+        ]}});
+        for query in [PathBuf::from("."), cwd.join("sub").join("..")] {
+            let list = options(
+                ListKind::Pane,
+                "pane",
+                &[
+                    "--cwd",
+                    query.to_str().unwrap(),
+                    "--brief",
+                    "--fields",
+                    "pane_id",
+                ],
+            );
+            assert_eq!(
+                list.render(&mut response).unwrap().as_deref(),
+                Some("root\nchild\n")
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_list_keeps_windows_shares_rooted_at_their_own_boundary() {
+        use crate::api::client::ApiClient;
+
+        crate::cli::target::with_test_client(ApiClient::local(), || {
+            let mut response = json!({"result":{"panes":[
+                {"pane_id":"child","cwd":r"\\host\share\child"},
+                {"pane_id":"sibling","cwd":r"\\host\share-other\child"},
+                {"pane_id":"same-path-on-client","cwd":std::env::current_dir().unwrap()}
+            ]}});
+            let list = options(
+                ListKind::Pane,
+                "pane",
+                &[
+                    "--cwd",
+                    r"\\host\share\folder\..",
+                    "--brief",
+                    "--fields",
+                    "pane_id",
+                ],
+            );
+            assert_eq!(
+                list.render(&mut response).unwrap().as_deref(),
+                Some("child\n")
+            );
+            let list = options(
+                ListKind::Pane,
+                "pane",
+                &["--cwd", ".", "--brief", "--fields", "pane_id"],
+            );
+            assert_eq!(list.render(&mut response).unwrap().as_deref(), Some(""));
+        });
+    }
+
+    #[test]
     fn agent_list_accepts_windows_directory_paths_from_a_server() {
         let mut response = json!({"result":{"agents":[
             {"pane_id":"p1","cwd":r"C:\project\child"},
@@ -558,6 +843,18 @@ mod tests {
             &["--cwd", r"C:\project", "--brief", "--fields", "pane_id"],
         );
         assert_eq!(list.render(&mut response).unwrap().as_deref(), Some("p1\n"));
+        let list = options(
+            ListKind::Agent,
+            "agent",
+            &[
+                "--cwd",
+                r"C:\project\child\..",
+                "--brief",
+                "--fields",
+                "pane_id",
+            ],
+        );
+        assert_eq!(list.render(&mut response).unwrap().as_deref(), Some("p1\n"));
     }
 
     #[test]
@@ -565,7 +862,7 @@ mod tests {
         let Some(home) = crate::worktree::home_dir() else {
             return;
         };
-        let mut response = json!({"result":{"agents":[
+        let response = json!({"result":{"agents":[
             {"pane_id":"p1","cwd":home.join("project").join("child")},
             {"pane_id":"p2","cwd":home.join("project-other")},
         ]}});
@@ -574,6 +871,30 @@ mod tests {
             "agent",
             &["--cwd", "~/project", "--brief", "--fields", "pane_id"],
         );
-        assert_eq!(list.render(&mut response).unwrap().as_deref(), Some("p1\n"));
+        assert_eq!(
+            list.render(&mut response.clone()).unwrap().as_deref(),
+            Some("p1\n")
+        );
+        let list = options(
+            ListKind::Agent,
+            "agent",
+            &["--cwd", "~", "--brief", "--fields", "pane_id"],
+        );
+        assert_eq!(
+            list.render(&mut response.clone()).unwrap().as_deref(),
+            Some("p1\np2\n")
+        );
+        #[cfg(windows)]
+        {
+            let list = options(
+                ListKind::Agent,
+                "agent",
+                &["--cwd", r"~\project", "--brief", "--fields", "pane_id"],
+            );
+            assert_eq!(
+                list.render(&mut response.clone()).unwrap().as_deref(),
+                Some("p1\n")
+            );
+        }
     }
 }

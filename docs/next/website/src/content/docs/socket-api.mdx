@@ -330,7 +330,7 @@ one `attachment.create` or `attachment.append` may carry; size chunks from it
 rather than from a hard-coded number. A server without the capability takes
 photos through `attachment.create` only.
 
-`pane.history` reads the server's session logbook. The optional parameters `pane_id`, `label`, and `agent_session` intersect on pane IDs. The latter two match case-insensitive substrings of historical labels and session keys or close-time session IDs. Omit all selectors to include parent relationships. The `pane_history` result includes raw logbook event objects in `events`, in file order after taking the newest `limit` matches. The limit defaults to 50 and accepts values from 0 to 500. An absent logbook returns an empty array.
+`pane.history` reads the server's session logbook. The optional parameters `pane_id`, `label`, and `agent_session` intersect on pane IDs. `label` matches historical labels by case-insensitive substring. `agent_session` applies the same matching to key values in `label_worn` and `session_reported` events and session IDs in `pane_closed` events. Omit all selectors to include parent relationships. The `pane_history` result includes raw logbook event objects in `events`, in file order after taking the newest `limit` matches. The limit defaults to 50 and accepts values from 0 to 500. An absent logbook returns an empty array.
 
 ```json
 {"id":"req_history","method":"pane.history","params":{"label":"build","limit":10}}

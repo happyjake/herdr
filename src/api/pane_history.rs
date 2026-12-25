@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
-use std::{io, path::Path};
+use std::collections::{HashSet, VecDeque};
+use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::path::Path;
 
 use super::schema::{PaneHistoryParams, ResponseResult, SuccessResponse};
 use super::server::error_response_json;
@@ -28,13 +29,6 @@ pub(super) fn handle_history(id: String, params: &PaneHistoryParams, path: &Path
     .unwrap_or_else(|error| error_response_json(id, "internal_error", error.to_string()))
 }
 
-#[derive(Default)]
-struct Matches {
-    label: bool,
-    session: bool,
-    newest: VecDeque<(usize, Vec<u8>)>,
-}
-
 fn read_history(
     path: &Path,
     params: &PaneHistoryParams,
@@ -43,60 +37,99 @@ fn read_history(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let Some(mut file) = logbook::open_for_read(path)? else {
+        return Ok(Vec::new());
+    };
+    // Use the same file and length for both passes so later appends cannot
+    // affect which events belong to the request.
+    let length = file.metadata()?.len();
+    let pane_id = params.pane_id.as_deref();
     let label = params.label.as_deref().map(str::to_lowercase);
     let session = params.agent_session.as_deref().map(str::to_lowercase);
-    let historical_selectors = label.is_some() || session.is_some();
-    let mut groups = HashMap::<Option<String>, Matches>::new();
-    logbook::for_each_event_with_line(path, |index, event, line| {
-        let (pane, worn_label, session_value) = match event {
-            Event::LabelWorn {
-                pane, label, key, ..
-            } => (Some(pane), label, Some(key.value)),
-            Event::SessionReported { pane, key, .. } => (Some(pane), None, Some(key.value)),
-            Event::PaneClosed { pane, session, .. } => (Some(pane), None, session.map(|s| s.id)),
-            Event::WouldClose { pane, .. }
-            | Event::DebriefSent { pane, .. }
-            | Event::DebriefProgress { pane, .. }
-            | Event::DebriefOutcome { pane, .. } => (Some(pane), None, None),
-            Event::Parent { .. } => (None, None, None),
+    let matched = if label.is_some() || session.is_some() {
+        let panes = matching_panes(
+            BufReader::new((&mut file).take(length)),
+            pane_id,
+            label.as_deref(),
+            session.as_deref(),
+        )?;
+        if panes.is_empty() {
+            return Ok(Vec::new());
+        }
+        file.rewind()?;
+        Some(panes)
+    } else {
+        None
+    };
+
+    let mut newest = VecDeque::with_capacity(limit);
+    logbook::for_each_event_with_line(BufReader::new(file.take(length)), |event, line| {
+        let pane = event_pane(&event);
+        let selected = match &matched {
+            Some(panes) => pane.is_some_and(|pane| panes.contains(pane)),
+            None => pane_id.is_none_or(|id| pane == Some(id)),
         };
-        if params
-            .pane_id
-            .as_deref()
-            .is_some_and(|id| Some(id) != pane.as_deref())
-            || (historical_selectors && pane.is_none())
-        {
+        if selected {
+            if newest.len() == limit {
+                newest.pop_front();
+            }
+            newest.push_back(line.to_vec());
+        }
+    })?;
+    newest
+        .into_iter()
+        .map(|line| serde_json::from_slice(&line).map_err(io::Error::from))
+        .collect()
+}
+
+fn matching_panes(
+    reader: impl BufRead,
+    pane_id: Option<&str>,
+    label: Option<&str>,
+    session: Option<&str>,
+) -> io::Result<HashSet<String>> {
+    let mut by_label = HashSet::new();
+    let mut by_session = HashSet::new();
+    logbook::for_each_event_with_line(reader, |event, _| {
+        let Some(pane) = event_pane(&event) else {
+            return;
+        };
+        if pane_id.is_some_and(|id| id != pane) {
             return;
         }
-
-        // A later event can qualify a pane's earlier events. Keep the newest
-        // N per pane until historical selectors are resolved, or one tail
-        // for the whole result when the pane membership is already known.
-        let matches = groups
-            .entry(pane.filter(|_| historical_selectors))
-            .or_default();
-        matches.label |= contains(worn_label.as_deref(), label.as_deref());
-        matches.session |= contains(session_value.as_deref(), session.as_deref());
-        if matches.newest.len() == limit {
-            matches.newest.pop_front();
+        let (worn_label, session_value) = match &event {
+            Event::LabelWorn { label, key, .. } => (label.as_deref(), Some(key.value.as_str())),
+            Event::SessionReported { key, .. } => (None, Some(key.value.as_str())),
+            Event::PaneClosed { session, .. } => (None, session.as_ref().map(|s| s.id.as_str())),
+            _ => return,
+        };
+        if contains(worn_label, label) {
+            by_label.insert(pane.to_owned());
         }
-        matches.newest.push_back((index, line.to_vec()));
+        if contains(session_value, session) {
+            by_session.insert(pane.to_owned());
+        }
     })?;
+    if label.is_none() {
+        return Ok(by_session);
+    }
+    if session.is_some() {
+        by_label.retain(|pane| by_session.contains(pane));
+    }
+    Ok(by_label)
+}
 
-    let mut events: Vec<_> = groups
-        .into_values()
-        .filter(|matches| {
-            (label.is_none() || matches.label) && (session.is_none() || matches.session)
-        })
-        .flat_map(|matches| matches.newest)
-        .collect();
-    events.sort_unstable_by_key(|(index, _)| *index);
-    let skip = events.len().saturating_sub(limit);
-    events
-        .into_iter()
-        .skip(skip)
-        .map(|(_, line)| serde_json::from_slice(&line).map_err(io::Error::from))
-        .collect()
+fn event_pane(event: &Event) -> Option<&str> {
+    match event {
+        Event::LabelWorn { pane, .. }
+        | Event::SessionReported { pane, .. }
+        | Event::PaneClosed { pane, .. }
+        | Event::WouldClose { pane, .. }
+        | Event::DebriefSent { pane, .. }
+        | Event::DebriefProgress { pane, .. }
+        | Event::DebriefOutcome { pane, .. } => Some(pane),
+        Event::Parent { .. } => None,
+    }
 }
 
 fn contains(value: Option<&str>, needle: Option<&str>) -> bool {

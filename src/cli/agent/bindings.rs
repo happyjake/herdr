@@ -367,7 +367,7 @@ fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError> {
         return Err(ParseError::Usage("missing agent command".into()));
     };
     Ok(match name {
-        "list" => Operation::List(ListOptions::from_matches(ListKind::Agent, matches)),
+        "list" => Operation::List(ListOptions::from_matches(ListKind::Agent, matches)?),
         "get" => Operation::Get(TargetProjection::from_matches(matches)?),
         "focus" => Operation::Focus(TargetProjection::from_matches(matches)?),
         "read" => {

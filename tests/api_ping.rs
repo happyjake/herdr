@@ -105,6 +105,70 @@ fn test_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[test]
+fn pane_list_and_history_cli_dispatch_preserve_their_output_contracts() {
+    use serde_json::{json, Value};
+
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let config = config_home.join("herdr-dev");
+    fs::create_dir_all(&config).unwrap();
+    let event = json!({"type":"pane_closed","pane":"closed-pane","at":42,"session":null});
+    fs::write(config.join("logbook.jsonl"), format!("{event}\n")).unwrap();
+    let socket = base.join("api.sock");
+    let mut server = spawn_herdr(&config_home, &base.join("runtime"), &socket);
+    server.wait_for_socket(&socket, Duration::from_secs(5));
+
+    let send = |method, params| {
+        send_request(
+            &socket,
+            &json!({"id":"setup","method":method,"params":params}).to_string(),
+        )
+    };
+    let mut pane_ids = Vec::new();
+    for label in ["Build", "Deploy"] {
+        let workspace = send("workspace.create", json!({"cwd":base,"label":label}));
+        let pane = workspace["result"]["root_pane"]["pane_id"]
+            .as_str()
+            .unwrap();
+        let renamed = send("pane.rename", json!({"pane_id":pane,"label":label}));
+        assert!(renamed.get("error").is_none(), "{renamed}");
+        pane_ids.push(pane.to_owned());
+    }
+    assert_ne!(pane_ids[0], pane_ids[1]);
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_herdr"))
+            .args(args)
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env_remove("HERDR_SESSION")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let listed = run(&[
+        "pane",
+        "list",
+        "--brief",
+        "--label",
+        "bUiLd",
+        "--fields",
+        "label,pane_id",
+    ]);
+    assert_eq!(listed, format!("Build\t{}\n", pane_ids[0]).as_bytes());
+    let history = run(&["pane", "history", "closed-pane"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&history).unwrap(),
+        json!({"id":"cli:pane:history","result":{"events":[event]}})
+    );
+    cleanup_spawned_herdr(server, base);
+}
+
 #[cfg(target_os = "linux")]
 fn wait_for_path(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;

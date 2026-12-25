@@ -468,7 +468,8 @@ impl Leaf {
             |matches| {
                 let method = (self.method)(matches)?;
                 let list = (self.name == "list")
-                    .then(|| ListOptions::from_matches(ListKind::Pane, matches));
+                    .then(|| ListOptions::from_matches(ListKind::Pane, matches))
+                    .transpose()?;
                 Ok((method, list))
             },
         )?;
@@ -548,14 +549,17 @@ pub(super) const LEAVES: &[Leaf] = &[
                 Arg::new("label")
                     .long("label")
                     .value_name("TEXT")
+                    .allow_hyphen_values(true)
                     .help("Match any recorded label for the pane"),
                 Arg::new("agent-session")
                     .long("agent-session")
                     .value_name("VALUE")
-                    .help("Match any recorded agent session for the pane"),
+                    .allow_hyphen_values(true)
+                    .help("Match session values in label_worn or session_reported, or session IDs in pane_closed"),
                 Arg::new("limit")
                     .long("limit")
                     .value_name("N")
+                    .allow_hyphen_values(true)
                     .value_parser(
                         clap::value_parser!(u32).range(0..=i64::from(PaneHistoryParams::MAX_LIMIT)),
                     )
