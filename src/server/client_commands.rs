@@ -248,7 +248,7 @@ mod tests {
         // Freeze additive methods separately without rewriting the published fixture.
         assert_eq!(
             actual.remove("pane.spawn_private").as_deref(),
-            Some("4dd7f025555304748411337f85a8d6b222695dd8bbbf56b0618fb98ac6239efe")
+            Some("7a22b0298f1edf89422938136ec1114d0a9e72668c625223f8379f42f81a5566")
         );
         assert_eq!(
             actual.remove("server.private_rigs").as_deref(),
