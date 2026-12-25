@@ -5,6 +5,7 @@ use std::sync::Arc;
 use ratatui::layout::Direction;
 use tokio::sync::{mpsc, Notify};
 
+use crate::api::private_panes::PrivatePaneOperation;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
 use crate::pane::{PaneLaunchEnv, PaneState};
@@ -16,6 +17,12 @@ pub(crate) type DetachedPane = (PaneId, TerminalId);
 pub(crate) struct MovedPane {
     pub pane_id: PaneId,
     pub pane_state: PaneState,
+}
+
+impl MovedPane {
+    pub(super) fn require_public(&self) -> std::io::Result<()> {
+        PrivatePaneOperation::check(self.pane_state.private_pane.is_some())
+    }
 }
 
 pub struct NewPane {
@@ -52,6 +59,14 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn require_public(&self) -> std::io::Result<()> {
+        PrivatePaneOperation::check(
+            self.panes
+                .get(&self.root_pane)
+                .is_some_and(|pane| pane.private_pane.is_some()),
+        )
+    }
+
     // Tab construction threads pane runtime geometry, host context, and render hooks.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -332,6 +347,7 @@ impl Tab {
         launch_env: &PaneLaunchEnv,
         command: Option<SplitCommand<'_>>,
     ) -> std::io::Result<NewPane> {
+        self.require_public()?;
         let Some(new_id) = self
             .layout
             .split_pane(target, direction, ratio.unwrap_or(0.5))
@@ -498,12 +514,18 @@ impl Tab {
         direction: Direction,
         ratio: f32,
         focus: bool,
-    ) -> Result<PaneId, MovedPane> {
+    ) -> Result<PaneId, (std::io::Error, MovedPane)> {
+        if let Err(error) = self.require_public().and_then(|()| moved.require_public()) {
+            return Err((error, moved));
+        }
         if !self
             .layout
             .insert_pane_near(target_pane_id, moved.pane_id, direction, ratio, focus)
         {
-            return Err(moved);
+            return Err((
+                std::io::Error::other("target pane could not be split"),
+                moved,
+            ));
         }
         let pane_id = moved.pane_id;
         self.panes.insert(pane_id, moved.pane_state);

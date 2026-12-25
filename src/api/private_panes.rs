@@ -87,6 +87,16 @@ pub(crate) fn is_launcher_request(method: &Method) -> bool {
 #[derive(Debug)]
 pub(crate) struct PrivatePaneOperation;
 
+impl PrivatePaneOperation {
+    pub(crate) fn check(private: bool) -> std::io::Result<()> {
+        if private {
+            Err(std::io::Error::other(Self))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl std::fmt::Display for PrivatePaneOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("This operation is unavailable in a private pane.")

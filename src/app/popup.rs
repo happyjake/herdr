@@ -116,11 +116,7 @@ impl App {
         let Some(ws_idx) = self.request_active_workspace() else {
             return Err(std::io::Error::other("no active workspace"));
         };
-        if self.state.is_private(ws_idx) {
-            return Err(std::io::Error::other(
-                crate::api::private_panes::PrivatePaneOperation,
-            ));
-        }
+        self.state.workspaces[ws_idx].require_public()?;
         if self.state.popup_pane.is_some() {
             return Err(std::io::Error::other("popup already open"));
         }

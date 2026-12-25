@@ -225,7 +225,9 @@ impl App {
         };
         let (target_tab_idx, mut new_pane) = match split_result {
             Some(Ok(result)) => result,
-            Some(Err(err)) => return encode_error(id, "pane_split_failed", err.to_string()),
+            Some(Err(err)) => {
+                return super::responses::encode_command_error(id, "pane_split_failed", err)
+            }
             None => return encode_error(id, "pane_not_found", "pane not found"),
         };
         crate::app::started_by::StarterLink::attach(started_by, &mut new_pane.terminal);
@@ -350,7 +352,7 @@ impl App {
         }
         match self.open_focused_scrollback_in_editor(params.line) {
             Ok(()) => encode_success(id, ResponseResult::Ok {}),
-            Err(err) => encode_error(id, "scrollback_editor_failed", err.to_string()),
+            Err(err) => super::responses::encode_command_error(id, "scrollback_editor_failed", err),
         }
     }
 
@@ -1368,12 +1370,12 @@ impl App {
                         focus,
                     ) {
                     Ok(pane_id) => pane_id,
-                    Err(moved) => {
+                    Err((error, moved)) => {
                         self.recover_failed_pane_move(recovery_context, moved);
-                        return encode_error(
+                        return super::responses::encode_command_error(
                             id,
                             "pane_move_failed",
-                            "target pane could not be split",
+                            error,
                         );
                     }
                 };
@@ -1388,14 +1390,24 @@ impl App {
                     return encode_error(id, "pane_move_failed", "target workspace disappeared");
                 };
                 let moved_pane_id = moved.pane_id;
-                let target_tab_idx = self.state.workspaces[target_ws_idx]
+                let target_tab_idx = match self.state.workspaces[target_ws_idx]
                     .create_tab_from_existing_pane(
                         moved,
                         label,
                         self.event_tx.clone(),
                         self.render_notify.clone(),
                         self.render_dirty.clone(),
-                    );
+                    ) {
+                    Ok(tab_idx) => tab_idx,
+                    Err((error, moved)) => {
+                        self.recover_failed_pane_move(recovery_context, moved);
+                        return super::responses::encode_command_error(
+                            id,
+                            "pane_move_failed",
+                            error,
+                        );
+                    }
+                };
                 created_tab = true;
                 (target_ws_idx, target_tab_idx, moved_pane_id)
             }
@@ -1533,15 +1545,26 @@ impl App {
         context: PaneMoveRecoveryContext,
         moved: crate::workspace::MovedPane,
     ) {
-        if let Some(ws_idx) = self.parse_workspace_id(&context.previous_workspace_id) {
-            self.state.workspaces[ws_idx].create_tab_from_existing_pane(
+        let source_workspace = self.parse_workspace_id(&context.previous_workspace_id);
+        let moved = if let Some(ws_idx) = source_workspace {
+            match self.state.workspaces[ws_idx].create_tab_from_existing_pane(
                 moved,
-                context.previous_tab_label,
+                context.previous_tab_label.clone(),
                 self.event_tx.clone(),
                 self.render_notify.clone(),
                 self.render_dirty.clone(),
-            );
+            ) {
+                Ok(_) => {
+                    self.state.mark_session_dirty();
+                    self.schedule_session_save();
+                    return;
+                }
+                Err((_, moved)) => moved,
+            }
         } else {
+            moved
+        };
+        {
             let mut workspace = crate::workspace::Workspace::from_existing_pane(
                 context.previous_workspace_label,
                 context.previous_tab_label,
@@ -1551,7 +1574,9 @@ impl App {
                 self.render_notify.clone(),
                 self.render_dirty.clone(),
             );
-            workspace.id = context.previous_workspace_id;
+            if source_workspace.is_none() {
+                workspace.id = context.previous_workspace_id;
+            }
             workspace.worktree_space = context.previous_worktree_space;
             let insert_idx = context.source_ws_idx.min(self.state.workspaces.len());
             if let Some(active) = self.state.active {

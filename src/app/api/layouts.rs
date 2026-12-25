@@ -65,9 +65,6 @@ impl App {
         } else {
             return encode_error(id, "workspace_not_found", "no active workspace");
         };
-        if self.state.is_private(ws_idx) {
-            return super::private_panes::refused(id);
-        }
         if let Err(message) = validate_layout_tree(&params.root) {
             return encode_error(id, "invalid_layout", message);
         }
@@ -144,7 +141,9 @@ impl App {
 
         let (new_tab_idx, terminal, runtime) = match created {
             Ok(result) => result,
-            Err(err) => return encode_error(id, "layout_apply_failed", err.to_string()),
+            Err(err) => {
+                return super::responses::encode_command_error(id, "layout_apply_failed", err)
+            }
         };
         let new_root_pane = self.state.workspaces[ws_idx].tabs[new_tab_idx].root_pane;
         self.terminal_runtimes.insert(terminal.id.clone(), runtime);

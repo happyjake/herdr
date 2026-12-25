@@ -438,6 +438,10 @@ impl Workspace {
         self.private_pane().is_some()
     }
 
+    pub(crate) fn require_public(&self) -> std::io::Result<()> {
+        crate::api::private_panes::PrivatePaneOperation::check(self.is_private())
+    }
+
     pub(crate) fn private_pane(&self) -> Option<&crate::api::private_panes::PrivatePane> {
         let tab = self.tabs.first()?;
         tab.panes.get(&tab.root_pane)?.private_pane.as_ref()
@@ -536,9 +540,7 @@ impl Workspace {
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
     ) -> std::io::Result<(usize, TerminalState, TerminalRuntime)> {
-        if self.is_private() {
-            return Err(std::io::Error::other("private_pane"));
-        }
+        self.require_public()?;
         let number = self.next_public_tab_number;
         self.next_public_tab_number += 1;
         let pane_number = self.next_public_pane_number;
@@ -651,9 +653,7 @@ impl Workspace {
         host_terminal_theme: crate::terminal_theme::TerminalTheme,
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
     ) -> std::io::Result<crate::workspace::tab::NewPane> {
-        if self.is_private() {
-            return Err(std::io::Error::other("private_pane"));
-        }
+        self.require_public()?;
         let pane_number = self.next_public_pane_number;
         let tab_number = self
             .active_tab()
@@ -826,8 +826,8 @@ impl Workspace {
         focus_new_pane: bool,
         argv: Option<&[String]>,
     ) -> Option<std::io::Result<(usize, crate::workspace::tab::NewPane)>> {
-        if self.is_private() {
-            return Some(Err(std::io::Error::other("private_pane")));
+        if let Err(error) = self.require_public() {
+            return Some(Err(error));
         }
         let tab_idx = self.find_tab_index_for_pane(pane_id)?;
         let pane_number = self.next_public_pane_number;
@@ -950,10 +950,13 @@ impl Workspace {
         direction: Direction,
         ratio: f32,
         focus: bool,
-    ) -> Result<PaneId, MovedPane> {
+    ) -> Result<PaneId, (std::io::Error, MovedPane)> {
+        if let Err(error) = self.require_public() {
+            return Err((error, moved));
+        }
         let pane_id = moved.pane_id;
         let Some(tab) = self.tabs.get_mut(tab_idx) else {
-            return Err(moved);
+            return Err((std::io::Error::other("target tab disappeared"), moved));
         };
         tab.insert_existing_pane(target_pane_id, moved, direction, ratio, focus)?;
         if !self.public_pane_numbers.contains_key(&pane_id) {
@@ -969,7 +972,10 @@ impl Workspace {
         fallback_events: mpsc::Sender<AppEvent>,
         fallback_render_notify: Arc<Notify>,
         fallback_render_dirty: Arc<RenderSignal>,
-    ) -> usize {
+    ) -> Result<usize, (std::io::Error, MovedPane)> {
+        if let Err(error) = self.require_public().and_then(|()| moved.require_public()) {
+            return Err((error, moved));
+        }
         let number = self.next_public_tab_number;
         self.next_public_tab_number += 1;
         let pane_id = moved.pane_id;
@@ -993,7 +999,7 @@ impl Workspace {
             self.register_new_pane_with_number(pane_id, self.next_public_pane_number);
         }
         self.tabs.push(tab);
-        self.tabs.len() - 1
+        Ok(self.tabs.len() - 1)
     }
 
     pub(crate) fn unregister_moved_pane(&mut self, pane_id: PaneId) {
@@ -1578,7 +1584,7 @@ mod tests {
         let mut target = Workspace::test_new("target");
         let missing_target = PaneId::alloc();
 
-        let recovered = target
+        let (_, recovered) = target
             .insert_moved_pane_into_tab(
                 0,
                 missing_target,

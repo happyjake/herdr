@@ -133,7 +133,7 @@ impl App {
                         .expect("new tab should produce a complete create response"),
                 )
             }
-            Err(err) => encode_error(id, "tab_create_failed", err.to_string()),
+            Err(err) => super::responses::encode_command_error(id, "tab_create_failed", err),
         }
     }
 

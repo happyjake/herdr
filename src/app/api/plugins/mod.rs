@@ -226,23 +226,27 @@ impl App {
         &mut self,
         action_id: String,
         selected_text: Option<String>,
-    ) -> Result<(), String> {
-        if self.private_plugin_target() {
-            return Err("private_pane".into());
+    ) -> std::io::Result<()> {
+        if let Some(ws_idx) = self.request_active_workspace() {
+            self.state.workspaces[ws_idx].require_public()?;
         }
-        self.refresh_installed_plugins()
-            .map_err(|err| format!("failed to load plugin registry: {err}"))?;
+        self.refresh_installed_plugins().map_err(|err| {
+            std::io::Error::other(format!("failed to load plugin registry: {err}"))
+        })?;
         let (plugin, action) = self
             .find_plugin_action(None, &action_id)
-            .map_err(|(_, message)| message)?;
+            .map_err(|(_, message)| std::io::Error::other(message))?;
         if !plugin.enabled {
-            return Err(format!("plugin {} is disabled", plugin.plugin_id));
+            return Err(std::io::Error::other(format!(
+                "plugin {} is disabled",
+                plugin.plugin_id
+            )));
         }
         ensure_platform_supported(
             effective_platforms(&action.platforms, &plugin.platforms),
             &action.qualified_id(),
         )
-        .map_err(|(_, message)| message)?;
+        .map_err(|(_, message)| std::io::Error::other(message))?;
         let mut context = self.current_plugin_context("keybinding");
         context.invocation_source = Some("keybinding".to_string());
         context.selected_text = selected_text;
@@ -255,7 +259,7 @@ impl App {
             None,
         )
         .map(|_| ())
-        .map_err(|(_, message)| message)
+        .map_err(|(_, message)| std::io::Error::other(message))
     }
 
     fn read_checked_pane_link<T>(
@@ -508,8 +512,16 @@ impl App {
                 "width and height are only supported when placement is popup",
             );
         }
-        if placement == PluginPanePlacement::Popup && self.state.popup_pane.is_some() {
-            return encode_error(id, "ui_busy", "a popup pane is already open");
+        if placement == PluginPanePlacement::Popup {
+            if self
+                .request_active_workspace()
+                .is_some_and(|ws_idx| self.state.is_private(ws_idx))
+            {
+                return super::private_panes::refused(id);
+            }
+            if self.state.popup_pane.is_some() {
+                return encode_error(id, "ui_busy", "a popup pane is already open");
+            }
         }
         match placement {
             PluginPanePlacement::Overlay | PluginPanePlacement::Popup => {
@@ -2671,6 +2683,7 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
         assert!(app
             .invoke_plugin_action_from_keybind("bootstrap".into(), None)
             .unwrap_err()
+            .to_string()
             .contains("disabled"));
 
         make_stale(&mut app);

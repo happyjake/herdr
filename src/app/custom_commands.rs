@@ -9,6 +9,7 @@ use ratatui::layout::Direction;
 use super::{App, Mode};
 
 static NEXT_COMMAND_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+type CommandTarget = (usize, Option<usize>, Option<crate::layout::PaneId>);
 
 pub(super) fn new_command_namespace() -> String {
     let counter = NEXT_COMMAND_NAMESPACE.fetch_add(1, Ordering::Relaxed);
@@ -89,17 +90,31 @@ impl App {
                 "custom command manifest is stale; reload configuration",
             );
         };
-        if let Err((code, message)) = self.focus_client_shell_command_target(&params) {
-            return crate::app::api::responses::encode_error(id, code, message);
+        let target = match self.resolve_client_shell_command_target(&params) {
+            Ok(target) => target,
+            Err((code, message)) => {
+                return crate::app::api::responses::encode_error(id, code, message);
+            }
+        };
+        // An explicitly targeted command must be allowed before moving focus.
+        if let Some((ws, _, _)) =
+            target.filter(|_| binding.action != crate::config::CustomCommandAction::Shell)
+        {
+            if let Err(error) = self.state.workspaces[ws].require_public() {
+                return super::api::responses::encode_command_error(id, "command_failed", error);
+            }
+        }
+        match target {
+            Some((ws, _, Some(pane))) => {
+                self.state.focus_pane_in_workspace(ws, pane);
+            }
+            Some((ws, Some(tab), None)) => {
+                self.state.switch_workspace_tab(ws, tab);
+            }
+            Some((ws, None, None)) => self.state.switch_workspace(ws),
+            None => {}
         }
         let selected_text = if binding.action == crate::config::CustomCommandAction::PluginAction {
-            if self.private_plugin_target() {
-                return crate::app::api::responses::encode_error(
-                    id,
-                    "private_pane",
-                    "This operation is unavailable in a private pane.",
-                );
-            }
             let Some(selection) = params.selection.as_ref() else {
                 return self.execute_custom_command_response(id, &binding, None);
             };
@@ -139,16 +154,10 @@ impl App {
         }
     }
 
-    pub(super) fn private_plugin_target(&self) -> bool {
-        self.state
-            .active
-            .is_some_and(|ws| self.state.is_private(ws))
-    }
-
-    fn focus_client_shell_command_target(
-        &mut self,
+    fn resolve_client_shell_command_target(
+        &self,
         params: &crate::api::schema::CommandInvokeParams,
-    ) -> Result<(), (&'static str, String)> {
+    ) -> Result<Option<CommandTarget>, (&'static str, String)> {
         if let Some(pane_id) = params.pane_id.as_deref() {
             let Some((workspace_index, pane)) = self.parse_pane_id(pane_id) else {
                 return Err(("pane_not_found", format!("pane not found: {pane_id}")));
@@ -159,8 +168,7 @@ impl App {
                 return Err(("pane_not_found", format!("pane not found: {pane_id}")));
             };
             self.validate_client_shell_command_parent_ids(params, workspace_index, tab_index)?;
-            self.state.focus_pane_in_workspace(workspace_index, pane);
-            return Ok(());
+            return Ok(Some((workspace_index, Some(tab_index), Some(pane))));
         }
 
         if let Some(tab_id) = params.tab_id.as_deref() {
@@ -168,8 +176,7 @@ impl App {
                 return Err(("tab_not_found", format!("tab not found: {tab_id}")));
             };
             self.validate_client_shell_command_workspace_id(params, workspace_index)?;
-            self.state.switch_workspace_tab(workspace_index, tab_index);
-            return Ok(());
+            return Ok(Some((workspace_index, Some(tab_index), None)));
         }
 
         if let Some(workspace_id) = params.workspace_id.as_deref() {
@@ -179,9 +186,9 @@ impl App {
                     format!("workspace not found: {workspace_id}"),
                 ));
             };
-            self.state.switch_workspace(workspace_index);
+            return Ok(Some((workspace_index, None, None)));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn validate_client_shell_command_parent_ids(
@@ -233,9 +240,9 @@ impl App {
                 self.spawn_pane_command(&binding.command, Vec::new())
             }
             crate::config::CustomCommandAction::Popup => self.spawn_custom_popup_command(binding),
-            crate::config::CustomCommandAction::PluginAction => self
-                .invoke_plugin_action_from_keybind(binding.command.clone(), selected_text)
-                .map_err(io::Error::other),
+            crate::config::CustomCommandAction::PluginAction => {
+                self.invoke_plugin_action_from_keybind(binding.command.clone(), selected_text)
+            }
         }
     }
 
@@ -343,9 +350,7 @@ impl App {
         let pane_id = ws
             .focused_pane_id()
             .ok_or_else(|| std::io::Error::other("no focused pane"))?;
-        if ws.is_private() {
-            return Err(std::io::Error::other("private_pane"));
-        }
+        ws.require_public()?;
         let scrollback = self
             .state
             .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
@@ -719,6 +724,38 @@ mod tests {
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "command_not_found");
+    }
+
+    #[tokio::test]
+    async fn private_workspace_refuses_pane_command_without_changing_the_popup() {
+        let mut app = test_app();
+        let mut workspace = crate::workspace::Workspace::test_new("workspace");
+        let tab = &mut workspace.tabs[0];
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
+            Some(crate::api::private_panes::PrivatePane::test_new());
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        let (popup, _) = app.install_test_popup_runtime(
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"popup"),
+        );
+        let terminal_count = app.state.terminals.len();
+        install(&mut app, binding(crate::config::CustomCommandAction::Pane));
+        let response = app.handle_command_invoke(
+            "invoke".into(),
+            crate::api::schema::CommandInvokeParams {
+                command_id: app.client_shell_command_manifest()[0].command_id.clone(),
+                pane_id: None,
+                workspace_id: None,
+                tab_id: None,
+                selection: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "private_pane");
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_count(), 1);
+        assert_eq!(app.state.terminals.len(), terminal_count);
+        assert!(app.overlay_panes.is_empty());
+        assert_eq!(app.state.popup_pane.as_ref().unwrap().pane_id, popup);
     }
 
     #[tokio::test]
