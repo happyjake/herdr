@@ -109,7 +109,7 @@ pub(crate) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<i32> 
     launcher::dispatch(&executable, name, args)
 }
 
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
