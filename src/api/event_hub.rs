@@ -112,12 +112,6 @@ pub(super) enum EventHistoryError {
 impl EventHub {
     const MAX_EVENTS: usize = 512;
 
-    pub(super) fn has_private_workspaces(&self) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|state| !state.private_workspaces.is_empty())
-    }
-
     /// Scoped uploads name a canonical pane, whose workspace owns its privacy.
     pub(super) fn private_upload_target(&self, pane: &str) -> bool {
         pane.rsplit_once(":p").is_some_and(|(workspace, _)| {

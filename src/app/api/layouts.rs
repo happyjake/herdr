@@ -154,11 +154,11 @@ impl App {
         }
         self.apply_layout_pane_label(ws_idx, new_root_pane, root_leaf);
 
-        if let Err(message) =
+        if let Err(error) =
             self.apply_layout_node_to_pane(ws_idx, new_root_pane, &params.root, &pane_sizes)
         {
             self.rollback_layout_tab(ws_idx, new_root_pane);
-            return encode_error(id, "layout_apply_failed", message);
+            return super::responses::encode_command_error(id, "layout_apply_failed", error);
         }
 
         if let Some((target_ws_idx, target_tab_idx)) = replace_target {
@@ -391,7 +391,7 @@ impl App {
         pane_id: PaneId,
         node: &LayoutNode,
         pane_sizes: &[(u16, u16)],
-    ) -> Result<(), String> {
+    ) -> std::io::Result<()> {
         match node {
             LayoutNode::Pane { pane } => {
                 self.apply_layout_pane_label(ws_idx, pane_id, pane);
@@ -406,7 +406,9 @@ impl App {
                 let (first_sizes, second_sizes) =
                     pane_sizes.split_at(layout_leaf_count(first).min(pane_sizes.len()));
                 let Some(&size) = second_sizes.first() else {
-                    return Err("layout pane sizes do not match the layout".into());
+                    return Err(std::io::Error::other(
+                        "layout pane sizes do not match the layout",
+                    ));
                 };
                 let new_pane = self.layout_split_pane(
                     ws_idx,
@@ -430,7 +432,7 @@ impl App {
         ratio: f32,
         pane: &LayoutPane,
         (rows, cols): (u16, u16),
-    ) -> Result<PaneId, String> {
+    ) -> std::io::Result<PaneId> {
         let direction = layout_direction(&direction);
         let default_shell = self.state.default_shell.clone();
         let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
@@ -442,11 +444,11 @@ impl App {
             .map(PathBuf::from)
             .or_else(|| self.launch_cwd_for_pane_in_workspace(ws_idx, target_pane_id));
         let extra_env = super::env::normalize_launch_env(pane.env.clone())
-            .map_err(|(_, message)| message.to_string())?;
-        let command = layout_command(pane)?;
+            .map_err(|(_, message)| std::io::Error::other(message))?;
+        let command = layout_command(pane).map_err(std::io::Error::other)?;
         let result = {
             let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
-                return Err("workspace not found".into());
+                return Err(std::io::Error::other("workspace not found"));
             };
             if let Some(argv) = command.as_deref() {
                 ws.split_pane_argv_command_with_ratio(
@@ -480,9 +482,7 @@ impl App {
                 )
             }
         };
-        let (_, new_pane) = result
-            .ok_or_else(|| "pane not found".to_string())?
-            .map_err(|err| err.to_string())?;
+        let (_, new_pane) = result.ok_or_else(|| std::io::Error::other("pane not found"))??;
         let new_pane_id = new_pane.pane_id;
         self.attach_new_layout_pane(new_pane);
         self.apply_layout_pane_label(ws_idx, new_pane_id, pane);

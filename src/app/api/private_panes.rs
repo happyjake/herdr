@@ -213,7 +213,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::{
-        api::private_panes::{PrivatePane, PrivateRig},
         app::AppState,
         workspace::{Workspace, WorktreeSpaceMembership},
     };
@@ -232,15 +231,7 @@ mod tests {
                     is_linked_worktree: idx == 1,
                 });
                 if idx == private_index {
-                    let tab = &mut ws.tabs[0];
-                    tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-                        Some(PrivatePane::new(
-                            PrivateRig {
-                                key: "test".into(),
-                                stays: vec![],
-                            },
-                            "test",
-                        ));
+                    ws.mark_private_for_test();
                 }
                 state.workspaces.push(ws);
             }

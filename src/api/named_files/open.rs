@@ -1429,9 +1429,7 @@ mod tests {
         ordinary.id = "w1".into();
         let mut private = crate::workspace::Workspace::test_new("private");
         private.id = "w2".into();
-        let tab = &mut private.tabs[0];
-        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        private.mark_private_for_test();
         app.state.workspaces = vec![ordinary, private];
         app.state.ensure_test_terminals();
         let mut requests: Vec<_> = (0..3).map(|_| pending.try_recv().unwrap()).collect();

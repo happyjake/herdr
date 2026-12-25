@@ -502,11 +502,9 @@ mod tests {
         let identity = ProcessIdentity::read(std::process::id()).unwrap();
         for private in [false, true] {
             let mut workspace = Workspace::test_new("workspace");
-            let tab = &mut workspace.tabs[0];
-            let pane = tab.root_pane;
+            let pane = workspace.tabs[0].root_pane;
             if private {
-                tab.panes.get_mut(&pane).unwrap().private_pane =
-                    Some(crate::api::private_panes::PrivatePane::test_new());
+                workspace.mark_private_for_test();
             }
             app.state.workspaces = vec![workspace];
             app.state.ensure_test_terminals();

@@ -31,10 +31,16 @@ impl HeadlessServer {
         let mut private_panes = std::collections::BTreeMap::new();
         for ws in &self.app.state.workspaces {
             if let Some(private) = ws.private_pane() {
+                let [tab] = ws.tabs.as_slice() else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
+                if tab.layout.pane_count() != 1 || tab.panes.len() != 1 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 let folder = self
                     .app
                     .private_folders
-                    .get(&ws.tabs[0].root_pane)
+                    .get(&tab.root_pane)
                     .ok_or(io::ErrorKind::InvalidData)?;
                 private_panes.insert(
                     ws.id.clone(),

@@ -6,6 +6,7 @@ use ratatui::layout::Direction;
 use tokio::sync::{mpsc, Notify};
 use tracing::{error, warn};
 
+use crate::api::private_panes::PrivatePane;
 use crate::detect::AgentState;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
@@ -36,6 +37,7 @@ struct PaneRestoreStartup<'a> {
 }
 
 struct RestoreRuntimeContext<'a> {
+    private: Option<PrivatePane>,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
@@ -95,6 +97,7 @@ pub fn restore(
 #[cfg(unix)]
 pub fn restore_handoff(
     snapshot: &SessionSnapshot,
+    private_panes: &crate::server::handoff::PrivatePanes,
     scrollback_limit_bytes: usize,
     default_shell: &str,
     shell_mode: crate::config::ShellModeConfig,
@@ -103,11 +106,32 @@ pub fn restore_handoff(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> std::io::Result<RestoredSession> {
-    restore_with_imports_strict(
+    use std::io::ErrorKind::InvalidData;
+
+    let mut privacy = HashMap::new();
+    for (id, (rig, instance, _, _)) in private_panes {
+        let workspace = snapshot
+            .workspaces
+            .iter()
+            .find(|ws| ws.id.as_ref() == Some(id))
+            .ok_or(InvalidData)?;
+        let [tab] = workspace.tabs.as_slice() else {
+            return Err(InvalidData.into());
+        };
+        let LayoutSnapshot::Pane(pane) = tab.layout else {
+            return Err(InvalidData.into());
+        };
+        if tab.panes.len() != 1 || !tab.panes.contains_key(&pane) {
+            return Err(InvalidData.into());
+        }
+        imports.get_mut(&pane).ok_or(InvalidData)?.state.private = true;
+        privacy.insert(id.as_str(), PrivatePane::new(rig.clone(), instance));
+    }
+    let (restored, failed_imports) = restore_with_imports_and_failures(
         snapshot,
+        Some(&privacy),
         None,
-        24,
-        80,
+        (24, 80),
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         true,
@@ -115,7 +139,19 @@ pub fn restore_handoff(
         events,
         render_notify,
         render_dirty,
-    )
+    );
+    if failed_imports > 0 {
+        return Err(std::io::Error::other(format!(
+            "handoff failed to restore {failed_imports} imported pane runtime(s)"
+        )));
+    }
+    if !imports.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "handoff import did not consume {} pane runtime(s)",
+            imports.len()
+        )));
+    }
+    Ok(restored)
 }
 
 #[cfg(unix)]
@@ -185,47 +221,6 @@ fn collect_layout_snapshot_pane_ids(node: &LayoutSnapshot, ids: &mut Vec<u32>) {
     }
 }
 
-#[cfg(unix)]
-fn restore_with_imports_strict(
-    snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
-    scrollback_limit_bytes: usize,
-    shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> std::io::Result<RestoredSession> {
-    let (restored, failed_imports) = restore_with_imports_and_failures(
-        snapshot,
-        history,
-        rows,
-        cols,
-        scrollback_limit_bytes,
-        shell_config,
-        resume_agents_on_restore,
-        imported_panes,
-        events,
-        render_notify,
-        render_dirty,
-    );
-    if failed_imports > 0 {
-        return Err(std::io::Error::other(format!(
-            "handoff failed to restore {failed_imports} imported pane runtime(s)"
-        )));
-    }
-    if !imported_panes.is_empty() {
-        return Err(std::io::Error::other(format!(
-            "handoff import did not consume {} pane runtime(s)",
-            imported_panes.len()
-        )));
-    }
-    Ok(restored)
-}
-
 fn restore_with_imports(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -241,9 +236,9 @@ fn restore_with_imports(
 ) -> RestoredSession {
     restore_with_imports_and_failures(
         snapshot,
+        None,
         history,
-        rows,
-        cols,
+        (rows, cols),
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
@@ -257,9 +252,9 @@ fn restore_with_imports(
 
 fn restore_with_imports_and_failures(
     snapshot: &SessionSnapshot,
+    private_panes: Option<&HashMap<&str, PrivatePane>>,
     history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
+    (rows, cols): (u16, u16),
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
@@ -283,6 +278,10 @@ fn restore_with_imports_and_failures(
     let mut failed_imports = 0;
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
         let runtime_context = RestoreRuntimeContext {
+            private: ws_snap
+                .id
+                .as_deref()
+                .and_then(|id| private_panes?.get(id).cloned()),
             scrollback_limit_bytes,
             shell_config,
             resume_agents_on_restore,
@@ -414,6 +413,7 @@ fn restore_workspace(
     (
         Some(Workspace {
             id: workspace_id,
+            private: runtime_context.private.clone(),
             custom_name: snap.custom_name.clone(),
             identity_cwd: snap.identity_cwd.clone(),
             cached_identity_cwd: snap.identity_cwd.clone(),
@@ -602,6 +602,7 @@ fn restore_tab(
                 Some(claim) => PaneState::restored_from(terminal.id.clone(), claim, now_unix),
                 None => PaneState::new_at(terminal.id.clone(), now_unix),
             };
+            pane.private_pane = runtime_context.private.clone();
             // A completion nobody had looked at is still unread after a
             // restart or a handoff: neither is a client viewing the pane. This
             // reads the saved claim rather than the adopted one, because a
@@ -936,6 +937,7 @@ fn restore_tab(
     (
         Some((
             crate::workspace::Tab {
+                private: runtime_context.private.is_some(),
                 custom_name: snap.custom_name.clone(),
                 number,
                 root_pane,
@@ -3877,6 +3879,7 @@ mod tests {
         let mut imports = HashMap::new();
         let (_handoff_workspaces, handoff_terminals, handoff_runtimes) = restore_handoff(
             &snapshot,
+            &Default::default(),
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
@@ -3943,6 +3946,7 @@ mod tests {
             )]);
             let (_, imported, imported_runtimes) = restore_handoff(
                 &snapshot,
+                &Default::default(),
                 4096,
                 test_restore_shell(),
                 crate::config::ShellModeConfig::NonLogin,
@@ -4044,6 +4048,7 @@ mod tests {
             )]);
             let (_, mut restored_terminals, restored_runtimes) = restore_handoff(
                 &snapshot,
+                &Default::default(),
                 4096,
                 test_restore_shell(),
                 crate::config::ShellModeConfig::NonLogin,
@@ -4159,6 +4164,7 @@ mod tests {
         )]);
         let restored = restore_handoff(
             &snapshot,
+            &Default::default(),
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
@@ -4373,6 +4379,7 @@ mod tests {
         )]);
         let (restored_workspaces, mut restored_terminals, restored_runtimes) = restore_handoff(
             &snapshot,
+            &Default::default(),
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,

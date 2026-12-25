@@ -1371,9 +1371,7 @@ mod tests {
         let mut app = app_with_parent(&repo);
         let mut ws = Workspace::test_new("private-label");
         ws.identity_cwd = checkout.clone();
-        let tab = &mut ws.tabs[0];
-        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        ws.mark_private_for_test();
         app.state.workspaces.push(ws);
         app.state.ensure_test_terminals();
         let source = app.public_workspace_id(0);

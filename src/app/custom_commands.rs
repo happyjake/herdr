@@ -730,15 +730,14 @@ mod tests {
     async fn private_workspace_refuses_pane_command_without_changing_the_popup() {
         let mut app = test_app();
         let mut workspace = crate::workspace::Workspace::test_new("workspace");
-        let tab = &mut workspace.tabs[0];
-        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        workspace.mark_private_for_test();
         app.state.workspaces = vec![workspace];
         app.state.active = Some(0);
         let (popup, _) = app.install_test_popup_runtime(
             crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"popup"),
         );
         let terminal_count = app.state.terminals.len();
+        let event_sequence = app.event_hub.current_sequence();
         install(&mut app, binding(crate::config::CustomCommandAction::Pane));
         let response = app.handle_command_invoke(
             "invoke".into(),
@@ -756,15 +755,32 @@ mod tests {
         assert_eq!(app.state.terminals.len(), terminal_count);
         assert!(app.overlay_panes.is_empty());
         assert_eq!(app.state.popup_pane.as_ref().unwrap().pane_id, popup);
+        assert!(!app.state.session_dirty);
+
+        let workspace_id = app.public_workspace_id(0);
+        app.state.active = None;
+        let response = app.handle_command_invoke(
+            "invoke".into(),
+            crate::api::schema::CommandInvokeParams {
+                command_id: app.client_shell_command_manifest()[0].command_id.clone(),
+                pane_id: None,
+                workspace_id: Some(workspace_id),
+                tab_id: None,
+                selection: None,
+            },
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "private_pane");
+        assert_eq!(app.state.active, None);
+        assert!(!app.state.session_dirty);
+        assert_eq!(app.event_hub.current_sequence(), event_sequence);
     }
 
     #[tokio::test]
     async fn private_plugin_binding_refuses_the_key_before_resolving_its_action() {
         let mut app = test_app();
         let mut workspace = crate::workspace::Workspace::test_new("workspace");
-        let tab = &mut workspace.tabs[0];
-        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        workspace.mark_private_for_test();
         app.state.workspaces = vec![workspace];
         app.state.active = Some(0);
         let plugin = binding(crate::config::CustomCommandAction::PluginAction);

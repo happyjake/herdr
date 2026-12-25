@@ -670,6 +670,7 @@ impl AppState {
     ) -> Option<PaneStateUpdate> {
         let terminals = &mut self.terminals;
         for (ws_idx, ws) in self.workspaces.iter_mut().enumerate() {
+            let private = ws.is_private();
             for tab in &mut ws.tabs {
                 let Some(pane) = tab.panes.get_mut(&pane_id) else {
                     continue;
@@ -678,7 +679,7 @@ impl AppState {
                 let sequence_resolution = terminal.resolve_handoff_sequence_baseline();
                 if sequence_resolution.is_some_and(|previous| previous != terminal.state) {
                     self.next_agent_state_change_seq += 1;
-                    self.private_state_changes += u64::from(pane.private_pane.is_some());
+                    self.private_state_changes += u64::from(private);
                     terminal.public_sequence_offsets[0] = self.private_state_changes;
                     terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 }
@@ -771,6 +772,7 @@ impl AppState {
         let terminals = &mut self.terminals;
         let mut changed = false;
         for (ws_idx, ws) in self.workspaces.iter_mut().enumerate() {
+            let private = ws.is_private();
             for tab in &mut ws.tabs {
                 for (pane_id, pane) in tab.panes.iter_mut() {
                     let Some(terminal) = terminals.get_mut(&pane.attached_terminal_id) else {
@@ -791,7 +793,7 @@ impl AppState {
                         let sequence_resolution = terminal.resolve_handoff_sequence_baseline();
                         if sequence_resolution.is_some_and(|previous| previous != terminal.state) {
                             self.next_agent_state_change_seq += 1;
-                            self.private_state_changes += u64::from(pane.private_pane.is_some());
+                            self.private_state_changes += u64::from(private);
                             terminal.public_sequence_offsets[0] = self.private_state_changes;
                             terminal.last_agent_state_change_seq =
                                 Some(self.next_agent_state_change_seq);
@@ -4805,10 +4807,8 @@ mod tests {
             state.active = Some(0);
             state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
             state.toast_config.delay_seconds = delay;
-            let tab = &mut state.workspaces[1].tabs[0];
-            let pane_id = tab.root_pane;
-            tab.panes.get_mut(&pane_id).unwrap().private_pane =
-                Some(crate::api::private_panes::PrivatePane::test_new());
+            state.workspaces[1].mark_private_for_test();
+            let pane_id = state.workspaces[1].tabs[0].root_pane;
             state.handle_app_event(AppEvent::StateChanged {
                 pane_id,
                 agent: Some(Agent::Pi),

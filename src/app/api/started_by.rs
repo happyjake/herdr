@@ -129,8 +129,6 @@ mod tests {
 
     #[tokio::test]
     async fn verified_pane_starter_uses_the_privacy_of_the_callers_agent_pane() {
-        use crate::api::private_panes::{PrivatePane, PrivateRig};
-
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(
             &Config::default(),
@@ -140,14 +138,8 @@ mod tests {
             crate::api::EventHub::default(),
         );
         let mut private = Workspace::test_new("private");
+        private.mark_private_for_test();
         let private_pane = private.tabs[0].root_pane;
-        private.pane_state_mut(private_pane).unwrap().private_pane = Some(PrivatePane::new(
-            PrivateRig {
-                key: "rig".into(),
-                stays: vec![],
-            },
-            "instance",
-        ));
         let ordinary = Workspace::test_new("ordinary");
         let ordinary_pane = ordinary.tabs[0].root_pane;
         app.state.workspaces = vec![private, ordinary];

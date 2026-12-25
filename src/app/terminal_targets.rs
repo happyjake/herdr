@@ -34,7 +34,12 @@ impl App {
         let (id, _) = self.state.terminals.get_key_value(target)?;
         if self.has_hidden_workspaces()
             && self.state.workspaces.iter().enumerate().any(|(idx, ws)| {
-                !self.workspace_visible(idx) && ws.terminal_id(ws.tabs[0].root_pane) == Some(id)
+                !self.workspace_visible(idx)
+                    && ws.tabs.iter().any(|tab| {
+                        tab.panes
+                            .values()
+                            .any(|pane| &pane.attached_terminal_id == id)
+                    })
             })
         {
             return None;

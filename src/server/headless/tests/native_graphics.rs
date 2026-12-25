@@ -48,9 +48,7 @@ async fn private_graphics_remain_inline_on_a_direct_graphics_client() {
     let (_control, _render) = add_client(&mut server, 7);
     let pane_id = server.app.session_snapshot().focused_pane_id.unwrap();
     let (ws, pane) = server.app.parse_pane_id(&pane_id).unwrap();
-    let tab = &mut server.app.state.workspaces[ws].tabs[0];
-    tab.panes.get_mut(&pane).unwrap().private_pane =
-        Some(crate::api::private_panes::PrivatePane::test_new());
+    server.app.state.workspaces[ws].mark_private_for_test();
     server.app.private_folders.insert(
         pane,
         crate::platform::private_folder::Folder::create().unwrap(),

@@ -186,10 +186,8 @@ mod tests {
             Default::default(),
         );
         let mut ws = crate::workspace::Workspace::test_new("picture");
-        let tab = &mut ws.tabs[0];
-        let pane = tab.root_pane;
-        tab.panes.get_mut(&pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        ws.mark_private_for_test();
+        let pane = ws.tabs[0].root_pane;
         let terminal = ws.terminal_id(pane).unwrap().clone();
         app.state.workspaces.push(ws);
         app.state.ensure_test_terminals();

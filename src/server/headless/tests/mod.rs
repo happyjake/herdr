@@ -2956,9 +2956,7 @@ async fn private_clipboard_file_lives_with_its_pane() {
     let (ws, pane) = server.app.parse_pane_id(&pane_id).unwrap();
     let folder = crate::platform::private_folder::Folder::create().unwrap();
     let directory = folder.path.clone();
-    let tab = &mut server.app.state.workspaces[ws].tabs[0];
-    tab.panes.get_mut(&pane).unwrap().private_pane =
-        Some(crate::api::private_panes::PrivatePane::test_new());
+    server.app.state.workspaces[ws].mark_private_for_test();
     server.app.private_folders.insert(pane, folder);
     server.clients.insert(
         11,
@@ -7590,10 +7588,8 @@ fn clipboard_write_failed_foreground_send_removes_client_without_visual_change()
 fn private_semantic_notifications_omit_the_agent_and_workspace_name() {
     let mut server = test_headless_server();
     let mut workspace = crate::workspace::Workspace::test_new("workspace-marker");
-    let tab = &mut workspace.tabs[0];
-    let pane = tab.root_pane;
-    tab.panes.get_mut(&pane).unwrap().private_pane =
-        Some(api::private_panes::PrivatePane::test_new());
+    workspace.mark_private_for_test();
+    let pane = workspace.tabs[0].root_pane;
     server.app.state.workspaces = vec![workspace];
     let (writer, control, _render) = test_client_writer();
     server.clients.insert(

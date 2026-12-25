@@ -64,15 +64,7 @@ impl FixtureHome {
             let mut workspace = crate::workspace::Workspace::test_new("project");
             workspace.id = pane.workspace_id;
             if pane.private {
-                let tab = &mut workspace.tabs[0];
-                tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-                    Some(crate::api::private_panes::PrivatePane::new(
-                        crate::api::private_panes::PrivateRig {
-                            key: "rig".into(),
-                            stays: vec![],
-                        },
-                        "instance",
-                    ));
+                workspace.mark_private_for_test();
             }
             let terminal_id = workspace.tabs[0]
                 .terminal_id(workspace.tabs[0].root_pane)

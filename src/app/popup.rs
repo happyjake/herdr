@@ -116,15 +116,15 @@ impl App {
         let Some(ws_idx) = self.request_active_workspace() else {
             return Err(std::io::Error::other("no active workspace"));
         };
-        self.state.workspaces[ws_idx].require_public()?;
-        if self.state.popup_pane.is_some() {
-            return Err(std::io::Error::other("popup already open"));
-        }
         let ws = self
             .state
             .workspaces
             .get(ws_idx)
             .ok_or_else(|| std::io::Error::other("active workspace disappeared"))?;
+        ws.require_public()?;
+        if self.state.popup_pane.is_some() {
+            return Err(std::io::Error::other("popup already open"));
+        }
         let active_tab = ws
             .active_tab()
             .ok_or_else(|| std::io::Error::other("active tab disappeared"))?;

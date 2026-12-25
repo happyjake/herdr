@@ -85,11 +85,17 @@ impl App {
     }
 
     pub(crate) fn workspace_visible(&self, index: usize) -> bool {
-        !self.has_hidden_workspaces() || !self.state.is_private(index)
+        !self.public_request || !self.state.is_private(index)
     }
 
     pub(crate) fn has_hidden_workspaces(&self) -> bool {
-        self.public_request && !self.private_folders.is_empty()
+        self.public_request
+            && crate::api::private_panes::held()
+            && self
+                .state
+                .workspaces
+                .iter()
+                .any(crate::workspace::Workspace::is_private)
     }
 
     pub(crate) fn with_public_view<R>(

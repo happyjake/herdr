@@ -295,6 +295,7 @@ pub(crate) fn held() -> bool {
     HELD.load(std::sync::atomic::Ordering::Acquire)
 }
 
+#[derive(Clone)]
 pub(crate) struct PrivatePane {
     pub(crate) rig: PrivateRig,
     pub(crate) instance: String,

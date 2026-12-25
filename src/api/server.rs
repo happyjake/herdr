@@ -495,7 +495,7 @@ fn handle_connection_with_stop(
     if refuse_private_request(&mut stream, &request, event_hub, credentials)? {
         return Ok(());
     }
-    let scoped = attach_request_peer(&mut request.method, &stream, event_hub)
+    let scoped = attach_request_peer(&mut request.method, &stream)
         .map(|peer| api_tx.for_caller(super::Caller::Local(Some(Arc::new(peer)))));
     let api_tx = scoped.as_ref().unwrap_or(api_tx);
 
@@ -530,14 +530,11 @@ fn handle_connection_with_stop(
 /// Agent lifecycle reports and create attribution depend on where the sender
 /// runs. Read the sender while it is connected:
 /// it may exit as soon as it has its answer.
-fn attach_request_peer(
-    method: &mut Method,
-    stream: &LocalStream,
-    hub: &EventHub,
-) -> Option<super::RequestPeer> {
+fn attach_request_peer(method: &mut Method, stream: &LocalStream) -> Option<super::RequestPeer> {
+    // The first child can report as soon as it starts, before the app publishes its workspace.
     let private_report = method.operation().privacy
         == super::schema::operations::Privacy::OwnReport
-        && hub.has_private_workspaces();
+        && super::private_panes::held();
     let slot = match method {
         Method::TabCreate(params) => Some(&mut params.peer),
         Method::PaneSplit(params) => Some(&mut params.peer),
@@ -2293,6 +2290,37 @@ mod tests {
     }
 
     #[test]
+    fn first_private_report_keeps_its_peer_before_workspace_registration() {
+        let (mut client, server, path) = local_stream_pair("first-report");
+        let (api_tx, mut api_rx) = crate::api::request_channel();
+        let _private = super::super::private_panes::PrivatePane::test_new();
+        client
+            .write_all(b"{\"id\":\"report\",\"method\":\"pane.report_metadata\",\"params\":{\"pane_id\":\"w1:p1\",\"source\":\"test\"}}\n")
+            .unwrap();
+        let connection = std::thread::spawn(move || {
+            handle_connection(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                None,
+            )
+            .unwrap();
+        });
+        let message = api_rx.blocking_recv().expect("report queued at startup");
+        let caller = message.caller;
+        message
+            .respond_to
+            .send(r#"{"id":"report","result":{"type":"ok"}}"#.into())
+            .unwrap();
+        connection.join().unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(
+            matches!(caller, crate::api::Caller::Local(Some(peer)) if peer.pid == std::process::id())
+        );
+    }
+
+    #[test]
     fn ping_request_returns_pong_with_the_declared_server_name() {
         let (tx, _rx) = crate::api::request_channel();
         let response = handle_request(
@@ -2634,12 +2662,10 @@ mod tests {
             Default::default(),
         );
         let mut workspace = crate::workspace::Workspace::test_new("upload");
-        let tab = &mut workspace.tabs[0];
-        let pane = tab.root_pane;
+        workspace.mark_private_for_test();
+        let pane = workspace.tabs[0].root_pane;
         let folder = crate::platform::private_folder::Folder::create().unwrap();
         let name = folder.name.clone();
-        tab.panes.get_mut(&pane).unwrap().private_pane =
-            Some(super::super::private_panes::PrivatePane::test_new());
         app.state.workspaces = vec![workspace];
         app.state.ensure_test_terminals();
         app.private_folders.insert(pane, folder);

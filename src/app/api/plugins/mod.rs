@@ -3040,9 +3040,7 @@ command = ["sh", "-c", "printf '%s:%s' \"$HERDR_PLUGIN_ID\" \"$HERDR_PLUGIN_EVEN
     fn plugin_events_and_commands_exclude_private_pane_context() {
         let mut app = test_app();
         let mut ws = crate::workspace::Workspace::test_new("private-label");
-        let tab = &mut ws.tabs[0];
-        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane =
-            Some(crate::api::private_panes::PrivatePane::test_new());
+        ws.mark_private_for_test();
         app.event_hub.register_private(&ws.id, "instance");
         app.state.workspaces = vec![ws, crate::workspace::Workspace::test_new("ordinary")];
         app.state.ensure_test_terminals();
@@ -3436,11 +3434,7 @@ action = "open"
         );
 
         let logs = app.state.plugin_command_logs.len();
-        app.state.workspaces[0].tabs[0]
-            .panes
-            .get_mut(&pane_id)
-            .unwrap()
-            .private_pane = Some(crate::api::private_panes::PrivatePane::test_new());
+        app.state.workspaces[0].mark_private_for_test();
         let handled = app
             .invoke_plugin_link_handler_for_url(
                 "https://github.com/herdrdev/herdr/issues/398",

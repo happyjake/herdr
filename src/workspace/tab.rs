@@ -43,6 +43,7 @@ enum SplitCommand<'a> {
 }
 
 pub struct Tab {
+    pub(crate) private: bool,
     pub custom_name: Option<String>,
     pub number: usize,
     /// Identity source for this tab's pane tree.
@@ -60,11 +61,7 @@ pub struct Tab {
 
 impl Tab {
     fn require_public(&self) -> std::io::Result<()> {
-        PrivatePaneOperation::check(
-            self.panes
-                .get(&self.root_pane)
-                .is_some_and(|pane| pane.private_pane.is_some()),
-        )
+        PrivatePaneOperation::check(self.private)
     }
 
     // Tab construction threads pane runtime geometry, host context, and render hooks.
@@ -153,6 +150,7 @@ impl Tab {
         private_pane: Option<crate::api::private_panes::PrivatePane>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let (layout, root_id) = TileLayout::new();
+        let private = private_pane.is_some();
         let terminal_id = TerminalId::alloc();
         let mut pane = PaneState::new(terminal_id.clone());
         pane.private_pane = private_pane;
@@ -201,6 +199,7 @@ impl Tab {
 
         Ok((
             Self {
+                private,
                 custom_name: None,
                 number,
                 root_pane: root_id,
@@ -468,8 +467,10 @@ impl Tab {
     ) -> Self {
         let mut panes = HashMap::new();
         let pane_id = moved.pane_id;
+        let private = moved.pane_state.private_pane.is_some();
         panes.insert(pane_id, moved.pane_state);
         Self {
+            private,
             custom_name,
             number,
             root_pane: pane_id,
@@ -485,6 +486,7 @@ impl Tab {
     }
 
     pub(crate) fn take_pane_for_move(&mut self, pane_id: PaneId) -> Option<MovedPane> {
+        self.require_public().ok()?;
         if !self.panes.contains_key(&pane_id) {
             return None;
         }

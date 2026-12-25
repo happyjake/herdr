@@ -181,6 +181,8 @@ pub(crate) fn reserve_workspace_ids(workspaces: &[Workspace]) {
 pub struct Workspace {
     /// Stable public workspace identity, independent of display order.
     pub id: String,
+    /// Privacy and instance identity belong to the workspace for its lifetime.
+    pub(crate) private: Option<crate::api::private_panes::PrivatePane>,
     /// User-provided override. If set, auto-derived identity stops updating.
     pub custom_name: Option<String>,
     /// Fallback workspace identity source for tests, old snapshots, or missing runtimes.
@@ -249,6 +251,7 @@ impl Workspace {
     ) -> Self {
         let id = generate_workspace_id();
         let root_pane = moved.pane_id;
+        let private = moved.pane_state.private_pane.clone();
         let tab = Tab::from_existing_pane(1, tab_label, moved, events, render_notify, render_dirty);
         let mut public_pane_numbers = HashMap::new();
         public_pane_numbers.insert(root_pane, 1);
@@ -256,6 +259,7 @@ impl Workspace {
             discover_workspace_git_identity(&identity_cwd);
         Self {
             id,
+            private,
             custom_name: label,
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
@@ -399,7 +403,7 @@ impl Workspace {
             render_notify,
             render_dirty,
             argv,
-            private_pane,
+            private_pane.clone(),
         )?;
         let mut public_pane_numbers = HashMap::new();
         public_pane_numbers.insert(tab.root_pane, 1);
@@ -409,6 +413,7 @@ impl Workspace {
         Ok((
             Self {
                 id,
+                private: private_pane,
                 custom_name: None,
                 identity_cwd: initial_cwd.clone(),
                 cached_identity_cwd: initial_cwd.clone(),
@@ -443,8 +448,7 @@ impl Workspace {
     }
 
     pub(crate) fn private_pane(&self) -> Option<&crate::api::private_panes::PrivatePane> {
-        let tab = self.tabs.first()?;
-        tab.panes.get(&tab.root_pane)?.private_pane.as_ref()
+        self.private.as_ref()
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -919,6 +923,7 @@ impl Workspace {
     }
 
     pub(crate) fn take_pane_for_move(&mut self, pane_id: PaneId) -> Option<TakenPane> {
+        self.require_public().ok()?;
         let tab_idx = self.find_tab_index_for_pane(pane_id)?;
         let pane_count = self.tabs[tab_idx].layout.pane_count();
         if pane_count <= 1 {
@@ -965,6 +970,8 @@ impl Workspace {
         Ok(pane_id)
     }
 
+    // A refused pane goes back to its caller whole.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn create_tab_from_existing_pane(
         &mut self,
         moved: MovedPane,
@@ -1211,6 +1218,7 @@ impl Workspace {
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(terminal_id));
         let tab = Tab {
+            private: false,
             custom_name: None,
             number: 1,
             root_pane: root_id,
@@ -1226,6 +1234,7 @@ impl Workspace {
         public_pane_numbers.insert(tab.root_pane, 1);
         Self {
             id: generate_workspace_id(),
+            private: None,
             custom_name: Some(name.to_string()),
             identity_cwd: identity_cwd.clone(),
             cached_identity_cwd: identity_cwd.clone(),
@@ -1244,6 +1253,19 @@ impl Workspace {
             active_tab: 0,
             test_runtimes: HashMap::new(),
         }
+    }
+
+    pub(crate) fn mark_private_for_test(&mut self) {
+        let [tab] = self.tabs.as_mut_slice() else {
+            panic!("private workspace needs exactly one tab");
+        };
+        assert_eq!(tab.layout.pane_count(), 1);
+        assert_eq!(tab.panes.len(), 1);
+        assert!(self.private.is_none());
+        let private = crate::api::private_panes::PrivatePane::test_new();
+        tab.panes.get_mut(&tab.root_pane).unwrap().private_pane = Some(private.clone());
+        tab.private = true;
+        self.private = Some(private);
     }
 
     pub(crate) fn insert_test_runtime(&mut self, pane_id: PaneId, runtime: TerminalRuntime) {
@@ -1267,6 +1289,7 @@ impl Workspace {
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(TerminalId::alloc()));
         let tab = Tab {
+            private: false,
             custom_name: name.map(str::to_string),
             number: self.next_public_tab_number,
             root_pane: root_id,
@@ -1572,6 +1595,18 @@ mod tests {
         assert!(ws.public_pane_number(new_pane).is_some());
         assert!(ws.move_tab(ws.active_tab, ws.tabs.len()));
         ws.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn workspace_privacy_survives_loss_of_the_original_pane() {
+        let mut workspace = Workspace::test_new("private");
+        workspace.mark_private_for_test();
+        assert!(workspace.is_private());
+
+        workspace.tabs.clear();
+
+        assert!(workspace.is_private());
+        assert!(workspace.require_public().is_err());
     }
 
     #[test]
