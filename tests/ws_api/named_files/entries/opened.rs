@@ -779,7 +779,13 @@ fn named_file_entries_write_nothing_to_disk() {
     let base = unique_test_dir();
     let temp = base.join("temp");
     fs::create_dir_all(&temp).unwrap();
-    let fixture = NamedFileServer::start_with(base, "", &[("TMPDIR", temp.to_str().unwrap())]);
+    // A login shell would find an installed pi, which herdr asks for its models
+    // at the start and which keeps files of its own.
+    let fixture = NamedFileServer::start_with(
+        base,
+        "[terminal]\nshell_mode = \"non_login\"\n",
+        &[("TMPDIR", temp.to_str().unwrap())],
+    );
     let zeros = vec![0; 20 * MIB];
     let program = info_fixture("macho/unsigned");
     let inner = zip(&[("deep.txt", Some(b"abc")), ("zeros.bin", Some(&zeros))]);
