@@ -433,6 +433,26 @@ struct Fixture {
     address: SocketAddr,
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // The caller removes the home immediately after drop. Keep the PTY
+        // and PID registration until the server has finished its last writes.
+        let child = &mut *self.server.child;
+        support::stop_spawned_herdr(child);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Ok(None) = child.try_wait() {
+            if Instant::now() >= deadline {
+                if let Some(pid) = child.process_id() {
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    let _ = child.wait();
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl Fixture {
     fn start(home: &Path, port: u16) -> Self {
         Self::start_with_config(home, port, "", &[])
