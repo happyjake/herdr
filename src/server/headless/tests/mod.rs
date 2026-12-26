@@ -880,9 +880,9 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
     });
     assert!(!server.clients[&client_id].shell_endpoint_command_in_flight);
     let ServerMessage::ClientShellEndpointResponseChunk { data, .. } =
-        read_server_message(control_rx.try_recv().unwrap())
+        read_server_message(control_rx.recv().expect("foreign pane refusal"))
     else {
-        panic!("expected immediate refusal")
+        panic!("expected foreign pane refusal")
     };
     let response: api::schema::ErrorResponse = serde_json::from_slice(&data).unwrap();
     assert_eq!(response.error.code, "pane_on_other_server");
