@@ -1312,7 +1312,7 @@ impl HeadlessServer {
     fn resolve_terminal_session_target(
         &mut self,
         client_id: u64,
-        target: &str,
+        mut target: String,
         action: &str,
     ) -> Option<String> {
         if !self.client_is_pending_terminal_mode(client_id) {
@@ -1330,7 +1330,23 @@ impl HeadlessServer {
             return None;
         }
 
-        let Some(terminal_id) = self.resolve_terminal_target_id_string(target) else {
+        if let Err(error) =
+            api::pane_refs::resolve_target(&mut target, self.app.server_reach.as_ref())
+        {
+            self.send_to_client(
+                client_id,
+                ServerMessage::ServerShutdown {
+                    reason: Some(crate::server::client_commands::error_response(
+                        format!("cli:terminal:session:{action}"),
+                        &error.code,
+                        error.message,
+                    )),
+                },
+            );
+            self.remove_client_and_resize_if_needed(client_id);
+            return None;
+        }
+        let Some(terminal_id) = self.resolve_terminal_target_id_string(&target) else {
             self.send_to_client(
                 client_id,
                 ServerMessage::ServerShutdown {
@@ -1347,7 +1363,7 @@ impl HeadlessServer {
     }
 
     fn observe_terminal_client(&mut self, client_id: u64, target: String) -> bool {
-        let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "observe")
+        let Some(terminal_id) = self.resolve_terminal_session_target(client_id, target, "observe")
         else {
             return false;
         };
@@ -1372,7 +1388,7 @@ impl HeadlessServer {
     }
 
     fn control_terminal_client(&mut self, client_id: u64, target: String, takeover: bool) -> bool {
-        let Some(terminal_id) = self.resolve_terminal_session_target(client_id, &target, "control")
+        let Some(terminal_id) = self.resolve_terminal_session_target(client_id, target, "control")
         else {
             return false;
         };

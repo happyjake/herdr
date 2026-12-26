@@ -492,7 +492,13 @@ fn handle_connection_with_stop(
     else {
         return Ok(());
     };
-    if refuse_private_request(&mut stream, &request, event_hub, credentials)? {
+    if refuse_request(
+        &mut stream,
+        &mut request,
+        server_reach,
+        event_hub,
+        credentials,
+    )? {
         return Ok(());
     }
     let scoped = attach_request_peer(&mut request.method, &stream)
@@ -653,17 +659,19 @@ fn parse_api_request<T: ApiTransport>(
     }
 }
 
-/// Decide visibility before the transport starts or schedules the operation.
-pub(super) fn refuse_private_request<T: ApiTransport>(
+/// Resolve all targets before checking visibility or scheduling any operation.
+pub(super) fn refuse_request<T: ApiTransport>(
     transport: &mut T,
-    request: &Request,
+    request: &mut Request,
+    reach: &crate::api::SharedServerReach,
     hub: &EventHub,
     credentials: &crate::api::credentials::CredentialContext,
 ) -> std::io::Result<bool> {
-    if transport.caller().sees_private() {
+    let refusal = if let Err(error) = super::pane_refs::resolve(&mut request.method, Some(reach)) {
+        error_response_json(request.id.clone(), &error.code, error.message)
+    } else if transport.caller().sees_private() {
         return Ok(false);
-    }
-    let refusal = if super::private_panes::is_launcher_request(&request.method) {
+    } else if super::private_panes::is_launcher_request(&request.method) {
         super::private_panes::unavailable(request.id.clone())
     } else {
         let target = match &request.method {

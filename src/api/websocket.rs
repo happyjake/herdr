@@ -1330,7 +1330,7 @@ impl WsTransport {
         event_hub: &EventHub,
     ) -> io::Result<Option<crate::api::schema::Request>> {
         let bytes: bytes::Bytes = text.into();
-        let request = match bytes.try_into_mut() {
+        let mut request = match bytes.try_into_mut() {
             Ok(mut bytes) => {
                 let result = std::str::from_utf8(&bytes)
                     .map_err(|_| invalid_websocket_text())
@@ -1345,8 +1345,15 @@ impl WsTransport {
                 parse_websocket_request(self, text, credentials)
             }
         }?;
-        if let Some(request) = &request {
-            if super::server::refuse_private_request(self, request, event_hub, credentials)? {
+        if let Some(request) = &mut request {
+            let dispatch = Arc::clone(&self.dispatch);
+            if super::server::refuse_request(
+                self,
+                request,
+                &dispatch.server_reach,
+                event_hub,
+                credentials,
+            )? {
                 return Ok(None);
             }
         }

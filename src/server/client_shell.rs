@@ -672,7 +672,15 @@ mod tests {
             app.terminal_runtimes.insert(terminal.id.clone(), runtime);
         }
 
+        app.set_server_reach(Some(crate::api::SharedServerReach::from_config(
+            &crate::config::WebSocketApiConfig {
+                reach: Some("alpha".into()),
+                ..Default::default()
+            },
+        )));
         let metadata = app.session_metadata_snapshot();
+        assert!(metadata.panes.iter().all(|pane| pane.pane_ref.is_none()));
+        assert!(metadata.agents.iter().all(|agent| agent.pane_ref.is_none()));
         assert_eq!(metadata.panes.len(), 3);
         assert_eq!(metadata.agents.len(), 2);
         assert!(metadata.panes.iter().all(|pane| pane.scroll.is_none()));
@@ -690,6 +698,9 @@ mod tests {
             .all(|runtime| runtime.test_scroll_metrics_reads() == 0));
 
         let mut public = app.session_snapshot();
+        for agent in &mut public.agents {
+            assert!(agent.pane_ref.take().is_some());
+        }
         assert_eq!(
             public
                 .panes
@@ -699,6 +710,7 @@ mod tests {
             1
         );
         for pane in &mut public.panes {
+            assert!(pane.pane_ref.take().is_some());
             let scroll = pane
                 .scroll
                 .take()

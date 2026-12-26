@@ -46,17 +46,21 @@ impl SharedServerReach {
     }
 
     // Ping historically trims whitespace. A reference requires the exact declaration.
-    pub(crate) fn pane_ref(&self, id: &str) -> Option<String> {
+    pub(crate) fn with_pane_reach<T>(&self, f: impl FnOnce(&str) -> T) -> Option<T> {
         self.reach
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
             .filter(|name| usable_reach(name))
-            .map(|name| format!("{name}/{id}"))
+            .map(f)
+    }
+
+    pub(crate) fn pane_ref(&self, id: &str) -> Option<String> {
+        self.with_pane_reach(|name| format!("{name}/{id}"))
     }
 }
 
-fn usable_reach(name: &str) -> bool {
+pub(super) fn usable_reach(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.last().is_some_and(u8::is_ascii_alphanumeric)

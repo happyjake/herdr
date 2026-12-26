@@ -615,8 +615,7 @@ fn terminal_session_control(args: &[String]) -> std::io::Result<i32> {
         options.takeover,
         options.cols,
         options.rows,
-    )?;
-    Ok(0)
+    )
 }
 
 fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
@@ -630,8 +629,7 @@ fn terminal_session_observe(args: &[String]) -> std::io::Result<i32> {
         Err(code) => return Ok(code),
     };
 
-    crate::client::run_terminal_session_observe(options.target, options.cols, options.rows)?;
-    Ok(0)
+    crate::client::run_terminal_session_observe(options.target, options.cols, options.rows)
 }
 
 struct TerminalSessionOptions {

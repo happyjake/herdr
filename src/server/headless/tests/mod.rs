@@ -868,6 +868,25 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
     let _initial_snapshot = client_shell_snapshot(&control_rx);
     let boot_id = server.client_shell_boot_id.clone();
 
+    server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
+        client_id,
+        boot_id: boot_id.clone(),
+        request: Box::new(api::schema::Request {
+            id: "foreign".into(),
+            method: api::schema::Method::PaneFocus(api::schema::PaneTarget {
+                pane_id: "beta/w1:p1".into(),
+            }),
+        }),
+    });
+    assert!(!server.clients[&client_id].shell_endpoint_command_in_flight);
+    let ServerMessage::ClientShellEndpointResponseChunk { data, .. } =
+        read_server_message(control_rx.try_recv().unwrap())
+    else {
+        panic!("expected immediate refusal")
+    };
+    let response: api::schema::ErrorResponse = serde_json::from_slice(&data).unwrap();
+    assert_eq!(response.error.code, "pane_on_other_server");
+
     assert!(
         !server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
             client_id,

@@ -1202,3 +1202,6 @@ fn public_workspace_local_operations_keep_desk_on_private_pane() {
     drop(f);
     fs::remove_dir_all(home).unwrap();
 }
+
+#[path = "pane_refs.rs"]
+mod pane_refs;

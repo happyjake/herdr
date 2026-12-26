@@ -214,7 +214,7 @@ pub(super) fn caller_pane_id() -> Option<String> {
     // project must not name that pane.
     #[cfg(test)]
     let pane: Option<String> = None;
-    pane.filter(|value| !value.trim().is_empty())
+    pane.filter(|value| !value.trim().is_empty() && !value.contains('/'))
 }
 
 fn parse_machine_prefix(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {

@@ -152,7 +152,10 @@ fn direct_terminal_socket_treats_private_targets_as_missing() {
     wait_for_text(address, TOKEN, private_pane, MARKER);
     let ordinary_terminal = ordinary_info["pane"]["terminal_id"].as_str().unwrap();
     let private_terminal = private_info["pane"]["terminal_id"].as_str().unwrap();
+    let reference = format!("alpha/{ordinary_pane}");
     let public_targets = [
+        (OBSERVE, &*reference),
+        (CONTROL, &*reference),
         (ATTACH, ordinary_terminal),
         (OBSERVE, ordinary_pane),
         (CONTROL, ordinary_pane),
@@ -165,6 +168,11 @@ fn direct_terminal_socket_treats_private_targets_as_missing() {
         );
     }
 
+    for tag in [CONTROL, OBSERVE] {
+        let (kind, data) = terminal_reply(tag, &format!("beta/{ordinary_pane}"));
+        assert_eq!(kind, SERVER_MESSAGE_SERVER_SHUTDOWN);
+        assert!(String::from_utf8_lossy(&data).contains("pane_on_other_server"));
+    }
     let private_targets = [
         (ATTACH, private_terminal),
         (OBSERVE, private_terminal),

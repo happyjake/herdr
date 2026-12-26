@@ -16,7 +16,7 @@ use crate::server::socket_paths::client_socket_path;
 use super::{do_handshake, init_logging, write_to_server, ClientError, HandshakePixelCapabilities};
 
 /// Runs a read-only terminal session observer and prints one JSON envelope per frame.
-pub fn run_terminal_session_observe(target: String, cols: u16, rows: u16) -> io::Result<()> {
+pub fn run_terminal_session_observe(target: String, cols: u16, rows: u16) -> io::Result<i32> {
     let mut stream =
         connect_terminal_session_stream(target.clone(), cols, rows, "observing terminal session")?;
     write_to_server(&mut stream, &ClientMessage::ObserveTerminal { target })?;
@@ -29,7 +29,7 @@ pub fn run_terminal_session_control(
     takeover: bool,
     cols: u16,
     rows: u16,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let mut stream = connect_terminal_session_stream(
         target.clone(),
         cols,
@@ -125,7 +125,7 @@ fn connect_terminal_session_stream(
     Ok(stream)
 }
 
-fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
+fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<i32> {
     let mut stdout = io::stdout().lock();
     loop {
         match protocol::read_message(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
@@ -145,6 +145,16 @@ fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
                 stdout.flush()?;
             }
             Ok(ServerMessage::ServerShutdown { reason }) => {
+                // A rejected target never opened a stream. Report the same CLI
+                // error as the JSON commands without changing the terminal codec.
+                if let Some(ref text) = reason {
+                    if serde_json::from_str::<crate::api::schema::ErrorResponse>(text)
+                        .is_ok_and(|response| response.error.code == "pane_on_other_server")
+                    {
+                        eprintln!("{text}");
+                        return Ok(1);
+                    }
+                }
                 let line = serde_json::json!({
                     "type": "terminal.closed",
                     "reason": reason,
@@ -152,11 +162,11 @@ fn write_terminal_session_output(mut stream: LocalStream) -> io::Result<()> {
                 serde_json::to_writer(&mut stdout, &line)?;
                 stdout.write_all(b"\n")?;
                 stdout.flush()?;
-                return Ok(());
+                return Ok(0);
             }
             Ok(ServerMessage::Graphics { .. }) => {}
             Ok(_) => {}
-            Err(protocol::FramingError::UnexpectedEof) => return Ok(()),
+            Err(protocol::FramingError::UnexpectedEof) => return Ok(0),
             Err(err) => return Err(io::Error::other(err.to_string())),
         }
     }

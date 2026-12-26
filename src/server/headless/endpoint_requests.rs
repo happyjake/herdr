@@ -35,6 +35,18 @@ impl HeadlessServer {
             self.send_to_client(client_id, message);
             return false;
         }
+        if let Err(error) =
+            api::pane_refs::resolve(&mut request.method, self.app.server_reach.as_ref())
+        {
+            let message = crate::server::client_commands::error_message(
+                boot_id,
+                request_id,
+                &error.code,
+                error.message,
+            );
+            self.send_to_client(client_id, message);
+            return false;
+        }
         let surface_active = client.shell_surface_active;
         if let api::schema::Method::ClientShellSurfaceSet(params) = &request.method {
             let Some((changed, projection_revision)) =
