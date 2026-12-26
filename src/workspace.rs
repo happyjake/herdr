@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ratatui::layout::Direction;
@@ -106,13 +105,8 @@ impl WorkspaceGitStatusSnapshot {
     }
 }
 
-static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
-const PUBLIC_ID_ALPHABET: &[u8; 32] = b"123456789ABCDEFGHJKMNPQRSTVWXYZ0";
-
-pub(crate) fn generate_workspace_id() -> String {
-    let counter = NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed);
-    format!("w{}", encode_public_number(counter as usize))
-}
+pub(crate) use crate::persist::workspace_ids::generate_workspace_id;
+pub(crate) const PUBLIC_ID_ALPHABET: &[u8; 32] = b"123456789ABCDEFGHJKMNPQRSTVWXYZ0";
 
 pub(crate) fn encode_public_number(mut value: usize) -> String {
     if value == 0 {
@@ -151,30 +145,6 @@ pub(crate) fn public_pane_id_for_number(workspace_id: &str, pane_number: usize) 
 
 pub(crate) fn public_tab_id_for_number(workspace_id: &str, tab_number: usize) -> String {
     format!("{workspace_id}:t{}", encode_public_number(tab_number))
-}
-
-pub(crate) fn reserve_workspace_ids(workspaces: &[Workspace]) {
-    let Some(next) = workspaces
-        .iter()
-        .filter_map(|workspace| public_workspace_number(&workspace.id))
-        .max()
-        .and_then(|max| u64::try_from(max.checked_add(1)?).ok())
-    else {
-        return;
-    };
-
-    let mut current = NEXT_WORKSPACE_ID.load(Ordering::Relaxed);
-    while current < next {
-        match NEXT_WORKSPACE_ID.compare_exchange_weak(
-            current,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(observed) => current = observed,
-        }
-    }
 }
 
 /// A named workspace containing tabs.
@@ -1520,7 +1490,7 @@ mod tests {
         let mut restored = Workspace::test_new("restored");
         restored.id = "wZ".to_string();
 
-        reserve_workspace_ids(&[restored]);
+        crate::persist::workspace_ids::reserve_workspace_ids([restored.id.as_str()]);
 
         let generated = generate_workspace_id();
         assert_ne!(generated, "wZ");

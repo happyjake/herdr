@@ -8,6 +8,8 @@ mod private_launcher;
 mod private_pane;
 #[path = "live_handoff/private_visibility.rs"]
 mod private_visibility;
+#[path = "live_handoff/workspace_ids.rs"]
+mod workspace_ids;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

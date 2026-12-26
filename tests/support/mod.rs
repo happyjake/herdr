@@ -43,6 +43,7 @@ pub fn isolate_herdr_test_process(command: &mut CommandBuilder) {
     for key in inherited_herdr_env() {
         command.env_remove(key);
     }
+    command.env("HERDR_TEST_WORKSPACE_IDS", "unprefixed");
 }
 
 /// The herdr under test as a plain process, with every inherited HERDR_*
@@ -53,6 +54,7 @@ pub fn herdr_command() -> std::process::Command {
     for key in inherited_herdr_env() {
         command.env_remove(key);
     }
+    command.env("HERDR_TEST_WORKSPACE_IDS", "unprefixed");
     command
 }
 

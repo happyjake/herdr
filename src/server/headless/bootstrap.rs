@@ -89,6 +89,9 @@ pub fn run_server(args: &[String]) -> io::Result<()> {
         Err(err) => return Err(err),
     };
 
+    // Reserve the first block even when there is no layout to restore.
+    crate::persist::workspace_ids::initialize();
+
     // Start the optional WebSocket API listener. Off unless configured; an
     // explicitly configured listener that cannot start is a startup error.
     let ws_server = match api::start_websocket_server(

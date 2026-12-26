@@ -271,6 +271,10 @@ fn restore_with_imports_and_failures(
         }
         matches
     });
+    // Legacy entries can need a new ID before later entries have been restored.
+    super::workspace_ids::reserve_workspace_ids(
+        snapshot.workspaces.iter().filter_map(|ws| ws.id.as_deref()),
+    );
     let mut workspaces = Vec::new();
     let mut terminals = HashMap::new();
     let mut terminal_runtimes = HashMap::new();
@@ -307,7 +311,6 @@ fn restore_with_imports_and_failures(
             workspaces.push(workspace);
         }
     }
-    crate::workspace::reserve_workspace_ids(&workspaces);
     ((workspaces, terminals, terminal_runtimes), failed_imports)
 }
 

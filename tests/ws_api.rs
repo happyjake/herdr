@@ -232,6 +232,7 @@ fn spawn_herdr_with_launch_mode(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(executable);
+    cmd.env("HERDR_TEST_WORKSPACE_IDS", "unprefixed");
     if let Some(session_name) = session_name {
         cmd.arg("--session");
         cmd.arg(session_name);

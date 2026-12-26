@@ -11,6 +11,7 @@ mod restore;
 mod snapshot;
 #[cfg(unix)]
 pub(crate) use snapshot::capture_workspace;
+pub(crate) mod workspace_ids;
 mod writer;
 
 pub use self::io::{clear_history, load, load_from_path, load_history, session_path};
