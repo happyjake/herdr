@@ -5,7 +5,9 @@ use std::io;
 use std::ops::Range;
 use std::sync::{LazyLock, Mutex};
 
-use crate::workspace::{decode_public_number, encode_public_number, PUBLIC_ID_ALPHABET};
+use crate::workspace::{
+    decode_public_number, encode_public_number, PUBLIC_ID_ALPHABET, WORKSPACE_PREFIX_LEN,
+};
 
 // The file records the first number *outside* all outstanding blocks. A
 // replacement process must start there even if the source is still alive.
@@ -28,7 +30,7 @@ impl Reservation {
         }
         let state: Self = serde_json::from_slice(&fs::read(path)?)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        if state.prefix.len() != 3
+        if state.prefix.len() != WORKSPACE_PREFIX_LEN
             || decode_public_number(&state.prefix).is_none()
             || state.next <= 1
             || state.next_id != format!("w{}{}", state.prefix, encode_public_number(state.next))
@@ -122,12 +124,12 @@ impl WorkspaceIds {
 }
 
 fn random_prefix() -> String {
-    let mut bytes = [0; 3];
+    let mut bytes = [0; WORKSPACE_PREFIX_LEN];
     if let Err(err) = getrandom::fill(&mut bytes) {
         tracing::warn!(%err, "could not draw workspace prefix from system randomness");
         use std::hash::BuildHasher;
         let seed = std::collections::hash_map::RandomState::new().hash_one(());
-        bytes.copy_from_slice(&seed.to_le_bytes()[..3]);
+        bytes.copy_from_slice(&seed.to_le_bytes()[..WORKSPACE_PREFIX_LEN]);
     }
     bytes
         .map(|byte| PUBLIC_ID_ALPHABET[usize::from(byte) % PUBLIC_ID_ALPHABET.len()] as char)

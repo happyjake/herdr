@@ -106,6 +106,7 @@ impl WorkspaceGitStatusSnapshot {
 }
 
 pub(crate) use crate::persist::workspace_ids::generate_workspace_id;
+pub(crate) const WORKSPACE_PREFIX_LEN: usize = 3;
 pub(crate) const PUBLIC_ID_ALPHABET: &[u8; 32] = b"123456789ABCDEFGHJKMNPQRSTVWXYZ0";
 
 pub(crate) fn encode_public_number(mut value: usize) -> String {
@@ -135,8 +136,18 @@ pub(crate) fn decode_public_number(value: &str) -> Option<usize> {
     Some(decoded)
 }
 
-pub(crate) fn public_workspace_number(id: &str) -> Option<usize> {
-    id.strip_prefix('w').and_then(decode_public_number)
+/// Older handles precede prefixed ones. Keep the prefix separate so the
+/// counter retains its full range when comparing workspaces from one session.
+pub(crate) fn workspace_order_key(id: &str) -> Option<(usize, usize)> {
+    let digits = id.strip_prefix('w')?;
+    if digits.len() <= WORKSPACE_PREFIX_LEN {
+        return Some((0, decode_public_number(digits)?));
+    }
+    let (prefix, counter) = digits.split_at_checked(WORKSPACE_PREFIX_LEN)?;
+    Some((
+        decode_public_number(prefix)?,
+        decode_public_number(counter)?,
+    ))
 }
 
 pub(crate) fn public_pane_id_for_number(workspace_id: &str, pane_number: usize) -> String {
@@ -1494,7 +1505,7 @@ mod tests {
 
         let generated = generate_workspace_id();
         assert_ne!(generated, "wZ");
-        assert!(public_workspace_number(&generated) > public_workspace_number("wZ"));
+        assert!(workspace_order_key(&generated) > workspace_order_key("wZ"));
     }
 
     #[test]

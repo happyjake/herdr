@@ -339,8 +339,8 @@ fn main_checkout_home<'a>(
             };
             (
                 std::cmp::Reverse(recency),
-                crate::workspace::public_workspace_number(&candidate.workspace_id)
-                    .unwrap_or(usize::MAX),
+                crate::workspace::workspace_order_key(&candidate.workspace_id)
+                    .unwrap_or((usize::MAX, usize::MAX)),
                 &candidate.workspace_id,
             )
         })
@@ -2024,6 +2024,28 @@ mod tests {
         );
         assert_eq!(spared_homes(2), ["w3:p1"], "two over: the two oldest go");
         assert!(spared_homes(1).is_empty());
+    }
+
+    #[test]
+    fn auto_close_main_checkout_ties_compare_the_entire_prefixed_counter() {
+        let config = Config {
+            plain_shell_age_secs: 0,
+            ..Config::default()
+        };
+        // The counter fits on its own. Decoding the prefix with it overflows.
+        let stem = if usize::BITS == 64 {
+            "w0001111111111"
+        } else {
+            "w00011111"
+        };
+        let older = format!("{stem}Z");
+        let newer = format!("{stem}0");
+        let panes = [
+            main_checkout_shell(&newer, 100, 100),
+            main_checkout_shell(&older, 100, 100),
+        ];
+        let result = plan(&panes, &config, 200);
+        assert_eq!(result.spared[0].pane_id, format!("{older}:p1"));
     }
 
     #[test]
