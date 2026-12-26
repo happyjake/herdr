@@ -745,6 +745,10 @@ pub struct PaneInfo {
     #[serde(default)]
     pub started_by: Option<PaneStartedBy>,
     pub pane_id: String,
+    /// Copyable <reach>/<pane_id> accepted wherever a pane ID is accepted.
+    /// Omitted for private panes and servers without a usable websocket_api.reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_ref: Option<String>,
     pub terminal_id: String,
     pub workspace_id: String,
     pub tab_id: String,

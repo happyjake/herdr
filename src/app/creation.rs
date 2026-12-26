@@ -382,11 +382,21 @@ impl App {
             crate::pane::unix_now_secs(),
         );
         let private = ws.private_pane();
+        let public_id = self.public_pane_id(ws_idx, pane_id)?;
+        // The live desktop projection never publishes API references.
+        let pane_ref = match projection {
+            AgentStatusProjection::Reported if private.is_none() => self
+                .server_reach
+                .as_ref()
+                .and_then(|reach| reach.pane_ref(&public_id)),
+            _ => None,
+        };
         Some(crate::api::schema::PaneInfo {
             private: private.is_some(),
             private_rig: private.map(|p| p.rig.clone()),
             private_instance: private.map(|p| p.public_instance.clone()),
-            pane_id: self.public_pane_id(ws_idx, pane_id)?,
+            pane_ref,
+            pane_id: public_id,
             terminal_id: terminal.id.to_string(),
             workspace_id: self.public_workspace_id(ws_idx),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,

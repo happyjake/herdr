@@ -9,15 +9,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::config::WebSocketApiConfig;
 
-fn resolve_server_reach(config: &WebSocketApiConfig) -> Option<String> {
-    config
-        .reach
-        .as_deref()
-        .map(str::trim)
-        .filter(|reach| !reach.is_empty())
-        .map(str::to_string)
-}
-
 /// The server's current declared reach, shared by both API transports.
 #[derive(Debug, Clone)]
 pub struct SharedServerReach {
@@ -27,7 +18,7 @@ pub struct SharedServerReach {
 impl SharedServerReach {
     pub fn from_config(config: &WebSocketApiConfig) -> Self {
         Self {
-            reach: Arc::new(RwLock::new(resolve_server_reach(config))),
+            reach: Arc::new(RwLock::new(config.reach.clone())),
         }
     }
 
@@ -35,14 +26,17 @@ impl SharedServerReach {
         self.reach
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_deref()
+            .map(str::trim)
+            .filter(|reach| !reach.is_empty())
+            .map(str::to_owned)
     }
 
     /// Apply a reloaded `[websocket_api]` section. An absent, empty, or
     /// whitespace-only value clears the declaration. Returns whether reach
     /// changed.
     pub(crate) fn apply_reloaded_config(&self, config: &WebSocketApiConfig) -> bool {
-        let reach = resolve_server_reach(config);
+        let reach = config.reach.clone();
         let mut current = self.reach.write().unwrap_or_else(PoisonError::into_inner);
         if *current == reach {
             return false;
@@ -50,4 +44,23 @@ impl SharedServerReach {
         *current = reach;
         true
     }
+
+    // Ping historically trims whitespace. A reference requires the exact declaration.
+    pub(crate) fn pane_ref(&self, id: &str) -> Option<String> {
+        self.reach
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            .filter(|name| usable_reach(name))
+            .map(|name| format!("{name}/{id}"))
+    }
+}
+
+fn usable_reach(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }

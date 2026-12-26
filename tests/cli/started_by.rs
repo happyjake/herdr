@@ -459,7 +459,7 @@ fn next_event(reader: &mut BufReader<UnixStream>, event: &str, pane_id: &str) ->
 
 #[test]
 fn started_by_reaches_created_list_snapshot_and_updated_payloads() {
-    let session = Session::new();
+    let session = Session::with_config("onboarding = false\n[websocket_api]\nreach = \"alpha\"\n");
     let mut stream = UnixStream::connect(&session.socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -474,10 +474,9 @@ fn started_by_reaches_created_list_snapshot_and_updated_payloads() {
     );
     let pane = session.create(&["tab", "create"], "root_pane");
     let id = pane["pane_id"].as_str().unwrap();
-    assert_eq!(
-        next_event(&mut reader, "pane_created", id)["started_by"],
-        pane["started_by"]
-    );
+    let created = next_event(&mut reader, "pane_created", id);
+    assert_eq!(created["started_by"], pane["started_by"]);
+    assert_eq!(created["pane_ref"], format!("alpha/{id}"));
     for args in [&["pane", "list"][..], &["api", "snapshot"][..]] {
         let response = run_cli_json(&session.socket, args);
         let panes = if args[0] == "pane" {
@@ -499,10 +498,9 @@ fn started_by_reaches_created_list_snapshot_and_updated_payloads() {
     )
     .status
     .success());
-    assert_eq!(
-        next_event(&mut reader, "pane_updated", id)["started_by"],
-        pane["started_by"]
-    );
+    let updated = next_event(&mut reader, "pane_updated", id);
+    assert_eq!(updated["started_by"], pane["started_by"]);
+    assert_eq!(updated["pane_ref"], format!("alpha/{id}"));
 }
 
 fn create_requests(session: &Session) -> Vec<(&'static str, Value)> {
@@ -1261,3 +1259,6 @@ fn started_by_worktree_in_flight_keeps_the_chain_of_a_closed_starter() {
         "{created}"
     );
 }
+
+#[path = "pane_refs.rs"]
+mod pane_refs;

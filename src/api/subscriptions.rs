@@ -890,6 +890,7 @@ mod tests {
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
+            pane_ref: None,
             pane_id: "pane_1".into(),
             terminal_id: "terminal_1".into(),
             workspace_id: "workspace_1".into(),

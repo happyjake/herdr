@@ -418,6 +418,7 @@ impl App {
             agent_session: pane.agent_session,
             workspace_id: pane.workspace_id,
             tab_id: pane.tab_id,
+            pane_ref: pane.pane_ref,
             pane_id: pane.pane_id,
             focused: pane.focused,
             launch_pending: terminal.managed_agent_launch_pending(),

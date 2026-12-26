@@ -68,7 +68,7 @@ fn direct_terminal_socket_treats_private_targets_as_missing() {
     let port = unused_local_port();
     let address = ([127, 0, 0, 1], port).into();
     let config = format!(
-        "{}\n[private_panes]\nlauncher = {launcher:?}\n",
+        "{}reach = \"alpha\"\n[private_panes]\nlauncher = {launcher:?}\n",
         websocket_config(port, TOKEN)
     );
     let home = base.to_str().unwrap();
@@ -108,6 +108,12 @@ fn direct_terminal_socket_treats_private_targets_as_missing() {
     );
     let private_pane = private["pane_id"].as_str().unwrap();
     let private_info = ok(address, "pane.get", json!({"pane_id":private_pane}));
+
+    assert_eq!(
+        ordinary_info["pane"]["pane_ref"],
+        format!("alpha/{ordinary_pane}")
+    );
+    assert!(private_info["pane"].get("pane_ref").is_none());
 
     let terminal_reply = |tag, target: &str| {
         let mut client = UnixStream::connect(&client_socket).unwrap();

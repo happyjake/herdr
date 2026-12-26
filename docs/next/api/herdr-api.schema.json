@@ -1260,6 +1260,13 @@
             "pane_id": {
               "type": "string"
             },
+            "pane_ref": {
+              "description": "Copyable <reach>/<pane_id> accepted wherever a pane ID is accepted.\nOmitted for private panes and servers without a usable websocket_api.reach.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "password_graces": {
               "description": "Active password graces, soonest expiry first.",
               "items": {
@@ -10697,6 +10704,13 @@
             "pane_id": {
               "type": "string"
             },
+            "pane_ref": {
+              "description": "Copyable <reach>/<pane_id> accepted wherever a pane ID is accepted.\nOmitted for private panes and servers without a usable websocket_api.reach.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "revision": {
               "format": "uint64",
               "minimum": 0,
@@ -15268,6 +15282,13 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "pane_ref": {
+              "description": "Copyable <reach>/<pane_id> accepted wherever a pane ID is accepted.\nOmitted for private panes and servers without a usable websocket_api.reach.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "password_graces": {
               "description": "Active password graces, soonest expiry first.",
