@@ -236,6 +236,10 @@ Workspace and tab creation, and pane splitting, leave focus unchanged by default
 
 ## Panes
 
+Copy `pane_ref` from `herdr pane list` or `herdr agent list` to identify both the server and the pane. For example, `herdr pane read alpha/w1:p1` reads `w1:p1` on the connected server if its `websocket_api.reach` is exactly `alpha`. You can use a reference anywhere a command takes a pane ID, including agent targets and `terminal session observe` or `control`. Agent names still work. `HERDR_PANE_ID` stays a plain ID.
+
+A reference never switches servers. If you get `pane_on_other_server`, connect to the named server and run the command there. Private panes and servers without a usable reach omit `pane_ref`.
+
 ```bash
 herdr pane list [--workspace <workspace_id>] [--label TEXT] [--cwd PATH] [--agent-session TEXT] [--brief|--table] [--fields LIST]
 herdr pane history [PANE_ID] [--label TEXT] [--agent-session VALUE] [--limit N]

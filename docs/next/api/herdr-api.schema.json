@@ -7014,6 +7014,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Pane ID operands also accept a pane_ref such as alpha/w1:p1. The reach must\nmatch this server exactly or the request fails with pane_on_other_server.",
       "oneOf": [
         {
           "properties": {

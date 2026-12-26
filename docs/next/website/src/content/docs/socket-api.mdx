@@ -33,6 +33,12 @@ Schema document for tools, and `--output PATH` writes that document to a file.
 The schema covers raw requests, success responses, error responses, emitted
 events, and subscription events.
 
+## Pane references
+
+`PaneInfo` and `AgentInfo` keep `pane_id` and include an optional `pane_ref` in replies, snapshots and events. For example, a server with `websocket_api.reach = "alpha"` returns `"pane_ref":"alpha/w1:p1"` alongside `"pane_id":"w1:p1"`. A usable reach starts and ends with an ASCII letter or digit and may contain dots, underscores and hyphens between them. One letter or digit is enough. Private panes and servers with an unset, empty or invalid reach such as `user@host` omit the field. `server.reload_config` applies a changed reach.
+
+Every pane ID parameter accepts a reference, including agent targets, wait filters and subscriptions. For example, send `{"id":"read","method":"pane.read","params":{"pane_id":"alpha/w1:p1","source":"recent"}}`. The server compares the name case-sensitively before performing the operation. A different name or no usable local reach returns `pane_on_other_server`. A matching name uses the plain ID, so `pane.get` for a missing pane still returns `pane_not_found`.
+
 ## Private panes
 
 A WebSocket client opts into private panes by including `private=1` in the

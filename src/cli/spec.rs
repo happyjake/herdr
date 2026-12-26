@@ -63,10 +63,10 @@ pub(super) fn command() -> Command {
         .subcommand(pair_command())
         .subcommand(agent_command())
         .subcommand(pane_command())
-        .subcommand(terminal_command())
+        .subcommand(pane_reference_help(terminal_command()))
         .subcommand(session_command())
         .subcommand(integration_command())
-        .subcommand(plugin_command());
+        .subcommand(pane_reference_help(plugin_command()));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let command = command.subcommand(secret_command());
     configure_help(command, 0)
@@ -306,12 +306,29 @@ fn notification_command() -> Command {
     super::notification::command()
 }
 
+const PANE_REF_HELP: &str = "Pane IDs also accept pane_ref (alpha/w1:p1). A different or unset websocket_api.reach returns pane_on_other_server.";
+
+fn pane_reference_help(command: Command) -> Command {
+    let has_target = command.get_arguments().any(|arg| {
+        matches!(
+            arg.get_id().as_str(),
+            "pane" | "pane_id" | "source-pane" | "target-pane" | "target"
+        )
+    });
+    let command = if has_target {
+        command.before_help(PANE_REF_HELP)
+    } else {
+        command
+    };
+    command.mut_subcommands(pane_reference_help)
+}
+
 fn agent_command() -> Command {
-    super::agent::command()
+    pane_reference_help(super::agent::command()).before_help(PANE_REF_HELP)
 }
 
 fn pane_command() -> Command {
-    super::pane::command()
+    pane_reference_help(super::pane::command()).before_help(PANE_REF_HELP)
 }
 
 fn terminal_command() -> Command {
@@ -826,6 +843,29 @@ mod tests {
             path.join(" ")
         );
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn pane_refs_are_documented_on_every_command_with_a_pane_operand() {
+        let root = super::command();
+        let mut paths = Vec::new();
+        collect_subcommand_paths(&root, &mut Vec::new(), &mut paths);
+        for path in paths {
+            let path = path.iter().map(String::as_str).collect::<Vec<_>>();
+            let accepts_pane = command_path(&root, &path).get_arguments().any(|arg| {
+                matches!(
+                    arg.get_id().as_str(),
+                    "pane_id" | "pane" | "source-pane" | "target-pane"
+                ) || (arg.get_id() == "target" && matches!(path[0], "agent" | "terminal"))
+            });
+            if accepts_pane {
+                let help = long_help(&path);
+                assert!(
+                    help.contains("alpha/w1:p1") && help.contains("pane_on_other_server"),
+                    "{path:?}: {help}"
+                );
+            }
+        }
     }
 
     #[test]
