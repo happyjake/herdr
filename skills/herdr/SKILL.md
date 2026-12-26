@@ -70,6 +70,8 @@ Public IDs are opaque stable handles:
 - tab: `w1:t1`
 - pane: `w1:p1`
 
+Every command taking a pane ID accepts `pane_ref` (`<reach>/<pane_id>`). Herdr refuses another server’s reference before acting (`pane_on_other_server`). When reporting a pane to a person, give its name and `pane_ref` together, e.g. review `alpha/w1:p1`. Never look it up just to report it.
+
 Closed tab and pane IDs are not reused. A pane moved into another workspace receives a new workspace-qualified pane ID. After `pane move`, continue with `.result.move_result.pane.pane_id` or the live agent name. The old value is reported as `.result.move_result.previous_pane_id`; only the moved process's inherited caller context keeps resolving that old ID, so do not use it as a general agent target.
 
 Herdr injects the caller's context into each managed pane:
@@ -92,7 +94,7 @@ herdr agent list
 
 Creation responses expose the IDs to use next. `workspace create` returns `.result.workspace`, `.result.tab`, and `.result.root_pane`. `tab create` returns `.result.tab` and `.result.root_pane`. `pane split` returns the new pane as `.result.pane`.
 
-IDs and live agent names are scoped to one server. Two saved SSH machines can both have `w1:p1` or an agent named `reviewer`. Selecting a machine in the TUI does not retarget commands running in your pane: without `--machine`, they still use the inherited session and socket context.
+Live agent names and older IDs can match across servers. New IDs differ. Without `--machine`, commands use the inherited session and socket regardless of TUI selection.
 
 To control a saved SSH machine, use the same global prefix for discovery and every later command:
 
