@@ -1,5 +1,7 @@
 use super::*;
 
+const FOREIGN: &str = "beta/w123456789ABCDEFGHJKMNPQRSTVWXYZ0:pZ";
+
 // Generate one valid envelope per pane field, including each alternative of
 // nested tagged unions. Leave the other fields bare to catch partial checks.
 fn targets(schema: &Value, defs: &Value, stack: &mut Vec<String>) -> Vec<Value> {
@@ -33,7 +35,7 @@ fn targets(schema: &Value, defs: &Value, stack: &mut Vec<String>) -> Vec<Value> 
             || key == "for_pane"
             || (key == "target" && field["type"] == "string")
         {
-            vec![json!("beta/w123456789ABCDEFGHJKMNPQRSTVWXYZ0:pZ")]
+            vec![json!(FOREIGN)]
         } else {
             targets(field, defs, stack)
         };
@@ -62,11 +64,24 @@ fn every_pane_parameter_checks_references_before_dispatch() {
     let mut count = 0;
     for method in schema["oneOf"].as_array().unwrap() {
         let name = method["properties"]["method"]["const"].as_str().unwrap();
-        for params in targets(
+        let mut cases = targets(
             &method["properties"]["params"],
             &schema["$defs"],
             &mut vec![],
-        ) {
+        );
+        if name == "layout.apply" {
+            // The schema walk stops at recursive references to LayoutNode.
+            cases.push(json!({"root": {
+                "type": "split", "direction": "right", "ratio": 0.5,
+                "first": {"type": "pane"},
+                "second": {
+                    "type": "split", "direction": "down", "ratio": 0.5,
+                    "first": {"type": "pane", "pane_id": FOREIGN},
+                    "second": {"type": "pane"}
+                }
+            }}));
+        }
+        for params in cases {
             let response = device_call(&mut ws, name, params.clone());
             assert_eq!(
                 response["error"],
