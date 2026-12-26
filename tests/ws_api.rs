@@ -45,6 +45,8 @@ const TEST_WS_IDLE_CLOSE_AFTER_MS: &str = "900";
 /// it is long enough for a machine that is busy with other work.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Takes turns under `cargo test` only: nextest runs every test in a process of
+/// its own, where .config/nextest.toml limits how many run at once.
 fn test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))

@@ -1,0 +1,14 @@
+# These tests run real git against the server and hold it to short deadlines, such
+# as an answer within three asks. nextest gives every test a process of its own, so
+# the lock they take in tests/ws_api.rs does not make them wait for each other: with
+# one on every core, git is late and they fail by turns.
+#
+# Each counts as two threads, so a small machine runs half as many as it has cores,
+# and a large one never more than twelve at once.
+[test-groups]
+git-deadlines = { max-threads = 24 }
+
+[[profile.default.overrides]]
+filter = 'binary(ws_api) & test(/^named_files::changes::/)'
+test-group = 'git-deadlines'
+threads-required = 2
