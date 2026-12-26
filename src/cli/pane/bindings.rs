@@ -759,7 +759,7 @@ pub(super) const LEAVES: &[Leaf] = &[
             params.target_pane_id = super::caller_target(
                 matches,
                 params.target_pane_id,
-                crate::cli::target::caller_pane_id().as_deref(),
+                params.caller_pane_id.as_deref(),
                 true,
                 true,
             )?;

@@ -63,7 +63,10 @@ fn pane_refs_follow_declared_reach_for_panes_and_agents() {
 }
 
 fn cli_error(socket: &Path, args: &[&str]) -> Value {
-    let output = run_cli(socket, args);
+    command_error(args, run_cli(socket, args))
+}
+
+fn command_error(args: &[&str], output: std::process::Output) -> Value {
     assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
     serde_json::from_slice::<Value>(&output.stderr)
         .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)))
@@ -221,7 +224,7 @@ fn pane_refs_refuse_every_foreign_cli_target_without_touching_the_pane() {
 }
 
 #[test]
-fn pane_refs_do_not_guess_at_malformed_targets_or_accept_environment_references() {
+fn pane_refs_do_not_guess_at_malformed_targets() {
     let session = Session::with_config("onboarding = false\n[websocket_api]\nreach = \"alpha\"\n");
     for input in [
         "a/b/w1:p1",
@@ -238,34 +241,92 @@ fn pane_refs_do_not_guess_at_malformed_targets_or_accept_environment_references(
             "{input}"
         );
     }
-    let response = |id: &str| {
-        let output = crate::support::herdr_command()
-            .env("HERDR_SOCKET_PATH", &session.socket)
-            .env("HERDR_PANE_ID", id)
-            .args(["pane", "current"])
-            .output()
-            .unwrap();
-        parse_cli_json_output(&["pane", "current"], output)
+}
+
+fn with_caller(
+    session: &Session,
+    caller: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+) -> std::process::Output {
+    crate::support::herdr_command()
+        .env("HERDR_SOCKET_PATH", &session.socket)
+        .env("HERDR_PANE_ID", caller)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn pane_refs_refuse_foreign_inherited_callers_before_any_change() {
+    let session = Session::with_config("onboarding = false\n[websocket_api]\nreach = \"alpha\"\n");
+    let caller = format!("beta/{}", session.starter);
+    let topology = || pane_topology_snapshot(&run_cli_json(&session.socket, &["pane", "list"]));
+    let before = topology();
+    let check = |args: &[&str]| {
+        let output = with_caller(&session, &caller, args);
+        assert_eq!(topology(), before, "{args:?} changed the pane layout");
+        let error = command_error(args, output);
+        assert_eq!(error["code"], "pane_on_other_server", "{args:?}: {error}");
     };
-    let child = run_cli_json(
-        &session.socket,
-        &[
-            "pane",
-            "split",
-            &session.starter,
-            "--direction",
-            "right",
-            "--focus",
-        ],
-    );
+    check(&["pane", "split", "--direction", "right"]);
+    check(&["pane", "split", "--current", "--direction", "right"]);
+    check(&["pane", "current"]);
+    for name in ["current", "layout", "process-info", "edges"] {
+        check(&["pane", name, "--current"]);
+    }
+    check(&["pane", "input", "--current", "--right-click", "pane"]);
+    let checkout = session.base.join("checkout");
+    let workspace = session.pane(&session.starter)["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (_, args) in create_lanes(&session.starter, &workspace, checkout.to_str().unwrap()) {
+        check(&args);
+    }
+    assert!(!checkout.exists());
+}
+
+#[test]
+fn pane_refs_split_the_callers_tab_even_when_another_tab_is_focused() {
+    let session = Session::with_config("onboarding = false\n[websocket_api]\nreach = \"alpha\"\n");
+    let id = &session.starter;
+    let own = format!("alpha/{id}");
+    let focused = run_cli_json(&session.socket, &["tab", "create", "--focus"]);
+    let tab = &focused["result"]["root_pane"]["tab_id"];
+    let original = session.tab_of(id);
+    assert_ne!(*tab, original);
+    let split = &["pane", "split", "--direction", "right"];
+    let current = &["pane", "current"];
+    let pane = |caller: &str, args: &[&str]| {
+        parse_cli_json_output(args, with_caller(&session, caller, args))["result"]["pane"].clone()
+    };
+    for caller in [id, &own] {
+        assert_eq!(pane(caller, current)["pane_id"], *id);
+        assert_eq!(pane(caller, split)["tab_id"], original);
+    }
+}
+
+#[test]
+fn pane_refs_only_missing_or_blank_callers_fall_back_to_focus() {
+    use std::os::unix::ffi::OsStrExt;
+    let session = Session::new();
+    let tab = session.tab_of(&session.starter);
+    let split = &["pane", "split", "--direction", "right"];
+    for caller in ["", " \t "] {
+        let response = parse_cli_json_output(split, with_caller(&session, caller, split));
+        assert_eq!(response["result"]["pane"]["tab_id"], tab);
+    }
     assert_eq!(
-        response(&session.starter)["result"]["pane"]["pane_id"],
-        session.starter
+        run_cli_json(&session.socket, split)["result"]["pane"]["tab_id"],
+        tab
     );
-    assert_eq!(
-        response(&format!("alpha/{}", session.starter))["result"]["pane"]["pane_id"],
-        child["result"]["pane"]["pane_id"]
-    );
+    for caller in [
+        std::ffi::OsStr::from_bytes(b"\xff"),
+        std::ffi::OsStr::new("bad/value"),
+    ] {
+        let invalid = with_caller(&session, caller, split);
+        assert_eq!(command_error(split, invalid)["code"], "pane_not_found");
+    }
 }
 
 #[test]

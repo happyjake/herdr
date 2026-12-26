@@ -208,13 +208,15 @@ pub(super) fn caller_pane_id() -> Option<String> {
     if is_remote() {
         return None;
     }
+    // A nonblank caller must reach server validation. Dropping it can redirect
+    // a command to the focused pane, even when the caller names another server.
     #[cfg(not(test))]
-    let pane = std::env::var("HERDR_PANE_ID").ok();
+    let pane = std::env::var_os("HERDR_PANE_ID").map(|value| value.to_string_lossy().into_owned());
     // Unit tests run inside whatever pane started them; the requests they
     // project must not name that pane.
     #[cfg(test)]
     let pane: Option<String> = None;
-    pane.filter(|value| !value.trim().is_empty() && !value.contains('/'))
+    pane.filter(|value| !value.trim().is_empty())
 }
 
 fn parse_machine_prefix(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {
