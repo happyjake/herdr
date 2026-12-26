@@ -56,6 +56,30 @@ pub fn herdr_command() -> std::process::Command {
     command
 }
 
+/// The config of a test server. One that runs with a PATH of its own starts plain
+/// shells: a login shell on macOS puts the folders of /etc/paths.d first, so a real
+/// `pi` from Homebrew would run in place of the test's stand-in.
+pub fn server_config(own_path: bool) -> &'static str {
+    if own_path {
+        "onboarding = false\n[terminal]\nshell_mode = \"non_login\"\n"
+    } else {
+        "onboarding = false\n"
+    }
+}
+
+/// Write [`server_config`] where the server looks for it: debug builds read
+/// herdr-dev, release builds herdr.
+pub fn write_server_config(config_home: &Path, own_path: bool) {
+    for dir in ["herdr", "herdr-dev"] {
+        fs::create_dir_all(config_home.join(dir)).unwrap();
+        fs::write(
+            config_home.join(dir).join("config.toml"),
+            server_config(own_path),
+        )
+        .unwrap();
+    }
+}
+
 pub fn register_spawned_herdr_pid(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;

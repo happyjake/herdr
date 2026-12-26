@@ -272,7 +272,7 @@ pub(super) fn spawn_herdr_with_path(
         runtime_dir,
         socket_path,
         path_override,
-        "onboarding = false\n",
+        crate::support::server_config(path_override.is_some()),
     )
 }
 

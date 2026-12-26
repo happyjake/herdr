@@ -84,13 +84,9 @@ fn spawn_server_with_env(
     api_socket: &Path,
     extra_env: &[(&str, &str)],
 ) -> SpawnedHerdr {
-    fs::create_dir_all(config_home.join("herdr")).unwrap();
+    let own_path = extra_env.iter().any(|(key, _)| *key == "PATH");
+    support::write_server_config(config_home, own_path);
     fs::create_dir_all(runtime_dir).unwrap();
-    fs::write(
-        config_home.join("herdr/config.toml"),
-        "onboarding = false\n",
-    )
-    .unwrap();
     spawn_server_process(config_home, runtime_dir, api_socket, extra_env)
 }
 

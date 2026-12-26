@@ -815,7 +815,7 @@ impl Session {
             &self.base.join("runtime"),
             &self.socket,
             self.path.as_deref().map(Path::new),
-            "onboarding = false\n",
+            crate::support::server_config(self.path.is_some()),
         ));
         wait_for_socket(&self.socket, Duration::from_secs(5));
     }
@@ -1046,7 +1046,7 @@ fn started_by_first_resume_report_starts_a_new_family() {
 fn started_by_later_resume_report_keeps_the_link_across_restore() {
     // The restored server relaunches the pane's agent to resume its session;
     // a stand-in on its PATH plays that agent.
-    let mut session = Session::spawn("onboarding = false\n", |base| {
+    let mut session = Session::spawn(crate::support::server_config(true), |base| {
         Some(format!(
             "{}:{}",
             base.join("restored").display(),
@@ -1145,7 +1145,7 @@ fn started_by_stale_resume_report_does_not_decide_the_family() {
 /// leaving `entered` behind.
 fn gated_worktree_session() -> Session {
     use std::os::unix::fs::PermissionsExt;
-    Session::spawn("onboarding = false\n", |base| {
+    Session::spawn(crate::support::server_config(true), |base| {
         let bin = base.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let real_git = String::from_utf8(
