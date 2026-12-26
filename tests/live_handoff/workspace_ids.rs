@@ -281,3 +281,110 @@ fn read_only_reservation_is_reported_and_open_ids_survive() {
         fs::set_permissions(path, permissions).unwrap();
     });
 }
+
+fn restore_through(base: &Scratch, counter: &str) -> (Session, String) {
+    let session = Session::start(&base.0);
+    let first = session.create();
+    session.create();
+    session.stop();
+
+    let dir = data_dir(&base.0);
+    let layout_path = dir.join("session.json");
+    let mut layout: Value = serde_json::from_slice(&fs::read(&layout_path).unwrap()).unwrap();
+    let stem = &first[..4];
+    layout["workspaces"][0]["id"] = json!(format!("{stem}{counter}"));
+    // A temporary workspace from an earlier run survived in this layout.
+    layout["workspaces"][1]["id"] = json!("wZZZ1");
+    fs::write(layout_path, layout.to_string()).unwrap();
+    let session = Session::start(&base.0);
+    session.call("workspace.list", json!({}));
+    (session, stem.to_owned())
+}
+
+#[test]
+fn failed_refill_cannot_reissue_an_id_after_restart() {
+    let _lock = test_lock();
+    let base = Scratch(unique_test_dir());
+    // The second block runs through 512 (F0). Restore its last ID so
+    // the next creation must refill, without spawning hundreds of shells.
+    let (session, stem) = restore_through(&base, "F0");
+    let dir = data_dir(&base.0);
+    let path = dir.join("workspace-ids.json");
+    let saved = fs::read(&path).unwrap();
+    let tmp = path.with_extension("json.tmp");
+    fs::create_dir(&tmp).unwrap();
+    let failed = session.create();
+    assert_ne!(failed, "wZZZ1");
+    fs::remove_dir(&tmp).unwrap();
+    let another = session.create();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    for id in [&failed, &another] {
+        session.call("workspace.close", json!({"workspace_id":id}));
+    }
+    session.stop();
+
+    let session = Session::start(&base.0);
+    let resumed = session.create();
+    session.stop();
+    assert_ne!(failed, resumed);
+    assert_eq!(resumed, format!("{stem}G1"));
+    assert_ne!(&failed[..4], stem);
+    assert_eq!(&failed[4..], "1");
+    assert_eq!(another, format!("{}2", &failed[..4]));
+    let log = fs::read_to_string(dir.join("herdr-server.log")).unwrap();
+    assert_eq!(log.matches("workspace ID reservation failed").count(), 1);
+}
+
+#[test]
+fn exhausted_counter_moves_to_a_temporary_prefix_without_overflow() {
+    let _lock = test_lock();
+    let base = Scratch(unique_test_dir());
+    // One below usize::MAX leaves no room for another block.
+    let last = if usize::BITS == 64 {
+        "FZZZZZZZZZZZY"
+    } else {
+        "3ZZZZZY"
+    };
+    let (session, stem) = restore_through(&base, last);
+    let temporary = session.create();
+    assert_ne!(&temporary[..4], stem);
+    assert_eq!(&temporary[4..], "1");
+    assert_eq!(session.create(), format!("{}2", &temporary[..4]));
+    let pane = format!("{stem}{last}:p1");
+    assert_eq!(
+        session.call("pane.get", json!({"pane_id":pane}))["pane"]["pane_id"],
+        pane
+    );
+    session.stop();
+}
+
+#[test]
+fn failed_refill_lock_leaves_the_saved_prefix_to_other_processes() {
+    let _lock = test_lock();
+    let base = Scratch(unique_test_dir());
+    let (session, stem) = restore_through(&base, "F0");
+    let lock = data_dir(&base.0).join(".workspace-ids.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(lock).unwrap();
+    let temporary = session.create();
+    session.stop();
+    assert_ne!(&temporary[..4], stem);
+    assert_eq!(&temporary[4..], "1");
+}
+
+#[test]
+fn changed_prefix_leaves_both_disk_prefixes_alone() {
+    let _lock = test_lock();
+    let base = Scratch(unique_test_dir());
+    let (session, stem) = restore_through(&base, "F0");
+    let path = data_dir(&base.0).join("workspace-ids.json");
+    let replacement = if stem == "wABC" { "XYZ" } else { "ABC" };
+    let state = json!({"prefix":replacement, "next":513, "next_id":format!("w{replacement}G1")});
+    fs::write(&path, state.to_string()).unwrap();
+    let temporary = session.create();
+    session.stop();
+    assert_ne!(&temporary[..4], stem);
+    assert_ne!(&temporary[1..4], replacement);
+    assert_eq!(&temporary[4..], "1");
+    assert_eq!(fs::read_to_string(path).unwrap(), state.to_string());
+}

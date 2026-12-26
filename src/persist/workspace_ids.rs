@@ -1,5 +1,6 @@
 //! Ordinary workspace handles are scoped to one session directory.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::ops::Range;
@@ -24,10 +25,6 @@ struct Reservation {
 
 impl Reservation {
     fn read(path: &std::path::Path) -> io::Result<Self> {
-        // A directory may allow renaming over a read-only file.
-        if fs::metadata(path)?.permissions().readonly() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
         let state: Self = serde_json::from_slice(&fs::read(path)?)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         if state.prefix.len() != WORKSPACE_PREFIX_LEN
@@ -44,6 +41,8 @@ impl Reservation {
 struct WorkspaceIds {
     prefix: String,
     available: Range<usize>,
+    temporary: bool,
+    used_prefixes: HashSet<String>,
 }
 
 static IDS: LazyLock<Mutex<WorkspaceIds>> = LazyLock::new(|| {
@@ -54,6 +53,8 @@ static IDS: LazyLock<Mutex<WorkspaceIds>> = LazyLock::new(|| {
     let mut ids = WorkspaceIds {
         prefix: String::new(),
         available: 1..usize::MAX,
+        temporary: false,
+        used_prefixes: HashSet::new(),
     };
     if !fixtures {
         ids.refill();
@@ -67,16 +68,30 @@ pub(crate) fn initialize() {
 
 impl WorkspaceIds {
     fn refill(&mut self) {
-        if let Err(err) = self.reserve_block() {
-            tracing::warn!(%err, "workspace ID reservation failed, continuing in memory");
-            if self.prefix.is_empty() {
-                self.prefix = random_prefix();
-            }
-            self.available.end = usize::MAX;
+        let Err(err) = self.reserve_block() else {
+            return;
+        };
+
+        // Another process may reserve the next number immediately. Leave
+        // both the original and any replacement prefix to the disk allocator.
+        self.used_prefixes.insert(std::mem::take(&mut self.prefix));
+        let path = crate::session::data_dir().join("workspace-ids.json");
+        if let Ok(saved) = Reservation::read(&path) {
+            self.used_prefixes.insert(saved.prefix);
         }
+        self.prefix = random_prefix();
+        while self.used_prefixes.contains(&self.prefix) {
+            self.prefix = random_prefix();
+        }
+        self.temporary = true;
+        self.available = 1..usize::MAX;
+        tracing::warn!(%err, prefix = %self.prefix, "workspace ID reservation failed, using a temporary prefix");
     }
 
     fn reserve_block(&mut self) -> io::Result<()> {
+        if self.temporary {
+            return Err(io::Error::other("temporary workspace counter exhausted"));
+        }
         let dir = crate::session::data_dir();
         fs::create_dir_all(&dir)?;
         // Lock a separate inode: saving replaces the JSON file by rename.
@@ -88,6 +103,10 @@ impl WorkspaceIds {
             .open(dir.join(".workspace-ids.lock"))?;
         lock.lock()?;
         let path = dir.join("workspace-ids.json");
+        // A directory may allow renaming over a read-only file.
+        if fs::metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (prefix, next) = match Reservation::read(&path) {
             Ok(state) => (state.prefix, state.next),
             Err(err)
@@ -141,11 +160,12 @@ pub(crate) fn generate_workspace_id() -> String {
     let mut ids = IDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if ids.available.is_empty() {
+    let number = loop {
+        if let Some(number) = ids.available.next() {
+            break number;
+        }
         ids.refill();
-    }
-    let number = ids.available.start;
-    ids.available.start += 1;
+    };
     format!("w{}{}", ids.prefix, encode_public_number(number))
 }
 
@@ -154,13 +174,19 @@ pub(crate) fn reserve_workspace_ids<'a>(restored: impl IntoIterator<Item = &'a s
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for id in restored {
-        if let Some(next) = id
-            .strip_prefix('w')
-            .and_then(|s| s.strip_prefix(&ids.prefix))
+        let Some(digits) = id.strip_prefix('w') else {
+            continue;
+        };
+        if let Some(number) = digits
+            .strip_prefix(&ids.prefix)
             .and_then(decode_public_number)
-            .and_then(|number| number.checked_add(1))
         {
-            ids.available.start = ids.available.start.max(next);
+            ids.available.start = ids.available.start.max(number.saturating_add(1));
+        } else if let Some((prefix, counter)) = digits.split_at_checked(WORKSPACE_PREFIX_LEN) {
+            // A previous temporary prefix may still have open workspaces.
+            if !counter.is_empty() && decode_public_number(counter).is_some() {
+                ids.used_prefixes.insert(prefix.to_owned());
+            }
         }
     }
 }

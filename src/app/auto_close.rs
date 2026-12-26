@@ -2049,6 +2049,24 @@ mod tests {
     }
 
     #[test]
+    fn auto_close_main_checkout_ties_across_prefixes_ignore_row_order() {
+        let config = Config {
+            plain_shell_age_secs: 0,
+            ..Config::default()
+        };
+        let mut panes = [
+            main_checkout_shell("wABC1", 100, 100),
+            main_checkout_shell("wXYZ1", 100, 100),
+        ];
+        let first = plan(&panes, &config, 200);
+        panes.reverse();
+        let reversed = plan(&panes, &config, 200);
+        assert_eq!(first.spared.len(), 1);
+        assert_eq!(reversed.spared.len(), 1);
+        assert_eq!(first.spared[0].pane_id, reversed.spared[0].pane_id);
+    }
+
+    #[test]
     fn auto_close_main_checkout_ties_keep_the_oldest_workspace_id() {
         let config = Config {
             plain_shell_age_secs: 0,
