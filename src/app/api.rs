@@ -102,6 +102,7 @@ enum RuntimeExitAction {
 /// the request carried an offset) produced by [`pane_read_window`].
 struct PaneReadWindow {
     text: String,
+    at_live_end: bool,
     truncated: bool,
     effective_offset: Option<u64>,
     has_more: Option<bool>,
@@ -148,6 +149,11 @@ fn pane_read_window(
         let paging = offset_from_bottom.is_some();
         return Ok(PaneReadWindow {
             text: read.text,
+            at_live_end: match source {
+                ReadSource::Visible => read.visible_at_bottom,
+                ReadSource::Recent | ReadSource::RecentUnwrapped => read.effective_offset == 0,
+                ReadSource::Detection => false,
+            },
             truncated: read.truncated,
             effective_offset: paging.then_some(read.effective_offset as u64),
             has_more: paging.then_some(read.has_more),
@@ -166,6 +172,7 @@ fn pane_read_window(
             .ok_or("this pane's history cannot be read as one span")?;
         return Ok(PaneReadWindow {
             text: read.text,
+            at_live_end: true,
             truncated: read.has_more,
             effective_offset: Some(0),
             has_more: Some(read.has_more),
@@ -186,9 +193,25 @@ fn pane_read_window(
             }
             PaneReadWindow {
                 text: window.text,
+                at_live_end: window.effective_offset == 0,
                 truncated: window.truncated,
                 effective_offset: Some(window.effective_offset as u64),
                 has_more: Some(window.has_more),
+                pictures: None,
+            }
+        }
+        None if include_pictures && source == ReadSource::Visible => {
+            let (text, at_live_end) = pane.visible_text_with_position();
+            let snapshot = crate::app::api_helpers::limit_snapshot_lines(
+                text,
+                lines.map(|lines| lines.min(1000) as usize),
+            );
+            PaneReadWindow {
+                text: snapshot.text,
+                at_live_end,
+                truncated: snapshot.truncated,
+                effective_offset: None,
+                has_more: None,
                 pictures: None,
             }
         }
@@ -197,6 +220,7 @@ fn pane_read_window(
                 crate::app::api_helpers::read_terminal_snapshot(pane, source, format, lines);
             PaneReadWindow {
                 text: snapshot.text,
+                at_live_end: matches!(source, ReadSource::Recent | ReadSource::RecentUnwrapped),
                 truncated: snapshot.truncated,
                 effective_offset: None,
                 has_more: None,

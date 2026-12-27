@@ -27,7 +27,7 @@ use crate::prompt_trail::{
 };
 
 /// What codex draws at column 0 ahead of a prompt on its screen.
-const PROMPT_MARKER: &str = "\u{203a}";
+pub(crate) const PROMPT_MARKER: &str = "\u{203a}";
 
 /// The person's reply to a question the agent asked mid-turn. It answers
 /// the agent rather than starting anything, so it is no part of a prompt.

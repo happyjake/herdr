@@ -837,7 +837,13 @@ fn claude_prompt_content(content: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    let text = strip_pasted_content_tags(&text);
+    claude_prompt_text(&text)
+}
+
+/// Apply the same prompt rules to readers that borrow the image blocks
+/// and have already joined just the text.
+pub(crate) fn claude_prompt_text(text: &str) -> Option<String> {
+    let text = strip_pasted_content_tags(text);
     let text = clean(&text);
 
     if text.starts_with("<command-message>") || text.starts_with("<command-name>") {
@@ -1248,7 +1254,7 @@ const AGY_FULL_TRANSCRIPT: &str = "transcript_full.jsonl";
 const AGY_TRANSCRIPT_DIR: &str = ".system_generated/logs";
 
 /// The upload directory of a conversation whose whole transcript was resolved.
-fn agy_upload_dir(record: &Path) -> Option<PathBuf> {
+pub(crate) fn agy_upload_dir(record: &Path) -> Option<PathBuf> {
     let logs = record.parent()?;
     if !logs.ends_with(AGY_TRANSCRIPT_DIR) {
         return None;

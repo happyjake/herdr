@@ -38,6 +38,7 @@ pub(super) struct OpenedFile {
 /// The judged file, open. A version is always this file's.
 #[derive(Debug)]
 pub(super) struct OnDisk {
+    pub(super) picture: Option<Arc<super::super::prompt_pictures::Found>>,
     pub(super) path: PathBuf,
     pub(super) file: Arc<File>,
     pub(super) facts: Facts,

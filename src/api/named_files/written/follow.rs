@@ -9,13 +9,13 @@ use crate::platform::named_file::{descriptor_facts, FileIdentity};
 use super::audit::Audit;
 
 const BUFFER: usize = 64 * 1024;
-const LINE_LIMIT: usize = 16 * 1024 * 1024;
 const CHECKPOINT_BYTES: usize = 64;
 
 #[derive(Default)]
-pub(super) struct Cursor {
+pub(in crate::api::named_files) struct Cursor {
     identity: Option<FileIdentity>,
     offset: u64,
+    seen: u64,
     checkpoint: [u8; 32],
     skipping: bool,
 }
@@ -26,14 +26,14 @@ impl Cursor {
     }
 }
 
-pub(super) struct Record {
+pub(in crate::api::named_files) struct Record {
     file: File,
     size: u64,
-    identity: FileIdentity,
+    pub(in crate::api::named_files) identity: FileIdentity,
 }
 
 impl Record {
-    pub(super) fn open(path: &Path, audit: &mut Audit) -> io::Result<Self> {
+    pub(in crate::api::named_files) fn open(path: &Path, audit: &mut Audit) -> io::Result<Self> {
         let file = audit.open(path, false)?;
         let facts = descriptor_facts(&file)?;
         Ok(Self {
@@ -43,7 +43,17 @@ impl Record {
         })
     }
 
-    pub(super) fn continues(&mut self, cursor: &Cursor, audit: &mut Audit) -> io::Result<bool> {
+    // The cursor stops at the last complete line. A partial tail has
+    // already been read up to seen, so wait for growth before retrying it.
+    pub(in crate::api::named_files) fn unchanged(&self, cursor: &Cursor) -> bool {
+        cursor.identity == Some(self.identity) && cursor.seen == self.size
+    }
+
+    pub(in crate::api::named_files) fn continues(
+        &mut self,
+        cursor: &Cursor,
+        audit: &mut Audit,
+    ) -> io::Result<bool> {
         Ok(cursor.identity == Some(self.identity)
             && self.size >= cursor.offset
             && (cursor.offset == 0 || self.checkpoint(cursor.offset, audit)? == cursor.checkpoint))
@@ -57,15 +67,17 @@ impl Record {
         Ok(Sha256::digest(&tail[..length]).into())
     }
 
-    pub(super) fn read(
+    pub(in crate::api::named_files) fn read(
         mut self,
         cursor: &mut Cursor,
         audit: &mut Audit,
         active: impl Fn() -> bool,
-        mut line: impl FnMut(&[u8], &mut Audit),
+        limit: usize,
+        mut line: impl FnMut(&[u8], u64, &mut Audit),
     ) -> io::Result<()> {
         if cursor.offset == self.size {
             cursor.identity = Some(self.identity);
+            cursor.seen = self.size;
             return Ok(());
         }
         self.file.seek(SeekFrom::Start(cursor.offset))?;
@@ -77,12 +89,12 @@ impl Record {
         let mut skipping = cursor.skipping;
         while active() {
             let before = lines.consumed;
-            let next = lines.next(&active)?;
+            let next = lines.next(&active, limit)?;
             let consumed = lines.consumed;
             match next {
                 Line::Complete => {
                     if !lines.skipping {
-                        line(&lines.line, lines.reader.get_mut().audit);
+                        line(&lines.line, offset, lines.reader.get_mut().audit);
                     }
                     offset += consumed - before;
                     skipping = false;
@@ -107,6 +119,7 @@ impl Record {
         *cursor = Cursor {
             identity: Some(self.identity),
             offset,
+            seen: self.size,
             checkpoint,
             skipping,
         };
@@ -175,7 +188,7 @@ impl<R: Read> Lines<R> {
         }
     }
 
-    fn next(&mut self, active: impl Fn() -> bool) -> io::Result<Line> {
+    fn next(&mut self, active: impl Fn() -> bool, limit: usize) -> io::Result<Line> {
         if self.complete {
             self.line.clear();
             self.skipping = false;
@@ -195,7 +208,7 @@ impl<R: Read> Lines<R> {
             let newline = buffer.iter().position(|&byte| byte == b'\n');
             let payload = newline.unwrap_or(buffer.len());
             if !self.skipping {
-                if self.line.len() + payload <= LINE_LIMIT {
+                if self.line.len() + payload <= limit {
                     self.line.extend_from_slice(&buffer[..payload]);
                 } else {
                     self.skipping = true;

@@ -33,7 +33,7 @@ use crate::prompt_trail::{
 /// What agy draws at column 0 ahead of the first row of a person's prompt;
 /// its own messages start with a bullet, and its empty input box is the
 /// marker alone.
-const PROMPT_MARKER: &str = ">";
+pub(crate) const PROMPT_MARKER: &str = ">";
 
 const REQUEST_OPEN_LF: &str = "<USER_REQUEST>\n";
 const REQUEST_OPEN_CRLF: &str = "<USER_REQUEST>\r\n";

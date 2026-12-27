@@ -29,7 +29,7 @@ const INTERRUPTED: &str = "[Request interrupted";
 const TASK_NOTIFICATION: &str = "<task-notification>";
 
 /// What the harness draws at column 0 ahead of a prompt's first row.
-const PROMPT_MARKER: &str = "\u{276f}";
+pub(crate) const PROMPT_MARKER: &str = "\u{276f}";
 
 /// The origin the harness gives what the person typed.
 const HUMAN_ORIGIN: &str = "human";

@@ -4,6 +4,7 @@ use crate::api::schema::{EvictedPicture, PanePicture, PanePictureKind, PlacedPic
 #[derive(Default)]
 pub(crate) struct PaneAnsiRead {
     pub text: String,
+    pub visible_at_bottom: bool,
     pub truncated: bool,
     pub effective_offset: usize,
     pub has_more: bool,
@@ -38,6 +39,18 @@ impl PictureTerminal {
 }
 
 impl GhosttyPaneTerminal {
+    // Scrolling changes the viewport independently of the PTY revision.
+    // Read its position and its text under the same terminal lock.
+    pub(crate) fn visible_text_with_position(&self) -> (String, bool) {
+        let Ok(mut core) = self.core.lock() else {
+            return Default::default();
+        };
+        let Ok(text) = ghostty_visible_text(&mut core) else {
+            return Default::default();
+        };
+        (text, core.terminal.scrollbar().is_ok_and(at_bottom))
+    }
+
     pub(crate) fn read_pane_ansi(
         &self,
         source: ReadSource,
@@ -79,12 +92,14 @@ impl GhosttyPaneTerminal {
             let Ok(text) = ghostty_visible_ansi(&core) else {
                 return PaneAnsiRead::default();
             };
-            let row_range = visible_picture_rows(&core.terminal, &text, lines);
+            let viewport = core.terminal.scrollbar().ok();
+            let row_range = viewport.and_then(|v| visible_picture_rows(v, &text, lines));
             let snapshot = crate::app::api_helpers::limit_snapshot_lines(text, lines);
             (
                 PaneAnsiRead {
                     text: snapshot.text,
                     truncated: snapshot.truncated,
+                    visible_at_bottom: viewport.is_some_and(at_bottom),
                     ..PaneAnsiRead::default()
                 },
                 row_range,
@@ -141,12 +156,15 @@ impl GhosttyPaneTerminal {
     }
 }
 
+fn at_bottom(viewport: crate::ghostty::TerminalScrollbar) -> bool {
+    viewport.len != 0 && viewport.offset.checked_add(viewport.len) == Some(viewport.total)
+}
+
 fn visible_picture_rows(
-    terminal: &crate::ghostty::Terminal,
+    viewport: crate::ghostty::TerminalScrollbar,
     text: &str,
     lines: Option<usize>,
 ) -> Option<RangeInclusive<u32>> {
-    let viewport = terminal.scrollbar().ok()?;
     let end = viewport.offset + viewport.len.checked_sub(1)?;
     // The line limit discards a prefix from the *formatted* rows. Keep
     // the viewport's trailing blank rows available for picture overlays.

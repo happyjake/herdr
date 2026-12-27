@@ -495,6 +495,24 @@ fn file_search_match_named_id_is_an_optional_wire_string() {
 }
 
 #[test]
+fn prompt_picture_wire_fields_round_trip_without_a_path() {
+    use serde_json::json;
+    let request = json!({"id":"r","method":"pane.read","params":{
+        "pane_id":"w1:p1","source":"recent","format":"text","strip_ansi":true,
+        "named_files":true,"prompt_pictures":true
+    }});
+    let parsed: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+    let reply = json!({"id":"r","result":{
+        "type":"pane_file","file":{"name":"Image #4.png","path":"","size":78,"modified_ms":12,
+            "version":"v_test","kind":"image","media_type":"image/png","exportable":true},
+        "prompt_picture":{"index":1,"ids":["pp_first","pp_second"]}
+    }});
+    let parsed: SuccessResponse = serde_json::from_value(reply.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+}
+
+#[test]
 fn named_file_methods_and_replies_round_trip_in_advertised_order() {
     use serde_json::json;
 
@@ -682,10 +700,11 @@ fn named_file_methods_and_replies_round_trip_in_advertised_order() {
         .find(|entry| entry["properties"]["type"]["const"] == "pane_file")
         .unwrap();
     let fields = file_reply["properties"].as_object().unwrap();
-    assert_eq!(fields.len(), 11);
+    assert_eq!(fields.len(), 12);
     for field in [
         "type",
         "file",
+        "prompt_picture",
         "text",
         "image",
         "original",
@@ -2339,6 +2358,7 @@ fn subscription_event_envelope_round_trips() {
                 files: None,
                 commits: None,
                 folders: None,
+                prompt_pictures: None,
                 issue_base: None,
                 revision: 0,
                 truncated: false,

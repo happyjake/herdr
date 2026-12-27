@@ -223,7 +223,7 @@ fn screen_of(span: Span, evidence: PromptEvidence<'_>) -> Screen {
 /// least 20 columns wide, with one to six status rows below it and prompt
 /// evidence inside. Status text is configurable; only rule rows and prompt
 /// markers disqualify it.
-fn bottom_input_box(
+pub(crate) fn bottom_input_box(
     rows: &[String],
     markers: &[&str],
     prompts: &[bool],
@@ -571,7 +571,7 @@ fn place_prompts(turns: &[Turn], held_bottom_first: &[(&str, Option<String>)]) -
 /// A row's words as a prompt, when the row is one: it begins at column 0
 /// with one of the harness's prompt markers, followed by a space or
 /// nothing.
-fn prompt_row(line: &str, markers: &[&str]) -> Option<String> {
+pub(crate) fn prompt_row(line: &str, markers: &[&str]) -> Option<String> {
     markers.iter().find_map(|marker| {
         let rest = line.strip_prefix(marker)?;
         (rest.is_empty() || rest.starts_with(' ')).then(|| crate::prompt_trail::clean(rest))

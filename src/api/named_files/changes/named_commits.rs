@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::schema::{
     CheckoutEntry, LandedCommit, NamedCommitGroup, NamedCommitMark, PaneNamedCommits,
-    PaneReadResult, PaneTarget, ReadSource, ResponseResult,
+    PaneReadResult, PaneTarget, ResponseResult,
 };
 use crate::api::ApiRequestSender;
 
@@ -206,7 +206,7 @@ pub(in crate::api::named_files) fn commit_marks(
     context: &ReadContext,
     read: &PaneReadResult,
     text: &str,
-    source: Option<ReadSource>,
+    window: Option<output::Window>,
 ) -> Vec<NamedCommitMark> {
     let Some(table) = context.table.upgrade().filter(|table| !table.is_retired()) else {
         return Vec::new();
@@ -217,8 +217,6 @@ pub(in crate::api::named_files) fn commit_marks(
         read.cols,
         read.files.as_deref().unwrap_or_default(),
     );
-    let window =
-        source.map(|source| output::Window::new(source, read.format, context.revision, text));
     let (marks, judge) = {
         let mut state = table
             .named_commits

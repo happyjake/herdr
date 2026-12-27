@@ -419,6 +419,9 @@ pub struct NamedFilesCapability {
     /// The server supports marked commit hashes, their files and their previews.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_commits: bool,
+    /// Sent prompt pictures can be marked and opened by id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_pictures: bool,
     /// File listings can mark writes from the pane family's session records.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written: bool,

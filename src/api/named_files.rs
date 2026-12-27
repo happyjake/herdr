@@ -9,6 +9,7 @@ mod open;
 mod output;
 pub(crate) mod policy;
 mod policy_cache;
+mod prompt_pictures;
 mod written;
 
 use std::{
@@ -17,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
+        Arc, Mutex, PoisonError, RwLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -26,7 +27,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::schema::{
     ArchiveEntriesCapability, Method, NamedFileLocation, NamedFileMark, NamedFilePart,
-    NamedFilesCapability, PaneReadParams, ReadFormat, ReadSource, Request, ResponseResult,
+    NamedFilesCapability, PaneReadParams, PaneReadResult, ReadFormat, Request, ResponseResult,
     SuccessResponse,
 };
 use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
@@ -76,6 +77,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         work: cfg!(unix),
         work_search: cfg!(unix),
         named_commits: cfg!(unix),
+        prompt_pictures: cfg!(unix),
         written: cfg!(unix),
         tree: cfg!(unix),
         history: cfg!(unix),
@@ -183,7 +185,16 @@ impl SharedNamedFiles {
 /// In-process return channel for the pane read. The app captures the
 /// pre-continuation window and owned inputs for querying the pane folders.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadCapture(Arc<OnceLock<ReadContext>>);
+pub(crate) struct ReadCapture(Arc<Mutex<Option<CapturedRead>>>);
+
+#[derive(Debug)]
+struct CapturedRead {
+    context: ReadContext,
+    at_live_end: bool,
+    // ANSI reads go straight from the app to the listing. Text reads can
+    // still be replaced by the alternate-screen harvest after capture.
+    ansi: Option<PaneReadResult>,
+}
 
 impl PartialEq for ReadCapture {
     fn eq(&self, other: &Self) -> bool {
@@ -205,18 +216,24 @@ struct ReadContext {
 impl ReadCapture {
     pub(crate) fn record(
         &self,
-        full_text: String,
+        at_live_end: bool,
         revision: u64,
         folders: PaneProcessProbe,
         initial_cwd: Option<PathBuf>,
         table: &Arc<PaneFiles>,
+        ansi: Option<(PaneReadResult, String)>,
     ) {
-        let _ = self.0.set(ReadContext {
-            full_text,
-            revision,
-            folders,
-            initial_cwd,
-            table: Arc::downgrade(table),
+        let (ansi, full_text) = ansi.unzip();
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(CapturedRead {
+            ansi,
+            at_live_end,
+            context: ReadContext {
+                full_text: full_text.unwrap_or_default(),
+                revision,
+                folders,
+                initial_cwd,
+                table: Arc::downgrade(table),
+            },
         });
     }
 }
@@ -231,21 +248,35 @@ pub(super) fn handle_read(
     params.named_files_capture = Some(capture.clone());
     let named_files = params.named_files;
     let named_commits = params.named_commits && cfg!(unix);
+    let prompt_pictures = params.prompt_pictures && cfg!(unix);
     let named_folders = params.named_folders && cfg!(unix);
     // A text read can wait for alternate-screen harvesting and restoration.
     // Keep the same app response wait as an ordinary pane read.
     let response = super::server::dispatch_to_app_with_timeout(
         Request {
-            id,
+            id: id.clone(),
             method: Method::PaneRead(params),
         },
         api_tx,
         None,
     );
-    let Some(context) = capture.0.get() else {
+    let Some(captured) = capture
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
         return response;
     };
-    let Ok(mut reply) = serde_json::from_str::<SuccessResponse>(&response) else {
+    let context = &captured.context;
+    let mut reply = if let Some(read) = captured.ansi {
+        SuccessResponse {
+            id,
+            result: ResponseResult::PaneRead { read },
+        }
+    } else if let Ok(reply) = serde_json::from_str::<SuccessResponse>(&response) {
+        reply
+    } else {
         return response;
     };
     let ResponseResult::PaneRead { read } = &mut reply.result else {
@@ -253,7 +284,7 @@ pub(super) fn handle_read(
     };
     let listing = shared.current();
     if !listing.config.enabled {
-        return response;
+        return serde_json::to_string(&reply).unwrap_or(response);
     }
     if cfg!(unix) {
         read.issue_base = changes::read_issue_base(shared, &listing, context);
@@ -272,18 +303,38 @@ pub(super) fn handle_read(
     } else {
         &read.text
     };
-    let source = (read.effective_offset.unwrap_or_default() == 0).then_some(read.source);
-    let (files, folders) =
-        listing.list(text, read.format, read.cols, context, source, named_folders);
+    // Files and commits track newly printed rows separately, but see the
+    // same window. Hash its rows once, outside either history lock.
+    let window = (read.effective_offset.unwrap_or_default() == 0)
+        .then(|| output::Window::new(read.source, read.format, context.revision, text));
+    let (files, folders) = listing.list(
+        text,
+        read.format,
+        read.cols,
+        context,
+        window.clone(),
+        named_folders,
+    );
     read.files = Some(files);
     read.folders = named_folders.then_some(folders);
     if named_commits {
-        let commits = changes::commit_marks(shared, &listing, api_tx, context, read, text, source);
+        let commits = changes::commit_marks(shared, &listing, api_tx, context, read, text, window);
         read.commits = Some(if Arc::ptr_eq(&listing, &shared.current()) {
             commits
         } else {
             Vec::new()
         });
+    }
+    if prompt_pictures {
+        read.prompt_pictures = Some(
+            context
+                .table
+                .upgrade()
+                // A scrolled visible window has no wire offset. Keep it
+                // out of the cache even if its rows equal the live ones.
+                .filter(|table| captured.at_live_end && !table.private)
+                .map_or_else(Vec::new, |table| table.prompt_pictures.marks(text, read)),
+        );
     }
     serde_json::to_string(&reply).unwrap_or(response)
 }
@@ -311,7 +362,7 @@ impl Listing {
         format: ReadFormat,
         cols: Option<u16>,
         context: &ReadContext,
-        source: Option<ReadSource>,
+        window: Option<output::Window>,
         named_folders: bool,
     ) -> (Vec<NamedFileMark>, Vec<NamedFileMark>) {
         let Some(policy) = self.policy.get() else {
@@ -320,13 +371,13 @@ impl Listing {
         let Some(table) = context.table.upgrade() else {
             return (Vec::new(), Vec::new());
         };
-        let new_rows = source.map_or_else(Vec::new, |source| {
+        let new_rows = window.map_or_else(Vec::new, |window| {
             table
                 .ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .seen_output
-                .observe(output::Window::new(source, format, context.revision, text))
+                .observe(window)
         });
         let roots = table.tree.relative_roots(policy.generation);
         let Clock(now) = self.clock;
@@ -891,6 +942,7 @@ pub(crate) struct PaneFiles {
     count_fill: Mutex<changes::CountFill>,
     named_discovery: changes::NamedDiscovery,
     written: written::PaneWritten,
+    prompt_pictures: prompt_pictures::Pictures,
     tree: changes::TreeState,
     work_search: Mutex<Option<Arc<changes::SearchQuestion>>>,
     // A listing or a pane read can still hold the table after the pane closes.
@@ -913,6 +965,7 @@ enum FileScope {
     Named,
     Link,
     WrittenOutside,
+    PromptPicture(Arc<prompt_pictures::Found>),
     Checkout,
     Flat(PathBuf),
 }
@@ -1056,7 +1109,18 @@ impl PaneFiles {
             archive.entry = Some(entry);
             return Some(archive);
         }
-        let (file, scope) = if file_id.starts_with("g_") {
+        let (file, scope) = if file_id.starts_with("pp_") {
+            let picture = self.prompt_pictures.find(file_id)?;
+            // A picture has no file path. Its record is only accessible to the
+            // positioned reader, never to path-based operations.
+            (
+                ListedFile {
+                    canonical: PathBuf::new(),
+                    spelling: PathBuf::new(),
+                },
+                FileScope::PromptPicture(Arc::new(picture)),
+            )
+        } else if file_id.starts_with("g_") {
             (
                 self.changed_ids
                     .lock()
@@ -1089,7 +1153,14 @@ impl PaneFiles {
         })
     }
 
+    pub(crate) fn update_picture_session(&self, session: Option<&WrittenSession>) {
+        if !self.private {
+            self.prompt_pictures.sync(session);
+        }
+    }
+
     pub(crate) fn update_written_session(self: &Arc<Self>, session: Option<WrittenSession>) {
+        self.update_picture_session(session.as_ref());
         written::PaneWritten::sync(self, session);
     }
 }
@@ -1214,6 +1285,92 @@ impl IdTable {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_picture_poll_passes_the_window_once_for_all_marks() {
+        let (_, app_rx) = crate::api::request_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            app_rx,
+            Default::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("poll")];
+        app.state.ensure_test_terminals();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        let rows = "ordinary terminal output\r\n".repeat(1000);
+        app.state.insert_test_runtime(
+            pane,
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
+                80,
+                24,
+                1_000_000,
+                rows.as_bytes(),
+            ),
+        );
+        let shared = SharedNamedFiles::default();
+        shared
+            .current()
+            .policy
+            .publish(policy::Policy::new(None, [], &[], &[], []));
+        let mut params: PaneReadParams = serde_json::from_value(serde_json::json!({
+            "pane_id":pane_id,"source":"recent_unwrapped","lines":1000,"format":"ansi",
+            "continuity":true,"named_files":true,"named_commits":true,"named_folders":true,"prompt_pictures":true
+        })).unwrap();
+        for (continued, disabled) in [(false, false), (true, false), (false, true)] {
+            if !continued {
+                params.continue_from = None;
+            }
+            let (tx, mut requests) = crate::api::request_channel();
+            let request = params.clone();
+            let reader_shared = shared.clone();
+            let reader = tokio::task::spawn_blocking(move || {
+                output::HASH_PASSES.set(0);
+                let wire = handle_read("poll".into(), request, &tx, &reader_shared);
+                (wire, output::HASH_PASSES.get())
+            });
+            let msg = requests.recv().await.unwrap();
+            let raw = app.handle_api_request(msg.request);
+            if disabled {
+                // A reload between capture and listing must still return the pane text.
+                shared.apply_reloaded_config(&NamedFilesConfig {
+                    enabled: false,
+                    ..Default::default()
+                });
+            }
+            msg.respond_to.send(raw.clone()).unwrap();
+            let (wire, passes) = reader.await.unwrap();
+            let reply: SuccessResponse = serde_json::from_str(&wire).unwrap();
+            let ResponseResult::PaneRead { read } = reply.result else {
+                panic!("expected pane read")
+            };
+            assert_eq!(read.continued.is_some(), continued);
+            assert_eq!(read.text.is_empty(), continued);
+            if !continued {
+                assert!(read.text.contains("ordinary terminal output"))
+            }
+            if disabled {
+                assert!(
+                    read.files.is_none()
+                        && read.commits.is_none()
+                        && read.folders.is_none()
+                        && read.prompt_pictures.is_none()
+                );
+                assert_eq!(passes, 0);
+                continue;
+            }
+            assert_eq!(read.prompt_pictures, Some(Vec::new()));
+            assert!(read.files.is_some() && read.folders.is_some() && read.commits.is_some());
+            assert_eq!(
+                (raw.contains("ordinary terminal output"), passes),
+                (false, 1)
+            );
+            params.continue_from = Some(read.continuity.unwrap().token);
+        }
+    }
 
     fn listed(canonical: &str, spelling: &str) -> Arc<ListedFile> {
         Arc::new(ListedFile {

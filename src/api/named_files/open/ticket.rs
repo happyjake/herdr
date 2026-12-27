@@ -388,6 +388,12 @@ impl OpenState {
 
     pub(super) fn check_version(&self, disk: &OnDisk, version: &str) -> Result<(), Failure> {
         let facts = named_file::descriptor_facts(&disk.file).map_err(|_| Failure::Refused)?;
+        let facts = if let Some(picture) = &disk.picture {
+            super::prompt_picture::check_source(picture, facts)?;
+            disk.facts
+        } else {
+            facts
+        };
         (self.version(facts)? == version)
             .then_some(())
             .ok_or(Failure::Changed)
@@ -418,7 +424,9 @@ impl From<Failure> for TicketReadError {
         match failure {
             // The entry could not be made in time: no helper, no memory, or the
             // making itself took too long. Its ticket still holds.
-            Failure::Helper(helper::Refusal::Busy) | Failure::ArchiveTimeout => Self::Busy,
+            Failure::Busy | Failure::Helper(helper::Refusal::Busy) | Failure::ArchiveTimeout => {
+                Self::Busy
+            }
             _ => Self::NotFound,
         }
     }
@@ -430,6 +438,7 @@ pub(in crate::api) struct TicketRead<'a> {
     /// The entry to read. No copy of it is held here, or a peer that takes its
     /// bytes slowly would keep the memory from every other entry.
     entry: Option<FoundEntry>,
+    picture: Option<super::copies::EntryCopy>,
     size: u64,
     binding: Arc<Binding>,
     ticket: &'a str,
@@ -484,7 +493,11 @@ fn open_ticket_with_admission<'a>(
             |_, _, opened, _, listed| {
                 // Making a copy takes a while, and the ticket may be gone.
                 state.tickets.check_live(ticket, &binding)?;
-                Ok((opened.disk, listed.entry, opened.size))
+                let picture = match opened.content {
+                    Body::Entry(copy) if opened.disk.picture.is_some() => Some(copy.into_inner()),
+                    _ => None,
+                };
+                Ok((opened.disk, listed.entry, opened.size, picture))
             },
         )
     })();
@@ -495,7 +508,8 @@ fn open_ticket_with_admission<'a>(
         &mut trace,
     );
     match file {
-        Ok((disk, entry, size)) => Ok(TicketRead {
+        Ok((disk, entry, size, picture)) => Ok(TicketRead {
+            picture,
             state,
             disk,
             entry,
@@ -579,6 +593,15 @@ impl TicketRead<'_> {
     /// What the next slice is read from. For an entry that is the copy all
     /// reads share, which this keeps from being dropped as unread.
     fn content(&mut self) -> Result<Body, Failure> {
+        if let Some(picture) = &self.picture {
+            let listed = self.binding.lookup()?.ok_or(Failure::Unknown)?;
+            let super::super::FileScope::PromptPicture(found) = listed.scope else {
+                return Err(Failure::Unknown);
+            };
+            self.state
+                .admit_picture(&found, Content::Read(Some(&self.binding.version)))?;
+            return Ok(Body::Entry(io::Cursor::new(picture.clone())));
+        }
         let Some(entry) = &self.entry else {
             return Ok(Body::File(self.disk.file.clone()));
         };
@@ -704,6 +727,91 @@ mod tests {
         assert_eq!(renewal, Err(Failure::TicketUnknown));
         assert_eq!(issue, Err(Failure::Unknown));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prompt_picture_ticket_retries_with_room_and_rechecks_the_source() {
+        use super::super::super::prompt_pictures::measure::published_picture;
+        use super::super::content::READS;
+        use crate::prompt_trail::tests::FixtureHome;
+        let home = FixtureHome::new();
+        let pane = Arc::default();
+        let (found, offset, len) = published_picture(&home, &pane, false);
+        let shared = SharedNamedFiles::default();
+        shared.current().policy.publish(super::super::Policy::new(
+            Some(home.path().to_owned()),
+            [],
+            &[],
+            &[],
+            [],
+        ));
+        let state = &shared.access;
+        assert!(state
+            .trace
+            .set(super::super::Trace::new(home.path(), 64 * 1024))
+            .is_ok());
+        let version = state.version(found.facts).unwrap();
+        let binding = Binding {
+            private: false,
+            pane_id: "p".into(),
+            pane: Arc::downgrade(&pane),
+            file_id: found.picture.id.to_string(),
+            version: version.clone(),
+            media_type: "image/png",
+            kind: PaneFileKind::Image,
+            credential: credential(home.path()),
+            link_api: None,
+        };
+        let reply = state
+            .tickets
+            .issue("test", state.tickets.generation(), binding)
+            .unwrap();
+        let issued: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let ticket = issued["result"]["ticket"].as_str().unwrap();
+        let pressure = state.copies.room(Instant::now())(64 * 1024 * 1024).unwrap();
+        assert!(matches!(
+            open_ticket(&shared, ticket, None),
+            Err(TicketReadError::Busy)
+        ));
+        drop(pressure);
+        READS.take();
+        let mut read = open_ticket(&shared, ticket, None).unwrap();
+        let mut bytes = [0; 4];
+        read.read_slice(0, &mut bytes).unwrap();
+        assert_eq!(bytes, *b"\x89PNG");
+        state
+            .with_file(
+                &shared,
+                || Ok(pane.lookup_for_open(&found.picture.id)),
+                Some(&version),
+                &mut OpenFacts::default(),
+                |_, _, opened, _, _| {
+                    opened.content.read_exact_at(&mut bytes, 12).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(bytes, *b"IHDR");
+        assert_eq!(
+            READS
+                .take()
+                .into_iter()
+                .filter(|(at, _)| *at == offset)
+                .collect::<Vec<_>>(),
+            [(offset, len)]
+        );
+        std::fs::rename(found.path.as_path(), home.path().join("old.jsonl")).unwrap();
+        std::fs::write(found.path.as_path(), vec![0; 8192]).unwrap();
+        assert!(read.read_slice(0, &mut bytes).is_err());
+    }
+
+    #[test]
+    fn prompt_picture_copy_pressure_keeps_a_ticket_retryable() {
+        assert_eq!(TicketReadError::from(Failure::Busy), TicketReadError::Busy);
+        assert_eq!(
+            TicketReadError::from(Failure::Gone),
+            TicketReadError::NotFound
+        );
     }
 
     #[test]

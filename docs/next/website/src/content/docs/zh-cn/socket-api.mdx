@@ -783,6 +783,28 @@ herdr pane read w1:p1 --source detection
 客户端可用它判断输出的折行。旧服务器不提供这个可选字段；字段缺失时，
 客户端应保持不依赖终端宽度的行为。
 
+**已发送提示中的图片。** 在 Unix 上，如果 pong 包含
+`capabilities.named_files.prompt_pictures: true`，可在 `pane.read` 中同时传入
+`named_files: true` 和 `prompt_pictures: true`。
+`result.read.prompt_pictures` 最多返回 128 个标记，每个标记包含图片的
+`id` 和它在完整读取窗口中的位置 `parts`。草稿、回答和私密窗格中的标签不会被标记。
+后台索引尚未就绪时可能返回空数组，稍后可再次读取。
+
+Claude Code、Codex 和 agy 都会将已发送的提示全文与会话记录匹配，忽略空白和控制字符。
+在 agy 中，匹配时还会核对发送时的图片数量。提示必须在本次读取范围和记录中各出现一次。
+记录中重复的提示即使在旧图片移出索引后也不会被标记。
+
+只有读取范围延伸到窗格末尾时才会返回标记。`effective_offset` 大于零时，即使是续读也会返回空数组。
+被截断的提示和草稿不会被标记。对于 Codex，服务器会排除底部两条横线之间的输入框。
+没有横线时，服务器将最后一条提示及其续行视为输入框内容。
+Claude Code 和 Codex 在匹配的提示中查找图片编号。Claude Code 提示下方的同号标签也打开同一张图片。
+在 agy 中，只有所有上传的图片都已编入索引时，`📎 N image(s)` 标签才会打开第一张图片。
+
+把图片 ID 作为 `file_id` 传给 `pane.file.open` 并指定 `preview: 2`。
+返回的 `prompt_picture.ids` 按发送顺序列出同一提示中的图片（最多 32 张），
+`prompt_picture.index` 从零开始，指向当前图片。用同一 ID 和版本即可读取原图。
+会话记录切换后，旧 ID 失效。
+
 ## 等待状态
 
 用等待来协调智能体和脚本。

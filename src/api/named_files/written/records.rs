@@ -28,14 +28,14 @@ const AGY_PENDING: usize = 256;
 const AGY_RETRY_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Session(AgentSessionInfo);
+pub(crate) struct Session(pub(in crate::api::named_files) AgentSessionInfo);
 
 impl Session {
     pub(crate) fn new(session: AgentSessionInfo) -> Option<Self> {
         prompt_trail::trail_agent(&session.agent).map(|_| Self(session))
     }
 
-    pub(super) fn same_conversation(&self, other: &Self) -> bool {
+    pub(in crate::api::named_files) fn same_conversation(&self, other: &Self) -> bool {
         self.0.source == other.0.source
             && self.0.agent == other.0.agent
             && self.0.kind == other.0.kind
@@ -320,33 +320,39 @@ impl Records {
         follower.retry_pending(&mut read_writes, audit, &active);
         self.seen.select(record);
         let now = Instant::now();
-        file.read(&mut follower.cursor, audit, active, |line, audit| {
-            follower
-                .reader
-                .line(line, home, &mut self.seen, |path, ms| {
-                    if agent == PromptTrailAgent::Agy {
-                        audit.inspect();
-                        if !path.is_file() {
-                            if follower.pending.len() == AGY_PENDING {
-                                follower.pending.pop_front();
+        file.read(
+            &mut follower.cursor,
+            audit,
+            active,
+            16 * 1024 * 1024,
+            |line, _, audit| {
+                follower
+                    .reader
+                    .line(line, home, &mut self.seen, |path, ms| {
+                        if agent == PromptTrailAgent::Agy {
+                            audit.inspect();
+                            if !path.is_file() {
+                                if follower.pending.len() == AGY_PENDING {
+                                    follower.pending.pop_front();
+                                }
+                                follower.pending.push_back(PendingWrite {
+                                    path,
+                                    ms,
+                                    read_at: Instant::now(),
+                                });
+                                return;
                             }
-                            follower.pending.push_back(PendingWrite {
-                                path,
-                                ms,
-                                read_at: Instant::now(),
-                            });
-                            return;
                         }
-                    }
-                    let fact = former
-                        .as_ref()
-                        .and_then(|former| former.get(&path))
-                        .filter(|previous| previous.ms == ms)
-                        .copied()
-                        .unwrap_or(WriteFact { ms, observed: now });
-                    read_writes.insert(path, record, fact);
-                });
-        })?;
+                        let fact = former
+                            .as_ref()
+                            .and_then(|former| former.get(&path))
+                            .filter(|previous| previous.ms == ms)
+                            .copied()
+                            .unwrap_or(WriteFact { ms, observed: now });
+                        read_writes.insert(path, record, fact);
+                    });
+            },
+        )?;
         for (path, fact) in read_writes.newest() {
             self.writes.insert(path, record, fact);
         }

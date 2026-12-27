@@ -1456,7 +1456,7 @@ fn codex_prompt_line(line: &str) -> bool {
     line == "›" || line.starts_with("› ")
 }
 
-fn codex_block_marker_line(line: &str) -> bool {
+pub(crate) fn codex_block_marker_line(line: &str) -> bool {
     line.starts_with('•') || line.starts_with('■') || line.starts_with('✗') || line.starts_with('✓')
 }
 

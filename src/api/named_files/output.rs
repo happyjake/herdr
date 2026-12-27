@@ -1,17 +1,25 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use crate::api::schema::{ReadFormat, ReadSource};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Window {
     source: ReadSource,
     format: ReadFormat,
     revision: u64,
-    rows: Vec<u64>,
+    rows: Arc<[u64]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Window {
     pub(super) fn new(source: ReadSource, format: ReadFormat, revision: u64, text: &str) -> Self {
+        #[cfg(test)]
+        HASH_PASSES.set(HASH_PASSES.get() + 1);
         let rows = text
             .split('\n')
             .filter(|_| !text.is_empty())

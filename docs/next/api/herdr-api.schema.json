@@ -4638,6 +4638,10 @@
             "pane_id": {
               "type": "string"
             },
+            "prompt_pictures": {
+              "description": "With named files, mark pictures attached to sent prompts.",
+              "type": "boolean"
+            },
             "source": {
               "$ref": "#/schemas/request/$defs/ReadSource"
             },
@@ -10120,6 +10124,16 @@
                 "null"
               ]
             },
+            "prompt_pictures": {
+              "description": "Confirmed prompt picture labels in the full window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/PromptPictureMark"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "revision": {
               "format": "uint64",
               "minimum": 0,
@@ -10392,6 +10406,24 @@
             "z",
             "opaque",
             "kind"
+          ],
+          "type": "object"
+        },
+        "PromptPictureMark": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/subscription_event/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
           ],
           "type": "object"
         },
@@ -13726,6 +13758,10 @@
                 "null"
               ]
             },
+            "prompt_pictures": {
+              "description": "Sent prompt pictures can be marked and opened by id.",
+              "type": "boolean"
+            },
             "stat": {
               "description": "The server supports `pane.file.stat`.",
               "type": "boolean"
@@ -16175,6 +16211,16 @@
                 "null"
               ]
             },
+            "prompt_pictures": {
+              "description": "Confirmed prompt picture labels in the full window, including continued text.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/PromptPictureMark"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "revision": {
               "format": "uint64",
               "minimum": 0,
@@ -17770,6 +17816,44 @@
           "required": [
             "key",
             "stays"
+          ],
+          "type": "object"
+        },
+        "PromptPicture": {
+          "properties": {
+            "ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "index": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "index",
+            "ids"
+          ],
+          "type": "object"
+        },
+        "PromptPictureMark": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "parts": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/NamedFilePart"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "id",
+            "parts"
           ],
           "type": "object"
         },
@@ -19469,6 +19553,16 @@
                   "anyOf": [
                     {
                       "$ref": "#/schemas/success_response/$defs/PaneFileOriginal"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "prompt_picture": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/PromptPicture"
                     },
                     {
                       "type": "null"

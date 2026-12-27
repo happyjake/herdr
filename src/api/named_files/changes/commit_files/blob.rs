@@ -396,6 +396,7 @@ pub(super) fn preview(
     }
     let path = entry.root.join(&entry.row.target.path);
     let file = PaneFileInfo {
+        prompt_picture: None,
         checkout: None,
         name: path
             .file_name()

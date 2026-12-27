@@ -18,7 +18,9 @@ use super::policy::Policy;
 use super::policy_cache::PolicySnapshot;
 use super::{ListedFile, Listing, PaneFiles};
 use crate::api::schema::{OutsideFile, OutsideFiles, WrittenState};
-use audit::Audit;
+pub(super) use audit::Audit;
+pub(super) use follow::{Cursor, Record};
+pub(super) use parser::millis;
 pub(crate) use records::Session;
 
 const INTERVAL: Duration = Duration::from_secs(2);

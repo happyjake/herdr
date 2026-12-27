@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const WORKER: &str = "herdr-written";
 
-pub(super) struct Audit {
+pub(in crate::api::named_files) struct Audit {
     home: Option<PathBuf>,
     inspected: bool,
     paused: Duration,
@@ -17,7 +17,7 @@ pub(super) struct Audit {
 }
 
 impl Audit {
-    pub(super) fn new(home: Option<&Path>) -> Self {
+    pub(in crate::api::named_files) fn new(home: Option<&Path>) -> Self {
         let home = home.filter(|_| std::env::var_os("HERDR_TEST_WRITTEN_AUDIT").is_some());
         let pace = home.map(|home| home.join("written-pace")).and_then(|path| {
             let ms = std::fs::read_to_string(&path)
@@ -96,14 +96,17 @@ impl Audit {
     }
 
     fn site(&self) -> &'static str {
-        if std::thread::current().name() == Some(WORKER) {
+        if std::thread::current()
+            .name()
+            .is_some_and(|name| matches!(name, WORKER | "herdr-prompt-pictures"))
+        {
             "worker"
         } else {
             "request"
         }
     }
 
-    pub(super) fn finish(&self, started: Instant) {
+    pub(in crate::api::named_files) fn finish(&self, started: Instant) {
         if self.header_reads > 0 {
             self.note(format_args!(
                 "header io {} {}",

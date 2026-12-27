@@ -1902,6 +1902,7 @@ impl App {
         });
         let super::PaneReadWindow {
             text,
+            at_live_end,
             truncated,
             effective_offset,
             has_more,
@@ -1911,59 +1912,71 @@ impl App {
             Err(message) => return encode_error(id, "invalid_request", message),
         };
         let cols = pane.current_size().1;
-        if let Some(capture) = &params.named_files_capture {
-            let folders = pane.folder_probe();
-            let initial_cwd = self.state.workspaces[ws_idx]
-                .terminal_id(pane_id)
-                .and_then(|terminal| self.state.terminals.get(terminal))
-                .map(|terminal| terminal.cwd.clone());
-            let table = self.named_file_panes.entry(pane_id).or_default();
-            let full_text = if params.named_files {
-                text.clone()
-            } else {
-                String::new()
-            };
-            capture.record(full_text, revision, folders, initial_cwd, table);
-        }
         let pictures = pictures.and_then(crate::pane::PictureReadSamples::finish);
         let continuity = if super::read_continuity::honored_for(params.format, params.source) {
             super::read_continuity::apply(text, params.continuity, params.continue_from.as_deref())
         } else {
             super::read_continuity::ContinuityReply {
+                elided_text: String::new(),
                 text,
                 continuity: None,
                 continued: None,
             }
         };
 
-        encode_success(
-            id,
-            ResponseResult::PaneRead {
-                read: PaneReadResult {
-                    privacy: self.pane_event_privacy(ws_idx),
-                    pane_id: public_pane_id,
-                    workspace_id,
-                    tab_id: self.public_tab_id(ws_idx, resolved.tab_idx).unwrap(),
-                    cols: Some(cols),
-                    source: params.source,
-                    format: params.format,
-                    text: continuity.text,
-                    files: None,
-                    commits: None,
-                    folders: None,
-                    issue_base: None,
-                    revision: 0,
-                    truncated,
-                    effective_offset,
-                    has_more,
-                    alternate_screen: Some(alternate_screen),
-                    continuity: continuity.continuity,
-                    continued: continuity.continued,
-                    cell_px: pictures.as_ref().map(|pictures| pictures.cell_px),
-                    pictures: pictures.map(|pictures| pictures.entries),
-                },
-            },
-        )
+        let read = PaneReadResult {
+            privacy: self.pane_event_privacy(ws_idx),
+            pane_id: public_pane_id,
+            workspace_id,
+            tab_id: self.public_tab_id(ws_idx, resolved.tab_idx).unwrap(),
+            cols: Some(cols),
+            source: params.source,
+            format: params.format,
+            text: continuity.text,
+            files: None,
+            commits: None,
+            folders: None,
+            prompt_pictures: None,
+            issue_base: None,
+            revision: 0,
+            truncated,
+            effective_offset,
+            has_more,
+            alternate_screen: Some(alternate_screen),
+            continuity: continuity.continuity,
+            continued: continuity.continued,
+            cell_px: pictures.as_ref().map(|pictures| pictures.cell_px),
+            pictures: pictures.map(|pictures| pictures.entries),
+        };
+        if let Some(capture) = &params.named_files_capture {
+            let folders = pane.folder_probe();
+            let initial_cwd = self.state.workspaces[ws_idx]
+                .terminal_id(pane_id)
+                .and_then(|terminal| self.state.terminals.get(terminal))
+                .map(|terminal| terminal.cwd.clone());
+            let session = (params.named_files && params.prompt_pictures)
+                .then(|| self.written_session(pane_id));
+            let table = self.named_file_panes.entry(pane_id).or_default();
+            if let Some(session) = session {
+                table.update_picture_session(session.as_ref());
+            }
+            // Only text reads may be rewritten by the headless server.
+            // For named ANSI reads the connection can serialize the final
+            // reply once, after adding every kind of mark.
+            if params.named_files && params.format == crate::api::schema::ReadFormat::Ansi {
+                capture.record(
+                    at_live_end,
+                    revision,
+                    folders,
+                    initial_cwd,
+                    table,
+                    Some((read, continuity.elided_text)),
+                );
+                return encode_success(id, ResponseResult::Ok {});
+            }
+            capture.record(at_live_end, revision, folders, initial_cwd, table, None);
+        }
+        encode_success(id, ResponseResult::PaneRead { read })
     }
 
     pub(super) fn handle_pane_files_lookup(
@@ -3619,6 +3632,7 @@ mod tests {
             named_files: false,
             named_commits: false,
             named_folders: false,
+            prompt_pictures: false,
             named_files_capture: None,
             strip_ansi: true,
             intent: Default::default(),
@@ -6107,6 +6121,7 @@ mod tests {
                 named_files: false,
                 named_commits: false,
                 named_folders: false,
+                prompt_pictures: false,
                 named_files_capture: None,
                 strip_ansi: true,
                 intent: crate::api::schema::ReadIntent::Interactive,

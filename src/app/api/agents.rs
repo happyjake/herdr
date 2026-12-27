@@ -441,6 +441,7 @@ impl App {
                     files: None,
                     commits: None,
                     folders: None,
+                    prompt_pictures: None,
                     issue_base: None,
                     revision: 0,
                     truncated,

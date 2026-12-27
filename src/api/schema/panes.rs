@@ -566,6 +566,9 @@ crate::cli::projection::cli_params! {
         /// With named files, ask for confirmed folder marks over the full window.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub named_folders: bool => Field::new(false),
+        /// With named files, mark pictures attached to sent prompts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub prompt_pictures: bool => Field::new(false),
         #[serde(skip)]
         #[schemars(skip)]
         pub(crate) named_files_capture: Option<crate::api::named_files::ReadCapture> => Field::new(None::<crate::api::named_files::ReadCapture>),
@@ -1292,6 +1295,9 @@ pub struct PaneReadResult {
     /// Complete folder mark list for the full read window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folders: Option<Vec<NamedFileMark>>,
+    /// Confirmed prompt picture labels in the full window, including continued text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_pictures: Option<Vec<PromptPictureMark>>,
     /// GitHub issues URL prefix for the pane's working checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -2350,6 +2356,9 @@ pub struct PaneFileInfo {
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) checkout: Option<Box<FileCheckout>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) prompt_picture: Option<Box<PromptPicture>>,
     pub name: String,
     pub path: String,
     pub size: u64,
@@ -2471,6 +2480,18 @@ pub struct PaneFileText {
     pub first_line: Option<u64>,
     pub more_before: bool,
     pub more_after: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PromptPictureMark {
+    pub id: String,
+    pub parts: Vec<NamedFilePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PromptPicture {
+    pub index: usize,
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

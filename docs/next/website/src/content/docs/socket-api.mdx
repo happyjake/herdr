@@ -1928,6 +1928,50 @@ advertises file tickets and their lifetime from issue or renewal. Setting
 and the listing field. Reads without the flag and all `agent.read`
 replies omit `files`.
 
+**Pictures in sent prompts.** On Unix, look for
+`capabilities.named_files.prompt_pictures: true` in the pong. Send
+`prompt_pictures: true` together with `named_files: true` on `pane.read`.
+The server returns `result.read.prompt_pictures` only on those reads.
+Each confirmed label has an opaque `pp_` id and one or two `parts` in the
+same full-window coordinates as file marks. A wrapped label spans two
+consecutive lines. Repeated labels for one picture share its id. The
+server keeps the last 128 marks in reading order and skips overlaps
+with file, folder and commit marks.
+
+Claude Code, Codex and agy all match the **whole sent prompt** against
+the session record, ignoring whitespace and control characters. In agy
+the original image count is also part of the match. The prompt must
+occur exactly once in the read window and once in the record. A repeated
+prompt stays unmarked even after its older pictures leave the index.
+
+Only windows ending at the live bottom of the pane can have marks.
+An `effective_offset` above zero means the list is empty, including on
+continued reads. Clipped prompts, drafts, answers and private panes get
+no marks. For Codex, the server excludes the bottom editor box. In
+layouts without borders, it treats the last prompt block as the composer.
+
+Claude Code and Codex resolve each image number within the matched
+prompt. In Claude Code the label below the prompt opens the same picture
+as the label in the prompt. A label split at a space may omit that space
+from both parts. In agy, `📎 N image(s)` opens the first picture only if
+the server indexed every upload. An empty list can also mean the
+background index is catching up. Read again later.
+The index retains up to 4,096 pictures per pane, dropping the oldest
+prompts first. It tracks up to 65,536 distinct prompt digests per record.
+New texts beyond that limit stay plain. It skips record lines over
+64 MiB and pictures over 20,000,000 decoded bytes.
+
+Pass the id as `file_id` to `pane.file.open` with `preview: 2`.
+The server ignores `place` and returns an image preview with
+`original` and `prompt_picture`. The latter contains `ids` in prompt
+order (up to 32) and the zero-based `index` of the open picture. Open
+an adjacent id to step through that prompt. The picture has an empty
+`file.path`, the prompt time in `file.modified_ms` and no checkout or
+issue URL. Its version stays fixed as the conversation grows. Use the
+same id with `pane.file.stat`, `pane.file.chunk`, `pane.file.bytes`
+and `pane.file.ticket` for the original bytes. Ids belong to one pane
+and expire on restart, live handoff, record change or eviction.
+
 **Files listed for a pane.** When the pong includes
 `capabilities.named_files.files: true`, call `pane.files` with `{pane_id}`.
 The result has `type: "pane_files"`, `files`, and `more`. The server

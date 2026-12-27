@@ -698,7 +698,12 @@ pub(super) fn resolve_file(
 ) -> Result<ResolvedFile, PrepareError> {
     let listed = table
         .lookup_for_open(file)
-        .filter(|lookup| !matches!(lookup.scope, super::super::FileScope::Flat(_)))
+        .filter(|lookup| {
+            !matches!(
+                lookup.scope,
+                super::super::FileScope::Flat(_) | super::super::FileScope::PromptPicture(_)
+            )
+        })
         .ok_or(PrepareError::Error("file_unknown"))?;
     let snapshot = listing.policy.get().ok_or(PrepareError::Pending)?;
     let policy = &snapshot.policy;

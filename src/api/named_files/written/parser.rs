@@ -277,7 +277,7 @@ fn parse<'a, T: Deserialize<'a>>(value: &'a RawValue) -> Option<T> {
     serde_json::from_str(value.get()).ok()
 }
 
-fn millis(text: &str) -> Option<u64> {
+pub(in crate::api::named_files) fn millis(text: &str) -> Option<u64> {
     (OffsetDateTime::parse(text, &Rfc3339)
         .ok()?
         .unix_timestamp_nanos()

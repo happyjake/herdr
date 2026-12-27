@@ -320,6 +320,8 @@ pub enum ResponseResult {
     PaneFile {
         file: PaneFileInfo,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_picture: Option<super::PromptPicture>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         checkout: Option<super::FileCheckout>,
         /// GitHub issues URL prefix for the opened file's checkout.
         #[serde(default, skip_serializing_if = "Option::is_none")]

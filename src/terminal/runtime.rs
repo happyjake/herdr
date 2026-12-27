@@ -391,6 +391,10 @@ impl TerminalRuntime {
         self.0.visible_text()
     }
 
+    pub(crate) fn visible_text_with_position(&self) -> (String, bool) {
+        self.0.visible_text_with_position()
+    }
+
     pub fn visible_ansi(&self) -> String {
         self.0.visible_ansi()
     }

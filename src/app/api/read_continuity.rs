@@ -46,6 +46,8 @@ pub(super) fn honored_for(format: ReadFormat, source: ReadSource) -> bool {
 /// What one `pane.read` reply carries after the continuity rules ran.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ContinuityReply {
+    /// Original allocation for full-window mark placement on a hit.
+    pub(super) elided_text: String,
     pub(super) text: String,
     pub(super) continuity: Option<PaneReadContinuity>,
     pub(super) continued: Option<PaneReadContinued>,
@@ -67,6 +69,7 @@ pub(super) fn apply(
     };
     let Some(token) = continue_from else {
         return ContinuityReply {
+            elided_text: String::new(),
             text,
             continuity,
             continued: None,
@@ -82,10 +85,12 @@ pub(super) fn apply(
     match continuation {
         Continuation::Proved { continued, .. } => ContinuityReply {
             text: String::new(),
+            elided_text: text,
             continuity,
             continued: Some(continued),
         },
         Continuation::Unproved | Continuation::Invalid => ContinuityReply {
+            elided_text: String::new(),
             text,
             continuity,
             continued: None,
@@ -581,6 +586,7 @@ mod tests {
         let wide = numbered(0..50);
         let reply = apply(wide.clone(), true, Some(&token));
         assert_eq!(reply.text, "");
+        assert_eq!(reply.elided_text, wide);
         assert_eq!(
             reply.continuity,
             Some(PaneReadContinuity {
@@ -594,6 +600,7 @@ mod tests {
         assert_eq!(
             untouched,
             ContinuityReply {
+                elided_text: String::new(),
                 text: wide.clone(),
                 continuity: None,
                 continued: None

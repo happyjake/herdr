@@ -11,6 +11,7 @@ mod image;
 mod info;
 mod media;
 mod model;
+mod prompt_picture;
 mod raster;
 mod svg;
 mod text;
@@ -76,6 +77,8 @@ pub(super) struct OpenState {
     tickets: ticket::Tickets,
     infos: info::Cache,
     copies: copies::Copies,
+    #[cfg(test)]
+    picture_renders: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for OpenState {
@@ -97,6 +100,8 @@ impl Default for OpenState {
             tickets: ticket::Tickets::default(),
             infos: info::Cache::default(),
             copies: copies::Copies::default(),
+            #[cfg(test)]
+            picture_renders: Default::default(),
         }
     }
 }
@@ -221,17 +226,26 @@ pub(in crate::api) fn handle_open(
     shared: &SharedNamedFiles,
     credential: &CredentialContext,
 ) -> String {
-    if params.place == Some(PaneFilePlace::ConflictingSelectors) {
+    if !params.file_id.starts_with("pp_")
+        && params.place == Some(PaneFilePlace::ConflictingSelectors)
+    {
         return error_response_json(
             id,
             "invalid_params",
             "a place object must have exactly one of line, from_byte, and before_byte".into(),
         );
     }
+    let deadline = Instant::now() + Duration::from_millis(240);
     let state = &shared.access;
     let mut facts = OpenFacts::default();
     let listed = lookup(api_tx, &params.pane_id, &params.file_id, &mut facts);
-    let response = state.open(&id, &params, shared, || listed, &mut facts);
+    let response = if !shared.enabled() {
+        Err(Failure::Off)
+    } else if params.file_id.starts_with("pp_") {
+        prompt_picture::open_before(deadline, &id, &params, shared, listed, &mut facts)
+    } else {
+        state.open(&id, &params, shared, || listed, &mut facts)
+    };
     state.trace_made_copy(&params.pane_id, &params.file_id, credential, &mut facts);
     let outcome = response
         .as_ref()
@@ -279,7 +293,11 @@ fn lookup(
             },
         },
         api_tx,
-        Some(Duration::from_secs(2)),
+        Some(if file_id.starts_with("pp_") {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        }),
     );
     // An unset record is a miss only after the app acknowledges the lookup.
     match serde_json::from_str::<SuccessResponse>(&response) {
@@ -430,6 +448,13 @@ impl OpenState {
             |path, policy, opened, trace, listed| {
                 let listing = shared.current();
                 let mut file = self.file_info(path, policy, &opened)?;
+                if let Some(picture) = &opened.disk.picture {
+                    file.path.clear();
+                    file.prompt_picture = Some(Box::new(picture.group.clone()));
+                    let response =
+                        self.preview(id, params, path, policy, opened, trace, file, &listed)?;
+                    return Ok((response, None, listing, listed.pane));
+                }
                 let disk = &opened.disk.path;
                 file.checkout = listing
                     .policy
@@ -502,6 +527,17 @@ impl OpenState {
             disk,
             listed,
         } = self.admit_file(shared, lookup, &mut admit, content, trace)?;
+        if let Some(picture) = &disk.picture {
+            let (path, copy) = self.read_picture(&disk, picture, content)?;
+            let opened = OpenedFile {
+                content: Body::Entry(Cursor::new(copy)),
+                entry: None,
+                size: disk.facts.size,
+                modified_ms: disk.facts.modified_ms,
+                disk,
+            };
+            return read(&path, &snapshot.policy, opened, trace, listed);
+        }
         let Some(found) = &listed.entry else {
             let path = disk.path.clone();
             let opened = OpenedFile {
@@ -570,6 +606,16 @@ impl OpenState {
         }
         let snapshot = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &snapshot.policy;
+        if let super::FileScope::PromptPicture(picture) = &listed.scope {
+            let disk = self.admit_picture(picture, content)?;
+            trace.size = Some(disk.facts.size);
+            return Ok(AdmittedFile {
+                permit,
+                snapshot,
+                disk,
+                listed,
+            });
+        }
         let judged = if listed.scope == super::FileScope::Link {
             let pane = listed
                 .pane
@@ -675,7 +721,9 @@ impl OpenState {
         let prefix = opened.sniff_prefix()?;
 
         let level_two = params.preview == Some(2);
-        let kind = if params.accepts("info") || params.accepts("entries") {
+        let kind = if opened.disk.picture.is_some() {
+            media::sniff_level_two(&prefix, path, &opened)
+        } else if params.accepts("info") || params.accepts("entries") {
             media::sniff_accepted(&prefix, path, &opened)
         } else if level_two {
             media::sniff_level_two(&prefix, path, &opened)
@@ -851,6 +899,7 @@ impl OpenState {
             }
         };
         Ok(PaneFileInfo {
+            prompt_picture: None,
             checkout: None,
             name,
             path,
@@ -973,6 +1022,7 @@ fn open_judged(judged: &JudgedFile) -> Result<OnDisk, Failure> {
         return Err(Failure::Refused);
     }
     Ok(OnDisk {
+        picture: None,
         path: judged.canonical.clone(),
         file: Arc::new(file),
         facts,
@@ -1327,6 +1377,7 @@ fn encode_with(
         id,
         ResponseResult::PaneFile {
             checkout: file.checkout.take().map(|checkout| *checkout),
+            prompt_picture: file.prompt_picture.take().map(|group| *group),
             issue_base: None,
             file,
             text,
