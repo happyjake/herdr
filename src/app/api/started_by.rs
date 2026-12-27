@@ -22,11 +22,7 @@ impl App {
         peer: Option<&RequestPeer>,
     ) -> Option<StarterLink> {
         let caller_pane_id = caller_pane_id?;
-        let peer = peer?;
-        let (ws_idx, pane_id) = self
-            .parse_pane_id(caller_pane_id)
-            .filter(|&(ws_idx, pane_id)| self.pane_contains_peer(ws_idx, pane_id, peer))
-            .or_else(|| self.pane_containing_peer(peer))?;
+        let (ws_idx, pane_id) = self.verified_caller_pane(Some(caller_pane_id), peer?)?;
         let pane = self
             .state
             .workspaces
@@ -41,6 +37,17 @@ impl App {
             },
             label: self.state.starter_label(ws_idx, pane_id),
         })
+    }
+
+    pub(super) fn verified_caller_pane(
+        &self,
+        claim: Option<&str>,
+        peer: &RequestPeer,
+    ) -> Option<(usize, crate::layout::PaneId)> {
+        claim
+            .and_then(|id| self.parse_pane_id(id))
+            .filter(|&(ws_idx, pane_id)| self.pane_contains_peer(ws_idx, pane_id, peer))
+            .or_else(|| self.pane_containing_peer(peer))
     }
 
     fn pane_containing_peer(&self, peer: &RequestPeer) -> Option<(usize, crate::layout::PaneId)> {
@@ -69,9 +76,8 @@ impl App {
         let Some(shell_pid) = runtime.child_pid() else {
             return false;
         };
-        // Agent command runners can allocate a nested PTY. For creation,
-        // verified descent still identifies the starter despite a different
-        // controlling terminal; agent reports retain their stricter check.
+        // A command runner can allocate a nested PTY. Verified descent still
+        // places its caller despite the different controlling terminal.
         if peer
             .placement
             .ancestry

@@ -236,7 +236,9 @@ herdr pane close <pane_id>
 
 `pane history` は、閉じたペインのイベントも含めてサーバーのセッション履歴を読み取ります。ペイン ID または過去のラベルの一部で絞り込めます。`--agent-session` は `label_worn` と `session_reported` のセッションキー値、または `pane_closed` のセッション ID に部分一致します。部分一致は大文字と小文字を区別しません。複数の条件を指定した場合は同じペインがすべての条件に一致する必要があります。条件を省略すると親子関係も含まれます。JSON の `.result.events` は最新の一致イベントをログの順序で返します。上限は既定で 50 件で、0 から 500 まで指定できます。
 
-`--current` を受け付けるペインコマンドは、Herdr ペイン内から実行した場合、呼び出し元の `HERDR_PANE_ID` を使います。`pane split` では、明示したペイン ID または `--pane ID` がそのペインを分割します。対象を省略すると `HERDR_PANE_ID` があれば呼び出し元ペインを、なければフォーカス中のペインを使います。`--current` は呼び出し元ペインを必須とし、`HERDR_PANE_ID` がない場合はエラーになります。分割レスポンスでは、新しいペイン ID は `.result.pane.pane_id` にあります。
+`herdr pane current` はプロセスから呼び出し元のペインを特定できると、`HERDR_PANE_ID` にかかわらずそのペインを返し、`.result.caller_placed` を `true` にします。非公開ペインからの呼び出しには、識別子を含まない `caller_pane_private` エラーを返します。特定できない場合は指定のペイン、指定がなければフォーカス中のペインを返し、値は `false` になります。
+
+`--current` を受け付けるその他のペインコマンドは、Herdr ペイン内から実行した場合、呼び出し元の `HERDR_PANE_ID` を使います。`pane split` では、明示したペイン ID または `--pane ID` がそのペインを分割します。対象を省略すると `HERDR_PANE_ID` があれば呼び出し元ペインを、なければフォーカス中のペインを使います。`--current` は呼び出し元ペインを必須とし、`HERDR_PANE_ID` がない場合はエラーになります。分割レスポンスでは、新しいペイン ID は `.result.pane.pane_id` にあります。
 
 `pane move` の後続コマンドには `.result.move_result.pane.pane_id` を使います。別ワークスペースへの移動ではワークスペース修飾付きのペイン ID が変わり、以前の値は `.result.move_result.previous_pane_id` に残ります。実行中プロセスの `HERDR_PANE_ID`、`HERDR_TAB_ID`、`HERDR_WORKSPACE_ID` は起動時の値のままですが、Herdr は以前のペイン ID をそのターミナルの別名として保持するため、`--current` を使うペインコマンドは引き続き解決できます。ライブエージェント名もターミナルに追従します。
 

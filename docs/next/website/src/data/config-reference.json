@@ -1654,7 +1654,7 @@
           "key": "websocket_api.reach",
           "type": "string",
           "default": "unset",
-          "description": "Operator-declared route other machines use to open a shell on this server, typically an ssh alias. Never inferred from the hostname or display name. For pane references such as alpha/w1:p1, use ASCII letters or digits, with dots, underscores or hyphens allowed between them. Matching is case-sensitive. Picked up live by server.reload_config."
+          "description": "Operator-declared route other machines use to open a shell on this server, typically an ssh alias. Never inferred from the hostname or display name. When `pane current` returns `caller_placed: true`, a usable reach supplies `result.pane.pane_ref`. For pane references such as alpha/w1:p1, use ASCII letters or digits, with dots, underscores or hyphens allowed between them. Matching is case-sensitive. Picked up live by server.reload_config."
         }
       ]
     },
@@ -1690,7 +1690,7 @@
           "key": "private_panes",
           "type": "table",
           "default": "{}",
-          "description": "Settings for private panes. Its one key, `launcher`, is the absolute path of the program that lists the agents a private pane can run and prepares their start. Unset (the default) keeps private panes off. Picked up live by server.reload_config."
+          "description": "Settings for private panes. Its one key, `launcher`, is the absolute path of the program that lists the agents a private pane can run and prepares their start. Inside a private pane, `pane current` returns `caller_pane_private` without identifiers. Unset (the default) keeps private panes off. Picked up live by server.reload_config."
         }
       ]
     },

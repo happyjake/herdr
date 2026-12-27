@@ -525,8 +525,7 @@ fn create_requests(session: &Session) -> Vec<(&'static str, Value)> {
     ]
 }
 
-#[test]
-fn started_by_websocket_cannot_claim_a_local_agent_pane() {
+fn websocket_session(query: &str) -> (Session, tungstenite::WebSocket<std::net::TcpStream>) {
     use std::net::TcpListener;
     use tungstenite::client::IntoClientRequest;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -535,18 +534,24 @@ fn started_by_websocket_cannot_claim_a_local_agent_pane() {
     let session = Session::with_config(&format!(
         "onboarding = false\n[websocket_api]\nbind = \"{addr}\"\ntoken = \"test-starter-token\"\n"
     ));
-    session.create(&["tab", "create"], "root_pane");
-    let mut request = format!("ws://{addr}/").into_client_request().unwrap();
+    let mut request = format!("ws://{addr}/{query}")
+        .into_client_request()
+        .unwrap();
     request.headers_mut().insert(
         "Authorization",
         "Bearer test-starter-token".parse().unwrap(),
     );
-    let (mut ws, _) = tungstenite::connect(request).unwrap();
-    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_mut() {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-    }
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    (session, tungstenite::client(request, stream).unwrap().0)
+}
+
+#[test]
+fn started_by_websocket_cannot_claim_a_local_agent_pane() {
+    let (session, mut ws) = websocket_session("");
+    session.create(&["tab", "create"], "root_pane");
     for (key, mut request) in create_requests(&session) {
         // Transport provenance is server-owned, even if JSON claims otherwise.
         request["params"]["peer"] = json!({"pid":1,"placement":{"tty":0,"ancestry":[1]}});
@@ -1262,3 +1267,6 @@ fn started_by_worktree_in_flight_keeps_the_chain_of_a_closed_starter() {
 
 #[path = "pane_refs.rs"]
 mod pane_refs;
+
+#[path = "pane_current.rs"]
+mod pane_current;

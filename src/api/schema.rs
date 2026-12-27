@@ -45,6 +45,7 @@ pub(crate) fn is_false(value: &bool) -> bool {
 
 /// Pane ID operands also accept a pane_ref such as alpha/w1:p1. The reach must
 /// match this server exactly or the request fails with pane_on_other_server.
+/// For pane.current, this check applies when the caller ID is used as a fallback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Request {
     pub id: String,

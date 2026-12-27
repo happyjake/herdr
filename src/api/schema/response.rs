@@ -240,8 +240,12 @@ pub enum ResponseResult {
         preface: Option<Preface>,
         reason: Option<PrefaceReason>,
     },
+    /// A caller in a private pane receives caller_pane_private instead.
     PaneCurrent {
         pane: PaneInfo,
+        /// True when the server located the calling process in this pane.
+        #[serde(default)]
+        caller_placed: bool,
     },
     PaneSwap {
         swap: PaneSwapResult,

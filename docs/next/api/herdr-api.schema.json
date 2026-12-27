@@ -7014,7 +7014,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "Pane ID operands also accept a pane_ref such as alpha/w1:p1. The reach must\nmatch this server exactly or the request fails with pane_on_other_server.",
+      "description": "Pane ID operands also accept a pane_ref such as alpha/w1:p1. The reach must\nmatch this server exactly or the request fails with pane_on_other_server.\nFor pane.current, this check applies when the caller ID is used as a fallback.",
       "oneOf": [
         {
           "properties": {
@@ -18883,7 +18883,13 @@
               "type": "object"
             },
             {
+              "description": "A caller in a private pane receives caller_pane_private instead.",
               "properties": {
+                "caller_placed": {
+                  "default": false,
+                  "description": "True when the server located the calling process in this pane.",
+                  "type": "boolean"
+                },
                 "pane": {
                   "$ref": "#/schemas/success_response/$defs/PaneInfo"
                 },

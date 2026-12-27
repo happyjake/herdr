@@ -2107,6 +2107,7 @@ fn pane_current_request_round_trips() {
         id: "req_current".into(),
         method: Method::PaneCurrent(PaneCurrentParams {
             caller_pane_id: Some("w1-1".into()),
+            ..Default::default()
         }),
     };
 

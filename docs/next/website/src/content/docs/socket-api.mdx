@@ -37,7 +37,7 @@ events, and subscription events.
 
 `PaneInfo` and `AgentInfo` keep `pane_id` and include an optional `pane_ref` in replies, snapshots and events. For example, a server with `websocket_api.reach = "alpha"` returns `"pane_ref":"alpha/w1:p1"` alongside `"pane_id":"w1:p1"`. A usable reach starts and ends with an ASCII letter or digit and may contain dots, underscores and hyphens between them. One letter or digit is enough. Private panes and servers with an unset, empty or invalid reach such as `user@host` omit the field. `server.reload_config` applies a changed reach.
 
-Every pane ID parameter accepts a reference, including agent targets, wait filters and subscriptions. For example, send `{"id":"read","method":"pane.read","params":{"pane_id":"alpha/w1:p1","source":"recent"}}`. The server compares the name case-sensitively before performing the operation. A different name or no usable local reach returns `pane_on_other_server`. A matching name uses the plain ID, so `pane.get` for a missing pane still returns `pane_not_found`.
+Every pane ID parameter accepts a reference, including agent targets, wait filters and subscriptions. For example, send `{"id":"read","method":"pane.read","params":{"pane_id":"alpha/w1:p1","source":"recent"}}`. When resolving a reference, the server compares the name case-sensitively. For `pane.current`, it resolves the supplied reference only if it cannot place the caller by process. A different name or no usable local reach returns `pane_on_other_server`. A matching name uses the plain ID, so `pane.get` for a missing pane still returns `pane_not_found`.
 
 ## Private panes
 
@@ -636,9 +636,13 @@ also dry so a remote client can perform its own viewport scroll.
 {"id":"req_process","method":"pane.process_info","params":{"pane_id":"w1:p1"}}
 ```
 
-`pane.current` returns a single `PaneInfo`. When `caller_pane_id` is present,
-Herdr returns that pane. When it is omitted, Herdr returns the active focused
-pane.
+`pane.current` returns the local calling process's pane in `result.pane`
+with `result.caller_placed` set to `true`, even if `caller_pane_id` names
+another pane. A caller inside a private pane receives the error
+`caller_pane_private` with no pane, tab or workspace identifiers.
+If the server cannot place the caller, it resolves `caller_pane_id`, or
+uses the focused pane when omitted, and sets `result.caller_placed` to
+`false` on success. Older servers omit the field.
 
 `pane.input.set` sets `right_click` to `herdr` or `pane` for one pane. `herdr`
 is the default. `pane` forwards unmodified right-click hold and drag gestures

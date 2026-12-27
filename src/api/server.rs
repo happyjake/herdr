@@ -533,7 +533,7 @@ fn handle_connection_with_stop(
     }
 }
 
-/// Agent lifecycle reports and create attribution depend on where the sender
+/// Pane lookup, agent lifecycle reports and create attribution depend on where the sender
 /// runs. Read the sender while it is connected:
 /// it may exit as soon as it has its answer.
 fn attach_request_peer(method: &mut Method, stream: &LocalStream) -> Option<super::RequestPeer> {
@@ -544,6 +544,7 @@ fn attach_request_peer(method: &mut Method, stream: &LocalStream) -> Option<supe
     let slot = match method {
         Method::TabCreate(params) => Some(&mut params.peer),
         Method::PaneSplit(params) => Some(&mut params.peer),
+        Method::PaneCurrent(params) => Some(&mut params.peer),
         Method::WorkspaceCreate(params) => Some(&mut params.peer),
         Method::WorktreeCreate(params) => Some(&mut params.peer),
         Method::PaneReportAgent(params) => Some(&mut params.peer),

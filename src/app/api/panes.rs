@@ -269,9 +269,24 @@ impl App {
     }
 
     pub(super) fn handle_pane_current(&mut self, id: String, params: PaneCurrentParams) -> String {
-        let target = match params.caller_pane_id.as_deref() {
-            Some(caller_pane_id) => self.parse_pane_id(caller_pane_id),
-            None => self.resolve_optional_pane(None),
+        let placed = params
+            .peer
+            .as_ref()
+            .and_then(|peer| self.verified_caller_pane(params.caller_pane_id.as_deref(), peer));
+        let target = if let Some((ws_idx, pane_id)) = placed {
+            if self.state.is_private(ws_idx) {
+                return encode_error(id, "caller_pane_private", "The calling pane is private.");
+            }
+            Some((ws_idx, pane_id))
+        } else if let Some(mut hint) = params.caller_pane_id {
+            if let Err(error) =
+                crate::api::pane_refs::resolve_target(&mut hint, self.server_reach.as_ref())
+            {
+                return encode_error_body(id, error);
+            }
+            self.parse_pane_id(&hint)
+        } else {
+            self.resolve_optional_pane(None)
         };
         let Some((ws_idx, pane_id)) = target else {
             return encode_error(id, "pane_not_found", "pane not found");
@@ -280,7 +295,13 @@ impl App {
             return encode_error(id, "pane_not_found", "pane not found");
         };
 
-        encode_success(id, ResponseResult::PaneCurrent { pane })
+        encode_success(
+            id,
+            ResponseResult::PaneCurrent {
+                pane,
+                caller_placed: placed.is_some(),
+            },
+        )
     }
 
     pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {
@@ -6977,11 +6998,12 @@ mod tests {
             "req".into(),
             crate::api::schema::PaneCurrentParams {
                 caller_pane_id: Some(right_public.clone()),
+                ..Default::default()
             },
         );
 
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneCurrent { pane } = success.result else {
+        let ResponseResult::PaneCurrent { pane, .. } = success.result else {
             panic!("expected pane current response");
         };
         assert_eq!(pane.pane_id, right_public);
@@ -7005,7 +7027,7 @@ mod tests {
         );
 
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneCurrent { pane } = success.result else {
+        let ResponseResult::PaneCurrent { pane, .. } = success.result else {
             panic!("expected pane current response");
         };
         assert_eq!(pane.pane_id, root_public);
@@ -7028,7 +7050,7 @@ mod tests {
         });
 
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::PaneCurrent { pane } = success.result else {
+        let ResponseResult::PaneCurrent { pane, .. } = success.result else {
             panic!("expected pane current response");
         };
         assert_eq!(pane.pane_id, root_public);
@@ -7042,6 +7064,7 @@ mod tests {
             "req".into(),
             crate::api::schema::PaneCurrentParams {
                 caller_pane_id: Some("missing".into()),
+                ..Default::default()
             },
         );
 

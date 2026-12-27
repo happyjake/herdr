@@ -379,6 +379,9 @@ crate::cli::projection::cli_params! {
     pub struct PaneCurrentParams => PaneCurrentProjection {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub caller_pane_id: Option<String> => binding::target(false),
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub peer: Option<crate::api::RequestPeer> => Field::new(None::<crate::api::RequestPeer>),
     }
 }
 

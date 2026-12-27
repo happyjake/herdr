@@ -93,7 +93,8 @@ pub(crate) fn resolve(
         Method::PaneSelectionRead(p) => check(&mut p.pane_id),
         Method::PaneCopyMotion(p) => check(&mut p.pane_id),
         Method::PaneCopySearch(p) => check(&mut p.pane_id),
-        Method::PaneCurrent(p) => optional(&mut p.caller_pane_id),
+        // pane.current resolves its hint only if process placement fails.
+        Method::PaneCurrent(_) => Ok(()),
         Method::PaneGet(p) => check(&mut p.pane_id),
         Method::PaneFocus(p) => check(&mut p.pane_id),
         Method::PaneInputSet(p) => check(&mut p.pane_id),
