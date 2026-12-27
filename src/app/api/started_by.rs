@@ -76,15 +76,12 @@ impl App {
         let Some(shell_pid) = runtime.child_pid() else {
             return false;
         };
-        // A command runner can allocate a nested PTY. Verified descent still
-        // places its caller despite the different controlling terminal.
-        if peer
-            .placement
-            .ancestry
-            .as_ref()
-            .is_some_and(|parents| parents.contains(&shell_pid))
-        {
-            return true;
+        // Ancestry can place a caller on a nested PTY. A shared daemon can
+        // serve other panes while retaining its host pane's terminal.
+        match peer.in_pane(shell_pid, None) {
+            PeerInPane::Inside => return true,
+            PeerInPane::UnderSharedDaemon => return false,
+            PeerInPane::Outside | PeerInPane::Unknown => {}
         }
         let pane_tty = peer
             .placement
@@ -131,6 +128,67 @@ mod tests {
                 shared_daemon: None,
             },
         }
+    }
+
+    fn caller_under_agent_daemon() -> (App, String, RequestPeer) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let workspace = Workspace::test_new("agent");
+        let pane = workspace.tabs[0].root_pane;
+        app.state.workspaces.push(workspace);
+        app.state.ensure_test_terminals();
+        attach_runtime(&mut app, 0, pane, 500);
+        let terminal = app.state.workspaces[0].terminal_id(pane).unwrap();
+        app.state
+            .terminals
+            .get_mut(terminal)
+            .unwrap()
+            .detected_agent = Some(Agent::Codex);
+        let claim = app.public_pane_id(0, pane).unwrap();
+        let mut peer = peer_descending_from(500);
+        peer.placement.shared_daemon = Some(8000);
+        (app, claim, peer)
+    }
+
+    #[tokio::test]
+    async fn pane_current_uses_the_inherited_hint_for_a_shared_daemon_caller() {
+        use crate::api::schema::{PaneCurrentParams, ResponseResult, SuccessResponse};
+
+        let (mut app, claim, peer) = caller_under_agent_daemon();
+        let response = app.handle_pane_current(
+            "current".into(),
+            PaneCurrentParams {
+                caller_pane_id: Some(claim.clone()),
+                peer: Some(peer),
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneCurrent {
+            pane,
+            caller_placed,
+        } = success.result
+        else {
+            panic!("expected pane current response");
+        };
+        assert_eq!(pane.pane_id, claim);
+        assert!(!caller_placed);
+    }
+
+    #[tokio::test]
+    async fn a_shared_daemon_caller_cannot_attribute_a_starter_to_its_host_pane() {
+        let (app, claim, mut peer) = caller_under_agent_daemon();
+        assert_eq!(app.verified_pane_starter(Some(&claim), Some(&peer)), None);
+
+        peer.placement.shared_daemon = None;
+        assert!(app
+            .verified_pane_starter(Some(&claim), Some(&peer))
+            .is_some());
     }
 
     #[tokio::test]
