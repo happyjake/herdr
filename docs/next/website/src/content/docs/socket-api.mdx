@@ -638,10 +638,9 @@ also dry so a remote client can perform its own viewport scroll.
 
 `pane.current` returns the local calling process's pane in `result.pane`
 with `result.caller_placed` set to `true`, even if `caller_pane_id` names
-another pane. A caller inside a private pane receives the error
-`caller_pane_private` with no pane, tab or workspace identifiers.
-If the server cannot place the caller, it resolves `caller_pane_id`, or
-uses the focused pane when omitted, and sets `result.caller_placed` to
+another pane. If the caller runs in a private pane or the server cannot place
+it, the server resolves `caller_pane_id` using the caller's normal visibility
+rules, or uses the focused pane when omitted. It sets `result.caller_placed` to
 `false` on success. Older servers omit the field.
 
 `pane.input.set` sets `right_click` to `herdr` or `pane` for one pane. `herdr`

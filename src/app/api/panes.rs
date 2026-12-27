@@ -272,12 +272,10 @@ impl App {
         let placed = params
             .peer
             .as_ref()
-            .and_then(|peer| self.verified_caller_pane(params.caller_pane_id.as_deref(), peer));
-        let target = if let Some((ws_idx, pane_id)) = placed {
-            if self.state.is_private(ws_idx) {
-                return encode_error(id, "caller_pane_private", "The calling pane is private.");
-            }
-            Some((ws_idx, pane_id))
+            .and_then(|peer| self.verified_caller_pane(params.caller_pane_id.as_deref(), peer))
+            .filter(|(ws_idx, _)| !self.state.is_private(*ws_idx));
+        let target = if placed.is_some() {
+            placed
         } else if let Some(mut hint) = params.caller_pane_id {
             if let Err(error) =
                 crate::api::pane_refs::resolve_target(&mut hint, self.server_reach.as_ref())

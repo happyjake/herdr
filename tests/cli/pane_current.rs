@@ -64,7 +64,7 @@ fn outside_caller_gets_its_named_pane_or_the_focused_pane() {
 }
 
 #[test]
-fn private_caller_gets_only_a_refusal_even_without_its_private_environment() {
+fn private_caller_gets_the_same_replies_as_before_the_private_pane_existed() {
     use std::os::unix::fs::PermissionsExt;
 
     let (mut session, mut ws) = websocket_session("?private=1");
@@ -73,7 +73,7 @@ fn private_caller_gets_only_a_refusal_even_without_its_private_environment() {
     fs::create_dir(&dir).unwrap();
     let agent = InPaneReporter::write(&dir, "runner", &session.socket);
     let plan = json!({
-        "argv": ["/usr/bin/env", "-u", "HERDR_PRIVATE", format!("HERDR_PANE_ID={}", session.starter), agent.command()],
+        "argv": ["/usr/bin/env", "-u", "HERDR_PRIVATE", "-u", "HERDR_PANE_ID", agent.command()],
         "env": {}, "stays": []
     });
     fs::write(
@@ -98,28 +98,45 @@ fn private_caller_gets_only_a_refusal_even_without_its_private_environment() {
     .unwrap();
     run_cli_json(&session.socket, &["server", "reload-config"]);
 
-    let spawn =
-        json!({"id":"private","method":"pane.spawn_private","params":{"key":"rig","cwd":dir}});
+    let tab = run_cli_json(&session.socket, &["tab", "create"]);
+    let named = tab["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    assert_ne!(named, session.starter);
+    let foreign = format!("other/{named}");
+    let requests = [
+        &["pane", "current"][..],
+        &["pane", "current", "--pane", named],
+        &["pane", "current", "--pane", &foreign],
+    ];
+    let before = requests.map(|args| {
+        let output = run_cli(&session.socket, args);
+        let bytes = if output.status.success() {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        (
+            output.status.code().unwrap(),
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+        )
+    });
+    for ((code, reply), pane) in before.iter().zip([session.starter.as_str(), named]) {
+        assert_eq!(*code, 0);
+        assert_eq!(reply["result"]["pane"]["pane_id"], pane);
+        assert_eq!(reply["result"]["caller_placed"], false);
+    }
+    assert_eq!(before[2].1["error"]["code"], "pane_on_other_server");
+
+    let spawn = json!({"id":"private","method":"pane.spawn_private","params":{"key":"rig","cwd":dir,"focus":true}});
     ws.send(tungstenite::Message::text(spawn.to_string()))
         .unwrap();
     let created: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert!(created["result"]["pane_id"].is_string(), "{created}");
     ws.close(None).unwrap();
     agent.wait_until_started(Duration::from_secs(5));
-    let foreign = format!("other/{}", session.starter);
-    for args in [
-        &["pane", "current"][..],
-        &["pane", "current", "--pane", &foreign],
-    ] {
+    for (args, expected) in requests.into_iter().zip(before) {
         let (code, output) = agent.run(args);
         let reply: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(code, 1, "{reply}");
-        assert_eq!(
-            reply,
-            json!({"id":"cli:pane:current","error":{
-                "code":"caller_pane_private","message":"The calling pane is private."
-            }})
-        );
+        assert_eq!((code, reply), expected, "{args:?}");
     }
     agent.stop();
     session.stop();

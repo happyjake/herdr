@@ -1690,7 +1690,7 @@
           "key": "private_panes",
           "type": "table",
           "default": "{}",
-          "description": "Settings for private panes. Its one key, `launcher`, is the absolute path of the program that lists the agents a private pane can run and prepares their start. Inside a private pane, `pane current` returns `caller_pane_private` without identifiers. Unset (the default) keeps private panes off. Picked up live by server.reload_config."
+          "description": "Settings for private panes. Its one key, `launcher`, is the absolute path of the program that lists the agents a private pane can run and prepares their start. Inside a private pane, `pane current` uses the same lookup as for an unplaced caller and returns `caller_placed: false` on success. Unset (the default) keeps private panes off. Picked up live by server.reload_config."
         }
       ]
     },

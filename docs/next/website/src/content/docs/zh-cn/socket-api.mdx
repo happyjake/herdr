@@ -234,7 +234,7 @@ CLI 的 `herdr api snapshot` 会把当前 `session.snapshot` 响应输出为 JSO
 {"id":"req_process","method":"pane.process_info","params":{"pane_id":"w1:p1"}}
 ```
 
-`pane.current` 在 `result.pane` 中返回本地调用进程所在的窗格，并将 `result.caller_placed` 设为 `true`，即使 `caller_pane_id` 指向其他窗格。来自私有窗格的调用会收到 `caller_pane_private` 错误，响应不含窗格、标签页或工作区的标识符。服务器无法定位进程时，会按 `caller_pane_id` 查找窗格，省略时返回聚焦的窗格，成功响应中的 `result.caller_placed` 为 `false`。旧版服务器会省略该字段。
+`pane.current` 在 `result.pane` 中返回本地调用进程所在的窗格，并将 `result.caller_placed` 设为 `true`，即使 `caller_pane_id` 指向其他窗格。如果调用来自私有窗格，或服务器无法定位进程，服务器会按通常的可见性规则和 `caller_pane_id` 查找窗格，省略时返回聚焦的窗格，成功响应中的 `result.caller_placed` 为 `false`。旧版服务器会省略该字段。
 
 终端滚动指标可用时,`PaneInfo` 包含 `scroll`:
 

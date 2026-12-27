@@ -18883,7 +18883,7 @@
               "type": "object"
             },
             {
-              "description": "A caller in a private pane receives caller_pane_private instead.",
+              "description": "Callers in private panes use the same fallback as unplaced callers.",
               "properties": {
                 "caller_placed": {
                   "default": false,

@@ -240,7 +240,7 @@ pub enum ResponseResult {
         preface: Option<Preface>,
         reason: Option<PrefaceReason>,
     },
-    /// A caller in a private pane receives caller_pane_private instead.
+    /// Callers in private panes use the same fallback as unplaced callers.
     PaneCurrent {
         pane: PaneInfo,
         /// True when the server located the calling process in this pane.

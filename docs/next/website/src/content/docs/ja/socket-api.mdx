@@ -247,7 +247,7 @@ macOS では、`pane.send_input`（`pane run` が使用）と `agent.start` は�
 {"id":"req_process","method":"pane.process_info","params":{"pane_id":"w1:p1"}}
 ```
 
-`pane.current` はローカルの呼び出し元プロセスが属するペインを `result.pane` に返し、`result.caller_placed` を `true` にします。`caller_pane_id` が別のペインを指していても同じです。非公開ペインからの呼び出しは `caller_pane_private` エラーとなり、ペイン、タブ、ワークスペースの ID は返りません。プロセスの所属を特定できない場合は `caller_pane_id` のペイン、省略時はフォーカス中のペインを返し、`result.caller_placed` は `false` になります。旧サーバーはこのフィールドを省略します。
+`pane.current` はローカルの呼び出し元プロセスが属するペインを `result.pane` に返し、`result.caller_placed` を `true` にします。`caller_pane_id` が別のペインを指していても同じです。呼び出し元が非公開ペイン内にある場合やプロセスの所属を特定できない場合は、通常の可視性ルールに従い、 `caller_pane_id` のペイン、省略時はフォーカス中のペインを返し、`result.caller_placed` は `false` になります。旧サーバーはこのフィールドを省略します。
 
 ターミナルのスクロール情報を取得できる場合、`PaneInfo` には `scroll` が含まれます:
 

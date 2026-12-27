@@ -269,10 +269,10 @@ herdr pane close <pane_id>
 
 A client that needs its own pane can run `herdr pane current` and check
 `.result.caller_placed`. When true, `.result.pane` identifies the calling
-process's pane even if `HERDR_PANE_ID` is stale or absent. A private caller
-receives the error code `caller_pane_private` with no identifiers. When the
-server cannot place the process, it uses the requested pane or the focused
-pane and returns `false`. Older servers omit the field.
+process's pane even if `HERDR_PANE_ID` is stale or absent. If the caller runs in a private
+pane or the server cannot place it, the command looks up the requested pane,
+or the focused pane if none was requested. On success, `.result.caller_placed`
+is `false`. Older servers omit the field.
 
 For other pane commands that accept `--current`, Herdr uses the calling pane's
 `HERDR_PANE_ID` when the command runs inside a Herdr pane. For `pane split`,

@@ -236,7 +236,7 @@ herdr pane close <pane_id>
 
 `pane history` 读取服务器的会话日志，包括已关闭窗格的事件。可以按窗格 ID 或任意历史标签的子串筛选。`--agent-session` 匹配 `label_worn` 和 `session_reported` 事件中的会话键值，或 `pane_closed` 事件中的会话 ID。子串匹配不区分大小写。指定多个条件时，同一个窗格必须满足全部条件。省略所有条件时也包含父子关系事件。JSON 的 `.result.events` 数组按日志顺序返回最新的匹配事件。默认上限为 50，可指定 0 到 500。
 
-如果服务器能定位调用进程，`herdr pane current` 会返回该进程所在的窗格，并将 `.result.caller_placed` 设为 `true`，即使 `HERDR_PANE_ID` 过期或缺失。私有窗格中的调用会收到不含标识符的 `caller_pane_private` 错误。无法定位时，命令返回指定的窗格，未指定时返回聚焦的窗格，此时该字段为 `false`。
+如果服务器能定位调用进程，`herdr pane current` 会返回该进程所在的窗格，并将 `.result.caller_placed` 设为 `true`，即使 `HERDR_PANE_ID` 过期或缺失。当调用来自私有窗格或服务器无法定位进程时，命令返回指定的窗格，未指定时返回聚焦的窗格，此时该字段为 `false`。
 
 其他接受 `--current` 的窗格命令在 Herdr 窗格内运行时使用调用方的 `HERDR_PANE_ID`。对 `pane split` 而言，显式窗格 ID 或 `--pane ID` 拆分指定窗格。省略目标时，若存在 `HERDR_PANE_ID` 则拆分调用方窗格，否则使用当前聚焦的窗格。`--current` 必须有调用方窗格；缺少 `HERDR_PANE_ID` 时会报错。拆分响应中的新窗格 ID 位于 `.result.pane.pane_id`。
 
