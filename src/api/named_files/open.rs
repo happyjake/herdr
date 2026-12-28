@@ -1392,11 +1392,14 @@ fn encode_with(
 }
 
 fn encode_result(id: &str, result: ResponseResult) -> Result<String, Failure> {
-    let reply = serde_json::to_string(&SuccessResponse {
+    encode_reply(&SuccessResponse {
         id: id.into(),
         result,
     })
-    .map_err(|_| Failure::Refused)?;
+}
+
+fn encode_reply(reply: &impl serde::Serialize) -> Result<String, Failure> {
+    let reply = serde_json::to_string(reply).map_err(|_| Failure::Refused)?;
     (reply.len() < MAX_INITIAL_REQUEST_BYTES)
         .then_some(reply)
         .ok_or(Failure::Refused)

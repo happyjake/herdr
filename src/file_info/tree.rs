@@ -1,10 +1,13 @@
 //! What the readers of text formats share: the file as text, and a tree of
 //! JSON that stays within an info.
 
-use serde_json::Value;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Number, Value};
 
 use super::{Malformed, Source, MAX_INFO_BYTES, MAX_PARSED_BYTES};
-use crate::api::schema::{FormatInfo, InfoPart};
+use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoPart, TreeContents};
 
 /// How deep an info's tree may nest.
 pub(super) const MAX_DEPTH: usize = 64;
@@ -33,9 +36,18 @@ pub(super) fn text(source: &mut Source) -> Result<String, Malformed> {
     }
     let bytes = source.bytes(0, source.size)?;
     // A recognized file was judged by its head alone.
-    let text = String::from_utf8(bytes).map_err(|_| Malformed)?;
-    if text.contains('\0') {
-        return Err(Malformed);
+    let text = String::from_utf8(bytes).map_err(|error| {
+        let at = error.utf8_error().valid_up_to();
+        let prefix = std::str::from_utf8(&error.as_bytes()[..at]).unwrap_or_default();
+        location(
+            without_bom(prefix),
+            without_bom(prefix).len(),
+            "expected UTF-8 text",
+        )
+    })?;
+    let document = without_bom(&text);
+    if let Some(at) = document.find('\0') {
+        return Err(location(document, at, "a null character is not allowed"));
     }
     Ok(text)
 }
@@ -44,23 +56,317 @@ pub(super) fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+pub(super) fn diagnostic(line: usize, column: usize, reason: &'static str) -> Malformed {
+    Malformed {
+        diagnostic: Some(Box::new(FileInfoDiagnostic {
+            line: line.max(1),
+            column: Some(column),
+            reason: reason.into(),
+        })),
+    }
+}
+
+/// Convert a parser's byte offset to a line and character column.
+pub(super) fn location(text: &str, at: usize, reason: &'static str) -> Malformed {
+    let prefix = &text[..text.floor_char_boundary(at.min(text.len()))];
+    let lines = prefix.bytes().filter(|&byte| byte == b'\n').count()
+        + prefix
+            .split('\r')
+            .skip(1)
+            .filter(|line| !line.starts_with('\n'))
+            .count();
+    let column = prefix.rsplit(['\n', '\r']).next().unwrap_or_default();
+    diagnostic(lines + 1, column.chars().count() + 1, reason)
+}
+
+/// An object keeps its keys in order, including repeated keys. A number can
+/// keep a JSON spelling alongside the value the legacy reply has always used.
+#[derive(Clone, Debug)]
+pub(super) enum Node {
+    Scalar(Value),
+    Clippable(String),
+    // YAML aliases can share a long spelling for a short normalized number.
+    Spelled(Number, Arc<RawValue>),
+    Array(Vec<Node>),
+    Object(Vec<(String, Node)>),
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self::Scalar(Value::Null)
+    }
+}
+
+impl Node {
+    pub(super) fn string(value: impl Into<String>) -> Self {
+        Self::Scalar(Value::String(value.into()))
+    }
+
+    /// JSON for a complete YAML key. A truncated document cannot name a key.
+    pub(super) fn key_text(&self) -> Option<String> {
+        let mut writer = Writer::new(Encoding::Raw);
+        writer.write(self, 0);
+        (!writer.room.cut).then_some(writer.text)
+    }
+
+    pub(super) fn legacy(&self) -> Value {
+        match self {
+            Self::Scalar(value) => value.clone(),
+            Self::Clippable(value) => Value::String(value.clone()),
+            Self::Spelled(value, _) => Value::Number(value.clone()),
+            Self::Array(items) => Value::Array(items.iter().map(Self::legacy).collect()),
+            Self::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, node)| (key.clone(), node.legacy()))
+                    .collect(),
+            ),
+        }
+    }
+
+    pub(super) fn len(&self, encoding: Encoding) -> usize {
+        let len = |count: usize, entries: usize| 2 + entries + count.saturating_sub(1);
+        match self {
+            Self::Scalar(Value::String(text)) | Self::Clippable(text) => encoding.string_len(text),
+            Self::Scalar(value) => encoding.json_len(&value.to_string()),
+            Self::Spelled(value, raw) => match encoding {
+                Encoding::Legacy => value.to_string().len(),
+                _ => raw.get().len(),
+            },
+            Self::Array(items) => len(
+                items.len(),
+                items.iter().map(|item| item.len(encoding)).sum(),
+            ),
+            Self::Object(entries) => len(
+                entries.len(),
+                entries
+                    .iter()
+                    .map(|(key, value)| encoding.string_len(key) + 1 + value.len(encoding))
+                    .sum(),
+            ),
+        }
+    }
+}
+
+/// Text includes the escapes needed when a JSON document travels as a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Encoding {
+    Legacy,
+    Raw,
+    Text,
+}
+
+impl Encoding {
+    pub(super) fn trailing_comma(self) -> usize {
+        usize::from(self == Self::Legacy)
+    }
+
+    pub(super) fn leading_comma(self, has_previous: bool) -> usize {
+        usize::from(self != Self::Legacy && has_previous)
+    }
+
+    pub(super) fn number(self, value: Number, spelling: &str) -> Node {
+        if self != Self::Legacy && spelling.starts_with(|ch: char| ch == '-' || ch.is_ascii_digit())
+        {
+            if let Ok(raw) = RawValue::from_string(spelling.to_owned()) {
+                return Node::Spelled(value, raw.into());
+            }
+        }
+        Node::Scalar(Value::Number(value))
+    }
+
+    fn json_len(self, json: &str) -> usize {
+        json.len()
+            + if matches!(self, Self::Text) {
+                json.bytes()
+                    .filter(|byte| matches!(byte, b'\\' | b'"'))
+                    .count()
+            } else {
+                0
+            }
+    }
+
+    fn char_len(self, ch: char) -> usize {
+        let quoted = matches!(self, Self::Text);
+        match ch {
+            '"' | '\\' => 2 + 2 * usize::from(quoted),
+            '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2 + usize::from(quoted),
+            '\0'..='\u{1f}' => 6 + usize::from(quoted),
+            _ => ch.len_utf8(),
+        }
+    }
+
+    pub(super) fn string_len(self, text: &str) -> usize {
+        self.char_len('"') + text.chars().map(|ch| self.char_len(ch)).sum::<usize>()
+    }
+
+    /// Clip a string at a character boundary, leaving room for the quotes
+    /// and ellipsis.
+    pub(super) fn shorten(self, text: &str, left: usize) -> Option<String> {
+        let mut keep = left.checked_sub(self.char_len('"') + '…'.len_utf8())?;
+        let end =
+            text.char_indices()
+                .find_map(|(at, ch)| match keep.checked_sub(self.char_len(ch)) {
+                    Some(rest) => {
+                        keep = rest;
+                        None
+                    }
+                    None => Some(at),
+                })?;
+        Some(format!("{}…", &text[..end]))
+    }
+}
+
+struct Writer {
+    room: Room,
+    text: String,
+    too_deep: bool,
+}
+
+impl Writer {
+    fn new(encoding: Encoding) -> Self {
+        Self {
+            room: Room::with_encoding(encoding),
+            text: String::new(),
+            too_deep: false,
+        }
+    }
+
+    /// The comma belongs to the next item. If that item fails, remove its
+    /// comma and its key along with it. The room is already marked cut.
+    fn item(&mut self, index: usize, write: impl FnOnce(&mut Self) -> bool) -> bool {
+        let start = self.text.len();
+        if index != 0 {
+            if !self.room.take(1) {
+                return false;
+            }
+            self.text.push(',');
+        }
+        if !write(self) {
+            self.text.truncate(start);
+            return false;
+        }
+        true
+    }
+
+    fn write(&mut self, node: &Node, depth: usize) -> bool {
+        if self.room.cut {
+            return false;
+        }
+        match node {
+            Node::Scalar(value) => self.scalar(&value.to_string()),
+            Node::Spelled(_, raw) => self.scalar(raw.get()),
+            Node::Clippable(text) => {
+                let encoding = self.room.encoding;
+                let value = if !self.room.fits(encoding.string_len(text)) {
+                    let shortened = encoding.shorten(text, self.room.left);
+                    self.room.cut = true;
+                    let Some(shortened) = shortened else {
+                        return false;
+                    };
+                    Value::String(shortened)
+                } else {
+                    return self.scalar(&Value::String(text.clone()).to_string());
+                };
+                self.text.push_str(&value.to_string());
+                true
+            }
+            Node::Array(items) => self.container('[', ']', depth, |writer| {
+                for (index, item) in items.iter().enumerate() {
+                    if !writer.item(index, |writer| writer.write(item, depth + 1)) {
+                        break;
+                    }
+                }
+            }),
+            Node::Object(entries) => self.container('{', '}', depth, |writer| {
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if !writer.item(index, |writer| {
+                        if !writer.room.key(key) {
+                            return false;
+                        }
+                        writer
+                            .text
+                            .push_str(&Value::String(key.clone()).to_string());
+                        writer.text.push(':');
+                        writer.write(value, depth + 1)
+                    }) {
+                        break;
+                    }
+                }
+            }),
+        }
+    }
+
+    fn scalar(&mut self, json: &str) -> bool {
+        if !self.room.take(self.room.encoding.json_len(json)) {
+            return false;
+        }
+        self.text.push_str(json);
+        true
+    }
+
+    fn container(
+        &mut self,
+        start: char,
+        end: char,
+        depth: usize,
+        body: impl FnOnce(&mut Self),
+    ) -> bool {
+        if depth == MAX_DEPTH {
+            self.room.cut = true;
+            self.too_deep = true;
+        }
+        if !self.room.take(2) {
+            return false;
+        }
+        self.text.push(start);
+        body(self);
+        self.text.push(end);
+        true
+    }
+}
+
 /// The info of a file that is one tree.
 pub(super) fn info(
     source: &mut Source,
     title: String,
-    value: Value,
-    room: &Room,
+    node: Node,
+    read_cut: Option<bool>,
 ) -> Result<FormatInfo, Malformed> {
-    if depth(&value) > MAX_DEPTH {
-        return Err(source.too_large());
-    }
+    let (contents, cut) = if source.tree_encoding == Encoding::Legacy {
+        let mut value = node.legacy();
+        let cut = if let Some(cut) = read_cut {
+            cut
+        } else {
+            let mut room = Room::new();
+            value = room.cut(value).unwrap_or_default();
+            room.cut
+        };
+        if depth(&value) > MAX_DEPTH {
+            return Err(source.too_large());
+        }
+        (TreeContents::Value { value }, cut)
+    } else {
+        let mut writer = Writer::new(source.tree_encoding);
+        if !writer.write(&node, 0) {
+            writer.text.push_str("null");
+        }
+        if writer.too_deep {
+            return Err(source.too_large());
+        }
+        (
+            TreeContents::Text { text: writer.text },
+            read_cut.unwrap_or(false) || writer.room.cut,
+        )
+    };
     Ok(FormatInfo {
         format: String::new(),
         title,
         parts: vec![InfoPart::Tree {
             title: None,
-            value,
-            cut: room.cut,
+            contents,
+            cut,
         }],
         pages: Default::default(),
     })
@@ -75,20 +381,24 @@ fn depth(value: &Value) -> usize {
 }
 
 /// What is left of a tree's limit. Everything is paid for before it is kept.
-/// Once something does not fit nothing more does. A YAML tree is paid for as the
-/// file goes and so ends at one place in it. TOML and XML trees are paid for
-/// when they are whole, with each object's keys in name order, and so lose the
-/// names that sort last.
+/// Once something does not fit nothing more does. A legacy TOML or XML tree
+/// spends its room in key order. The ordered writer spends it in file order.
 pub(super) struct Room {
     left: usize,
     pub(super) cut: bool,
+    pub(super) encoding: Encoding,
 }
 
 impl Room {
     pub(super) fn new() -> Self {
+        Self::with_encoding(Encoding::Legacy)
+    }
+
+    pub(super) fn with_encoding(encoding: Encoding) -> Self {
         Self {
             left: MAX_TREE_BYTES,
             cut: false,
+            encoding,
         }
     }
 
@@ -105,14 +415,14 @@ impl Room {
         !self.cut
     }
 
-    /// The brackets of an array or an object, and the comma after it.
+    /// The brackets, plus the legacy reservation for a trailing comma.
     pub(super) fn container(&mut self) -> bool {
-        self.take("[],".len())
+        self.take(2 + self.encoding.trailing_comma())
     }
 
     /// An object's key and its colon.
     pub(super) fn key(&mut self, key: &str) -> bool {
-        self.take(encoded_len(&key.into()) + 1)
+        self.take(self.encoding.string_len(key) + 1)
     }
 
     /// As much of a finished tree as fits.
@@ -140,7 +450,7 @@ impl Room {
     }
 }
 
-pub(super) fn encoded_len(value: &Value) -> usize {
+fn encoded_len(value: &Value) -> usize {
     value.to_string().len()
 }
 

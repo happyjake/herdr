@@ -5,8 +5,11 @@ use std::io::Read as _;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::api::schema::{FormatInfo, InfoCell, InfoPart};
-use crate::file_info::{self, helper};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoCell, InfoPart, TreeContents};
+use crate::file_info::{self, helper, TreeEncoding};
 use crate::platform::named_file;
 
 const USAGE: &str = "usage: herdr file info <path> [--json]";
@@ -29,19 +32,21 @@ pub(super) fn run_file_command(args: &[String]) -> std::io::Result<i32> {
             return Ok(2);
         }
     };
-    match read(Path::new(path)) {
+    match read(Path::new(path), json) {
         Ok(info) => {
             if json {
-                println!("{}", serde_json::to_string(&info)?);
+                println!("{}", json_info(info)?);
             } else {
                 print!("{}", readable(&info));
             }
             Ok(0)
         }
-        Err((code, message)) => {
+        Err((code, message, diagnostic)) => {
             if json {
                 let error = serde_json::json!({"error": {"code": code, "message": message}});
                 println!("{error}");
+            } else if let Some(data) = diagnostic {
+                eprintln!("{message} (line {}: {})", data.line, data.reason);
             } else {
                 eprintln!("{message}");
             }
@@ -50,15 +55,60 @@ pub(super) fn run_file_command(args: &[String]) -> std::io::Result<i32> {
     }
 }
 
-fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
+fn json_info(info: FormatInfo) -> serde_json::Result<String> {
+    let [InfoPart::Tree {
+        title,
+        contents: TreeContents::Text { text },
+        cut,
+    }] = info.parts.as_slice()
+    else {
+        return serde_json::to_string(&info);
+    };
+    // Tree readers produce one part. Insert the document directly so that a
+    // JSON map never sorts its keys or drops a repeated one.
+    #[derive(Serialize)]
+    struct Tree<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: &'a Option<String>,
+        value: &'a RawValue,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
+    }
+    #[derive(Serialize)]
+    struct Info<'a> {
+        format: &'a str,
+        title: &'a str,
+        parts: [Tree<'a>; 1],
+    }
+    serde_json::to_string(&Info {
+        format: &info.format,
+        title: &info.title,
+        parts: [Tree {
+            kind: "tree",
+            title,
+            value: serde_json::from_str(text)?,
+            cut: *cut,
+        }],
+    })
+}
+
+type ReadError = (&'static str, &'static str, Option<FileInfoDiagnostic>);
+
+fn read(path: &Path, cli: bool) -> Result<FormatInfo, ReadError> {
     let deadline = Instant::now() + helper::TIME_LIMIT;
-    let refused = |_| ("file_refused", "the file could not be read");
+    let refused = |_| ("file_refused", "the file could not be read", None);
     let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => ("file_gone", "there is no such file"),
+        std::io::ErrorKind::NotFound => ("file_gone", "there is no such file", None),
         _ => refused(error),
     })?;
     if !metadata.is_file() {
-        return Err(("file_refused", "the path does not name a regular file"));
+        return Err((
+            "file_refused",
+            "the path does not name a regular file",
+            None,
+        ));
     }
     let mut file = File::open(path).map_err(refused)?;
     let mut head = Vec::new();
@@ -72,10 +122,17 @@ fn read(path: &Path) -> Result<FormatInfo, (&'static str, &'static str)> {
     let format = file_info::recognize_disk_image(&name, &head, size, read_at)
         .or_else(|| file_info::recognize(&name, &head, size))
         .filter(|format| file_info::package::has_manifest(format, &file, size) != Some(false))
-        .ok_or(("info_unavailable", "no format reader takes this file"))?;
-    helper::turn(deadline)
-        .and_then(|turn| helper::info(&turn, format, helper::Input::File(file), deadline)?.info)
-        .map_err(|refusal| (refusal.code(), refusal.message()))
+        .ok_or(("info_unavailable", "no format reader takes this file", None))?;
+    let tree = if cli {
+        TreeEncoding::Raw
+    } else {
+        TreeEncoding::Legacy
+    };
+    let told = helper::turn(deadline)
+        .and_then(|turn| helper::info(&turn, format, helper::Input::File(file), deadline, tree))
+        .map_err(|refusal| (refusal.code(), refusal.message(), None))?;
+    told.info
+        .map_err(|refusal| (refusal.code(), refusal.message(), told.diagnostic))
 }
 
 fn readable(info: &FormatInfo) -> String {
@@ -143,8 +200,11 @@ fn push_body(text: &mut String, part: &InfoPart) {
             }
             text.push_str(&more(items.len(), total, *cut));
         }
-        InfoPart::Tree { value, cut, .. } => {
-            text.push_str(&format!("{value:#}\n"));
+        InfoPart::Tree { contents, cut, .. } => {
+            match contents {
+                TreeContents::Value { value } => text.push_str(&format!("{value:#}\n")),
+                TreeContents::Text { text: json } => text.push_str(&format!("{json}\n")),
+            }
             if *cut {
                 text.push_str("  (cut)\n");
             }

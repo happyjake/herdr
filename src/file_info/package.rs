@@ -49,7 +49,7 @@ impl Read for Reading<'_> {
         let bytes = self
             .source
             .bytes(self.at, len)
-            .map_err(|Malformed| io::ErrorKind::Other)?;
+            .map_err(|_| io::ErrorKind::Other)?;
         output[..bytes.len()].copy_from_slice(&bytes);
         self.at += len;
         Ok(bytes.len())

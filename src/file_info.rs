@@ -28,6 +28,7 @@ mod sqlite;
 mod test_formats;
 mod toml;
 mod tree;
+pub(crate) use tree::Encoding as TreeEncoding;
 mod wasm;
 mod x509;
 mod xml;
@@ -39,7 +40,7 @@ use base64::Engine as _;
 use serde::Serialize;
 
 use crate::api::named_files::archive::tar;
-use crate::api::schema::{FormatInfo, InfoPart};
+use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoPart};
 
 use listing::EntryPath;
 
@@ -299,11 +300,16 @@ fn recognize_among(
 
 /// The file does not read as its format.
 #[derive(Debug, PartialEq, Eq)]
-struct Malformed;
+struct Malformed {
+    diagnostic: Option<Box<FileInfoDiagnostic>>,
+}
+
+#[allow(non_upper_case_globals)] // The unlocated refusal used by binary readers.
+const Malformed: Malformed = Malformed { diagnostic: None };
 
 impl From<io::Error> for Malformed {
     fn from(_: io::Error) -> Self {
-        Self
+        Malformed
     }
 }
 
@@ -322,6 +328,7 @@ struct Source {
     /// The entries of the archive that this run told something of. Only the
     /// server knows which entries are locked, so it gets to see these.
     origins: Vec<EntryPath>,
+    tree_encoding: TreeEncoding,
 }
 
 impl Source {
@@ -334,6 +341,7 @@ impl Source {
             left: READ_BUDGET,
             overdrawn: false,
             origins: Vec::new(),
+            tree_encoding: TreeEncoding::Legacy,
         })
     }
 
@@ -463,7 +471,7 @@ fn is_small_png(b64: &str, px: [u32; 2]) -> bool {
 /// An info as a reply carries it, with the reply's `type` beside its fields.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Sent<'a> {
+pub(crate) enum Sent<'a> {
     PaneFileInfo(&'a FormatInfo),
 }
 

@@ -495,12 +495,14 @@ fn a_text_has_a_tree_up_to_a_size_and_a_long_tree_is_cut() {
             "{name}: {}",
             text.len()
         );
-        let (status, reply) = info(&dir.file(name, text.as_bytes()));
-        assert_eq!(status, Some(0), "{name}: {reply}");
+        let path = dir.file(name, text.as_bytes());
+        let output = herdr(&["file", "info", path.to_str().unwrap(), "--json"]);
+        assert!(output.status.success(), "{name}: {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         let part = &reply["parts"][0];
         assert_eq!(part["type"], "tree");
         assert_eq!(part["cut"], true, "{name}");
-        let len = serde_json::to_vec(&reply).unwrap().len();
+        let len = output.stdout.len();
         assert!((900_000..=1_000_000).contains(&len), "{name}: {len}");
 
         let padded = text.clone() + &"\n".repeat(BOUND - text.len());
@@ -849,4 +851,38 @@ fn command_reads_a_file_the_server_would_refuse() {
     let (status, reply) = info(&path);
     assert_eq!(status, Some(0));
     assert_eq!(reply["format"], json!("macho"));
+}
+
+#[test]
+fn cli_tree_json_keeps_nested_file_order_and_number_spelling() {
+    let dir = TempDir::new("ordered-tree");
+    let input = r#"
+zed.second = 1.50
+zed.first = -0
+alpha = { zebra = 1e+07, anteater = 9_007_199_254_740_993 }
+[later.zed.earlier]
+z = 1
+[other]
+a = 2
+[later]
+first = 3
+[later.zed]
+after = 4
+[[records]]
+z = 1
+a = 2
+[records.details]
+z = 3
+a = 4
+[[records]]
+b = 5
+a = 6
+"#;
+    let path = dir.file("ordered.toml", input.as_bytes());
+    let output = herdr(&["file", "info", path.to_str().unwrap(), "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let reply = String::from_utf8(output.stdout).unwrap();
+    let tree = r#"{"zed":{"second":1.50,"first":-0},"alpha":{"zebra":1e+07,"anteater":"9007199254740993"},"later":{"zed":{"earlier":{"z":1},"after":4},"first":3},"other":{"a":2},"records":[{"z":1,"a":2,"details":{"z":3,"a":4}},{"b":5,"a":6}]}"#;
+    assert!(reply.contains(&format!(r#""value":{tree}"#)), "{reply}");
+    assert!(serde_json::from_str::<Value>(&reply).is_ok(), "{reply}");
 }

@@ -17,9 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use super::entry::{self, Step, Unread};
 use super::listing::{self, Container, EntryPath, Listing, Question};
-use super::{cut_to_fit, drop_bad_pictures, formats, Format, Source, MAX_INFO_BYTES, MAX_ORIGINS};
+use super::{
+    cut_to_fit, drop_bad_pictures, formats, Format, Source, TreeEncoding, MAX_INFO_BYTES,
+    MAX_ORIGINS,
+};
 use crate::api::named_files::archive::Stop;
-use crate::api::schema::FormatInfo;
+use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoPart, TreeContents};
 
 /// The hidden subcommand a child runs.
 pub(crate) const COMMAND: &str = "file-helper";
@@ -31,13 +34,13 @@ const HELPERS: usize = 2;
 /// of its text and its spelling escaped and its stored bytes as numbers.
 const MAX_ENTRY_BYTES: usize = (6 + 6 + 4) * listing::MAX_PATH_BYTES + 512;
 const MAX_LISTING_BYTES: usize = listing::MAX_ENTRIES * MAX_ENTRY_BYTES;
-/// The answer's own JSON around the info has room in an entry's.
+/// The CLI document is escaped for the helper pipe and printed raw.
 const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_BYTES;
 
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 8;
+const PROTOCOL: u32 = 10;
 
 /// The longest line before an entry's bytes.
 const MAX_ENTRY_LINE: u64 = 64;
@@ -62,7 +65,7 @@ struct Call {
 #[serde(rename_all = "snake_case")]
 enum Request {
     /// Read the file's info with the named format's reader.
-    Info { format: String },
+    Info { format: String, tree: TreeEncoding },
     /// List a folder of the archive, or search it by name.
     List {
         container: String,
@@ -82,7 +85,7 @@ struct InfoAnswer {
 #[serde(rename_all = "snake_case")]
 enum InfoOutcome {
     Info(FormatInfo),
-    Malformed,
+    Malformed(Option<FileInfoDiagnostic>),
     TooLarge,
 }
 
@@ -159,9 +162,9 @@ pub(crate) fn turn(deadline: Instant) -> Result<Turn, Refusal> {
 }
 
 /// What a child made of a file.
-#[derive(Clone)]
 pub(crate) struct Told {
     pub(crate) info: Result<FormatInfo, Refusal>,
+    pub(crate) diagnostic: Option<FileInfoDiagnostic>,
     /// The entries of the archive that the info, or its refusal, came from.
     /// Who asks for a client has to judge them before it answers.
     pub(crate) origins: Vec<EntryPath>,
@@ -173,18 +176,23 @@ pub(crate) fn info(
     format: &Format,
     input: Input,
     deadline: Instant,
+    tree: TreeEncoding,
 ) -> Result<Told, Refusal> {
     let request = Request::Info {
         format: format.name.into(),
+        tree,
     };
-    let body = run(request, input, deadline, answer(MAX_ANSWER_BYTES))?;
+    let limit = MAX_ANSWER_BYTES + usize::from(tree == TreeEncoding::Raw) * MAX_INFO_BYTES;
+    let body = run(request, input, deadline, answer(limit))?;
     let answer: InfoAnswer = serde_json::from_slice(&body).map_err(|_| Refusal::Crashed)?;
+    let (info, diagnostic) = match answer.outcome {
+        InfoOutcome::Info(info) => (Ok(info), None),
+        InfoOutcome::Malformed(diagnostic) => (Err(Refusal::Malformed), diagnostic),
+        InfoOutcome::TooLarge => (Err(Refusal::TooLarge), None),
+    };
     Ok(Told {
-        info: match answer.outcome {
-            InfoOutcome::Info(info) => Ok(info),
-            InfoOutcome::Malformed => Err(Refusal::Malformed),
-            InfoOutcome::TooLarge => Err(Refusal::TooLarge),
-        },
+        info,
+        diagnostic,
         origins: answer.origins,
     })
 }
@@ -411,7 +419,8 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
     let Call { piped, request } = serde_json::from_str(call)?;
     let mut source = source(piped)?;
     match request {
-        Request::Info { format } => {
+        Request::Info { format, tree } => {
+            source.tree_encoding = tree;
             let format = formats()
                 .find(|known| known.name == format)
                 .ok_or(io::ErrorKind::InvalidInput)?;
@@ -420,13 +429,21 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
                 Ok(mut info) => {
                     info.format = format.name.into();
                     drop_bad_pictures(&mut info);
-                    if cut_to_fit(&mut info, MAX_INFO_BYTES)? {
+                    let raw_tree = tree == TreeEncoding::Raw
+                        && matches!(
+                            info.parts.as_slice(),
+                            [InfoPart::Tree {
+                                contents: TreeContents::Text { .. },
+                                ..
+                            }]
+                        );
+                    if raw_tree || cut_to_fit(&mut info, MAX_INFO_BYTES)? {
                         InfoOutcome::Info(info)
                     } else {
                         InfoOutcome::TooLarge
                     }
                 }
-                Err(super::Malformed) => InfoOutcome::Malformed,
+                Err(error) => InfoOutcome::Malformed(error.diagnostic.map(|data| *data)),
             };
             let answer = InfoAnswer {
                 origins: source.origins,

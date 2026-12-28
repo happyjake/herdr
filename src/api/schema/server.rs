@@ -457,6 +457,9 @@ pub struct NamedFilesCapability {
     /// file's format when its `accept` holds `info`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub info: bool,
+    /// The server supports `tree_text` on `pane.file.info`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub info_tree_text: bool,
     /// The server supports `pane.file.entries`, and the methods that read a
     /// file take the id of an archive's entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]

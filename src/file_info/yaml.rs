@@ -6,13 +6,13 @@
 //! alias to copy.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use granit_parser::{ErrorKind, Event, Parser, ScalarStyle, Tag};
-use serde_json::{Map, Number, Value};
+use granit_parser::{ErrorKind, Event, Parser, ScalarStyle, ScanError, Tag};
+use serde_json::{Number, Value};
 
-use super::tree::{self, Room};
+use super::tree::{self, Encoding, Node, Room};
 use super::{Malformed, Source};
 use crate::api::schema::FormatInfo;
 
@@ -24,8 +24,27 @@ const MAX_KEPT_BYTES: usize = tree::MAX_TREE_BYTES;
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let text = tree::text(source)?;
     let text = tree::without_bom(&text);
+    let (documents, node, cut) =
+        parse(text, Room::with_encoding(source.tree_encoding)).map_err(|error| match error {
+            ReadError::Malformed(error) => error,
+            ReadError::TooLarge => source.too_large(),
+        })?;
+    let title = if documents > 1 {
+        format!("YAML, {documents} documents")
+    } else {
+        "YAML".into()
+    };
+    tree::info(source, title, node, Some(cut))
+}
+
+enum ReadError {
+    Malformed(Malformed),
+    TooLarge,
+}
+
+fn parse(text: &str, room: Room) -> Result<(usize, Node, bool), ReadError> {
     let mut tree = Tree {
-        room: Room::new(),
+        room,
         open: Vec::new(),
         anchors: HashMap::new(),
         kept: 0,
@@ -35,18 +54,28 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut documents = 0;
     let mut parser = Parser::new_from_str(text);
     while let Some(event) = parser.next_event() {
-        let (event, _) = event.map_err(|error| {
+        let (event, span) = event.map_err(|error| {
             // The parser reads ahead, and stops at a depth past the tree's.
             if matches!(error.kind(), ErrorKind::RecursionLimitExceeded) {
-                source.too_large()
+                ReadError::TooLarge
             } else {
-                Malformed
+                ReadError::Malformed(diagnostic(text, &error))
             }
         })?;
-        documents += usize::from(matches!(event, Event::DocumentStart { .. }));
+        if matches!(event, Event::DocumentStart { .. }) {
+            documents += 1;
+            if documents > 1 && tree.room.encoding != Encoding::Legacy {
+                // A second document wraps the stream in an array.
+                tree.room.take(if documents == 2 { 3 } else { 1 });
+            }
+        }
         tree.event(event, text.len()).map_err(|stop| match stop {
-            Stop::Malformed => Malformed,
-            Stop::TooLarge => source.too_large(),
+            Stop::Malformed(reason) => ReadError::Malformed(tree::diagnostic(
+                span.start.line(),
+                span.start.col() + 1,
+                reason,
+            )),
+            Stop::TooLarge => ReadError::TooLarge,
         })?;
     }
     let Tree {
@@ -54,16 +83,98 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         documents: mut values,
         ..
     } = tree;
-    let (title, value) = if documents > 1 {
-        (format!("YAML, {documents} documents"), values.into())
+    let value = if documents > 1 {
+        Node::Array(values)
     } else {
-        ("YAML".into(), values.pop().unwrap_or_default())
+        values.pop().unwrap_or_default()
     };
-    tree::info(source, title, value, &room)
+    Ok((documents, value, room.cut))
+}
+
+fn diagnostic(text: &str, error: &ScanError) -> Malformed {
+    let marker = error.marker();
+    let reason = reason(error.kind());
+    let plain = matches!(error.kind(), ErrorKind::TabInPlainScalar);
+    if !plain
+        && !matches!(
+            error.kind(),
+            ErrorKind::TabInBlockIndentation
+                | ErrorKind::TabInIndentation
+                | ErrorKind::TabAtBlockScalarStart
+                | ErrorKind::TabNotAllowed
+        )
+    {
+        return tree::diagnostic(marker.line(), marker.col() + 1, reason);
+    }
+    let Some(at) = marker.byte_offset().filter(|&at| text.is_char_boundary(at)) else {
+        return Malformed;
+    };
+    if text.as_bytes().get(at) == Some(&b'\t') && !plain {
+        return tree::location(text, at, reason);
+    }
+    let indent_tab = |line: &str| {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        (indent < line.trim_end_matches(['\n', '\r']).len())
+            .then(|| line[..indent].find('\t'))
+            .flatten()
+    };
+    if plain {
+        // This error marks the scalar's beginning. Use a tab only when
+        // there is one possible indentation line after that place.
+        let mut lines = text[at..].split_inclusive(['\n', '\r']);
+        let mut start = at + lines.next().map_or(0, str::len);
+        let mut tabs = lines.filter_map(|line| {
+            let tab = indent_tab(line).map(|tab| start + tab);
+            start += line.len();
+            tab
+        });
+        if let (Some(tab), None) = (tabs.next(), tabs.next()) {
+            return tree::location(text, tab, reason);
+        }
+    } else {
+        let start = text[..at].rfind(['\n', '\r']).map_or(0, |at| at + 1);
+        let line = text[start..].split(['\n', '\r']).next().unwrap_or_default();
+        if let Some(tab) = indent_tab(line) {
+            return tree::location(text, start + tab, reason);
+        }
+    }
+    Malformed
+}
+
+/// Parser diagnostics may contain arbitrary source text. Only classify them.
+fn reason(kind: &ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::UnexpectedEofFlowSequence | ErrorKind::ExpectedFlowSequenceSeparator => {
+            "expected a comma or a closing bracket in the sequence"
+        }
+        ErrorKind::UnexpectedEofFlowMapping | ErrorKind::ExpectedFlowMappingSeparator => {
+            "expected a comma or a closing brace in the mapping"
+        }
+        ErrorKind::UnclosedFlowCollection { .. }
+        | ErrorKind::MismatchedFlowCollectionEnd { .. } => {
+            "expected the matching closing bracket or brace"
+        }
+        ErrorKind::UnknownAnchor => "an alias needs a preceding anchor",
+        ErrorKind::UnclosedQuotedScalar => "expected a closing quote",
+        ErrorKind::UnknownQuotedScalarEscape | ErrorKind::InvalidQuotedScalarHexEscape => {
+            "invalid escape in a quoted value"
+        }
+        ErrorKind::InvalidIndentation | ErrorKind::InvalidBlockScalarIndent => {
+            "invalid indentation"
+        }
+        ErrorKind::TabInBlockIndentation
+        | ErrorKind::TabInIndentation
+        | ErrorKind::TabInPlainScalar
+        | ErrorKind::TabAtBlockScalarStart
+        | ErrorKind::TabNotAllowed => "use spaces to indent a line",
+        ErrorKind::SimpleKeyExpected => "expected a colon after the key",
+        ErrorKind::ExpectedBlockMappingKey => "expected a mapping key",
+        _ => "expected valid YAML syntax",
+    }
 }
 
 enum Stop {
-    Malformed,
+    Malformed(&'static str),
     TooLarge,
 }
 
@@ -72,12 +183,12 @@ struct Tree {
     /// The containers around the next node, the outermost first.
     open: Vec<Open>,
     /// Finished nodes that have an anchor, and their length as JSON.
-    anchors: HashMap<usize, (Value, usize)>,
+    anchors: HashMap<usize, (Node, usize)>,
     /// The length of all of them.
     kept: usize,
     /// How much of the tree is copies.
     copied: usize,
-    documents: Vec<Value>,
+    documents: Vec<Node>,
 }
 
 struct Open {
@@ -89,9 +200,11 @@ struct Open {
 }
 
 enum Container {
-    Sequence(Vec<Value>),
+    Sequence(Vec<Node>),
     Mapping {
-        entries: Map<String, Value>,
+        entries: Vec<(String, Node)>,
+        names: HashSet<String>,
+        canonical_keys: HashSet<String>,
         key: Key,
     },
 }
@@ -111,18 +224,24 @@ impl Tree {
             }
             Event::MappingStart { anchor_id, tag, .. } => {
                 let container = Container::Mapping {
-                    entries: Map::new(),
+                    entries: Vec::new(),
+                    names: HashSet::new(),
+                    canonical_keys: HashSet::new(),
                     key: Key::Next,
                 };
                 self.start(container, anchor_id, tag)?;
             }
             Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
-                let open = self.open.pop().ok_or(Stop::Malformed)?;
+                let open = self
+                    .open
+                    .pop()
+                    .ok_or(Stop::Malformed("expected an open collection"))?;
                 let value = match open.container {
-                    Container::Sequence(items) => items.into(),
-                    Container::Mapping { entries, .. } => entries.into(),
+                    Container::Sequence(items) => Node::Array(items),
+                    Container::Mapping { entries, .. } => Node::Object(entries),
                 };
-                let value = open.kept.then_some(value);
+                // A partial value may be shown, but cannot stand as a key.
+                let value = (open.kept && !(self.at_key() && self.room.cut)).then_some(value);
                 self.finish(value, open.anchor, open.tag)?;
             }
             Event::Scalar {
@@ -132,17 +251,22 @@ impl Tree {
                 tag,
                 ..
             } => {
+                let at_key = self.at_key();
                 let own_tag = own_tag(tag.as_deref());
-                let value = if self.at_key() && own_tag.is_none() {
+                let value = if at_key && own_tag.is_none() {
                     // A key stays as it is written: `1.10` is no number here.
-                    text.into_owned().into()
+                    Some(Node::string(text.into_owned()))
+                } else if self.room.cut {
+                    // Keep validating the YAML structure without building values
+                    // that cannot appear in this reply.
+                    None
                 } else {
-                    scalar(text, style, tag.as_deref())
-                };
-                let value = if self.at_key() {
-                    Some(value)
-                } else {
-                    self.room.value(value)
+                    let value = scalar(text, style, tag.as_deref(), self.room.encoding);
+                    (at_key
+                        || self
+                            .room
+                            .take(value.len(self.room.encoding) + self.value_comma()))
+                    .then_some(value)
                 };
                 self.finish(value, anchor_id, own_tag)?;
             }
@@ -170,16 +294,17 @@ impl Tree {
         if self.open.len() == tree::MAX_DEPTH {
             return Err(Stop::TooLarge);
         }
+        let kept = self.room.take(self.sequence_comma()) && self.room.container();
         self.open.push(Open {
             container,
             anchor,
             tag: own_tag(tag.as_deref()),
-            kept: self.room.container(),
+            kept,
         });
         Ok(())
     }
 
-    fn copy(&mut self, anchor: usize, file_len: usize) -> Result<Option<Value>, Stop> {
+    fn copy(&mut self, anchor: usize, file_len: usize) -> Result<Option<Node>, Stop> {
         // An alias inside the node it names has no end.
         if self.open.iter().any(|open| open.anchor == anchor) {
             return Err(Stop::TooLarge);
@@ -187,9 +312,12 @@ impl Tree {
         if self.room.cut {
             return Ok(None);
         }
-        let (value, len) = self.anchors.get(&anchor).ok_or(Stop::Malformed)?;
+        let (value, len) = self
+            .anchors
+            .get(&anchor)
+            .ok_or(Stop::Malformed("an alias needs a preceding anchor"))?;
         self.copied += len;
-        if self.room.take(len + 1) {
+        if self.room.take(len + self.value_comma()) {
             return Ok(Some(value.clone()));
         }
         // A long file is cut where the room ends. One that is mostly copies of
@@ -199,6 +327,17 @@ impl Tree {
         } else {
             Ok(None)
         }
+    }
+
+    fn sequence_comma(&self) -> usize {
+        self.room.encoding.leading_comma(matches!(
+            self.open.last(),
+            Some(Open { container: Container::Sequence(items), .. }) if !items.is_empty()
+        ))
+    }
+
+    fn value_comma(&self) -> usize {
+        self.room.encoding.trailing_comma() + self.sequence_comma()
     }
 
     fn at_key(&self) -> bool {
@@ -214,18 +353,18 @@ impl Tree {
     /// Put a finished node where it belongs. None is a node without room.
     fn finish(
         &mut self,
-        value: Option<Value>,
+        value: Option<Node>,
         anchor: usize,
         tag: Option<String>,
     ) -> Result<(), Stop> {
         let value = match tag {
             Some(tag) => value
                 .filter(|_| self.room.container() && self.room.key(&tag))
-                .map(|value| Value::Object(Map::from_iter([(tag, value)]))),
+                .map(|value| Node::Object(vec![(tag, value)])),
             None => value,
         };
         if let Some(value) = value.as_ref().filter(|_| anchor != 0) {
-            let len = tree::encoded_len(value);
+            let len = value.len(self.room.encoding);
             self.kept += len;
             if self.kept > MAX_KEPT_BYTES {
                 return Err(Stop::TooLarge);
@@ -238,17 +377,36 @@ impl Tree {
         };
         match &mut open.container {
             Container::Sequence(items) => items.extend(value),
-            Container::Mapping { entries, key } => {
+            Container::Mapping {
+                entries,
+                names,
+                canonical_keys,
+                key,
+            } => {
                 *key = match (std::mem::replace(key, Key::Next), value) {
                     (Key::Next, Some(value)) => {
-                        let name = match value {
-                            Value::String(text) => text,
-                            value => value.to_string(),
+                        let ordered = self.room.encoding != Encoding::Legacy;
+                        let (name, canonical) = match value {
+                            Node::Scalar(Value::String(text)) => (Some(text), None),
+                            node if ordered => (node.key_text(), Some(node.legacy().to_string())),
+                            node => (Some(node.legacy().to_string()), None),
                         };
-                        if entries.contains_key(&name) {
-                            return Err(Stop::Malformed);
+                        let Some(name) = name else {
+                            *key = Key::Dropped;
+                            self.room.cut = true;
+                            return Ok(());
+                        };
+                        if !names.insert(name.clone())
+                            || (ordered
+                                && !canonical_keys
+                                    .insert(canonical.unwrap_or_else(|| name.clone())))
+                        {
+                            return Err(Stop::Malformed(
+                                "a key appears more than once in the mapping",
+                            ));
                         }
-                        if self.room.key(&name) {
+                        let comma = self.room.encoding.leading_comma(!entries.is_empty());
+                        if self.room.take(comma) && self.room.key(&name) {
                             Key::Read(name)
                         } else {
                             Key::Dropped
@@ -256,7 +414,7 @@ impl Tree {
                     }
                     (Key::Next, None) => Key::Dropped,
                     (Key::Read(name), Some(value)) => {
-                        entries.insert(name, value);
+                        entries.push((name, value));
                         Key::Next
                     }
                     (Key::Read(_) | Key::Dropped, _) => Key::Next,
@@ -315,7 +473,7 @@ fn own_tag(tag: Option<&Tag>) -> Option<String> {
     }
 }
 
-fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>) -> Value {
+fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>, encoding: Encoding) -> Node {
     let core = match tag.and_then(meaning) {
         Some(Meaning::Yaml(name)) => Some(name),
         _ => None,
@@ -327,7 +485,11 @@ fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>) -> Value {
         }
         _ => None,
     };
-    value.unwrap_or_else(|| text.into_owned().into())
+    match value {
+        Some(Value::Number(number)) => encoding.number(number, &text),
+        Some(value) => Node::Scalar(value),
+        None => Node::string(text.into_owned()),
+    }
 }
 
 fn data(text: &str) -> Option<Value> {

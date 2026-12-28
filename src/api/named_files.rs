@@ -90,6 +90,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         bytes: Some(open::READ_BYTES),
         // A helper starts only where the server can tell its own program apart.
         info: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+        info_tree_text: cfg!(any(target_os = "linux", target_os = "macos", windows)),
         entries: cfg!(any(target_os = "linux", target_os = "macos", windows)).then_some(
             ArchiveEntriesCapability {
                 folder: crate::file_info::listing::MAX_ENTRIES as u64,

@@ -4,6 +4,7 @@ use super::agents::AgentInfo;
 use super::common::{ClientWindowTitleReason, NotificationShowReason};
 use super::credentials::CredentialInfo;
 use super::events::EventEnvelope;
+use super::file_info::FileInfoDiagnostic;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
 };
@@ -41,9 +42,10 @@ pub struct SuccessResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ErrorResponse {
+pub struct ErrorResponse<B = ErrorBody> {
     pub id: String,
-    pub error: ErrorBody,
+    #[schemars(with = "FileInfoErrorBody")]
+    pub error: B,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -56,6 +58,17 @@ pub struct ErrorBody {
     pub code: String,
     /// Human-readable detail. Not contracted; never parse it.
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(rename = "ErrorBody")]
+pub(crate) struct FileInfoErrorBody {
+    #[serde(flatten)]
+    pub error: ErrorBody,
+    /// Location and reason for an `info_malformed` error, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FileInfoDiagnostic")]
+    pub data: Option<FileInfoDiagnostic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -2857,13 +2857,30 @@ Ignore part types you do not know.
 | --- | --- |
 | `rows` | `title?` and `rows` of `label` and `value` text. `to` names the key in `pages` a row leads to. `mono` asks for a fixed-width face. |
 | `list` | `title?`, `items` of text, and `total` when the list was cut. `cut: true` in place of `total` when items were left out and their number is not known. |
-| `tree` | `title?` and `value`, any JSON nested at most 64 deep. `cut: true` when the reader stopped early. |
+| `tree` | `title?` and `value`, any JSON nested at most 64 deep. With `tree_text: true`, the same part has `text` in place of `value`. `cut: true` when the reader stopped early. |
 | `table` | `title?`, `columns`, `rows` of text, number, or null, and `total` when rows were cut. `cut: true` in place of `total` when rows were left out and their number is not known. |
 | `picture` | `media_type`, always `image/png`, `b64`, `px` as `[width, height]`, and `alt`. At most 262,144 bytes and 4,194,304 pixels. |
 
 A key of `pages` is at most 64 characters of `[a-z0-9_-]` and never holds
 text from the file. The result is at most 1,000,000 bytes. Longer lists and tables are cut to
 fit and give their full length as `total`.
+
+When the pong advertises `capabilities.named_files.info_tree_text: true`,
+send `tree_text: true` to receive each tree as a string containing one JSON
+document. Its object keys follow their first occurrence in the source at
+every level, and repeated property-list keys appear in place. YAML and TOML
+reject repeated keys. A TOML table takes its place when it first appears in
+a header or dotted key, including when a later header defines that table
+explicitly. Each array of tables keeps the order of its headers, and the same
+key rule applies inside each table. In XML, attributes come first, and a list
+of same-named children or pieces of text takes the place of its first item.
+Numbers keep their source spelling where JSON supports it. The result limit
+includes the escaping used to carry the JSON document as a string.
+
+Clients can omit `tree_text` for the original `value` form. Its keys are
+sorted by name and the last value of a repeated property-list key is kept.
+A cut TOML or XML `value` drops keys from the end of that sorted order.
+`herdr file info --json` prints the tree under `value` in source order.
 
 The server reads Mach-O executables and libraries: the format, type, CPUs,
 minimum OS, linked libraries, build id, whether symbols were stripped, and
@@ -2928,8 +2945,6 @@ It reads `.yaml`, `.yml`, `.toml`, and `.xml` files into one `tree` each:
   and so are the pieces of a text between children. Entities the document
   declares stay as written. An XML file in another encoding than UTF-8, or
   one that declares another than UTF-8 or UTF-16, has no `format`.
-- The keys of an object are listed by name, not in the file's order. A cut
-  TOML or XML tree lacks the names that sort last.
 - A file longer than the result allows is cut and says `cut: true`. One that
   nests more than 64 deep, or whose YAML anchors or aliases outgrow the
   result, is
@@ -2979,8 +2994,8 @@ system writes to or a download that stopped, has no `format`.
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
 two such processes run at once, apart from the file-read limit. The server
-keeps the last few infos and answers a repeated request for the same
-version from them. An open's refusals also apply. Commit files return
+keeps the last few infos and reuses a read for the same file version and
+tree form. An open's refusals also apply. Commit files return
 `invalid_params`.
 
 | Error code | Meaning |
@@ -2992,6 +3007,13 @@ version from them. An open's refusals also apply. Commit files return
 | `info_crashed` | The reading process stopped. |
 | `helper_unavailable` | The server could not start its own program for the read, or that program is now another build. Restart the server. |
 | `file_changed` | The version is stale, or the file changed during the read. Open it again. |
+
+With `info_tree_text` advertised, `info_malformed` can include
+`error.data` for YAML, TOML, XML and XML property lists in either reply
+mode. It contains a one-based `line`, an optional one-based `column`
+counted in characters, and a short `reason` of up to 160 characters.
+The reason describes what the reader expected without quoting the source.
+When no location is known, the error omits `data`.
 
 Every request writes one `info` line to `named-files.log` with the
 `format`, the time taken in `ms`, and the `outcome`: `ok`, `cached`, or the

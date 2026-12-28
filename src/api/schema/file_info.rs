@@ -9,6 +9,24 @@ pub struct PaneFileInfoParams {
     pub pane_id: String,
     pub file_id: String,
     pub version: String,
+    /// Return a tree as JSON text in file order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree_text: bool,
+}
+
+/// A known location in a file that the format reader could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileInfoDiagnostic {
+    /// One-based line number.
+    #[schemars(range(min = 1))]
+    pub line: usize,
+    /// One-based character column, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "usize", range(min = 1))]
+    pub column: Option<usize>,
+    /// A plain-English reason supplied by the reader, without source text.
+    #[schemars(length(max = 160))]
+    pub reason: String,
 }
 
 /// The info of one file. Clients draw the parts and need not know the format.
@@ -51,8 +69,8 @@ pub enum InfoPart {
     Tree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
-        /// Any JSON, nested at most 64 deep.
-        value: serde_json::Value,
+        #[serde(flatten)]
+        contents: TreeContents,
         /// The reader stopped early.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cut: bool,
@@ -79,6 +97,23 @@ pub enum InfoPart {
     #[serde(other, skip_serializing)]
     #[schemars(skip)]
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = exclusive_tree_contents)]
+pub enum TreeContents {
+    /// One JSON document in file order, nested at most 64 deep.
+    Text { text: String },
+    /// Any JSON, nested at most 64 deep.
+    Value { value: serde_json::Value },
+}
+
+fn exclusive_tree_contents(schema: &mut schemars::Schema) {
+    // Serde tries the two forms in order. The wire sends exactly one of them.
+    if let Some(variants) = schema.remove("anyOf") {
+        schema.insert("oneOf".into(), variants);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -1,13 +1,13 @@
 //! The binary form: objects that name each other by number, a table of their
 //! offsets, and a trailer that says where the table is.
 
-use super::{too_deep, Container, Malformed, Map, Room, Value, EPOCH};
+use super::{too_deep, Container, Malformed, Node, Room, EPOCH};
 
 /// The older and newer binary versions are other formats.
 pub(super) const MAGIC: &[u8] = b"bplist00";
 const TRAILER_BYTES: usize = 32;
 
-pub(super) fn read(bytes: &[u8], room: &mut Room) -> Result<Option<Value>, Malformed> {
+pub(super) fn read(bytes: &[u8], room: &mut Room) -> Result<Option<Node>, Malformed> {
     let trailer_at = bytes.len().checked_sub(TRAILER_BYTES).ok_or(Malformed)?;
     let trailer = &bytes[trailer_at..];
     let (offset_size, reference_size) = (trailer[6].into(), trailer[7].into());
@@ -46,7 +46,7 @@ struct Objects<'a> {
 
 impl<'a> Objects<'a> {
     /// `None` when there was no room for the object.
-    fn value(&mut self, object: usize) -> Result<Option<Value>, Malformed> {
+    fn value(&mut self, object: usize) -> Result<Option<Node>, Malformed> {
         let (marker, at) = self.marker(object)?;
         let low = marker & 0x0f;
         let sized = |max: u8| {
@@ -56,9 +56,9 @@ impl<'a> Objects<'a> {
         };
         Ok(match marker >> 4 {
             0x0 => match low {
-                0x0 => self.room.value(Value::Null),
-                0x8 => self.room.value(false.into()),
-                0x9 => self.room.value(true.into()),
+                0x0 => self.room.value(Node::default()),
+                0x8 => self.room.value(Node::Scalar(false.into())),
+                0x9 => self.room.value(Node::Scalar(true.into())),
                 _ => return Err(Malformed),
             },
             0x1 => {
@@ -69,13 +69,13 @@ impl<'a> Objects<'a> {
                     8 => i128::from(number as u64 as i64),
                     _ => number as i128,
                 };
-                self.room.integer(number)
+                self.room.integer(number, "")
             }
             0x2 => match *sized(3)? {
-                [a, b, c, d] => self.room.real(f32::from_be_bytes([a, b, c, d]).into()),
-                [a, b, c, d, e, f, g, h] => {
-                    self.room.real(f64::from_be_bytes([a, b, c, d, e, f, g, h]))
-                }
+                [a, b, c, d] => self.room.real(f32::from_be_bytes([a, b, c, d]).into(), ""),
+                [a, b, c, d, e, f, g, h] => self
+                    .room
+                    .real(f64::from_be_bytes([a, b, c, d, e, f, g, h]), ""),
                 _ => return Err(Malformed),
             },
             0x3 => {
@@ -120,7 +120,7 @@ impl<'a> Objects<'a> {
         at: usize,
         len: usize,
         dictionary: bool,
-    ) -> Result<Option<Value>, Malformed> {
+    ) -> Result<Option<Node>, Malformed> {
         // A container inside itself has no end.
         if self.open.contains(&object) {
             return Err(Malformed);
@@ -138,12 +138,18 @@ impl<'a> Objects<'a> {
             Container::TooDeep => return Ok(too_deep(self.room)),
         }
         self.open.push(object);
-        let mut entries = Map::new();
+        let mut entries = Vec::new();
         let mut items = Vec::new();
         let references = first
             .chunks_exact(self.reference_size)
             .zip(second.chunks_exact(self.reference_size));
         for (key, value) in references {
+            if !self
+                .room
+                .next_item(!entries.is_empty() || !items.is_empty())
+            {
+                break;
+            }
             let key = if dictionary {
                 let key = self.text(index(key)?)?;
                 if !self.room.key(&key) {
@@ -158,7 +164,7 @@ impl<'a> Objects<'a> {
             };
             match key {
                 Some(key) => {
-                    entries.insert(key, value);
+                    entries.push((key, value));
                 }
                 None => items.push(value),
             }
@@ -168,9 +174,9 @@ impl<'a> Objects<'a> {
         }
         self.open.pop();
         Ok(Some(if dictionary {
-            Value::Object(entries)
+            Node::Object(entries)
         } else {
-            Value::Array(items)
+            Node::Array(items)
         }))
     }
 

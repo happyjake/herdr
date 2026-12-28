@@ -3,16 +3,13 @@
 mod binary;
 mod xml;
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 use time::OffsetDateTime;
 
-use super::{Malformed, Source, MAX_INFO_BYTES, MAX_READ_BYTES};
-use crate::api::schema::{FormatInfo, InfoPart};
+use super::tree::{self, Encoding, Node, MAX_DEPTH, MAX_TREE_BYTES};
+use super::{Malformed, Source, MAX_READ_BYTES};
+use crate::api::schema::FormatInfo;
 
-/// How deep containers may nest in an info's tree.
-const MAX_DEPTH: usize = 64;
-/// The most JSON the tree may take, with room left for the info around it.
-const MAX_TREE_BYTES: usize = MAX_INFO_BYTES - 1000;
 /// The largest integer every JSON client holds exactly.
 const MAX_EXACT_INTEGER: u64 = 1 << 53;
 /// Property lists count time from the start of 2001.
@@ -38,17 +35,8 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     } else {
         "XML property list"
     };
-    let tree = tree(&bytes, MAX_TREE_BYTES)?;
-    Ok(FormatInfo {
-        format: String::new(),
-        title: title.into(),
-        parts: vec![InfoPart::Tree {
-            title: None,
-            value: tree.value,
-            cut: tree.cut,
-        }],
-        pages: Default::default(),
-    })
+    let (node, cut) = parse(&bytes, MAX_TREE_BYTES, source.tree_encoding)?;
+    tree::info(source, title.into(), node, Some(cut))
 }
 
 /// A property list as JSON. Dates are ISO text, data is `<data, N bytes>`, and
@@ -62,8 +50,18 @@ pub(super) struct Tree {
 
 /// Read a whole property list, binary or XML, into at most `limit` bytes of JSON.
 pub(super) fn tree(bytes: &[u8], limit: usize) -> Result<Tree, Malformed> {
+    // A location in embedded metadata is not a location in the outer file.
+    let (node, cut) = parse(bytes, limit, Encoding::Legacy).map_err(|_| Malformed)?;
+    Ok(Tree {
+        value: node.legacy(),
+        cut,
+    })
+}
+
+fn parse(bytes: &[u8], limit: usize, encoding: Encoding) -> Result<(Node, bool), Malformed> {
     let mut room = Room {
         left: limit,
+        encoding,
         full: false,
         cut: false,
     };
@@ -72,10 +70,7 @@ pub(super) fn tree(bytes: &[u8], limit: usize) -> Result<Tree, Malformed> {
     } else {
         xml::read(bytes, &mut room)?
     };
-    Ok(Tree {
-        value: value.unwrap_or_default(),
-        cut: room.cut,
-    })
+    Ok((value.unwrap_or_default(), room.cut))
 }
 
 /// What is left of a tree's limit. Each value is paid for before it is kept,
@@ -83,6 +78,7 @@ pub(super) fn tree(bytes: &[u8], limit: usize) -> Result<Tree, Malformed> {
 /// room is full, reading stops with what is there.
 struct Room {
     left: usize,
+    encoding: Encoding,
     full: bool,
     cut: bool,
 }
@@ -98,35 +94,29 @@ impl Room {
         true
     }
 
-    /// A value and the comma after it.
-    fn value(&mut self, value: Value) -> Option<Value> {
-        self.take(value.to_string().len() + 1).then_some(value)
+    fn next_item(&mut self, has_previous: bool) -> bool {
+        self.take(self.encoding.leading_comma(has_previous))
+    }
+
+    fn value(&mut self, value: Node) -> Option<Node> {
+        self.take(value.len(self.encoding) + self.encoding.trailing_comma())
+            .then_some(value)
     }
 
     /// Text that does not fit ends where the room does.
-    fn text(&mut self, mut text: String) -> Option<Value> {
-        const AROUND: usize = "\"\",".len();
-        const MORE: &str = "…";
-        let len = encoded_len(&text) + AROUND;
-        if len <= self.left {
-            self.left -= len;
-            return Some(text.into());
+    fn text(&mut self, text: String) -> Option<Node> {
+        if self.full {
+            return None;
         }
         let left = self.left;
-        self.take(len);
-        let mut keep = left.checked_sub(AROUND + MORE.len())?;
-        let end = text.char_indices().find_map(|(at, ch)| {
-            match keep.checked_sub(encoded_char_len(ch)) {
-                Some(rest) => {
-                    keep = rest;
-                    None
-                }
-                None => Some(at),
-            }
-        })?;
-        text.truncate(end);
-        text.push_str(MORE);
-        Some(text.into())
+        let comma = self.encoding.trailing_comma();
+        if self.take(self.encoding.string_len(&text) + comma) {
+            Some(Node::Clippable(text))
+        } else {
+            self.encoding
+                .shorten(&text, left.saturating_sub(comma))
+                .map(Node::Clippable)
+        }
     }
 
     /// The start of an array or a dictionary, `depth` containers down.
@@ -135,7 +125,7 @@ impl Room {
             self.cut = true;
             return Container::TooDeep;
         }
-        if self.take("[],".len()) {
+        if self.take(2 + self.encoding.trailing_comma()) {
             Container::Open
         } else {
             Container::NoRoom
@@ -144,30 +134,32 @@ impl Room {
 
     /// A dictionary's key and its colon.
     fn key(&mut self, key: &str) -> bool {
-        self.take(encoded_len(key) + "\"\":".len())
+        self.take(self.encoding.string_len(key) + 1)
     }
 
-    fn integer(&mut self, value: i128) -> Option<Value> {
+    fn integer(&mut self, value: i128, spelling: &str) -> Option<Node> {
         self.value(match i64::try_from(value) {
-            Ok(number) if number.unsigned_abs() <= MAX_EXACT_INTEGER => number.into(),
-            _ => value.to_string().into(),
+            Ok(number) if number.unsigned_abs() <= MAX_EXACT_INTEGER => {
+                self.encoding.number(number.into(), spelling)
+            }
+            _ => Node::string(value.to_string()),
         })
     }
 
     /// A keyed archive's reference to an object, as the XML form spells it.
-    fn reference(&mut self, id: i128, depth: usize) -> Option<Value> {
+    fn reference(&mut self, id: i128, depth: usize) -> Option<Node> {
         const KEY: &str = "CF$UID";
         match self.container(depth) {
             Container::Open if self.key(KEY) => {}
             Container::TooDeep => return too_deep(self),
             Container::Open | Container::NoRoom => return None,
         }
-        let id = self.integer(id)?;
-        Some(Value::Object(Map::from_iter([(KEY.to_owned(), id)])))
+        let id = self.integer(id, "")?;
+        Some(Node::Object(vec![(KEY.to_owned(), id)]))
     }
 
-    fn real(&mut self, value: f64) -> Option<Value> {
-        let number = Number::from_f64(value).map(Value::Number);
+    fn real(&mut self, value: f64, spelling: &str) -> Option<Node> {
+        let number = Number::from_f64(value).map(|number| self.encoding.number(number, spelling));
         self.value(number.unwrap_or_else(|| {
             let name = if value.is_nan() {
                 "NaN"
@@ -176,11 +168,11 @@ impl Room {
             } else {
                 "-Infinity"
             };
-            name.into()
+            Node::string(name)
         }))
     }
 
-    fn date(&mut self, unix_seconds: i64) -> Option<Value> {
+    fn date(&mut self, unix_seconds: i64) -> Option<Node> {
         let text = match OffsetDateTime::from_unix_timestamp(unix_seconds) {
             Ok(date) => format!(
                 "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -197,11 +189,11 @@ impl Room {
                 unix_seconds.saturating_sub(EPOCH)
             ),
         };
-        self.value(text.into())
+        self.value(Node::string(text))
     }
 
-    fn data(&mut self, len: usize) -> Option<Value> {
-        self.value(format!("<data, {len} bytes>").into())
+    fn data(&mut self, len: usize) -> Option<Node> {
+        self.value(Node::string(format!("<data, {len} bytes>")))
     }
 }
 
@@ -212,20 +204,8 @@ enum Container {
 }
 
 /// Stands for a container that nests too deep.
-fn too_deep(room: &mut Room) -> Option<Value> {
+fn too_deep(room: &mut Room) -> Option<Node> {
     room.text("…".into())
-}
-
-fn encoded_len(text: &str) -> usize {
-    text.chars().map(encoded_char_len).sum()
-}
-
-fn encoded_char_len(ch: char) -> usize {
-    match ch {
-        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
-        '\0'..='\u{1f}' => 6,
-        _ => ch.len_utf8(),
-    }
 }
 
 #[cfg(test)]

@@ -33,6 +33,10 @@
               "description": "Stable machine-readable reason. Clients branch on this, never on\n`message`. Credential-registry refusals use the codes published in\n`CredentialRefusalCode`; any other code — including\n`internal_error` and `server_unavailable` — is trouble to retry, not\na verdict about the caller's credential.",
               "type": "string"
             },
+            "data": {
+              "$ref": "#/schemas/error_response/$defs/FileInfoDiagnostic",
+              "description": "Location and reason for an `info_malformed` error, when known."
+            },
             "message": {
               "description": "Human-readable detail. Not contracted; never parse it.",
               "type": "string"
@@ -41,6 +45,33 @@
           "required": [
             "code",
             "message"
+          ],
+          "type": "object"
+        },
+        "FileInfoDiagnostic": {
+          "description": "A known location in a file that the format reader could not read.",
+          "properties": {
+            "column": {
+              "description": "One-based character column, when known.",
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "line": {
+              "description": "One-based line number.",
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "reason": {
+              "description": "A plain-English reason supplied by the reader, without source text.",
+              "maxLength": 160,
+              "type": "string"
+            }
+          },
+          "required": [
+            "line",
+            "reason"
           ],
           "type": "object"
         }
@@ -3948,6 +3979,10 @@
             },
             "pane_id": {
               "type": "string"
+            },
+            "tree_text": {
+              "description": "Return a tree as JSON text in file order.",
+              "type": "boolean"
             },
             "version": {
               "type": "string"
@@ -13028,6 +13063,30 @@
               "type": "object"
             },
             {
+              "oneOf": [
+                {
+                  "description": "One JSON document in file order, nested at most 64 deep.",
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "Any JSON, nested at most 64 deep.",
+                  "properties": {
+                    "value": true
+                  },
+                  "required": [
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ],
               "properties": {
                 "cut": {
                   "description": "The reader stopped early.",
@@ -13042,14 +13101,10 @@
                 "type": {
                   "const": "tree",
                   "type": "string"
-                },
-                "value": {
-                  "description": "Any JSON, nested at most 64 deep."
                 }
               },
               "required": [
-                "type",
-                "value"
+                "type"
               ],
               "type": "object"
             },
@@ -13738,6 +13793,10 @@
             },
             "info": {
               "description": "The server supports `pane.file.info`, and `pane.file.open` names a\nfile's format when its `accept` holds `info`.",
+              "type": "boolean"
+            },
+            "info_tree_text": {
+              "description": "The server supports `tree_text` on `pane.file.info`.",
               "type": "boolean"
             },
             "max_bytes": {

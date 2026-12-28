@@ -384,6 +384,48 @@ fn generated_protocol_schema_artifact_is_current() {
 }
 
 #[test]
+fn protocol_schema_file_info_keeps_legacy_tree_and_error_envelopes() {
+    use serde_json::json;
+
+    // A server predating ordered trees leaves the capability out.
+    let capabilities: NamedFilesCapability =
+        serde_json::from_value(json!({"chunk_bytes": 32, "max_bytes": 64})).unwrap();
+    assert!(!capabilities.info_tree_text);
+    let params: PaneFileInfoParams =
+        serde_json::from_value(json!({"pane_id":"pane","file_id":"file","version":"version"}))
+            .unwrap();
+    assert!(!params.tree_text);
+    assert!(serde_json::to_value(params)
+        .unwrap()
+        .get("tree_text")
+        .is_none());
+
+    for contents in [json!({"value":null}), json!({"text":"null"})] {
+        let mut part = contents;
+        part["type"] = "tree".into();
+        let typed: InfoPart = serde_json::from_value(part.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), part);
+    }
+
+    let error: ErrorResponse = serde_json::from_value(json!({
+        "id": "file",
+        "error": {"code": "info_malformed", "message": "invalid file",
+                  "data": {"line": 1, "reason": "expected a value"}}
+    }))
+    .unwrap();
+    assert_eq!(error.error.code, "info_malformed");
+
+    let schema = protocol_schema_document();
+    let definitions = &schema["schemas"]["error_response"]["$defs"];
+    for (name, optional) in [("ErrorBody", "data"), ("FileInfoDiagnostic", "column")] {
+        assert!(!definitions[name]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(optional)));
+    }
+}
+
+#[test]
 fn ended_password_request_schema_has_an_optional_string_without_a_default() {
     let schema = serde_json::to_value(schemars::schema_for!(ResponseResult)).unwrap();
     let branch = schema["oneOf"]

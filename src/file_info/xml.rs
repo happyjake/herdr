@@ -7,18 +7,26 @@
 //! alone is that text, and an empty one is null. The space around a text goes,
 //! and so do comments and processing instructions.
 
-use quick_xml::escape::resolve_xml_entity;
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
-use serde_json::{map::Entry, Map, Value};
+use std::collections::HashMap;
 
-use super::tree::{self, Room};
+use quick_xml::errors::{IllFormedError, SyntaxError};
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::attributes::AttrError;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Error, Reader, XmlVersion};
+
+use super::tree::{self, Node};
 use super::{Malformed, Source};
 use crate::api::schema::FormatInfo;
 
 const TEXT: &str = "#text";
 const VERSION: XmlVersion = XmlVersion::Implicit1_0;
 const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+pub(super) fn stray_text(document: &str, at: usize, text: &str, reason: &'static str) -> Malformed {
+    let whitespace = text.len() - text.trim_start_matches(SPACE).len();
+    tree::location(document, at + whitespace, reason)
+}
 
 /// The parser runs in the helper alone, so this looks at the bytes by itself.
 /// Property lists come first in the table, and an SVG is a picture.
@@ -105,57 +113,103 @@ fn after_doctype(mut text: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Get an event while the parser still knows where it stopped. Some error
+/// variants carry element or attribute names, so use only their kind.
+pub(super) fn event<'a>(
+    reader: &mut Reader<&'a [u8]>,
+    document: &str,
+) -> Result<Event<'a>, Malformed> {
+    reader.read_event().map_err(|error| {
+        let reason = match error {
+            Error::IllFormed(IllFormedError::MismatchedEndTag { .. }) => {
+                "the closing tag must match the opening tag"
+            }
+            Error::IllFormed(IllFormedError::UnmatchedEndTag(_)) => {
+                "a closing tag needs a matching opening tag"
+            }
+            Error::IllFormed(IllFormedError::UnclosedReference) => {
+                "expected a semicolon after the reference"
+            }
+            Error::Syntax(SyntaxError::UnclosedTag) => "expected the end of the tag",
+            Error::Syntax(
+                SyntaxError::UnclosedSingleQuotedAttributeValue
+                | SyntaxError::UnclosedDoubleQuotedAttributeValue,
+            ) => "expected a closing quote for the attribute",
+            Error::Syntax(SyntaxError::UnclosedComment) => "expected the end of the comment",
+            Error::Syntax(SyntaxError::UnclosedCData) => "expected the end of the CDATA section",
+            _ => "expected valid XML markup",
+        };
+        tree::location(document, reader.error_position() as usize, reason)
+    })
+}
+
 pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let text = tree::text(source)?;
     let text = tree::without_bom(&text);
     if declares_other_encoding(text.as_bytes()) {
-        return Err(Malformed);
+        return Err(tree::location(text, 0, "expected a Unicode encoding"));
     }
     let mut reader = Reader::from_str(text);
     let mut open: Vec<Element> = Vec::new();
     let mut root = None;
     let mut doctype = false;
     loop {
-        match reader.read_event()? {
+        let at = reader.buffer_position() as usize;
+        let malformed = |reason| tree::location(text, at, reason);
+        match event(&mut reader, text)? {
+            Event::Start(_) | Event::Empty(_) if open.is_empty() && root.is_some() => {
+                return Err(malformed("expected only one root element"));
+            }
             Event::Start(tag) => {
-                if open.is_empty() && root.is_some() {
-                    return Err(Malformed);
-                }
                 if open.len() == tree::MAX_DEPTH {
                     return Err(source.too_large());
                 }
                 if let Some(parent) = open.last_mut() {
                     parent.end_text();
                 }
-                open.push(Element::new(&tag, doctype)?);
+                open.push(Element::new(&tag, doctype, text, at)?);
             }
             Event::Empty(tag) => {
-                if open.is_empty() && root.is_some() {
-                    return Err(Malformed);
-                }
-                let element = Element::new(&tag, doctype)?;
+                let element = Element::new(&tag, doctype, text, at)?;
                 if let Some(parent) = open.last_mut() {
                     parent.end_text();
                 }
                 element.close(&mut open, &mut root);
             }
             Event::End(_) => {
-                let mut element = open.pop().ok_or(Malformed)?;
+                let mut element = open
+                    .pop()
+                    .ok_or_else(|| malformed("a closing tag needs a matching opening tag"))?;
                 element.end_text();
                 element.close(&mut open, &mut root);
             }
-            Event::Text(text) => match open.last_mut() {
-                Some(element) => element.text.push_str(&text.xml_content(VERSION)),
-                None if text.trim_matches(SPACE).is_empty() => {}
-                None => return Err(Malformed),
+            Event::Text(content) => match open.last_mut() {
+                Some(element) => element.text.push_str(&content.xml_content(VERSION)),
+                None if content.trim_matches(SPACE).is_empty() => {}
+                None => {
+                    return Err(stray_text(
+                        text,
+                        at,
+                        &content,
+                        "text must be inside the root element",
+                    ))
+                }
             },
             Event::CData(text) => {
-                let element = open.last_mut().ok_or(Malformed)?;
+                let element = open
+                    .last_mut()
+                    .ok_or_else(|| malformed("cdata must be inside the root element"))?;
                 element.text.push_str(&text.xml_content(VERSION));
             }
             Event::GeneralRef(name) => {
-                let text = &mut open.last_mut().ok_or(Malformed)?.text;
-                if let Some(ch) = name.resolve_char_ref()? {
+                let text = &mut open
+                    .last_mut()
+                    .ok_or_else(|| malformed("a reference must be inside the root element"))?
+                    .text;
+                if let Some(ch) = name
+                    .resolve_char_ref()
+                    .map_err(|_| malformed("expected a valid character reference"))?
+                {
                     text.push(ch);
                 } else if let Some(entity) = resolve_xml_entity(&name) {
                     text.push_str(entity);
@@ -165,19 +219,27 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
                     text.push_str(&name);
                     text.push(';');
                 } else {
-                    return Err(Malformed);
+                    return Err(malformed("the entity is not declared"));
                 }
             }
             Event::DocType(_) => doctype = true,
             Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
-            Event::Eof => break,
+            Event::Eof => {
+                if !open.is_empty() {
+                    return Err(malformed("expected a closing tag"));
+                }
+                break;
+            }
         }
     }
-    let (name, value) = root.filter(|_| open.is_empty()).ok_or(Malformed)?;
-    let mut room = Room::new();
-    let value = Value::Object(Map::from_iter([(name, value)]));
-    let value = room.cut(value).unwrap_or_default();
-    tree::info(source, "XML".into(), value, &room)
+    let (name, value) =
+        root.ok_or_else(|| tree::location(text, text.len(), "expected a root element"))?;
+    tree::info(
+        source,
+        "XML".into(),
+        Node::Object(vec![(name, value)]),
+        None,
+    )
 }
 
 /// An attribute's value in which the document's own entities stay as they are
@@ -197,34 +259,57 @@ fn own_entities_as_text(value: &str) -> String {
 
 struct Element {
     name: String,
-    /// Attributes and children.
-    entries: Map<String, Value>,
-    /// The text since the last child.
+    entries: Vec<(String, Node)>,
+    children: HashMap<String, usize>,
+    /// The text since the last child, and the pieces read before it.
     text: String,
-    pieces: Vec<Value>,
+    pieces: Vec<Node>,
+    text_at: Option<usize>,
 }
 
 impl Element {
-    fn new(tag: &BytesStart, doctype: bool) -> Result<Self, Malformed> {
+    fn new(tag: &BytesStart, doctype: bool, text: &str, at: usize) -> Result<Self, Malformed> {
         let name = tag.name().as_ref().to_owned();
         if name.is_empty() {
-            return Err(Malformed);
+            return Err(tree::location(text, at, "expected an element name"));
         }
-        let mut entries = Map::new();
+        let mut entries = Vec::new();
         for attribute in tag.attributes() {
-            let mut attribute = attribute.map_err(|_| Malformed)?;
+            let mut attribute = attribute.map_err(|error| {
+                let (offset, reason) = match error {
+                    AttrError::ExpectedName(offset) => (offset, "expected an attribute name"),
+                    AttrError::ExpectedEq(offset) => {
+                        (offset, "expected an equals sign after the attribute name")
+                    }
+                    AttrError::ExpectedValue(offset) | AttrError::UnquotedValue(offset) => {
+                        (offset, "expected a quoted attribute value")
+                    }
+                    AttrError::ExpectedQuote(offset, _) => {
+                        (offset, "expected a closing quote for the attribute")
+                    }
+                    AttrError::Duplicated(offset, _) => {
+                        (offset, "this attribute is already defined")
+                    }
+                };
+                // The attribute iterator counts from just after the opening `<`.
+                tree::location(text, at + 1 + offset, reason)
+            })?;
             if doctype {
                 attribute.value = own_entities_as_text(&attribute.value).into();
             }
-            let value = attribute.normalized_value(VERSION)?;
+            let value = attribute
+                .normalized_value(VERSION)
+                .map_err(|_| tree::location(text, at, "expected a valid attribute value"))?;
             let key = format!("@{}", attribute.key.as_ref());
-            entries.insert(key, value.into_owned().into());
+            entries.push((key, Node::string(value.into_owned())));
         }
         Ok(Self {
             name,
             entries,
+            children: HashMap::new(),
             text: String::new(),
             pieces: Vec::new(),
+            text_at: None,
         })
     }
 
@@ -232,49 +317,48 @@ impl Element {
         let text = std::mem::take(&mut self.text);
         let text = text.trim_matches(SPACE);
         if !text.is_empty() {
-            self.pieces.push(text.into());
+            self.text_at.get_or_insert(self.entries.len());
+            self.pieces.push(Node::string(text));
         }
     }
 
-    fn close(self, open: &mut [Element], root: &mut Option<(String, Value)>) {
+    fn close(self, open: &mut [Element], root: &mut Option<(String, Node)>) {
         let Self {
             name,
             mut entries,
             mut pieces,
+            text_at,
             ..
         } = self;
-        let text = match pieces.len() {
-            0 => None,
-            1 => pieces.pop(),
-            _ => Some(pieces.into()),
-        };
-        let value = match text {
-            text if entries.is_empty() && !matches!(text, Some(Value::Array(_))) => {
-                text.unwrap_or_default()
+        let value = if entries.is_empty() && pieces.len() <= 1 {
+            pieces.pop().unwrap_or_default()
+        } else {
+            if let Some(at) = text_at {
+                let text = if pieces.len() == 1 {
+                    pieces.pop().unwrap_or_default()
+                } else {
+                    Node::Array(pieces)
+                };
+                entries.insert(at, (TEXT.into(), text));
             }
-            Some(text) => {
-                entries.insert(TEXT.into(), text);
-                entries.into()
-            }
-            None => entries.into(),
+            Node::Object(entries)
         };
         let Some(parent) = open.last_mut() else {
             *root = Some((name, value));
             return;
         };
-        match parent.entries.entry(name) {
-            Entry::Vacant(entry) => {
-                entry.insert(value);
+        if let Some(&at) = parent.children.get(&name) {
+            let child = &mut parent.entries[at].1;
+            // An element is never a list itself.
+            if let Node::Array(items) = child {
+                items.push(value);
+            } else {
+                let first = std::mem::take(child);
+                *child = Node::Array(vec![first, value]);
             }
-            Entry::Occupied(mut entry) => {
-                // An element is never a list itself.
-                if let Value::Array(items) = entry.get_mut() {
-                    items.push(value);
-                } else {
-                    let first = entry.get_mut().take();
-                    entry.insert(vec![first, value].into());
-                }
-            }
+        } else {
+            parent.children.insert(name.clone(), parent.entries.len());
+            parent.entries.push((name, value));
         }
     }
 }
