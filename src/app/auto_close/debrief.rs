@@ -25,6 +25,8 @@ pub(crate) struct Debrief {
     pub attempt: u8,
     pub phase: Phase,
     #[serde(default)]
+    pub had_uptake: bool,
+    #[serde(default)]
     pub reply_start: Option<crate::pty::output::OutputPosition>,
     #[serde(default)]
     pub finished: Option<CloseDebrief>,
@@ -51,6 +53,17 @@ pub(crate) enum Phase {
 }
 
 impl Debrief {
+    pub(super) fn note_uptake(&mut self) {
+        self.had_uptake |= self.finished.is_some()
+            || matches!(
+                self.phase,
+                Phase::Running { .. }
+                    | Phase::Settling { .. }
+                    | Phase::Quitting { .. }
+                    | Phase::QuitRetry { .. }
+            );
+    }
+
     pub(super) fn deadline(&self, config: &Config) -> Option<u64> {
         let limit = kind_config_for(config, &self.agent)?
             .limit_secs
@@ -107,12 +120,36 @@ fn elapsed(now: u64, at: u64, seconds: u64) -> bool {
     now >= at && now - at >= seconds.saturating_mul(1000)
 }
 
+pub(super) fn superseded(pane: &PaneSnapshot, state: &Debrief) -> bool {
+    if state.active() || pane.awaiting_restore() {
+        return false;
+    }
+    // A missing session alone is normal during reacquisition and after /quit.
+    pane.input_at != state.input_at
+        || ((pane.ended || pane.restore_failed) && pane.agent.is_none() && state.finished.is_none())
+        || pane
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent != state.agent)
+        || pane
+            .session
+            .as_ref()
+            .zip(state.session.as_ref())
+            .is_some_and(|(live, saved)| live != saved)
+}
+
+pub(super) fn quit_exit(pane: &PaneSnapshot, state: &Debrief) -> bool {
+    pane.ended
+        && pane.agent.is_none()
+        && pane.input_at == state.input_at
+        && (state.finished.is_some()
+            || matches!(
+                state.phase,
+                Phase::Quitting { .. } | Phase::QuitRetry { .. }
+            ))
+}
+
 pub(super) fn protected(pane: &PaneSnapshot, state: &Debrief) -> bool {
-    let quit_exit = matches!(
-        state.phase,
-        Phase::Quitting { .. } | Phase::QuitRetry { .. }
-    ) && pane.ended
-        && pane.agent.is_none();
     pane.pinned
         || pane.flagged
         || pane.desk_focused
@@ -122,7 +159,31 @@ pub(super) fn protected(pane: &PaneSnapshot, state: &Debrief) -> bool {
             .agent
             .as_ref()
             .is_some_and(|agent| agent != &state.agent)
-        || (pane.session != state.session && !(quit_exit && pane.session.is_none()))
+        || (pane.session != state.session && !(quit_exit(pane, state) && pane.session.is_none()))
+}
+
+/// Project the next phase without consuming an attempt or writing history.
+pub(super) fn recovery(pane: &PaneSnapshot, state: &Debrief, now: u64) -> Option<Phase> {
+    let Phase::Aborted { reason } = &state.phase else {
+        return None;
+    };
+    if pane.restoring
+        || !pane.has_runtime
+        || superseded(pane, state)
+        || protected(pane, state)
+        || !matches!(pane.status, AgentStatus::Idle | AgentStatus::Done)
+    {
+        return None;
+    }
+    Some(if state.finished.is_some() {
+        Phase::QuitRetry { at: now }
+    } else if state.had_uptake {
+        Phase::Waiting {
+            reason: reason.clone(),
+        }
+    } else {
+        state.retry("aborted-cleared")
+    })
 }
 
 pub(super) fn step(
@@ -132,6 +193,9 @@ pub(super) fn step(
     config: &Config,
     now: u64,
 ) -> Step {
+    if ended && state.finished.is_some() {
+        return Step::Close;
+    }
     if status == AgentStatus::Blocked {
         return Step::Change(Phase::Aborted {
             reason: "blocked".into(),
@@ -314,7 +378,7 @@ impl App {
         }
     }
 
-    fn record_debrief_phase(&mut self, pane: &str, mut phase: Phase) {
+    pub(super) fn record_debrief_phase(&mut self, pane: &str, mut phase: Phase) {
         let pending = self
             .auto_close
             .submission
@@ -337,7 +401,11 @@ impl App {
         if matches!(state.phase, Phase::Recovering { .. }) {
             state.recovered_delivery = true;
         }
+        if matches!(state.phase, Phase::Aborted { .. }) {
+            state.delivery_abort = None;
+        }
         state.phase = phase;
+        state.note_uptake();
         let event = if state.active() && !matches!(state.phase, Phase::Waiting { .. }) {
             Event::DebriefProgress {
                 pane: pane.into(),
@@ -459,6 +527,7 @@ impl App {
             quit_failures: 0,
             delivery_abort: None,
             recovered_delivery: false,
+            had_uptake: false,
         };
         self.set_debrief_quiet(&pane.pane_id, true);
         self.auto_close
@@ -745,7 +814,7 @@ impl App {
                 } else {
                     pane.status
                 },
-                pane.ended && pane.bare_prompt,
+                quit_exit(&pane, &state),
                 &self.auto_close.config,
                 now,
             ) {
@@ -1012,6 +1081,7 @@ mod tests {
             quit_failures: 0,
             delivery_abort: None,
             recovered_delivery: false,
+            had_uptake: false,
         }
     }
 

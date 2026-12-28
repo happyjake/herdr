@@ -217,6 +217,18 @@ struct PaneSnapshot {
 }
 
 impl PaneSnapshot {
+    fn awaiting_restore(&self) -> bool {
+        self.restoring || (!self.has_runtime && !self.restore_failed)
+    }
+
+    // Only fresh attempts and retries go through composer and skill gates.
+    fn needs_debrief(&self) -> bool {
+        self.debrief.as_ref().is_none_or(|state| {
+            matches!(state.phase, Phase::Retry { .. })
+                || matches!(debrief::recovery(self, state, 0), Some(Phase::Retry { .. }))
+        })
+    }
+
     fn same_close_facts(&self, other: &Self) -> bool {
         self.probe_ready
             && other.probe_ready
@@ -432,11 +444,11 @@ fn decide(
             AgentStatus::Done | AgentStatus::Idle => {}
         }
     }
-    if pane.restoring
-        && pane
-            .debrief
-            .as_ref()
-            .is_none_or(|state| matches!(state.phase, Phase::Retry { .. }))
+    if pane.awaiting_restore()
+        && pane.debrief.as_ref().is_none_or(|state| {
+            matches!(state.phase, Phase::Retry { .. } | Phase::Aborted { .. })
+                || state.finished.is_some()
+        })
     {
         return Err("restore-window");
     }
@@ -462,11 +474,12 @@ fn decide(
         if debrief::protected(pane, state) {
             return Err("debrief-pane-changed");
         }
-        let (action, reason) = match &state.phase {
+        let recovery = debrief::recovery(pane, state, now.saturating_mul(1000));
+        let (action, reason) = match recovery.as_ref().unwrap_or(&state.phase) {
             _ if debrief::step(
                 state,
                 pane.status,
-                pane.ended && pane.bare_prompt,
+                debrief::quit_exit(pane, state),
                 config,
                 now.saturating_mul(1000),
             ) == debrief::Step::Close =>
@@ -601,8 +614,7 @@ fn debrief_waits(
         if panes
             .iter()
             .find(|pane| pane.pane_id == candidate.pane_id)
-            .and_then(|pane| pane.debrief.as_ref())
-            .is_some_and(|state| !matches!(state.phase, Phase::Retry { .. }))
+            .is_some_and(|pane| !pane.needs_debrief())
         {
             continue;
         }
@@ -678,10 +690,7 @@ async fn evaluate(
                     .is_some_and(|pane| {
                         !pane.private
                             && matches!(pane.agent.as_deref(), Some("claude" | "codex" | "pi"))
-                            && pane
-                                .debrief
-                                .as_ref()
-                                .is_none_or(|state| matches!(state.phase, Phase::Retry { .. }))
+                            && pane.needs_debrief()
                     })
         });
     let skill_present = needs_skill && probes.skill(&config.debrief_skill_path).await;
@@ -891,9 +900,24 @@ impl App {
         history.closes.clear();
         let cutoff = logbook::now_ms().saturating_sub(86_400_000);
         if let Err(error) = logbook::for_each_event(&logbook::path(), |event| match event {
-            Event::DebriefSent { pane, state, .. }
-            | Event::DebriefProgress { pane, state, .. }
-            | Event::DebriefOutcome { pane, state, .. } => {
+            Event::DebriefOutcome { pane, state, .. } if matches!(&state.phase, Phase::Aborted { reason } if reason == "superseded") =>
+            {
+                debriefs.remove(&pane);
+            }
+            Event::DebriefSent {
+                pane, mut state, ..
+            }
+            | Event::DebriefProgress {
+                pane, mut state, ..
+            }
+            | Event::DebriefOutcome {
+                pane, mut state, ..
+            } => {
+                // Older logbooks recorded uptake only in the phase history.
+                state.note_uptake();
+                state.had_uptake |= debriefs.get(&pane).is_some_and(|prior: &Debrief| {
+                    prior.attempt == state.attempt && prior.had_uptake
+                });
                 debriefs.insert(pane, state);
             }
             Event::WouldClose {
@@ -1114,7 +1138,7 @@ impl App {
                         }
                         _ => Composer::NotRead,
                     };
-                    panes.push(PaneSnapshot {
+                    let mut snapshot = PaneSnapshot {
                         private: ws.is_private(),
                         probe: Some(probe),
                         probe_ready: facts.is_some(),
@@ -1152,7 +1176,15 @@ impl App {
                             agent: key.agent,
                             id: key.value,
                         }),
-                    });
+                    };
+                    if snapshot
+                        .debrief
+                        .as_ref()
+                        .is_some_and(|state| debrief::superseded(&snapshot, state))
+                    {
+                        snapshot.debrief = None;
+                    }
+                    panes.push(snapshot);
                 }
             }
         }
@@ -1315,6 +1347,32 @@ impl App {
         // Gate execution may take seconds. Re-check protections and activity
         // before reporting a result about the still-live pane.
         let mut panes = self.auto_close_snapshot(now);
+        // Only the fresh snapshot can retire an inactive attempt. A read-only
+        // plan projects the same decision without changing durable history.
+        for pane in &panes {
+            let Some(state) = self.auto_close.debriefs.get(&pane.pane_id) else {
+                continue;
+            };
+            if debrief::superseded(pane, state) {
+                let Some(mut state) = self.auto_close.debriefs.remove(&pane.pane_id) else {
+                    continue;
+                };
+                self.auto_close.close_probe_after.remove(&pane.pane_id);
+                state.phase = Phase::Aborted {
+                    reason: "superseded".into(),
+                };
+                self.state.enqueue_logbook_events([Event::DebriefOutcome {
+                    pane: pane.pane_id.clone(),
+                    state,
+                    outcome: logbook::CloseDebrief {
+                        outcome: crate::api::schema::DebriefOutcome::Abandoned,
+                        memories: None,
+                        skill_version: None,
+                    },
+                    at: logbook::now_ms(),
+                }]);
+            }
+        }
         let current = plan(&panes, &self.auto_close.config, now);
         result.candidates.retain(|candidate| {
             current.candidates.iter().any(|fresh| {
@@ -1339,6 +1397,15 @@ impl App {
         });
         let mut closed_any = false;
         if self.auto_close.config.mode == Mode::Close {
+            for pane in &panes {
+                if let Some(phase) = pane
+                    .debrief
+                    .as_ref()
+                    .and_then(|state| debrief::recovery(pane, state, logbook::now_ms()))
+                {
+                    self.record_debrief_phase(&pane.pane_id, phase);
+                }
+            }
             let mut attempted = HashSet::new();
             let mut still_refused = HashSet::new();
             loop {
@@ -1507,6 +1574,19 @@ impl App {
                             self.clear_debrief_draft(&pane.pane_id, chars);
                         }
                     }
+                    Action::Close
+                        if pane.debrief.as_ref().is_some_and(|state| {
+                            !state.active() && debrief::quit_exit(pane, state)
+                        }) =>
+                    {
+                        if let Some(result) = pane
+                            .debrief
+                            .as_ref()
+                            .and_then(|state| state.finished.clone())
+                        {
+                            self.close_dormant_pane(pane, candidate.age_secs, result);
+                        }
+                    }
                     Action::Close if pane.debrief.is_none() || !self.auto_close.config.debrief => {
                         self.close_dormant_pane(
                             pane,
@@ -1622,6 +1702,126 @@ mod tests {
         pane.input_at = input_at;
         pane.main_checkout = Some("checkout".into());
         pane
+    }
+
+    fn aborted() -> Debrief {
+        // An older logbook has no uptake flag.
+        serde_json::from_value(serde_json::json!({
+            "agent": "pi", "age_secs": 150, "input_at": 100, "attempt": 1,
+            "phase": { "phase": "aborted", "reason": "pane-changed" }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn auto_close_supersession_requires_positive_evidence_after_restore() {
+        let mut state = aborted();
+        state.session = Some(CloseSession {
+            agent: "pi".into(),
+            id: "saved".into(),
+        });
+        let mut pane = shell();
+        assert!(!debrief::superseded(&pane, &state));
+        pane.agent = Some("pi".into());
+        assert!(!debrief::superseded(&pane, &state));
+        pane.session = Some(CloseSession {
+            agent: "pi".into(),
+            id: "other".into(),
+        });
+        assert!(debrief::superseded(&pane, &state));
+        pane.session = None;
+        pane.agent = Some("claude".into());
+        assert!(debrief::superseded(&pane, &state));
+        pane.agent = None;
+        pane.ended = true;
+        pane.restoring = true;
+        assert!(!debrief::superseded(&pane, &state));
+        pane.restoring = false;
+        pane.has_runtime = false;
+        assert!(!debrief::superseded(&pane, &state));
+        pane.restore_failed = true;
+        assert!(debrief::superseded(&pane, &state));
+        state.phase = Phase::Running { at: 100 };
+        assert!(!debrief::superseded(&pane, &state));
+    }
+
+    #[test]
+    fn auto_close_late_quit_preserves_finished_until_input_changes() {
+        let mut pane = shell();
+        pane.ended = true;
+        for phase in [
+            Phase::Aborted {
+                reason: "blocked".into(),
+            },
+            Phase::Waiting {
+                reason: "quit-delivery".into(),
+            },
+        ] {
+            let state = Debrief {
+                phase,
+                session: Some(CloseSession {
+                    agent: "pi".into(),
+                    id: "saved".into(),
+                }),
+                finished: Some(logbook::CloseDebrief {
+                    outcome: crate::api::schema::DebriefOutcome::Finished,
+                    memories: Some(2),
+                    skill_version: Some("v1".into()),
+                }),
+                ..aborted()
+            };
+            pane.debrief = Some(state.clone());
+            assert!(!debrief::superseded(&pane, &state));
+            pane.restoring = true;
+            assert_eq!(
+                decide(&pane, &[], &Config::default(), 300),
+                Err("restore-window")
+            );
+            pane.restoring = false;
+            let candidate = decide(&pane, &[], &Config::default(), 300).unwrap();
+            assert_eq!(
+                (candidate.kind, candidate.action),
+                (Kind::Dormant, Action::Close)
+            );
+            pane.input_at += 1;
+            assert!(debrief::superseded(&pane, &state));
+            pane.input_at -= 1;
+        }
+    }
+
+    #[test]
+    fn auto_close_aborted_plan_respects_uptake_drafts_and_attempt_limit() {
+        let config = Config::default();
+        let mut pane = shell();
+        pane.agent = Some("pi".into());
+        pane.status = AgentStatus::Idle;
+        pane.debrief = Some(aborted());
+        for (restoring, has_runtime) in [(true, true), (false, false)] {
+            pane.restoring = restoring;
+            pane.has_runtime = has_runtime;
+            assert!(decide(&pane, &[], &config, 200).is_err());
+        }
+        pane.has_runtime = true;
+        pane.composer = Composer::Text(config.pi.invocation.clone());
+        let panes = std::slice::from_ref(&pane);
+        let planned = debrief_waits(plan(panes, &config, 200), panes, &config, true);
+        assert_eq!(
+            planned.candidates[0].wait_reason.as_deref(),
+            Some("clearing-own-draft")
+        );
+        assert_eq!(idle_since(&pane), 100);
+        for (attempt, had_uptake, reason) in
+            [(3, false, "aborted-cleared"), (1, true, "pane-changed")]
+        {
+            pane.debrief = Some(Debrief {
+                attempt,
+                had_uptake,
+                ..aborted()
+            });
+            let candidate = decide(&pane, &[], &config, 200).unwrap();
+            assert_eq!(candidate.action, Action::Wait);
+            assert_eq!(candidate.wait_reason.as_deref(), Some(reason));
+        }
     }
 
     #[test]
@@ -1902,6 +2102,7 @@ mod tests {
             quit_failures: 0,
             delivery_abort: None,
             recovered_delivery: false,
+            had_uptake: false,
         });
         let panes = [home.clone(), debriefing.clone()];
         assert_ne!(
@@ -1981,6 +2182,7 @@ mod tests {
             quit_failures: 0,
             delivery_abort: None,
             recovered_delivery: false,
+            had_uptake: false,
         });
         assert_ne!(
             decide(&home, &[], &config, 1100),
@@ -2264,6 +2466,7 @@ mod tests {
             quit_failures: 0,
             delivery_abort: None,
             recovered_delivery: false,
+            had_uptake: false,
         });
         assert_eq!(reason(&pane).as_deref(), Some("clearing-own-draft"));
         assert_eq!(own_draft(&pane, &config), Some(17));

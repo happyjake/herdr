@@ -160,6 +160,56 @@ stty -echo
         );
     }
 
+    fn wait_phase(&self, phase: &str, reason: &str) {
+        assert!(
+            wait_until(Duration::from_secs(15), Duration::from_millis(50), || {
+                self.logbook().iter().any(|line| {
+                    line["state"]["phase"]["phase"] == phase
+                        && line["state"]["phase"]["reason"] == reason
+                })
+            }),
+            "{:?}",
+            self.logbook()
+        );
+    }
+
+    fn wait_close(&self) -> Value {
+        let mut closed = None;
+        assert!(
+            wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+                closed = self
+                    .logbook()
+                    .into_iter()
+                    .find(|line| line["type"] == "pane_closed" && line["pane"] == self.pane);
+                closed.is_some()
+            }),
+            "{:?}",
+            self.logbook()
+        );
+        closed.unwrap()
+    }
+
+    fn fixture_input(&self, text: &str, preserve: bool) {
+        self.request(
+            "pane.send_text",
+            json!({"pane_id":self.pane,"text":format!("{text}\n"),"preserve_activity":preserve}),
+        );
+    }
+
+    fn restart_with_resume(&mut self) {
+        self.request(
+            "pane.report_agent",
+            json!({
+                "pane_id":self.pane,"source":"custom:debrief-test","agent":"claude",
+                "state":"idle","seq":1000,"resume_argv":["sh",self.base.join("claude")]
+            }),
+        );
+        fs::remove_file(self.base.join("ready")).unwrap();
+        self.restart();
+        crate::support::wait_for_file(&self.base.join("ready"), Duration::from_secs(10));
+        self.wait_status("idle");
+    }
+
     fn sent(&self) -> usize {
         self.logbook()
             .iter()
@@ -307,6 +357,13 @@ fn scripted_agent() {
             }
             continue;
         }
+        if line == "fixture:idle" {
+            report("idle");
+            continue;
+        }
+        if line == "fixture:exit" {
+            break;
+        }
         let mut received = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -315,6 +372,10 @@ fn scripted_agent() {
         writeln!(received, "{line}").unwrap();
         let mode = fs::read_to_string(base.join("mode")).unwrap_or_default();
         if line == "/quit" {
+            if mode == "quit-blocked" {
+                report("blocked");
+                continue;
+            }
             if mode == "quit-working" {
                 report("working");
                 continue;
@@ -496,6 +557,198 @@ fn debrief_blocked_remains_a_normal_need() {
             .any(|line| line["type"] == "debrief_outcome"
                 && line["outcome"]["outcome"] == "abandoned")
     );
+}
+
+#[test]
+fn debrief_blocked_exit_is_superseded_and_closes_as_ended() {
+    let mut session = Session::new("claude");
+    session.mode("blocked");
+    session.enable("claude", "ended_age_secs = 600");
+    session.wait_phase("aborted", "blocked");
+    session.configure(
+        &session
+            .config("claude", "ended_age_secs = 600")
+            .replace("mode = 'close'", "mode = 'report'"),
+    );
+    session.fixture_input("fixture:exit", true);
+    session.wait_phase("aborted", "superseded");
+    session.handoff();
+    session.enable("claude", "ended_age_secs = 0");
+    let close = session.wait_close();
+    assert_eq!(close["reason"], "ended", "{close}");
+    assert_eq!(
+        session
+            .logbook()
+            .iter()
+            .filter(|line| line["state"]["phase"]["reason"] == "superseded")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn debrief_blocked_quit_retries_only_quit_or_accepts_a_late_exit() {
+    for late_exit in [false, true] {
+        let session = Session::new("claude");
+        session.mode("quit-blocked");
+        session.enable("claude", "");
+        session.wait_phase("aborted", "blocked");
+        session.mode("normal");
+        session.fixture_input(
+            if late_exit {
+                "fixture:exit"
+            } else {
+                "fixture:idle"
+            },
+            true,
+        );
+        let close = session.wait_close();
+        assert_eq!(close["reason"], "dormant");
+        assert_eq!(
+            close["debrief"],
+            json!({"outcome":"finished","memories":3,"skill_version":"v2"})
+        );
+        assert_eq!(session.sent(), 1);
+        assert_eq!(
+            fs::read_to_string(session.base.join("received")).unwrap(),
+            if late_exit {
+                "/debrief\n/quit\n"
+            } else {
+                "/debrief\n/quit\n/quit\n"
+            }
+        );
+    }
+}
+
+#[test]
+fn debrief_after_uptake_waits_for_real_input_before_a_fresh_attempt() {
+    let session = Session::new("claude");
+    session.mode("blocked");
+    session.enable("claude", "");
+    session.wait_phase("aborted", "blocked");
+    session.mode("normal");
+    session.fixture_input("fixture:idle", true);
+    session.wait_phase("waiting", "blocked");
+    assert_eq!(session.sent(), 1);
+    session.configure(
+        &session
+            .config("claude", "")
+            .replace("dormant_age_secs = 0", "dormant_age_secs = 5"),
+    );
+    session.fixture_input("fixture:idle", false);
+    session.wait_phase("aborted", "superseded");
+    let plan = session.request("auto_close.plan", json!({}));
+    assert_eq!(
+        plan["plan"]["spared"][0]["exemption"], "too-young",
+        "{plan}"
+    );
+    assert_eq!(
+        session.request("ping", json!({}))["auto_close"]["waiting"],
+        0
+    );
+    let close = session.wait_close();
+    assert_eq!(close["debrief"]["outcome"], "finished");
+    assert!(close["age_secs"].as_u64().unwrap() >= 5);
+    assert_eq!(session.sent(), 2);
+}
+
+#[test]
+fn debrief_unpin_after_abort_retries_before_uptake() {
+    let session = Session::new("claude");
+    session.mode("no-uptake");
+    session.enable("claude", "");
+    crate::support::wait_for_file(&session.base.join("received"), Duration::from_secs(10));
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":true}),
+    );
+    session.wait_phase("aborted", "pane-changed");
+    session.mode("normal");
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":false}),
+    );
+    session.wait_phase("retry", "aborted-cleared");
+    assert_eq!(session.wait_close()["debrief"]["outcome"], "finished");
+    assert_eq!(session.sent(), 2);
+    assert_eq!(
+        fs::read_to_string(session.base.join("received")).unwrap(),
+        "/debrief\n/debrief\n/quit\n"
+    );
+}
+
+#[test]
+fn debrief_limit_survives_cold_resume_until_fresh_input_starts_a_new_age() {
+    let mut session = Session::new("claude");
+    session.mode("limit");
+    session.configure(
+        &session
+            .config("claude", "")
+            .replace("limit_secs = 30", "limit_secs = 2"),
+    );
+    session.wait_phase("waiting", "limit");
+    session.wait_status("idle");
+    assert_eq!(session.sent(), 3);
+    let before = session.pane();
+    session.mode("normal");
+    session.restart_with_resume();
+    let plan = || session.request("auto_close.plan", json!({}))["plan"].clone();
+    assert!(
+        wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
+            plan()["candidates"][0]["wait_reason"] == "limit"
+                && session.request("ping", json!({}))["auto_close"]["waiting"] == 1
+        }),
+        "{:?} {}",
+        session.logbook(),
+        plan()
+    );
+    assert_eq!(
+        session.pane()["agent_status_changed_at"],
+        before["agent_status_changed_at"]
+    );
+    assert_eq!(
+        session.pane()["input_or_command_at"],
+        before["input_or_command_at"]
+    );
+    assert_eq!(session.sent(), 3);
+    assert!(!session
+        .logbook()
+        .iter()
+        .any(|line| line["state"]["phase"]["reason"] == "superseded"));
+
+    session.configure(
+        &session
+            .config("claude", "")
+            .replace("dormant_age_secs = 0", "dormant_age_secs = 6"),
+    );
+    session.fixture_input("fixture:idle", false);
+    assert!(
+        wait_until(Duration::from_secs(4), Duration::from_millis(50), || {
+            plan()["spared"][0]["exemption"] == "too-young"
+                && session.request("ping", json!({}))["auto_close"]["waiting"] == 0
+        }),
+        "{}",
+        plan()
+    );
+    session.wait_phase("aborted", "superseded");
+    session.restart_with_resume();
+    assert_eq!(session.wait_close()["debrief"]["outcome"], "finished");
+    let history = session.logbook();
+    assert_eq!(session.sent(), 4);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|line| line["state"]["phase"]["reason"] == "superseded")
+            .count(),
+        1
+    );
+    let last = history
+        .iter()
+        .rev()
+        .find(|line| line["type"] == "debrief_sent")
+        .unwrap();
+    assert_eq!(last["state"]["attempt"], 1);
+    assert!(last["state"]["age_secs"].as_u64().unwrap() >= 6);
 }
 
 #[test]
