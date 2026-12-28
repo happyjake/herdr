@@ -159,6 +159,9 @@ pub struct PaneSnapshot {
     /// must be rebased past its published date before it can be reported.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_status_captured_pair_reported: bool,
+    /// Distinguishes a deferred launch from an ordinary restore deadline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_status_resume_settling: bool,
     /// Whether the user had pinned this pane's terminal.
     ///
     /// Defaulted rather than required, so a snapshot written before the pin
@@ -545,6 +548,8 @@ fn capture_tab(
                 agent_status_saw_other,
                 agent_status_reported_through,
                 agent_status_captured_pair_reported,
+                agent_status_resume_settling: durable_agent_status
+                    .is_some_and(|claim| claim.resume_settling),
                 pinned,
                 input_or_command_at: terminal_id
                     .and_then(|id| terminal_runtimes.get(id))
@@ -1119,6 +1124,7 @@ mod tests {
                 saw_other_status: pane_snapshot.agent_status_saw_other,
                 reported_through: pane_snapshot.agent_status_reported_through,
                 captured_pair_reported: pane_snapshot.agent_status_captured_pair_reported,
+                resume_settling: pane_snapshot.agent_status_resume_settling,
             },
             crate::pane::unix_now_secs(),
         );
@@ -1349,6 +1355,7 @@ mod tests {
                 agent_status_saw_other: false,
                 agent_status_reported_through: None,
                 agent_status_captured_pair_reported: true,
+                agent_status_resume_settling: false,
                 pinned: false,
                 flag: None,
                 flag_set_through: None,
@@ -1380,6 +1387,7 @@ mod tests {
                 agent_status_saw_other: false,
                 agent_status_reported_through: None,
                 agent_status_captured_pair_reported: true,
+                agent_status_resume_settling: false,
                 pinned: false,
                 flag: None,
                 flag_set_through: None,
@@ -2151,6 +2159,7 @@ mod tests {
                 agent_status_saw_other: false,
                 agent_status_reported_through: None,
                 agent_status_captured_pair_reported: true,
+                agent_status_resume_settling: false,
                 pinned: false,
                 flag: None,
                 flag_set_through: None,
@@ -2184,6 +2193,7 @@ mod tests {
                 agent_status_saw_other: false,
                 agent_status_reported_through: None,
                 agent_status_captured_pair_reported: true,
+                agent_status_resume_settling: false,
                 pinned: false,
                 flag: None,
                 flag_set_through: None,

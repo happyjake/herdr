@@ -108,6 +108,8 @@ pub enum StatusReading {
 /// An event from a background task to the main loop.
 #[derive(Debug)]
 pub enum AppEvent {
+    /// First activity-bearing input delivered during deferred startup.
+    ResumeInputDelivered { pane_id: PaneId },
     /// A pane's child process exited.
     PaneDied {
         pane_id: PaneId,

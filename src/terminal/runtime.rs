@@ -25,6 +25,27 @@ impl TerminalRuntime {
         self.0.input_or_command_seq()
     }
 
+    /// Install before exposing the resumed runtime to clients. The PTY
+    /// writer signals delivery even when the agent's screen stays unchanged.
+    pub(crate) fn watch_resume_input(
+        &self,
+        pane_id: PaneId,
+        events: mpsc::Sender<AppEvent>,
+        seconds: u64,
+    ) {
+        let window = std::time::Duration::from_secs(seconds);
+        self.preserve_foreground_activity_for(window);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.watch_first_input(tx);
+        tokio::spawn(async move {
+            if let Ok(Ok(())) = tokio::time::timeout(window, rx).await {
+                let _ = events
+                    .send(AppEvent::ResumeInputDelivered { pane_id })
+                    .await;
+            }
+        });
+    }
+
     pub(crate) fn received_input(&self) -> bool {
         self.0.received_input()
     }

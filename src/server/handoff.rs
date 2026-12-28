@@ -1414,6 +1414,7 @@ mod tests {
                         agent_status_saw_other: false,
                         agent_status_reported_through: None,
                         agent_status_captured_pair_reported: true,
+                        agent_status_resume_settling: false,
                         pinned: false,
                         flag: None,
                         flag_set_through: None,

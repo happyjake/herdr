@@ -10,6 +10,7 @@ pub(crate) struct InputActivity {
     at: AtomicU64,
     seq: AtomicU64,
     received_input: AtomicBool,
+    first_input: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     foreground: AtomicU32,
     suppress_foreground_until: Mutex<Option<Instant>>,
 }
@@ -20,6 +21,7 @@ impl Default for InputActivity {
             at: AtomicU64::new(crate::pane::unix_now_secs()),
             seq: AtomicU64::new(0),
             received_input: AtomicBool::new(false),
+            first_input: Mutex::new(None),
             foreground: AtomicU32::new(0),
             suppress_foreground_until: Mutex::new(None),
         }
@@ -60,11 +62,27 @@ impl InputActivity {
 
     pub(crate) fn input_delivered(&self, record_activity: bool) {
         if record_activity {
-            self.received_input.store(true, Ordering::Release);
             self.record();
+            if !self.received_input.swap(true, Ordering::AcqRel) {
+                if let Some(tx) = self
+                    .first_input
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+            }
         } else {
             self.preserve();
         }
+    }
+
+    pub(crate) fn watch_first_input(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        *self
+            .first_input
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(tx);
     }
 
     /// Unlike the activity sequence, this excludes foreground process changes.
@@ -119,19 +137,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_activity_caller_window_survives_default_writes_and_ends_on_real_input() {
+    fn pending_agent_resume_foreground_grace_ends_on_real_input() {
         let activity = InputActivity::default();
         let now = Instant::now();
+        let window = Duration::from_secs(crate::pane::AGENT_RESUME_SETTLE_DEADLINE_SECS);
         activity.restore(100);
         activity.observe_foreground_at(Some(42), now);
-        activity.preserve_for_at(now, Duration::from_secs(60));
-        activity.preserve_at(now + Duration::from_secs(1));
-        activity.observe_foreground_at(Some(43), now + Duration::from_secs(11));
+        activity.preserve_for_at(now, window);
+        activity.input_delivered(false);
+        activity.observe_foreground_at(Some(43), now + Duration::from_secs(12));
         assert_eq!(activity.get(), 100);
-        activity.observe_foreground_at(Some(44), now + Duration::from_secs(60));
+        activity.observe_foreground_at(Some(44), now + window);
         assert!(activity.get() > 100);
-        activity.preserve_for_at(now, Duration::from_secs(60));
-        activity.record();
+        activity.preserve_for_at(now, window);
+        activity.input_delivered(true);
+        assert!(activity.received_input());
         activity.restore(100);
         activity.observe_foreground_at(Some(45), now + Duration::from_secs(12));
         assert!(activity.get() > 100);

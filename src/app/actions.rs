@@ -23,6 +23,7 @@ enum CompletionPolicy {
     Normal,
     Suppress,
     Detector { startup_screen: bool },
+    ProcessExit,
 }
 
 fn is_background_completion_transition(prev_state: AgentState, new_state: AgentState) -> bool {
@@ -1871,7 +1872,8 @@ impl AppState {
                 self.handle_pane_died(pane_id);
                 Vec::new()
             }
-            AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
+            AppEvent::ResumeInputDelivered { .. }
+            | AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
             AppEvent::UpdateReady {
                 version,
                 install_command,
@@ -1966,9 +1968,15 @@ impl AppState {
                     .update_terminal_state_with_completion_policy(
                         pane_id,
                         reading,
-                        CompletionPolicy::Detector {
-                            startup_screen: !process_exited
-                                && matches!(state, AgentState::Unknown | AgentState::Working),
+                        if process_exited {
+                            CompletionPolicy::ProcessExit
+                        } else {
+                            CompletionPolicy::Detector {
+                                startup_screen: matches!(
+                                    state,
+                                    AgentState::Unknown | AgentState::Working
+                                ),
+                            }
                         },
                         |terminal| {
                             Some(terminal.set_detected_state_with_screen_signals_at(
@@ -2307,8 +2315,8 @@ impl AppState {
         let previous_seen = pane.seen;
         let previous_reported_status = pane.agent_status();
         let now_unix = crate::pane::unix_now_secs();
-        let restoring = matches!(policy, CompletionPolicy::Detector { .. })
-            && pane.awaits_agent_status_resolution_at(now_unix);
+        let restoring = pane.awaits_agent_status_resolution_at(now_unix);
+        let settling = pane.is_resume_settling_at(now_unix);
         // Observe the spinner so an incidental reconciliation cannot mistake
         // it for new work. Explicit hook reports still settle immediately.
         let reading = if matches!(
@@ -2316,7 +2324,7 @@ impl AppState {
             CompletionPolicy::Detector {
                 startup_screen: true
             }
-        ) && pane.is_resume_settling_at(now_unix)
+        ) && settling
         {
             crate::events::StatusReading::Provisional
         } else {
@@ -2380,8 +2388,7 @@ impl AppState {
                 handoff_reading == crate::terminal::state::HandoffSequenceReading::Transition,
             )
         };
-        // A live handoff can prove a real transition from its sequence baseline.
-        let restoring = restoring && !handoff_transition;
+
         if completion_reset {
             self.pending_agent_notifications.remove(&pane_id);
             let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
@@ -2393,7 +2400,7 @@ impl AppState {
                     .effective_state_change
                     .as_ref()
                     .is_some_and(|change| change.previous_agent_label.is_none());
-            if !(restoring || reacquired && pane.holds_unread_restored_completion()) {
+            if !(reacquired && pane.holds_unread_restored_completion()) {
                 pane.seen = true;
                 pane.sync_delivery_snapshot();
             }
@@ -2422,9 +2429,27 @@ impl AppState {
         } else {
             false
         };
+        // A spinner is only an observation until classified. An idle hook
+        // can be the first verdict too. Exits and real handoff transitions
+        // carry independent evidence, and a blocker always needs attention.
+        let placeholder = restoring
+            && matches!(
+                reading,
+                crate::events::StatusReading::Provisional
+                    | crate::events::StatusReading::DisplayOnly
+            )
+            && !matches!(policy, CompletionPolicy::ProcessExit);
+        let startup_idle = restoring
+            && change.state == AgentState::Idle
+            && !matches!(policy, CompletionPolicy::ProcessExit)
+            && (settling
+                || (!handoff_transition
+                    && change.previous_state == AgentState::Working
+                    && previous_reported_status != crate::api::schema::AgentStatus::Working));
         let suppress_completion = debrief_quiet
             || preserve_handoff_sequences
-            || restoring
+            || placeholder
+            || startup_idle
             || matches!(policy, CompletionPolicy::Suppress)
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
         if change.previous_state != change.state && !preserve_handoff_sequences {
@@ -2444,7 +2469,7 @@ impl AppState {
             &change,
             suppress_completion,
             reading,
-            restoring,
+            placeholder,
         )?;
         let pane = self.workspaces[ws_idx].pane_state(pane_id)?;
         let (reported_status, reported_status_changed_at) = pane.agent_status_pair();
@@ -2502,7 +2527,7 @@ impl AppState {
             if suppress_completion {
                 CompletionPolicy::Suppress
             } else {
-                CompletionPolicy::Normal
+                CompletionPolicy::ProcessExit
             },
             |terminal| {
                 let agent = terminal.effective_known_agent().or(terminal.detected_agent);
@@ -2530,7 +2555,7 @@ impl AppState {
         change: &EffectiveStateChange,
         suppress_completion: bool,
         reading: crate::events::StatusReading,
-        restoring: bool,
+        placeholder: bool,
     ) -> Option<bool> {
         let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
         let suppress_active_tab_notifications =
@@ -2540,7 +2565,7 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
-        if restoring
+        if placeholder
             || (change.state == AgentState::Unknown && pane.holds_unread_restored_completion())
         {
             // Not activity: the pane has not been classified yet since it was
@@ -3980,6 +4005,7 @@ mod tests {
                 saw_other_status: false,
                 reported_through: None,
                 captured_pair_reported: true,
+                resume_settling: false,
             },
             now,
         );
@@ -5144,6 +5170,7 @@ mod tests {
                     saw_other_status: false,
                     reported_through: None,
                     captured_pair_reported: false,
+                    resume_settling: false,
                 },
                 now,
             );

@@ -223,22 +223,37 @@ impl App {
         changed
     }
 
-    /// Check delivery before the next detector reading. A queued prompt can
-    /// still be rejected, and attached clients bypass the API input handlers.
+    /// A detector or hook event can reach the queue before the delivery
+    /// wakeup. In either order, publish any work already visible at input.
     pub(super) fn reconcile_resume_input(&mut self, pane_id: crate::layout::PaneId) {
         let Some((ws, pane)) = self.find_pane(pane_id) else {
             return;
         };
-        if pane.is_resume_settling_at(crate::pane::unix_now_secs())
-            && self
+        let now = crate::pane::unix_now_secs();
+        if !pane.is_resume_settling_at(now)
+            || !self
                 .state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane_id)
                 .is_some_and(crate::terminal::TerminalRuntime::received_input)
         {
-            if let Some(pane) = self.state.workspaces[ws].pane_state_mut(pane_id) {
-                pane.clear_resume_settling();
-            }
+            return;
         }
+        let terminal_id = pane.attached_terminal_id.clone();
+        for pane in self
+            .state
+            .workspaces
+            .iter_mut()
+            .flat_map(|ws| &mut ws.tabs)
+            .flat_map(|tab| tab.panes.values_mut())
+            .filter(|pane| pane.attached_terminal_id == terminal_id)
+        {
+            pane.clear_resume_settling();
+            pane.seen = true;
+        }
+        let updates = self
+            .state
+            .resolve_agent_status_for_terminal_at(&terminal_id, now);
+        self.emit_agent_status_resolutions(updates);
     }
 
     fn fail_pending_agent_resume(
@@ -247,7 +262,11 @@ impl App {
         reason: String,
     ) {
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-            terminal.pending_agent_resume_plan = None;
+            let session = terminal.persisted_agent_session.take();
+            terminal.clear_agent_runtime_identity_after_respawn();
+            if let Some(session) = session {
+                terminal.set_persisted_agent_session(session);
+            }
             terminal.fail_restore(reason, None);
             terminal.revision = terminal.revision.saturating_add(1);
         }
@@ -353,6 +372,11 @@ impl App {
             return false;
         }
 
+        runtime.watch_resume_input(
+            pane_id,
+            self.event_tx.clone(),
+            crate::pane::AGENT_RESUME_SETTLE_DEADLINE_SECS,
+        );
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.pending_agent_resume_plan = None;
@@ -479,6 +503,11 @@ mod tests {
             Some(crate::detect::Agent::Pi),
             crate::detect::AgentState::Idle,
         );
+        term.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("session").unwrap(),
+        });
         term.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
             agent: "pi".into(),
             argv: long_running_test_argv(),
@@ -490,6 +519,158 @@ mod tests {
             crate::events::StatusReading::Provisional,
         );
         (app, id, terminal)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_notification_survives_blocker_verdict_and_live_handoff_exit() {
+        use crate::api::schema::AgentStatus;
+        use crate::app::state::ToastKind;
+        use crate::detect::{Agent, AgentState};
+        use crate::events::{AppEvent, StatusReading};
+        for exit in [false, true] {
+            let (mut app, id, terminal) = pending_app(if exit {
+                AgentStatus::Working
+            } else {
+                AgentStatus::Done
+            });
+            let state = &mut app.state;
+            state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+            state.toast_config.delay_seconds = 0;
+            let term = state.terminals.get_mut(&terminal).unwrap();
+            term.pending_agent_resume_plan = None;
+            if exit {
+                term.set_hook_authority_with_session_ref(
+                    "herdr:pi".into(),
+                    "pi".into(),
+                    AgentState::Working,
+                    None,
+                    None,
+                    Some(1),
+                )
+                .unwrap();
+                assert!(term.full_lifecycle_hook_authority_active());
+                let baseline = term.handoff_sequence_baseline();
+                term.restore_handoff_sequences(Some(1), None, Some(baseline));
+            }
+            let pane = state.workspaces[0].pane_state_mut(id).unwrap();
+            *pane = crate::pane::PaneState::restored(
+                terminal.clone(),
+                pane.agent_status(),
+                1000,
+                crate::pane::unix_now_secs(),
+            );
+            pane.seen = exit;
+            let update = state
+                .handle_app_event(AppEvent::StateChanged {
+                    pane_id: id,
+                    agent: Some(Agent::Pi),
+                    state: if exit {
+                        AgentState::Idle
+                    } else {
+                        AgentState::Blocked
+                    },
+                    visible_blocker: !exit,
+                    visible_working: false,
+                    process_exited: exit,
+                    observed_at: Instant::now(),
+                    reading: StatusReading::Verdict,
+                })
+                .pop()
+                .unwrap();
+            assert!(!update.suppress_completion);
+            assert_eq!(state.workspaces[0].pane_state(id).unwrap().seen, !exit);
+            assert_eq!(
+                state.terminals[&terminal]
+                    .last_agent_completion_seq
+                    .is_some(),
+                exit
+            );
+            assert_eq!(
+                state.toast.as_ref().map(|toast| toast.kind),
+                Some(if exit {
+                    ToastKind::Finished
+                } else {
+                    ToastKind::NeedsAttention
+                })
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_agent_resume_preserves_unread_only_for_the_original_agent() {
+        use crate::api::schema::AgentStatus;
+        use crate::detect::{Agent, AgentState};
+        use crate::events::{AppEvent, StatusReading};
+        for (captured, replacement) in [
+            (AgentStatus::Done, true),
+            (AgentStatus::Done, false),
+            (AgentStatus::Idle, false),
+        ] {
+            let (mut app, id, terminal) = pending_app(captured);
+            let state = &mut app.state;
+            state.workspaces[0]
+                .pane_state_mut(id)
+                .unwrap()
+                .arm_agent_resume_settle(crate::pane::unix_now_secs(), 90);
+            let event = |agent, state| AppEvent::StateChanged {
+                pane_id: id,
+                agent: Some(agent),
+                state,
+                visible_blocker: false,
+                visible_working: state == AgentState::Working,
+                process_exited: false,
+                observed_at: Instant::now(),
+                reading: StatusReading::Verdict,
+            };
+            state.handle_app_event(event(Agent::Pi, AgentState::Working));
+            if replacement {
+                state.handle_app_event(event(Agent::Codex, AgentState::Working));
+                assert!(state.workspaces[0].pane_state(id).unwrap().seen);
+                state.handle_app_event(event(Agent::Codex, AgentState::Idle));
+                assert_eq!(
+                    state.workspaces[0].pane_state(id).unwrap().agent_status(),
+                    AgentStatus::Idle
+                );
+                continue;
+            }
+            if captured == AgentStatus::Done {
+                let updates = state.handle_app_event(AppEvent::HookMetadataReported {
+                    pane_id: id,
+                    source: "custom:title".into(),
+                    agent_label: Some("pi".into()),
+                    applies_to_source: None,
+                    title: Some("Updated".into()),
+                    display_agent: None,
+                    state_labels: Default::default(),
+                    clear_title: false,
+                    clear_display_agent: false,
+                    clear_state_labels: false,
+                    seq: Some(1),
+                    ttl: None,
+                });
+                assert!(!updates.is_empty());
+                assert!(!state.workspaces[0].pane_state(id).unwrap().seen);
+                state.handle_app_event(event(Agent::Pi, AgentState::Idle));
+            } else {
+                state.handle_app_event(AppEvent::HookStateReported {
+                    pane_id: id,
+                    source: "herdr:pi".into(),
+                    agent_label: "pi".into(),
+                    state: AgentState::Idle,
+                    message: None,
+                    seq: Some(1),
+                    session_ref: None,
+                    cancelled: false,
+                });
+            }
+            let pane = state.workspaces[0].pane_state(id).unwrap();
+            assert!(!pane.awaits_agent_status_resolution());
+            assert_eq!(pane.agent_status_pair(), (captured, 1000));
+            assert_eq!(state.terminals[&terminal].last_agent_completion_seq, None);
+            assert!(state.pending_agent_notifications.is_empty() && state.toast.is_none());
+        }
     }
 
     #[cfg(unix)]
@@ -517,6 +698,16 @@ mod tests {
                 true,
             );
             assert!(!app.has_pending_agent_resumes());
+            assert_eq!(
+                app.state.workspaces[0]
+                    .pane_state(id)
+                    .unwrap()
+                    .agent_status(),
+                crate::api::schema::AgentStatus::Unknown
+            );
+            assert!(app.state.terminals[&terminal]
+                .effective_agent_label()
+                .is_none());
             assert!(!app.state.workspaces[0]
                 .pane_state(id)
                 .unwrap()

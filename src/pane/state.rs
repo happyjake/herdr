@@ -105,6 +105,8 @@ pub struct AgentStatusClaim {
     /// This writer kept the captured pair published throughout its window.
     /// Absent/false in legacy claims, whose window may have published newer pairs.
     pub captured_pair_reported: bool,
+    /// A live handoff continues the deferred launch under its original deadline.
+    pub resume_settling: bool,
 }
 
 /// Select the status fact while building a snapshot, before aggregation.
@@ -235,6 +237,7 @@ impl PaneState {
                 saw_other_status: false,
                 reported_through: None,
                 captured_pair_reported: true,
+                resume_settling: false,
             },
             now_unix,
         )
@@ -285,7 +288,7 @@ impl PaneState {
             captured: (claim.status, changed_at),
             restored_at: now_unix,
             resolve_by: Some(resolve_by),
-            resume_settling: false,
+            resume_settling: claim.resume_settling && claim.resolve_by.is_some(),
             saw_other_status: claim.saw_other_status,
         });
         let delivery_snapshot = std::sync::Arc::new(std::sync::Mutex::new(PaneDeliverySnapshot {
@@ -512,6 +515,7 @@ impl PaneState {
                 saw_other_status: window.saw_other_status,
                 reported_through: Some(self.reported_through),
                 captured_pair_reported: true,
+                resume_settling: window.resume_settling,
             },
             None => AgentStatusClaim {
                 status: self.agent_status,
@@ -520,6 +524,7 @@ impl PaneState {
                 saw_other_status: false,
                 reported_through: Some(self.reported_through),
                 captured_pair_reported: true,
+                resume_settling: false,
             },
         }
     }
@@ -622,6 +627,7 @@ mod tests {
                 saw_other_status: claim.saw_other_status,
                 reported_through: claim.reported_through,
                 captured_pair_reported: false,
+                resume_settling: false,
             },
             5_002,
         );
@@ -640,6 +646,7 @@ mod tests {
             saw_other_status: claim.saw_other_status,
             reported_through: claim.reported_through,
             captured_pair_reported: false,
+            resume_settling: false,
         }
     }
 
@@ -701,6 +708,7 @@ mod tests {
             saw_other_status: true,
             reported_through: Some(5_030),
             captured_pair_reported: false,
+            resume_settling: false,
         };
         for live in [AgentStatus::Working, AgentStatus::Unknown] {
             let mut pane = PaneState::restored_from(TerminalId::alloc(), claim, 5_014);
@@ -922,6 +930,7 @@ mod tests {
                     saw_other_status: trial % 2 == 0,
                     reported_through: Some(RESTORED_AT + (trial % 20)),
                     captured_pair_reported: true,
+                    resume_settling: false,
                 };
                 let mut pane = PaneState::restored_from(TerminalId::alloc(), claim, RESTORED_AT);
                 let start = if trial % 4 < 2 {
@@ -1062,6 +1071,7 @@ mod tests {
             saw_other_status: false,
             reported_through: Some(RESTORED_AT + 3),
             captured_pair_reported: true,
+            resume_settling: false,
         };
         let adopted = PaneState::restored_from(TerminalId::alloc(), ran_ahead, RESTORED_AT);
         assert!(adopted.awaits_agent_status_resolution());
@@ -1254,6 +1264,7 @@ mod tests {
                 saw_other_status: false,
                 reported_through: None,
                 captured_pair_reported: true,
+                resume_settling: false,
             },
             RESTORED_AT,
         );
@@ -1306,6 +1317,7 @@ mod tests {
             saw_other_status: false,
             reported_through: None,
             captured_pair_reported: true,
+            resume_settling: false,
         };
 
         let mut pane = PaneState::restored_from(TerminalId::alloc(), claim, RESTORED_AT);
@@ -1334,6 +1346,7 @@ mod tests {
             saw_other_status: false,
             reported_through: None,
             captured_pair_reported: true,
+            resume_settling: false,
         };
 
         let mut pane = PaneState::restored_from(TerminalId::alloc(), claim, RESTORED_AT);

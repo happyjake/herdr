@@ -4275,6 +4275,8 @@ mod tests {
             crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
                 80, 24, 0, b"", 2,
             );
+        runtime.watch_resume_input(pane_id, app.event_tx.clone(), 90);
+        app.state.active = None;
         app.state.insert_test_runtime(pane_id, runtime);
         app.state.workspaces[0]
             .pane_state_mut(pane_id)
@@ -4291,12 +4293,25 @@ mod tests {
             );
             assert!(response.contains("result"), "{response}");
             assert_eq!(rx.try_recv().unwrap().as_ref(), b"a");
-            publish_agent_state(
-                &mut app,
-                pane_id,
-                AgentState::Working,
-                crate::events::StatusReading::Verdict,
-            );
+            if preserve_activity {
+                publish_agent_state(
+                    &mut app,
+                    pane_id,
+                    AgentState::Working,
+                    crate::events::StatusReading::Verdict,
+                );
+            } else {
+                let delivery =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), app.event_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(matches!(
+                    delivery,
+                    crate::events::AppEvent::ResumeInputDelivered { .. }
+                ));
+                app.handle_internal_event(delivery);
+            }
             let pane = app.state.workspaces[0].pane_state(pane_id).unwrap();
             assert_eq!(pane.is_resume_settling_at(now), preserve_activity);
             assert_eq!(
@@ -4308,6 +4323,18 @@ mod tests {
                 }
             );
         }
+        publish_agent_state(
+            &mut app,
+            pane_id,
+            AgentState::Idle,
+            crate::events::StatusReading::Verdict,
+        );
+        let pane = app.state.workspaces[0].pane_state(pane_id).unwrap();
+        assert_eq!(pane.agent_status(), AgentStatus::Done);
+        assert!(pane.agent_status_changed_at() >= now);
+        assert!(app.state.terminals[&pane.attached_terminal_id]
+            .last_agent_completion_seq
+            .is_some());
     }
 
     #[tokio::test]

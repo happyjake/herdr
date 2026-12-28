@@ -586,6 +586,7 @@ fn restore_tab(
                 saw_other_status: p.agent_status_saw_other,
                 reported_through: p.agent_status_reported_through,
                 captured_pair_reported: p.agent_status_captured_pair_reported,
+                resume_settling: p.agent_status_resume_settling,
             })
         });
         // Whether a pane has something to wait for is decided by what the
@@ -612,9 +613,11 @@ fn restore_tab(
             // claim whose deadline passed is a verdict about time, and nobody
             // having seen the pane is not. Only the agent that completed can
             // still be unread: a pane handed over live, or one whose agent is
-            // resumed and starts idle. A pane that comes back as a plain shell
+            // queued for resume, even before its label is recognised. A plain shell
             // has nothing left to read.
-            let still_holds_the_agent = imported || terminal.state == AgentState::Idle;
+            let still_holds_the_agent = imported
+                || terminal.state == AgentState::Idle
+                || terminal.pending_agent_resume_plan.is_some();
             pane.seen = !still_holds_the_agent
                 || saved_agent_status_claim
                     .is_none_or(|claim| claim.status != crate::api::schema::AgentStatus::Done);
@@ -739,14 +742,18 @@ fn restore_tab(
             }
             // A previous launch's deadline cannot classify a runtime that
             // hasn't started yet. Legacy windows still need their rebase.
+            let hold = saved_agent_status_claim
+                .is_some_and(|claim| claim.resolve_by.is_none() || claim.resume_settling);
             let claim = saved_agent_status_claim.map(|mut claim| {
-                if claim.captured_pair_reported {
+                if hold && claim.captured_pair_reported {
                     claim.resolve_by = None;
                 }
                 claim
             });
             let mut pane = restored_pane_state(&terminal, false, claim);
-            pane.hold_for_agent_resume();
+            if hold {
+                pane.hold_for_agent_resume();
+            }
             panes.insert(*id, pane);
             terminals.push(terminal);
             continue;
@@ -886,10 +893,18 @@ fn restore_tab(
                 if let Some((state_change_seq, completion_seq, baseline)) = handoff_sequences {
                     terminal.restore_handoff_sequences(state_change_seq, completion_seq, baseline);
                 }
-                panes.insert(
-                    *id,
-                    restored_pane_state(&terminal, was_imported, saved_agent_status_claim),
-                );
+                let pane = restored_pane_state(&terminal, was_imported, saved_agent_status_claim);
+                let now = crate::pane::unix_now_secs();
+                if pane.is_resume_settling_at(now) {
+                    if let Some(due) = pane.agent_status_resolution_due_at() {
+                        runtime.watch_resume_input(
+                            *id,
+                            runtime_context.events.clone(),
+                            due.saturating_sub(now),
+                        );
+                    }
+                }
+                panes.insert(*id, pane);
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
             }
@@ -1800,6 +1815,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -1966,6 +1982,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: true,
                             flag: None,
                             flag_set_through: None,
@@ -2224,6 +2241,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -2355,6 +2373,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -2415,9 +2434,7 @@ mod tests {
         );
     }
 
-    /// Restores one pi pane whose session recorded `saved` at 1_000, with
-    /// agent resume on or off.
-    fn restore_pi_pane_saved_as(saved: &str, resume: bool) -> RestoredSession {
+    fn restore_pane_saved_as(saved: &str, resume: bool, custom: bool) -> RestoredSession {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -2446,14 +2463,22 @@ mod tests {
                             label: None,
                             agent_name: None,
                             managed_agent_kind: None,
-                            agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
-                                source: "herdr:pi".into(),
-                                agent: "pi".into(),
-                                kind: crate::agent_resume::AgentSessionRefKind::Path,
-                                value: test_session_path("pi-session.jsonl"),
-                                record_path: None,
+                            agent_session: (!custom).then(|| {
+                                super::super::snapshot::PaneAgentSessionSnapshot {
+                                    source: "herdr:pi".into(),
+                                    agent: "pi".into(),
+                                    kind: crate::agent_resume::AgentSessionRefKind::Path,
+                                    value: test_session_path("pi-session.jsonl"),
+                                    record_path: None,
+                                }
                             }),
-                            agent_resume: None,
+                            agent_resume: custom.then(|| {
+                                super::super::snapshot::PaneAgentResumeSnapshot {
+                                    source: "custom:worker".into(),
+                                    agent: "custom-worker".into(),
+                                    argv: vec!["custom-worker".into(), "resume".into()],
+                                }
+                            }),
                             launch_argv: None,
                             launched_as_command: None,
                             agent_status: Some(saved.into()),
@@ -2462,6 +2487,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -2498,6 +2524,23 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn restore_custom_worker_preserves_unread_completion_without_preseed() {
+        use crate::api::schema::AgentStatus;
+        let (mut workspaces, terminals, _) = restore_pane_saved_as("done", true, true);
+        let terminal = terminals.values().next().unwrap();
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        assert_eq!(terminal.state, AgentState::Unknown);
+        let id = workspaces[0].tabs[0].root_pane;
+        let pane = workspaces[0].pane_state_mut(id).unwrap();
+        assert!(!pane.seen);
+        pane.resolve_agent_status_at(
+            crate::app::api_helpers::pane_agent_status(AgentState::Idle, pane.seen),
+            crate::pane::unix_now_secs(),
+        );
+        assert_eq!(pane.agent_status_pair(), (AgentStatus::Done, 1000));
+    }
+
     /// A restart resumes the agent and pre-seeds it idle. Whether that idle
     /// reads as done is what the session knew: a completion nobody had seen
     /// stays unread, and anything else restores as seen.
@@ -2510,7 +2553,7 @@ mod tests {
             ("idle", true, AgentStatus::Idle),
             ("working", true, AgentStatus::Idle),
         ] {
-            let (mut workspaces, terminals, _runtimes) = restore_pi_pane_saved_as(saved, true);
+            let (mut workspaces, terminals, _runtimes) = restore_pane_saved_as(saved, true, false);
 
             let terminal = terminals.values().next().expect("restored terminal");
             assert_eq!(terminal.state, AgentState::Idle, "{saved}: resumed idle");
@@ -2535,7 +2578,7 @@ mod tests {
     /// later read as done the moment it is first seen idle.
     #[tokio::test]
     async fn restore_marks_a_done_pane_seen_when_it_comes_back_as_a_shell() {
-        let (workspaces, terminals, _runtimes) = restore_pi_pane_saved_as("done", false);
+        let (workspaces, terminals, _runtimes) = restore_pane_saved_as("done", false, false);
 
         let terminal = terminals.values().next().expect("restored terminal");
         assert_eq!(terminal.state, AgentState::Unknown, "not resumed");
@@ -2708,6 +2751,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -2847,6 +2891,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -2951,6 +2996,7 @@ mod tests {
                             agent_status_saw_other: true,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3051,6 +3097,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3071,12 +3118,10 @@ mod tests {
             sidebar_section_split: None,
             collapsed_space_keys: Default::default(),
         };
-        for reported in [true, false] {
-            snapshot.workspaces[0].tabs[0]
-                .panes
-                .get_mut(&0)
-                .unwrap()
-                .agent_status_captured_pair_reported = reported;
+        for (reported, settling) in [(true, true), (true, false), (false, false)] {
+            let saved = snapshot.workspaces[0].tabs[0].panes.get_mut(&0).unwrap();
+            saved.agent_status_captured_pair_reported = reported;
+            saved.agent_status_resume_settling = settling;
             let before = crate::pane::unix_now_secs();
             let (events, _event_rx) = mpsc::channel(4);
 
@@ -3097,7 +3142,7 @@ mod tests {
             let workspace = workspaces.first().expect("restored workspace");
             let pane_id = workspace.tabs[0].root_pane;
             let pane = workspace.pane_state(pane_id).expect("restored pane");
-            if reported {
+            if settling {
                 assert!(pane.awaits_agent_status_resolution());
                 assert_eq!(pane.agent_status_resolution_due_at(), None);
                 assert_eq!(
@@ -3105,7 +3150,7 @@ mod tests {
                     (crate::api::schema::AgentStatus::Idle, 1_000)
                 );
             } else {
-                // An expired legacy claim may already have published a newer pair.
+                // An expired ordinary claim may already have published a newer pair.
                 assert!(!pane.awaits_agent_status_resolution());
                 assert!(pane.agent_status_changed_at() >= before);
             }
@@ -3152,6 +3197,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3245,6 +3291,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3340,6 +3387,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3362,7 +3410,7 @@ mod tests {
         };
         let (events, _event_rx) = mpsc::channel(4);
 
-        let (workspaces, terminals, _runtimes) = restore(
+        let (mut workspaces, terminals, _runtimes) = restore(
             &snapshot,
             None,
             24,
@@ -3376,6 +3424,12 @@ mod tests {
             Arc::new(RenderSignal::new()),
         );
 
+        let now = crate::pane::unix_now_secs();
+        let id = workspaces[0].tabs[0].root_pane;
+        workspaces[0]
+            .pane_state_mut(id)
+            .unwrap()
+            .arm_agent_resume_settle(now, 90);
         // Hand off again before anything classified the pane.
         let recaptured = super::super::snapshot::capture(
             &workspaces,
@@ -3390,6 +3444,25 @@ mod tests {
             .next()
             .expect("recaptured pane");
 
+        assert!(pane_snapshot.agent_status_resume_settling);
+        assert_eq!(pane_snapshot.agent_status_resolve_by, Some(now + 90));
+        let (events, _rx) = mpsc::channel(4);
+        let (second, _, _) = restore(
+            &recaptured,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let pane = second[0].pane_state(second[0].tabs[0].root_pane).unwrap();
+        assert!(pane.is_resume_settling_at(now + 60));
+        assert_eq!(pane.agent_status_resolution_due_at(), Some(now + 90));
         assert_eq!(pane_snapshot.agent_status.as_deref(), Some("working"));
         assert_eq!(
             pane_snapshot.agent_status_changed_at,
@@ -3438,6 +3511,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -3536,6 +3610,7 @@ mod tests {
                                 agent_status_saw_other: false,
                                 agent_status_reported_through: None,
                                 agent_status_captured_pair_reported: true,
+                                agent_status_resume_settling: false,
                                 pinned: false,
                                 flag: None,
                                 flag_set_through: None,
@@ -3567,6 +3642,7 @@ mod tests {
                                 agent_status_saw_other: false,
                                 agent_status_reported_through: None,
                                 agent_status_captured_pair_reported: true,
+                                agent_status_resume_settling: false,
                                 pinned: false,
                                 flag: None,
                                 flag_set_through: None,
@@ -3640,6 +3716,7 @@ mod tests {
                     agent_status_saw_other: false,
                     agent_status_reported_through: None,
                     agent_status_captured_pair_reported: true,
+                    agent_status_resume_settling: false,
                     pinned: false,
                     flag: None,
                     flag_set_through: None,
@@ -3676,6 +3753,7 @@ mod tests {
             agent_status_saw_other: false,
             agent_status_reported_through: None,
             agent_status_captured_pair_reported: true,
+            agent_status_resume_settling: false,
             pinned: false,
             flag: None,
             flag_set_through: None,
@@ -3848,6 +3926,7 @@ mod tests {
                             agent_status_saw_other: false,
                             agent_status_reported_through: None,
                             agent_status_captured_pair_reported: true,
+                            agent_status_resume_settling: false,
                             pinned: false,
                             flag: None,
                             flag_set_through: None,
@@ -4616,6 +4695,7 @@ mod tests {
                 agent_status_saw_other: false,
                 agent_status_reported_through: None,
                 agent_status_captured_pair_reported: true,
+                agent_status_resume_settling: false,
                 pinned: false,
                 flag: None,
                 flag_set_through: None,

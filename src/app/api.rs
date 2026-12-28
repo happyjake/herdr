@@ -602,7 +602,10 @@ impl App {
             None
         };
         let previous_toast = self.state.toast.clone();
-        if let AppEvent::StateChanged { pane_id, .. } = &ev {
+        if let AppEvent::StateChanged { pane_id, .. }
+        | AppEvent::HookStateReported { pane_id, .. }
+        | AppEvent::ResumeInputDelivered { pane_id } = &ev
+        {
             self.reconcile_resume_input(*pane_id);
         }
         let mut pane_updates = self.state.handle_app_event(ev);

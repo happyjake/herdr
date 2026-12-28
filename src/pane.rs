@@ -4342,6 +4342,10 @@ impl PaneRuntime {
         self.input_activity.seq()
     }
 
+    pub(crate) fn watch_first_input(&self, tx: tokio::sync::oneshot::Sender<()>) {
+        self.input_activity.watch_first_input(tx);
+    }
+
     pub(crate) fn received_input(&self) -> bool {
         self.input_activity.received_input()
     }
