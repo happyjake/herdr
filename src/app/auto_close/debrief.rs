@@ -53,6 +53,19 @@ pub(crate) enum Phase {
 }
 
 impl Debrief {
+    fn outcome_event(&self, pane: &str) -> Event {
+        Event::DebriefOutcome {
+            pane: pane.into(),
+            state: self.clone(),
+            outcome: self.finished.clone().unwrap_or(CloseDebrief {
+                outcome: DebriefOutcome::Abandoned,
+                memories: None,
+                skill_version: None,
+            }),
+            at: logbook::now_ms(),
+        }
+    }
+
     pub(super) fn note_uptake(&mut self) {
         self.had_uptake |= self.finished.is_some()
             || matches!(
@@ -125,8 +138,10 @@ pub(super) fn superseded(pane: &PaneSnapshot, state: &Debrief) -> bool {
         return false;
     }
     // A missing session alone is normal during reacquisition and after /quit.
-    pane.input_at != state.input_at
-        || ((pane.ended || pane.restore_failed) && pane.agent.is_none() && state.finished.is_none())
+    pane.input_at > state.input_at
+        || ((pane.restore_failed || (pane.ended && pane.bare_prompt))
+            && pane.agent.is_none()
+            && state.finished.is_none())
         || pane
             .agent
             .as_deref()
@@ -141,7 +156,8 @@ pub(super) fn superseded(pane: &PaneSnapshot, state: &Debrief) -> bool {
 pub(super) fn quit_exit(pane: &PaneSnapshot, state: &Debrief) -> bool {
     pane.ended
         && pane.agent.is_none()
-        && pane.input_at == state.input_at
+        && (pane.bare_prompt || pane.restore_failed)
+        && pane.input_at <= state.input_at
         && (state.finished.is_some()
             || matches!(
                 state.phase,
@@ -150,16 +166,25 @@ pub(super) fn quit_exit(pane: &PaneSnapshot, state: &Debrief) -> bool {
 }
 
 pub(super) fn protected(pane: &PaneSnapshot, state: &Debrief) -> bool {
+    // Session metadata can arrive after a restart. Only an inactive attempt
+    // on the same settled agent may tolerate a missing side of the comparison.
+    let missing_session = !state.active()
+        && pane.has_runtime
+        && !pane.restoring
+        && pane.agent.as_deref() == Some(&state.agent)
+        && (pane.session.is_none() || state.session.is_none());
     pane.pinned
         || pane.flagged
         || pane.desk_focused
         || pane.group_refusal
-        || pane.input_at != state.input_at
+        || pane.input_at > state.input_at
         || pane
             .agent
             .as_ref()
             .is_some_and(|agent| agent != &state.agent)
-        || (pane.session != state.session && !(quit_exit(pane, state) && pane.session.is_none()))
+        || (pane.session != state.session
+            && !missing_session
+            && !(quit_exit(pane, state) && pane.session.is_none()))
 }
 
 /// Project the next phase without consuming an attempt or writing history.
@@ -321,15 +346,19 @@ fn reply_text(bytes: &[u8], rows: u16, cols: u16) -> String {
 
 impl App {
     pub(crate) fn observe_debrief_status(&mut self, pane: &str, status: AgentStatus) {
-        let Some(state) = self
-            .auto_close
-            .debriefs
-            .get(pane)
-            .cloned()
-            .filter(Debrief::active)
-        else {
+        let Some(state) = self.auto_close.debriefs.get(pane) else {
             return;
         };
+        if !state.active() {
+            if status == AgentStatus::Working
+                && !state.had_uptake
+                && matches!(state.phase, Phase::Aborted { .. })
+            {
+                self.record_late_uptake(pane);
+            }
+            return;
+        }
+        let state = state.clone();
         let unresolved = self
             .parse_current_public_pane_id(pane)
             .and_then(|(ws, id)| self.state.workspaces.get(ws)?.pane_state(id))
@@ -378,6 +407,71 @@ impl App {
         }
     }
 
+    // A pin can abort an attempt while the agent is still accepting its
+    // prompt. Remember the work without reactivating the attempt.
+    fn record_late_uptake(&mut self, pane: &str) {
+        let Some((ws, id)) = self.parse_current_public_pane_id(pane) else {
+            return;
+        };
+        let Some((runtime, _)) = self.lookup_runtime(ws, id) else {
+            return;
+        };
+        let Some(view) = self.state.workspaces[ws].pane_state(id) else {
+            return;
+        };
+        let Some(terminal) = self.state.terminals.get(&view.attached_terminal_id) else {
+            return;
+        };
+        let state = &self.auto_close.debriefs[pane];
+        if view.awaits_agent_status_resolution_at(crate::pane::unix_now_secs())
+            || runtime.input_or_command_at() > state.input_at
+            || terminal.effective_agent_label() != Some(&state.agent)
+            || self
+                .state
+                .logbook_key(id)
+                .zip(state.session.as_ref())
+                .is_some_and(|(live, saved)| live.agent != saved.agent || live.value != saved.id)
+        {
+            return;
+        }
+        if let Some(state) = self.auto_close.debriefs.get_mut(pane) {
+            state.had_uptake = true;
+            self.state
+                .enqueue_logbook_events([state.outcome_event(pane)]);
+            self.flush_logbook();
+        }
+    }
+
+    pub(super) fn recover_debriefs(&mut self, panes: &[PaneSnapshot], current: &Plan) {
+        for pane in panes {
+            let Some(phase) = pane
+                .debrief
+                .as_ref()
+                .and_then(|state| recovery(pane, state, logbook::now_ms()))
+            else {
+                continue;
+            };
+            if !current.candidates.iter().any(|candidate| {
+                candidate.pane_id == pane.pane_id && candidate.kind == Kind::Dormant
+            }) {
+                continue;
+            }
+            if matches!(phase, Phase::QuitRetry { .. })
+                && (self.auto_close.debriefs.values().any(Debrief::active)
+                    || self.auto_close.delivery.is_some()
+                    || self.auto_close.submission.is_some())
+            {
+                continue;
+            }
+            if let Some(state) = self.auto_close.debriefs.get_mut(&pane.pane_id) {
+                if state.session.is_none() {
+                    state.session.clone_from(&pane.session);
+                }
+            }
+            self.record_debrief_phase(&pane.pane_id, phase);
+        }
+    }
+
     pub(super) fn record_debrief_phase(&mut self, pane: &str, mut phase: Phase) {
         let pending = self
             .auto_close
@@ -404,6 +498,7 @@ impl App {
         if matches!(state.phase, Phase::Aborted { .. }) {
             state.delivery_abort = None;
         }
+        self.auto_close.close_probe_after.remove(pane);
         state.phase = phase;
         state.note_uptake();
         let event = if state.active() && !matches!(state.phase, Phase::Waiting { .. }) {
@@ -413,16 +508,7 @@ impl App {
                 at: logbook::now_ms(),
             }
         } else {
-            Event::DebriefOutcome {
-                pane: pane.into(),
-                state: state.clone(),
-                outcome: state.finished.clone().unwrap_or(CloseDebrief {
-                    outcome: DebriefOutcome::Abandoned,
-                    memories: None,
-                    skill_version: None,
-                }),
-                at: logbook::now_ms(),
-            }
+            state.outcome_event(pane)
         };
         let quiet = state.active() && state.delivery_abort.is_none();
         let retaining_output = state.active() && state.finished.is_none();
@@ -677,6 +763,11 @@ impl App {
             let Some(state) = self.auto_close.debriefs.get(&pane.pane_id) else {
                 continue;
             };
+            // The session can disappear before the process probe confirms
+            // the return to a prompt. Keep the slot until that answer arrives.
+            if pane.ended && pane.agent.is_none() && !pane.probe_ready && state.finished.is_some() {
+                continue;
+            }
             if protected(pane, state) {
                 self.record_debrief_phase(
                     &pane.pane_id,

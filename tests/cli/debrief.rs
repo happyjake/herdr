@@ -197,13 +197,10 @@ stty -echo
     }
 
     fn restart_with_resume(&mut self) {
-        self.request(
-            "pane.report_agent",
-            json!({
-                "pane_id":self.pane,"source":"custom:debrief-test","agent":"claude",
-                "state":"idle","seq":1000,"resume_argv":["sh",self.base.join("claude")]
-            }),
-        );
+        self.fixture_input("fixture:save-resume", true);
+        let saved = self.base.join("resume-saved");
+        crate::support::wait_for_file(&saved, Duration::from_secs(5));
+        fs::remove_file(saved).unwrap();
         fs::remove_file(self.base.join("ready")).unwrap();
         self.restart();
         crate::support::wait_for_file(&self.base.join("ready"), Duration::from_secs(10));
@@ -355,6 +352,26 @@ fn scripted_agent() {
             while !base.join("unblock-input").exists() {
                 thread::sleep(Duration::from_millis(20));
             }
+            continue;
+        }
+        if line == "fixture:save-resume" {
+            let response = send_request(
+                &socket,
+                &json!({
+                    "id":"resume","method":"pane.report_agent","params":{
+                        "pane_id":pane,"source":source,"agent":agent,
+                        "state":"idle","seq":1000,"agent_session_id":"scripted-session",
+                        "resume_argv":["sh",base.join(&agent)]
+                    }
+                })
+                .to_string(),
+            );
+            assert!(response.get("error").is_none(), "{response}");
+            fs::write(base.join("resume-saved"), "ready").unwrap();
+            continue;
+        }
+        if line == "fixture:working" {
+            report("working");
             continue;
         }
         if line == "fixture:idle" {
@@ -653,6 +670,34 @@ fn debrief_after_uptake_waits_for_real_input_before_a_fresh_attempt() {
 }
 
 #[test]
+fn debrief_late_uptake_while_aborted_prevents_another_prompt() {
+    let session = Session::new("claude");
+    session.mode("no-uptake");
+    session.enable("claude", "");
+    crate::support::wait_for_file(&session.base.join("received"), Duration::from_secs(10));
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":true}),
+    );
+    session.wait_phase("aborted", "pane-changed");
+    session.fixture_input("fixture:working", true);
+    session.wait_status("working");
+    session.fixture_input("fixture:idle", true);
+    session.wait_status("done");
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":false}),
+    );
+    session.wait_phase("waiting", "pane-changed");
+    assert!(session
+        .logbook()
+        .iter()
+        .any(|event| event["state"]["phase"]["phase"] == "aborted"
+            && event["state"]["had_uptake"] == true));
+    assert_eq!(session.sent(), 1);
+}
+
+#[test]
 fn debrief_unpin_after_abort_retries_before_uptake() {
     let session = Session::new("claude");
     session.mode("no-uptake");
@@ -679,19 +724,40 @@ fn debrief_unpin_after_abort_retries_before_uptake() {
 
 #[test]
 fn debrief_limit_survives_cold_resume_until_fresh_input_starts_a_new_age() {
-    let mut session = Session::new("claude");
+    let mut session = Session::new("pi");
     session.mode("limit");
     session.configure(
         &session
-            .config("claude", "")
+            .config("pi", "")
             .replace("limit_secs = 30", "limit_secs = 2"),
     );
     session.wait_phase("waiting", "limit");
     session.wait_status("idle");
     assert_eq!(session.sent(), 3);
+    let identity = json!({"agent":"pi","id":"scripted-session"});
+    assert!(session
+        .logbook()
+        .iter()
+        .any(|line| line["state"]["phase"]["reason"] == "limit"
+            && line["state"]["session"] == identity));
     let before = session.pane();
     session.mode("normal");
     session.restart_with_resume();
+    // Replay seeds the waiting count. Require a pass to remove the pinned
+    // pane and a later pass to count the same exhausted attempt again.
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":true}),
+    );
+    assert!(wait_until(
+        Duration::from_secs(8),
+        Duration::from_millis(100),
+        || { session.request("ping", json!({}))["auto_close"]["waiting"] == 0 }
+    ));
+    session.request(
+        "pane.set_pinned",
+        json!({"pane_id":session.pane,"pinned":false}),
+    );
     let plan = || session.request("auto_close.plan", json!({}))["plan"].clone();
     assert!(
         wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
@@ -718,7 +784,7 @@ fn debrief_limit_survives_cold_resume_until_fresh_input_starts_a_new_age() {
 
     session.configure(
         &session
-            .config("claude", "")
+            .config("pi", "")
             .replace("dormant_age_secs = 0", "dormant_age_secs = 6"),
     );
     session.fixture_input("fixture:idle", false);
@@ -747,6 +813,7 @@ fn debrief_limit_survives_cold_resume_until_fresh_input_starts_a_new_age() {
         .rev()
         .find(|line| line["type"] == "debrief_sent")
         .unwrap();
+    assert_eq!(last["state"]["session"], identity);
     assert_eq!(last["state"]["attempt"], 1);
     assert!(last["state"]["age_secs"].as_u64().unwrap() >= 6);
 }
@@ -1291,7 +1358,7 @@ fn debrief_runs_one_at_a_time_and_releases_the_slot_after_close() {
     let first_close = lines
         .iter()
         .find(|line| line["type"] == "pane_closed" && line["pane"] == session.pane)
-        .unwrap();
+        .unwrap_or_else(|| panic!("missing first close: {lines:?}"));
     let second_sent = lines
         .iter()
         .find(|line| line["type"] == "debrief_sent" && line["pane"] == second)

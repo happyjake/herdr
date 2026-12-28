@@ -265,6 +265,7 @@ impl PaneSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReportKey {
     reason: String,
+    finished: bool,
     since: u64,
     session: Option<CloseSession>,
 }
@@ -445,10 +446,11 @@ fn decide(
         }
     }
     if pane.awaiting_restore()
-        && pane.debrief.as_ref().is_none_or(|state| {
-            matches!(state.phase, Phase::Retry { .. } | Phase::Aborted { .. })
-                || state.finished.is_some()
-        })
+        && (!config.debrief
+            || pane.debrief.as_ref().is_none_or(|state| {
+                matches!(state.phase, Phase::Retry { .. } | Phase::Aborted { .. })
+                    || state.finished.is_some()
+            }))
     {
         return Err("restore-window");
     }
@@ -471,6 +473,9 @@ fn decide(
         return Err("open-kin");
     }
     if let Some(state) = &pane.debrief {
+        if pane.ended && pane.agent.is_none() && !pane.bare_prompt && !pane.restore_failed {
+            return Err("not-bare-prompt");
+        }
         if debrief::protected(pane, state) {
             return Err("debrief-pane-changed");
         }
@@ -502,6 +507,9 @@ fn decide(
             Phase::Retry { .. } => (Action::Close, None),
             _ => (Action::Wait, Some("debrief-in-progress".into())),
         };
+        if action == Action::Close && pane.awaiting_restore() {
+            return Err("restore-window");
+        }
         if action == Action::Close && pane.agent.is_some() && pane.status == AgentStatus::Unknown {
             return Err("unknown");
         }
@@ -925,6 +933,7 @@ impl App {
                 reason,
                 age_secs,
                 session,
+                debrief,
                 at,
                 ..
             } => {
@@ -932,6 +941,9 @@ impl App {
                     pane,
                     ReportKey {
                         reason,
+                        finished: debrief.is_some_and(|result| {
+                            result.outcome == crate::api::schema::DebriefOutcome::Finished
+                        }),
                         since: (at / 1000).saturating_sub(age_secs),
                         session,
                     },
@@ -1291,6 +1303,7 @@ impl App {
         reason: Option<&str>,
         age_secs: Option<u64>,
     ) {
+        self.auto_close.close_probe_after.remove(pane_id);
         self.auto_close.reported.remove(pane_id);
         self.auto_close.refused.remove(pane_id);
         if by == CloseBy::Desk
@@ -1397,15 +1410,7 @@ impl App {
         });
         let mut closed_any = false;
         if self.auto_close.config.mode == Mode::Close {
-            for pane in &panes {
-                if let Some(phase) = pane
-                    .debrief
-                    .as_ref()
-                    .and_then(|state| debrief::recovery(pane, state, logbook::now_ms()))
-                {
-                    self.record_debrief_phase(&pane.pane_id, phase);
-                }
-            }
+            self.recover_debriefs(&panes, &current);
             let mut attempted = HashSet::new();
             let mut still_refused = HashSet::new();
             loop {
@@ -1516,44 +1521,7 @@ impl App {
             history.waiting = public_waiting;
         }
         if self.auto_close.config.mode == Mode::Report {
-            for candidate in &result.candidates {
-                let Some(pane) = panes.iter().find(|pane| pane.pane_id == candidate.pane_id) else {
-                    continue;
-                };
-                if pane.private {
-                    continue;
-                }
-                let key = ReportKey {
-                    reason: candidate.reason.clone(),
-                    since: at.saturating_sub(candidate.age_secs),
-                    session: pane.session.clone(),
-                };
-                if self.auto_close.reported.get(&pane.pane_id) == Some(&key) {
-                    continue;
-                }
-                let at = logbook::now_ms();
-                self.state.enqueue_logbook_events([Event::WouldClose {
-                    pane: pane.pane_id.clone(),
-                    by: CloseBy::Desk,
-                    reason: key.reason.clone(),
-                    age_secs: (at / 1000).saturating_sub(key.since),
-                    debrief: (candidate.action == Action::Close).then_some(logbook::CloseDebrief {
-                        outcome: crate::api::schema::DebriefOutcome::Skipped,
-                        memories: None,
-                        skill_version: None,
-                    }),
-                    session: key.session.clone(),
-                    at,
-                }]);
-                self.auto_close.reported.insert(pane.pane_id.clone(), key);
-                self.auto_close
-                    .status
-                    .0
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .reports
-                    .push_back(at);
-            }
+            self.report_auto_close_candidates(&result, &panes, at);
             self.flush_logbook();
         } else if self.auto_close.config.mode == Mode::Close {
             for candidate in &result.candidates {
@@ -1626,6 +1594,62 @@ impl App {
         self.auto_close.pass_deadline = self.auto_close.deadline;
         self.schedule_debrief_tick(monotonic);
         closed_any
+    }
+
+    fn report_auto_close_candidates(&mut self, result: &Plan, panes: &[PaneSnapshot], at: u64) {
+        for candidate in &result.candidates {
+            let Some(pane) = panes.iter().find(|pane| pane.pane_id == candidate.pane_id) else {
+                continue;
+            };
+            if pane.private {
+                continue;
+            }
+            let finished = pane
+                .debrief
+                .as_ref()
+                .filter(|state| candidate.action == Action::Close && state.finished.is_some());
+            let key = ReportKey {
+                finished: finished.is_some(),
+                reason: candidate.reason.clone(),
+                since: pane.debrief.as_ref().map_or_else(
+                    || at.saturating_sub(candidate.age_secs),
+                    |state| state.input_at,
+                ),
+                session: pane
+                    .session
+                    .clone()
+                    .or_else(|| finished.and_then(|state| state.session.clone())),
+            };
+            if self.auto_close.reported.get(&pane.pane_id) == Some(&key) {
+                continue;
+            }
+            let at = logbook::now_ms();
+            self.state.enqueue_logbook_events([Event::WouldClose {
+                pane: pane.pane_id.clone(),
+                by: CloseBy::Desk,
+                reason: key.reason.clone(),
+                age_secs: (at / 1000).saturating_sub(key.since),
+                debrief: (candidate.action == Action::Close).then(|| {
+                    finished.and_then(|state| state.finished.clone()).unwrap_or(
+                        logbook::CloseDebrief {
+                            outcome: crate::api::schema::DebriefOutcome::Skipped,
+                            memories: None,
+                            skill_version: None,
+                        },
+                    )
+                }),
+                session: key.session.clone(),
+                at,
+            }]);
+            self.auto_close.reported.insert(pane.pane_id.clone(), key);
+            self.auto_close
+                .status
+                .0
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .reports
+                .push_back(at);
+        }
     }
 
     fn schedule_debrief_tick(&mut self, now: Instant) {
@@ -1778,6 +1802,13 @@ mod tests {
                 Err("restore-window")
             );
             pane.restoring = false;
+            pane.bare_prompt = false;
+            assert!(!debrief::quit_exit(&pane, &state));
+            assert_eq!(
+                decide(&pane, &[], &Config::default(), 300),
+                Err("not-bare-prompt")
+            );
+            pane.bare_prompt = true;
             let candidate = decide(&pane, &[], &Config::default(), 300).unwrap();
             assert_eq!(
                 (candidate.kind, candidate.action),
@@ -1787,6 +1818,216 @@ mod tests {
             assert!(debrief::superseded(&pane, &state));
             pane.input_at -= 1;
         }
+    }
+
+    fn debrief_app() -> App {
+        let (_, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        )
+    }
+
+    fn finished_abort() -> Debrief {
+        Debrief {
+            finished: Some(logbook::CloseDebrief {
+                outcome: crate::api::schema::DebriefOutcome::Finished,
+                memories: Some(2),
+                skill_version: Some("v1".into()),
+            }),
+            ..aborted()
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_close_failed_pending_agent_resume_supersedes_the_old_attempt() {
+        let mut app = debrief_app();
+        let now = crate::pane::unix_now_secs();
+        let mut ws = crate::workspace::Workspace::test_new("restored");
+        let id = ws.tabs[0].root_pane;
+        let terminal_id = ws.terminal_id(id).unwrap().clone();
+        let pane = ws.pane_state_mut(id).unwrap();
+        *pane = crate::pane::PaneState::restored(terminal_id.clone(), AgentStatus::Idle, 100, now);
+        pane.hold_for_agent_resume();
+        app.state.workspaces.push(ws);
+        app.state.ensure_test_terminals();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.input_or_command_at = 100;
+        terminal.set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Idle,
+        );
+        terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "pi".into(),
+            argv: vec![],
+            dedupe_key: "session".into(),
+        });
+        let public = app.public_pane_id(0, id).unwrap();
+        app.auto_close.debriefs.insert(public.clone(), aborted());
+        assert!(app.auto_close_snapshot(now)[0].debrief.is_some());
+        assert!(app.start_pending_agent_resume_for_terminal(&terminal_id, 24, 80, true));
+        let failed = app.auto_close_snapshot(now);
+        assert!(failed[0].restore_failed && failed[0].agent.is_none());
+        assert!(failed[0].debrief.is_none());
+        app.finish_auto_close_pass(Plan::default(), &failed, now, Instant::now());
+        assert!(!app.auto_close.debriefs.contains_key(&public));
+    }
+
+    #[test]
+    fn auto_close_waiting_survives_stale_activity_and_unconfirmed_exit() {
+        let mut pane = shell();
+        pane.status = AgentStatus::Idle;
+        pane.agent = Some("pi".into());
+        pane.input_at = 90;
+        let state = Debrief {
+            phase: Phase::Waiting {
+                reason: "limit".into(),
+            },
+            attempt: 3,
+            ..aborted()
+        };
+        pane.debrief = Some(state.clone());
+        assert!(!debrief::superseded(&pane, &state));
+        assert!(!debrief::protected(&pane, &state));
+        pane.restoring = true;
+        let config = Config {
+            debrief: false,
+            ..Config::default()
+        };
+        assert_eq!(decide(&pane, &[], &config, 300), Err("restore-window"));
+        assert_eq!(
+            decide(&pane, &[], &Config::default(), 300).unwrap().action,
+            Action::Wait
+        );
+        pane.restoring = false;
+        pane.agent = None;
+        pane.ended = true;
+        pane.bare_prompt = false;
+        assert!(!debrief::superseded(&pane, &state));
+        pane.bare_prompt = true;
+        assert!(debrief::superseded(&pane, &state));
+    }
+
+    #[test]
+    fn auto_close_recovery_adopts_available_sessions_and_keeps_active_checks_strict() {
+        let session = CloseSession {
+            agent: "pi".into(),
+            id: "session".into(),
+        };
+        for known in [true, false] {
+            let mut app = debrief_app();
+            let mut pane = shell();
+            pane.status = AgentStatus::Idle;
+            pane.agent = Some("pi".into());
+            pane.session = (!known).then(|| session.clone());
+            let mut state = aborted();
+            state.session = known.then(|| session.clone());
+            pane.debrief = Some(state.clone());
+            app.auto_close
+                .debriefs
+                .insert(pane.pane_id.clone(), state.clone());
+            let panes = std::slice::from_ref(&pane);
+            app.recover_debriefs(panes, &plan(panes, &Config::default(), 300));
+            let recovered = &app.auto_close.debriefs[&pane.pane_id];
+            assert!(matches!(recovered.phase, Phase::Retry { .. }));
+            assert_eq!(recovered.session.as_ref(), Some(&session));
+            state.phase = Phase::Running { at: 0 };
+            assert!(debrief::protected(&pane, &state));
+        }
+    }
+
+    #[test]
+    fn auto_close_quit_recovery_obeys_kin_and_the_single_delivery_slot() {
+        let mut app = debrief_app();
+        let config = Config::default();
+        let mut panes = Vec::new();
+        for id in ["first", "second"] {
+            let mut pane = shell();
+            pane.pane_id = id.into();
+            pane.status = AgentStatus::Idle;
+            pane.agent = Some("pi".into());
+            pane.debrief = Some(finished_abort());
+            app.auto_close.debriefs.insert(id.into(), finished_abort());
+            panes.push(pane);
+        }
+        panes[1].starter = Some("first".into());
+        let current = plan(&panes, &config, 300);
+        assert_eq!(current.spared[0].exemption, "open-kin");
+        app.recover_debriefs(&panes, &current);
+        assert!(matches!(
+            app.auto_close.debriefs["first"].phase,
+            Phase::Aborted { .. }
+        ));
+        assert!(matches!(
+            app.auto_close.debriefs["second"].phase,
+            Phase::QuitRetry { .. }
+        ));
+        app.auto_close
+            .close_probe_after
+            .insert("second".into(), Instant::now());
+        app.record_debrief_phase("second", aborted().phase);
+        assert!(app.auto_close.close_probe_after.is_empty());
+        panes[1].starter = None;
+        app.recover_debriefs(&panes, &plan(&panes, &config, 300));
+        assert!(matches!(
+            app.auto_close.debriefs["first"].phase,
+            Phase::QuitRetry { .. }
+        ));
+        assert!(matches!(
+            app.auto_close.debriefs["second"].phase,
+            Phase::Aborted { .. }
+        ));
+        app.auto_close.debriefs.remove("first");
+        app.auto_close
+            .close_probe_after
+            .insert("first".into(), Instant::now());
+        app.record_auto_close_pane_closed("first", false, CloseBy::Desk, None, None);
+        assert!(app.auto_close.close_probe_after.is_empty());
+        panes.remove(0);
+        app.recover_debriefs(&panes, &plan(&panes, &config, 301));
+        assert!(matches!(
+            app.auto_close.debriefs["second"].phase,
+            Phase::QuitRetry { .. }
+        ));
+    }
+
+    #[test]
+    fn auto_close_report_deduplicates_recovery_and_keeps_late_exit_provenance() {
+        let mut app = debrief_app();
+        app.state.logbook_events = Some(Vec::new());
+        let mut pane = shell();
+        pane.agent = Some("pi".into());
+        pane.status = AgentStatus::Idle;
+        pane.session = Some(CloseSession {
+            agent: "pi".into(),
+            id: "saved".into(),
+        });
+        pane.debrief = Some(aborted());
+        let panes = std::slice::from_ref(&pane);
+        for at in [300, 350] {
+            app.report_auto_close_candidates(&plan(panes, &Config::default(), at), panes, at);
+        }
+        assert_eq!(app.state.logbook_events.as_ref().unwrap().len(), 1);
+        let mut state = finished_abort();
+        state.session = pane.session.take();
+        pane.ended = true;
+        pane.agent = None;
+        pane.debrief = Some(state.clone());
+        let panes = std::slice::from_ref(&pane);
+        app.report_auto_close_candidates(&plan(panes, &Config::default(), 400), panes, 400);
+        let events = app.state.logbook_events.as_ref().unwrap();
+        assert_eq!(events.len(), 2);
+        let Event::WouldClose {
+            debrief, session, ..
+        } = &events[1]
+        else {
+            panic!("expected a report")
+        };
+        assert_eq!(debrief, &state.finished);
+        assert_eq!(session, &state.session);
     }
 
     #[test]
