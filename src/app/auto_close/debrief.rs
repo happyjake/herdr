@@ -95,6 +95,13 @@ impl Debrief {
         })
     }
 
+    fn awaiting_quit_probe(&self, pane: &PaneSnapshot) -> bool {
+        matches!(self.phase, Phase::Quitting { .. } | Phase::QuitRetry { .. })
+            && pane.ended
+            && pane.agent.is_none()
+            && !pane.probe_ready
+    }
+
     pub(super) fn active(&self) -> bool {
         matches!(
             self.phase,
@@ -201,6 +208,11 @@ pub(super) fn recovery(pane: &PaneSnapshot, state: &Debrief, now: u64) -> Option
         return None;
     }
     Some(if state.finished.is_some() {
+        // A retry has to pass the active attempt's strict session check.
+        // Wait for the known session to return before reserving the slot.
+        if state.session.is_some() && pane.session.is_none() {
+            return None;
+        }
         Phase::QuitRetry { at: now }
     } else if state.had_uptake {
         Phase::Waiting {
@@ -444,31 +456,39 @@ impl App {
 
     pub(super) fn recover_debriefs(&mut self, panes: &[PaneSnapshot], current: &Plan) {
         for pane in panes {
-            let Some(phase) = pane
-                .debrief
-                .as_ref()
-                .and_then(|state| recovery(pane, state, logbook::now_ms()))
-            else {
+            let Some(state) = self.auto_close.debriefs.get(&pane.pane_id) else {
                 continue;
             };
-            if !current.candidates.iter().any(|candidate| {
-                candidate.pane_id == pane.pane_id && candidate.kind == Kind::Dormant
-            }) {
+            if state.active() || pane.restoring || !pane.has_runtime || superseded(pane, state) {
                 continue;
             }
-            if matches!(phase, Phase::QuitRetry { .. })
-                && (self.auto_close.debriefs.values().any(Debrief::active)
-                    || self.auto_close.delivery.is_some()
-                    || self.auto_close.submission.is_some())
+            let phase = recovery(pane, state, logbook::now_ms()).filter(|phase| {
+                self.auto_close.config.mode == Mode::Close
+                    && current.candidates.iter().any(|candidate| {
+                        candidate.pane_id == pane.pane_id && candidate.kind == Kind::Dormant
+                    })
+                    && (!matches!(phase, Phase::QuitRetry { .. })
+                        || (!self.auto_close.debriefs.values().any(Debrief::active)
+                            && self.auto_close.delivery.is_none()
+                            && self.auto_close.submission.is_none()))
+            });
+            // A later session switch is only visible if the first confirmed
+            // identity was saved, even when the phase stayed unchanged.
+            if state.session.is_none()
+                && pane.session.is_some()
+                && pane.agent.as_deref() == Some(&state.agent)
             {
-                continue;
-            }
-            if let Some(state) = self.auto_close.debriefs.get_mut(&pane.pane_id) {
-                if state.session.is_none() {
+                if let Some(state) = self.auto_close.debriefs.get_mut(&pane.pane_id) {
                     state.session.clone_from(&pane.session);
+                    if phase.is_none() {
+                        self.state
+                            .enqueue_logbook_events([state.outcome_event(&pane.pane_id)]);
+                    }
                 }
             }
-            self.record_debrief_phase(&pane.pane_id, phase);
+            if let Some(phase) = phase {
+                self.record_debrief_phase(&pane.pane_id, phase);
+            }
         }
     }
 
@@ -765,7 +785,20 @@ impl App {
             };
             // The session can disappear before the process probe confirms
             // the return to a prompt. Keep the slot until that answer arrives.
-            if pane.ended && pane.agent.is_none() && !pane.probe_ready && state.finished.is_some() {
+            if state.awaiting_quit_probe(pane) {
+                continue;
+            }
+            if matches!(
+                state.phase,
+                Phase::Quitting { .. } | Phase::QuitRetry { .. }
+            ) && pane.ended_without_prompt()
+            {
+                self.record_debrief_phase(
+                    &pane.pane_id,
+                    Phase::Waiting {
+                        reason: "not-bare-prompt".into(),
+                    },
+                );
                 continue;
             }
             if protected(pane, state) {
@@ -896,6 +929,9 @@ impl App {
             else {
                 continue;
             };
+            if state.awaiting_quit_probe(&pane) {
+                continue;
+            }
             match step(
                 &state,
                 if pane.restoring

@@ -217,6 +217,10 @@ struct PaneSnapshot {
 }
 
 impl PaneSnapshot {
+    fn ended_without_prompt(&self) -> bool {
+        self.ended && self.agent.is_none() && !self.bare_prompt && !self.restore_failed
+    }
+
     fn awaiting_restore(&self) -> bool {
         self.restoring || (!self.has_runtime && !self.restore_failed)
     }
@@ -473,7 +477,7 @@ fn decide(
         return Err("open-kin");
     }
     if let Some(state) = &pane.debrief {
-        if pane.ended && pane.agent.is_none() && !pane.bare_prompt && !pane.restore_failed {
+        if pane.ended_without_prompt() {
             return Err("not-bare-prompt");
         }
         if debrief::protected(pane, state) {
@@ -1409,8 +1413,8 @@ impl App {
             })
         });
         let mut closed_any = false;
+        self.recover_debriefs(&panes, &current);
         if self.auto_close.config.mode == Mode::Close {
-            self.recover_debriefs(&panes, &current);
             let mut attempted = HashSet::new();
             let mut still_refused = HashSet::new();
             loop {
@@ -1822,13 +1826,15 @@ mod tests {
 
     fn debrief_app() -> App {
         let (_, api_rx) = tokio::sync::mpsc::unbounded_channel();
-        App::new(
+        let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
             None,
             api_rx,
             crate::api::EventHub::default(),
-        )
+        );
+        app.auto_close.config.mode = Mode::Close;
+        app
     }
 
     fn finished_abort() -> Debrief {
@@ -1936,6 +1942,144 @@ mod tests {
             assert_eq!(recovered.session.as_ref(), Some(&session));
             state.phase = Phase::Running { at: 0 };
             assert!(debrief::protected(&pane, &state));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_close_non_bare_quit_exit_releases_the_slot_until_the_job_finishes() {
+        for retry in [false, true] {
+            let mut app = debrief_app();
+            let ws = crate::workspace::Workspace::test_new("ended");
+            let id = ws.tabs[0].root_pane;
+            let terminal_id = ws.terminal_id(id).unwrap().clone();
+            app.state.workspaces.push(ws);
+            app.state.ensure_test_terminals();
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .ended_agent = Some("pi".into());
+            let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            runtime.restore_input_or_command_at(100);
+            app.state.insert_test_runtime(id, runtime);
+            let public = app.public_pane_id(0, id).unwrap();
+            let mut state = finished_abort();
+            state.phase = if retry {
+                Phase::QuitRetry { at: 0 }
+            } else {
+                Phase::Quitting {
+                    at: 0,
+                    result: state.finished.clone().unwrap(),
+                }
+            };
+            app.auto_close
+                .debriefs
+                .insert(public.clone(), state.clone());
+            let now = crate::pane::unix_now_secs();
+            let panes = app
+                .auto_close
+                .probes
+                .resolve(app.auto_close_snapshot(now), Instant::now())
+                .await;
+            assert!(panes[0].probe_ready && !panes[0].bare_prompt);
+            app.advance_debriefs();
+            let waiting = &app.auto_close.debriefs[&public];
+            assert!(
+                matches!(&waiting.phase, Phase::Waiting { reason } if reason == "not-bare-prompt")
+            );
+            assert!(!waiting.active());
+            assert_eq!(waiting.finished, state.finished);
+            let mut pane = app.auto_close_snapshot(now).remove(0);
+            assert_eq!(
+                decide(&pane, &[], &Config::default(), now),
+                Err("not-bare-prompt")
+            );
+            let mut next = shell();
+            next.agent = Some("pi".into());
+            next.status = AgentStatus::Idle;
+            next.debrief = Some(finished_abort());
+            app.auto_close
+                .debriefs
+                .insert(next.pane_id.clone(), finished_abort());
+            let both = [pane.clone(), next];
+            app.recover_debriefs(&both, &plan(&both, &Config::default(), now));
+            assert!(!app.auto_close.debriefs[&public].active());
+            assert!(app.auto_close.debriefs[&both[1].pane_id].active());
+            pane.bare_prompt = true;
+            assert_eq!(
+                decide(&pane, &[], &Config::default(), now).unwrap().action,
+                Action::Close
+            );
+        }
+    }
+
+    #[test]
+    fn auto_close_missing_session_does_not_reserve_the_quit_slot() {
+        let mut app = debrief_app();
+        let mut pane = shell();
+        pane.agent = Some("pi".into());
+        pane.status = AgentStatus::Idle;
+        let mut state = finished_abort();
+        state.session = Some(CloseSession {
+            agent: "pi".into(),
+            id: "original".into(),
+        });
+        app.auto_close
+            .debriefs
+            .insert(pane.pane_id.clone(), state.clone());
+        pane.debrief = Some(state.clone());
+        let panes = std::slice::from_ref(&pane);
+        app.recover_debriefs(panes, &plan(panes, &Config::default(), 300));
+        assert_eq!(app.auto_close.debriefs[&pane.pane_id], state);
+        pane.session = state.session.clone();
+        let panes = std::slice::from_ref(&pane);
+        app.recover_debriefs(panes, &plan(panes, &Config::default(), 301));
+        assert!(matches!(
+            app.auto_close.debriefs[&pane.pane_id].phase,
+            Phase::QuitRetry { .. }
+        ));
+    }
+
+    #[test]
+    fn auto_close_inactive_attempt_remembers_the_first_confirmed_session() {
+        for phase in [
+            Phase::Waiting {
+                reason: "limit".into(),
+            },
+            Phase::Retry {
+                reason: "limit".into(),
+            },
+            aborted().phase,
+        ] {
+            let mut app = debrief_app();
+            app.state.logbook_events = Some(Vec::new());
+            let mut pane = shell();
+            pane.agent = Some("pi".into());
+            pane.status = AgentStatus::Idle;
+            pane.session = Some(CloseSession {
+                agent: "pi".into(),
+                id: "first".into(),
+            });
+            let state = Debrief {
+                phase: phase.clone(),
+                ..aborted()
+            };
+            pane.debrief = Some(state.clone());
+            app.auto_close.debriefs.insert(pane.pane_id.clone(), state);
+            // Keep even an aborted attempt inactive while learning its session.
+            pane.pinned = true;
+            let panes = std::slice::from_ref(&pane);
+            for at in [300, 301] {
+                app.recover_debriefs(panes, &plan(panes, &Config::default(), at));
+            }
+            let adopted = &app.auto_close.debriefs[&pane.pane_id];
+            assert_eq!(adopted.phase, phase);
+            assert_eq!(adopted.session, pane.session);
+            assert!(
+                matches!(app.state.logbook_events.as_deref(), Some([Event::DebriefOutcome { state, .. }]) if state == adopted)
+            );
+            pane.session.as_mut().unwrap().id = "second".into();
+            assert!(debrief::superseded(&pane, adopted));
         }
     }
 
