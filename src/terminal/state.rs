@@ -422,6 +422,22 @@ impl TerminalState {
                 .effective_agent_label()
                 .is_some_and(|label| baseline.agent_label.as_deref() != Some(label));
         if replaced {
+            // The imported terminal can still be unlabeled. Keep the old
+            // identity for the replacement event, without attributing the
+            // old agent's work to the new one.
+            if let Some(change) = mutation.effective_state_change.as_mut() {
+                if change.previous_agent_label.is_none()
+                    && change.agent_label != baseline.agent_label
+                {
+                    change
+                        .previous_agent_label
+                        .clone_from(&baseline.agent_label);
+                    change.previous_known_agent = baseline
+                        .agent_label
+                        .as_deref()
+                        .and_then(crate::detect::parse_agent_label);
+                }
+            }
             self.pending_handoff_sequence_baseline = None;
             return HandoffSequenceReading::NotRestoring;
         }

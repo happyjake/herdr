@@ -603,10 +603,11 @@ mod tests {
         use crate::api::schema::AgentStatus;
         use crate::detect::{Agent, AgentState};
         use crate::events::{AppEvent, StatusReading};
-        for (captured, replacement) in [
-            (AgentStatus::Done, true),
-            (AgentStatus::Done, false),
-            (AgentStatus::Idle, false),
+        for (captured, detector) in [
+            (AgentStatus::Done, Some(Agent::Codex)),
+            (AgentStatus::Done, Some(Agent::Pi)),
+            (AgentStatus::Done, None),
+            (AgentStatus::Idle, None),
         ] {
             let (mut app, id, terminal) = pending_app(captured);
             let state = &mut app.state;
@@ -625,7 +626,7 @@ mod tests {
                 reading: StatusReading::Verdict,
             };
             state.handle_app_event(event(Agent::Pi, AgentState::Working));
-            if replacement {
+            if detector == Some(Agent::Codex) {
                 state.handle_app_event(event(Agent::Codex, AgentState::Working));
                 assert!(state.workspaces[0].pane_state(id).unwrap().seen);
                 state.handle_app_event(event(Agent::Codex, AgentState::Idle));
@@ -635,7 +636,7 @@ mod tests {
                 );
                 continue;
             }
-            if captured == AgentStatus::Done {
+            if detector == Some(Agent::Pi) {
                 let updates = state.handle_app_event(AppEvent::HookMetadataReported {
                     pane_id: id,
                     source: "custom:title".into(),

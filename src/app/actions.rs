@@ -24,6 +24,7 @@ enum CompletionPolicy {
     Suppress,
     Detector { startup_screen: bool },
     ProcessExit,
+    IdleHookWithoutSession,
 }
 
 fn is_background_completion_transition(prev_state: AgentState, new_state: AgentState) -> bool {
@@ -2022,6 +2023,8 @@ impl AppState {
                         crate::events::StatusReading::Verdict,
                         if cancelled && state == AgentState::Idle {
                             CompletionPolicy::Suppress
+                        } else if state == AgentState::Idle && session_ref.is_none() {
+                            CompletionPolicy::IdleHookWithoutSession
                         } else {
                             CompletionPolicy::Normal
                         },
@@ -2392,15 +2395,18 @@ impl AppState {
         if completion_reset {
             self.pending_agent_notifications.remove(&pane_id);
             let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
-            // A restored pane whose agent is recognised again, where none was
-            // recognised before, has not changed agent: the terminal came back
-            // without its label. A different agent or session still resets.
-            let reacquired = !mutation.session_ref_changed
+            // A hook can clear the persisted reference by omitting it.
+            // That alone does not identify a new owner of an unread pane.
+            let same_owner = (!mutation.session_ref_changed
+                || matches!(policy, CompletionPolicy::IdleHookWithoutSession))
                 && mutation
                     .effective_state_change
                     .as_ref()
-                    .is_some_and(|change| change.previous_agent_label.is_none());
-            if !(reacquired && pane.holds_unread_restored_completion()) {
+                    .is_none_or(|change| {
+                        change.previous_agent_label.is_none()
+                            || change.previous_agent_label == change.agent_label
+                    });
+            if !(same_owner && pane.holds_unread_restored_completion()) {
                 pane.seen = true;
                 pane.sync_delivery_snapshot();
             }
@@ -4121,6 +4127,35 @@ mod tests {
         );
         assert_eq!(again.next_agent_state_change_seq, 73);
         again.assert_invariants_for_test();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_sequence_replacement_cannot_inherit_an_unread_completion() {
+        use crate::api::schema::AgentStatus;
+        use crate::events::StatusReading::{Provisional, Verdict};
+        let (mut app, pane_id, terminal_id) = handoff_sequence_probe(AgentState::Idle, true);
+        assert!(app.terminals[&terminal_id]
+            .effective_agent_label()
+            .is_none());
+        app.handle_app_event(AppEvent::AgentProcessDetected {
+            pane_id,
+            agent: Agent::Codex,
+            observed_at: Instant::now(),
+            reading: Provisional,
+        });
+        assert!(app.workspaces[0].pane_state(pane_id).unwrap().seen);
+        sequence_reading(
+            &mut app,
+            pane_id,
+            Some(Agent::Codex),
+            AgentState::Idle,
+            Verdict,
+        );
+        let pane = app.workspaces[0].pane_state(pane_id).unwrap();
+        assert_eq!(pane.agent_status(), AgentStatus::Idle);
+        assert!(pane.agent_status_changed_at() > 1000);
+        assert_eq!(app.terminals[&terminal_id].last_agent_completion_seq, None);
     }
 
     #[test]

@@ -589,15 +589,11 @@ fn restore_tab(
                 resume_settling: p.agent_status_resume_settling,
             })
         });
-        // Whether a pane has something to wait for is decided by what the
-        // session captured, not by whether detection ever minted a name or a
-        // session for it. A pane recorded as anything other than Unknown had
-        // something running, however little was known about it, and gets a
-        // window that a classification or the deadline will close. Only a pane
-        // recorded as Unknown, or one from a session with no record at all, is
-        // classified where it is rebuilt.
-        let awaits_agent_resolution = saved_agent_status_claim
-            .is_some_and(|claim| claim.status != crate::api::schema::AgentStatus::Unknown);
+        // A deferred launch can still be settling before its agent has
+        // ever been identified. restored_from checks the carried deadline.
+        let awaits_agent_resolution = saved_agent_status_claim.is_some_and(|claim| {
+            claim.status != crate::api::schema::AgentStatus::Unknown || claim.resume_settling
+        });
         // Build the observed live status alongside the reported captured pair.
         // A resume pre-seed is provisional and must not become an API transition.
         let restored_pane_state = |terminal: &TerminalState, imported: bool, claim| {
@@ -4357,6 +4353,28 @@ mod tests {
                 pane.agent_status_changed_at(),
                 1_000,
                 "session {session:?}: working across a handoff keeps its date"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_handoff_keeps_an_unknown_resume_settling_until_its_original_deadline() {
+        let now = crate::pane::unix_now_secs();
+        for due in [now + 60, now - 1] {
+            let ((workspaces, _, _), _live) = import_live_pane(
+                |saved| {
+                    saved_claim(saved, "unknown", None);
+                    saved.agent_status_resume_settling = true;
+                    saved.agent_status_resolve_by = Some(due);
+                },
+                None,
+            );
+            let pane = only_pane(&workspaces);
+            assert_eq!(pane.is_resume_settling_at(now), due > now);
+            assert_eq!(
+                pane.agent_status_resolution_due_at(),
+                (due > now).then_some(due)
             );
         }
     }
