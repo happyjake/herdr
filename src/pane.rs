@@ -58,7 +58,7 @@ pub(crate) use self::terminal::{
     TerminalTextPoint, TerminalWordMotion,
 };
 pub use self::{
-    state::{unix_now_secs, AgentStatusClaim, PaneState},
+    state::{unix_now_secs, AgentStatusClaim, PaneState, AGENT_RESUME_SETTLE_DEADLINE_SECS},
     terminal::{
         RecentReadRequest, RecentReadSpan, RecentReadWindow, ScrollMetrics, TerminalCursorState,
     },
@@ -4340,6 +4340,10 @@ impl PaneRuntime {
 
     pub(crate) fn input_or_command_seq(&self) -> u64 {
         self.input_activity.seq()
+    }
+
+    pub(crate) fn received_input(&self) -> bool {
+        self.input_activity.received_input()
     }
 
     pub(crate) fn restore_input_or_command_at(&self, at: u64) {

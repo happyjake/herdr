@@ -223,6 +223,40 @@ impl App {
         changed
     }
 
+    /// Check delivery before the next detector reading. A queued prompt can
+    /// still be rejected, and attached clients bypass the API input handlers.
+    pub(super) fn reconcile_resume_input(&mut self, pane_id: crate::layout::PaneId) {
+        let Some((ws, pane)) = self.find_pane(pane_id) else {
+            return;
+        };
+        if pane.is_resume_settling_at(crate::pane::unix_now_secs())
+            && self
+                .state
+                .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws, pane_id)
+                .is_some_and(crate::terminal::TerminalRuntime::received_input)
+        {
+            if let Some(pane) = self.state.workspaces[ws].pane_state_mut(pane_id) {
+                pane.clear_resume_settling();
+            }
+        }
+    }
+
+    fn fail_pending_agent_resume(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        reason: String,
+    ) {
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.pending_agent_resume_plan = None;
+            terminal.fail_restore(reason, None);
+            terminal.revision = terminal.revision.saturating_add(1);
+        }
+        let updates = self
+            .state
+            .resolve_agent_status_for_terminal_at(terminal_id, crate::pane::unix_now_secs());
+        self.emit_agent_status_resolutions(updates);
+    }
+
     fn start_pending_agent_resume(
         &mut self,
         pane_id: crate::layout::PaneId,
@@ -245,27 +279,29 @@ impl App {
                 agent = %plan.agent,
                 "failed to start deferred agent resume with empty argv"
             );
-            return false;
+            self.fail_pending_agent_resume(
+                &terminal_id,
+                "The saved resume command is empty.".into(),
+            );
+            return true;
         };
         let Some(launch_env) = self
             .find_pane(pane_id)
             .and_then(|(ws_idx, _)| self.pane_launch_env(ws_idx, pane_id, Vec::new()))
         else {
-            return false;
+            self.fail_pending_agent_resume(
+                &terminal_id,
+                "The saved pane has no launch environment.".into(),
+            );
+            return true;
         };
 
         if !cwd.is_dir() {
-            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-                terminal.pending_agent_resume_plan = None;
-                terminal.fail_restore("Saved directory is unavailable. Restore the directory and restart this session.".into(), None);
-                terminal.revision = terminal.revision.saturating_add(1);
-            }
-            // The resume is over and it failed, which classifies the pane just
-            // as completing it would.
-            let updates = self
-                .state
-                .resolve_agent_status_for_terminal_at(&terminal_id, crate::pane::unix_now_secs());
-            self.emit_agent_status_resolutions(updates);
+            self.fail_pending_agent_resume(
+                &terminal_id,
+                "Saved directory is unavailable. Restore the directory and restart this session."
+                    .into(),
+            );
             return true;
         }
 
@@ -292,18 +328,7 @@ impl App {
                     err = %err,
                     "failed to start shell for deferred agent resume"
                 );
-                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-                    terminal.pending_agent_resume_plan = None;
-                    terminal.fail_restore(format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."), None);
-                    terminal.revision = terminal.revision.saturating_add(1);
-                }
-                // The resume is over and it failed, which classifies the pane
-                // just as completing it would.
-                let updates = self.state.resolve_agent_status_for_terminal_at(
-                    &terminal_id,
-                    crate::pane::unix_now_secs(),
-                );
-                self.emit_agent_status_resolutions(updates);
+                self.fail_pending_agent_resume(&terminal_id, format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."));
                 return true;
             }
         };
@@ -322,8 +347,7 @@ impl App {
                 "failed to send deferred agent resume command to shell"
             );
             runtime.shutdown();
-            // The resume is over and it failed, which classifies the pane just
-            // as completing it would.
+            // The shell is gone. Resolve the hold against its cleared identity.
             let updates = self.state.clear_agent_identity_after_respawn(&terminal_id);
             self.emit_agent_status_resolutions(updates);
             return false;
@@ -334,12 +358,19 @@ impl App {
             terminal.pending_agent_resume_plan = None;
             terminal.respawn_shell_on_exit = false;
         }
-        // The resume finished. Whatever the snapshot said this pane was doing,
-        // it was a different agent process; this one starts now.
-        let updates = self
+        // Queuing the command only starts the resume. The event loop reads
+        // the next status deadline directly from the panes on every wakeup.
+        let now = crate::pane::unix_now_secs();
+        for pane in self
             .state
-            .resolve_agent_status_for_terminal_at(&terminal_id, crate::pane::unix_now_secs());
-        self.emit_agent_status_resolutions(updates);
+            .workspaces
+            .iter_mut()
+            .flat_map(|ws| &mut ws.tabs)
+            .flat_map(|tab| tab.panes.values_mut())
+            .filter(|pane| pane.attached_terminal_id == terminal_id)
+        {
+            pane.arm_agent_resume_settle(now, crate::pane::AGENT_RESUME_SETTLE_DEADLINE_SECS);
+        }
         true
     }
 }
@@ -420,6 +451,143 @@ mod tests {
             api_rx,
             crate::api::EventHub::default(),
         )
+    }
+
+    #[cfg(unix)]
+    fn pending_app(
+        status: crate::api::schema::AgentStatus,
+    ) -> (App, crate::layout::PaneId, crate::terminal::TerminalId) {
+        use crate::api::schema::AgentStatus;
+        let mut app = test_app();
+        let mut ws = crate::workspace::Workspace::test_new("restored");
+        let id = ws.tabs[0].root_pane;
+        let terminal = ws.terminal_id(id).unwrap().clone();
+        let pane = ws.pane_state_mut(id).unwrap();
+        *pane = crate::pane::PaneState::restored(
+            terminal.clone(),
+            status,
+            1000,
+            crate::pane::unix_now_secs() - 25,
+        );
+        pane.seen = status != AgentStatus::Done;
+        pane.hold_for_agent_resume();
+        app.state.workspaces = vec![ws, crate::workspace::Workspace::test_new("foreground")];
+        app.state.active = Some(1);
+        app.state.ensure_test_terminals();
+        let term = app.state.terminals.get_mut(&terminal).unwrap();
+        term.set_detected_state(
+            Some(crate::detect::Agent::Pi),
+            crate::detect::AgentState::Idle,
+        );
+        term.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "pi".into(),
+            argv: long_running_test_argv(),
+            dedupe_key: "session".into(),
+        });
+        app.state.sync_agent_status_clocks_about_at(
+            crate::pane::unix_now_secs(),
+            id,
+            crate::events::StatusReading::Provisional,
+        );
+        (app, id, terminal)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_agent_resume_invalid_launch_releases_hold() {
+        for empty in [true, false] {
+            let (mut app, id, terminal) = pending_app(crate::api::schema::AgentStatus::Idle);
+            let mut plan = app.state.terminals[&terminal]
+                .pending_agent_resume_plan
+                .clone()
+                .unwrap();
+            let target = if empty {
+                plan.argv.clear();
+                id
+            } else {
+                crate::layout::PaneId::alloc()
+            };
+            app.start_pending_agent_resume(
+                target,
+                terminal.clone(),
+                std::env::current_dir().unwrap(),
+                plan,
+                24,
+                80,
+                true,
+            );
+            assert!(!app.has_pending_agent_resumes());
+            assert!(!app.state.workspaces[0]
+                .pane_state(id)
+                .unwrap()
+                .awaits_agent_status_resolution());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_agent_resume_spinner_preserves_age_and_unread_without_completion() {
+        use crate::api::schema::AgentStatus;
+        use crate::detect::{Agent, AgentState};
+        use crate::events::{AppEvent, StatusReading};
+        for captured in [AgentStatus::Idle, AgentStatus::Done, AgentStatus::Working] {
+            let (mut app, id, terminal) = pending_app(captured);
+            let boot = crate::pane::unix_now_secs();
+            assert!(app
+                .state
+                .next_agent_status_resolution_deadline(Instant::now())
+                .is_none());
+            assert!(app.start_pending_agent_resume_for_terminal(&terminal, 24, 80, true));
+            assert!(app
+                .state
+                .next_agent_status_resolution_deadline(Instant::now())
+                .is_some());
+            let start = Instant::now();
+            for (seconds, state, reading) in [
+                (0, AgentState::Unknown, StatusReading::Provisional),
+                (1, AgentState::Unknown, StatusReading::Verdict),
+                (2, AgentState::Working, StatusReading::Provisional),
+                (6, AgentState::Working, StatusReading::Verdict),
+                (7, AgentState::Idle, StatusReading::Verdict),
+            ] {
+                app.state.session_dirty = false;
+                let updates = app.state.handle_app_event(AppEvent::StateChanged {
+                    pane_id: id,
+                    agent: Some(Agent::Pi),
+                    state,
+                    visible_blocker: false,
+                    visible_working: state == AgentState::Working,
+                    process_exited: false,
+                    observed_at: start + std::time::Duration::from_secs(seconds),
+                    reading,
+                });
+                assert!(updates.iter().all(|update| update.suppress_completion));
+                app.state.sync_agent_status_clocks();
+                let pane = app.state.workspaces[0].pane_state(id).unwrap();
+                assert_eq!(pane.seen, captured != AgentStatus::Done);
+                if state != AgentState::Idle {
+                    assert!(pane.awaits_agent_status_resolution());
+                    assert_eq!(pane.agent_status_pair(), (captured, 1000));
+                } else {
+                    assert!(app.state.session_dirty);
+                    assert!(!pane.awaits_agent_status_resolution());
+                    assert_eq!(pane.durable_agent_status().resolve_by, None);
+                    if captured == AgentStatus::Working {
+                        assert_eq!(pane.agent_status(), AgentStatus::Idle);
+                        assert!(pane.agent_status_changed_at() >= boot);
+                    } else {
+                        assert_eq!(pane.agent_status_pair(), (captured, 1000));
+                    }
+                }
+            }
+            assert_eq!(
+                app.state.terminals[&terminal].last_agent_completion_seq,
+                None
+            );
+            assert!(app.state.pending_agent_notifications.is_empty());
+            assert!(app.state.toast.is_none());
+            app.shutdown_terminal_runtime(terminal);
+        }
     }
 
     #[tokio::test]

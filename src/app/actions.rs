@@ -19,6 +19,12 @@ use super::state::{
     ToastKind, ToastNotification, ToastTarget,
 };
 
+enum CompletionPolicy {
+    Normal,
+    Suppress,
+    Detector { startup_screen: bool },
+}
+
 fn is_background_completion_transition(prev_state: AgentState, new_state: AgentState) -> bool {
     matches!(new_state, AgentState::Idle)
         && matches!(prev_state, AgentState::Working | AgentState::Blocked)
@@ -214,7 +220,7 @@ impl PaneStateUpdate {
             previous_reported_status,
             reported_status,
             reported_status_changed_at,
-            status_unresolved: pane.agent_status_resolution_due_at().is_some(),
+            status_unresolved: pane.awaits_agent_status_resolution(),
             previous_presentation: presentation.clone(),
             agent_label: terminal.effective_agent_label().map(str::to_string),
             known_agent: terminal.effective_known_agent(),
@@ -386,6 +392,7 @@ impl AppState {
                     &change,
                     false,
                     crate::events::StatusReading::Incidental,
+                    false,
                 )?;
                 let (reported_status, reported_status_changed_at) = self.workspaces[ws_idx]
                     .pane_state(pane_id)?
@@ -402,8 +409,7 @@ impl AppState {
                     reported_status_changed_at,
                     status_unresolved: self.workspaces[ws_idx]
                         .pane_state(pane_id)?
-                        .agent_status_resolution_due_at()
-                        .is_some(),
+                        .awaits_agent_status_resolution(),
                     previous_presentation: change.previous_presentation.clone(),
                     agent_label: change.agent_label.clone(),
                     known_agent: change.known_agent,
@@ -648,12 +654,6 @@ impl AppState {
     }
 
     /// Classify one pane, ending the window a restore opened for it.
-    ///
-    /// The only callers are the events that count as a classification: the
-    /// detector's verdict once its startup grace has passed, a deferred agent
-    /// resume completing, and a deferred agent resume failing. Everything else
-    /// that touches a pane's status goes through the reconciliation, which
-    /// settles nothing.
     pub(crate) fn resolve_agent_status_for_pane(
         &mut self,
         pane_id: PaneId,
@@ -684,7 +684,7 @@ impl AppState {
                     terminal.last_agent_state_change_seq = Some(self.next_agent_state_change_seq);
                 }
                 let previous_reported_status = pane.agent_status();
-                let had_window = pane.agent_status_resolution_due_at().is_some();
+                let had_window = pane.awaits_agent_status_resolution();
                 let status = pane_agent_status(terminal.state, pane.seen);
                 if !pane.resolve_agent_status_at(status, now_unix)
                     && !had_window
@@ -692,20 +692,24 @@ impl AppState {
                 {
                     return None;
                 }
-                return Some(PaneStateUpdate::status_resolution(
+                let update = PaneStateUpdate::status_resolution(
                     ws_idx,
                     pane_id,
                     previous_reported_status,
                     pane,
                     terminal,
-                ));
+                );
+                if had_window && !pane.awaits_agent_status_resolution() {
+                    self.mark_session_dirty();
+                }
+                return Some(update);
             }
         }
         None
     }
 
     /// Classify every pane attached to a terminal. Used where the event is
-    /// about the terminal rather than one pane, such as a resume finishing.
+    /// about the terminal rather than one pane, such as a resume failing.
     pub(crate) fn resolve_agent_status_for_terminal_at(
         &mut self,
         terminal_id: &crate::terminal::TerminalId,
@@ -770,6 +774,7 @@ impl AppState {
         about: Option<(PaneId, crate::events::StatusReading)>,
     ) -> bool {
         let terminals = &mut self.terminals;
+        let mut closed_window = false;
         let mut changed = false;
         for (ws_idx, ws) in self.workspaces.iter_mut().enumerate() {
             let private = ws.is_private();
@@ -783,10 +788,11 @@ impl AppState {
                         _ => crate::events::StatusReading::Incidental,
                     };
                     let status = pane_agent_status(terminal.state, pane.seen);
-                    let had_window = pane.agent_status_resolution_due_at().is_some();
+                    let had_window = pane.awaits_agent_status_resolution();
                     let previous = pane.agent_status();
                     changed |= pane.record_agent_status_at(status, now_unix, reading);
-                    if had_window && pane.agent_status_resolution_due_at().is_none() {
+                    if had_window && !pane.awaits_agent_status_resolution() {
+                        closed_window = true;
                         // Once reconciliation closes the window its timer has
                         // nothing left to resolve. Retire the sequence baseline
                         // here too, before publishing the resolved terminal facts.
@@ -810,6 +816,9 @@ impl AppState {
                     }
                 }
             }
+        }
+        if closed_window {
+            self.mark_session_dirty();
         }
         changed
     }
@@ -1923,9 +1932,14 @@ impl AppState {
                 observed_at,
                 reading,
             } => self
-                .update_terminal_state(pane_id, reading, |terminal| {
-                    Some(terminal.set_detected_agent_process_at(agent, observed_at))
-                })
+                .update_terminal_state_with_completion_policy(
+                    pane_id,
+                    reading,
+                    CompletionPolicy::Detector {
+                        startup_screen: false,
+                    },
+                    |terminal| Some(terminal.set_detected_agent_process_at(agent, observed_at)),
+                )
                 .into_iter()
                 .collect(),
             // Prompt readiness only gates a managed launch; it can move the
@@ -1949,17 +1963,25 @@ impl AppState {
                 reading,
             } => {
                 let updates: Vec<_> = self
-                    .update_terminal_state(pane_id, reading, |terminal| {
-                        Some(terminal.set_detected_state_with_screen_signals_at(
-                            agent,
-                            state,
-                            visible_blocker,
-                            false,
-                            visible_working,
-                            process_exited,
-                            observed_at,
-                        ))
-                    })
+                    .update_terminal_state_with_completion_policy(
+                        pane_id,
+                        reading,
+                        CompletionPolicy::Detector {
+                            startup_screen: !process_exited
+                                && matches!(state, AgentState::Unknown | AgentState::Working),
+                        },
+                        |terminal| {
+                            Some(terminal.set_detected_state_with_screen_signals_at(
+                                agent,
+                                state,
+                                visible_blocker,
+                                false,
+                                visible_working,
+                                process_exited,
+                                observed_at,
+                            ))
+                        },
+                    )
                     .into_iter()
                     .collect();
                 updates
@@ -1990,7 +2012,11 @@ impl AppState {
                     self.update_terminal_state_with_completion_policy(
                         pane_id,
                         crate::events::StatusReading::Verdict,
-                        cancelled && state == AgentState::Idle,
+                        if cancelled && state == AgentState::Idle {
+                            CompletionPolicy::Suppress
+                        } else {
+                            CompletionPolicy::Normal
+                        },
                         |terminal| {
                             terminal.set_hook_authority_with_session_ref(
                                 source,
@@ -2241,7 +2267,12 @@ impl AppState {
     where
         F: FnOnce(&mut crate::terminal::TerminalState) -> Option<TerminalStateMutation>,
     {
-        self.update_terminal_state_with_completion_policy(pane_id, reading, false, update)
+        self.update_terminal_state_with_completion_policy(
+            pane_id,
+            reading,
+            CompletionPolicy::Normal,
+            update,
+        )
     }
 
     /// Import allocation state once, before any restored terminal can report.
@@ -2261,7 +2292,7 @@ impl AppState {
         &mut self,
         pane_id: PaneId,
         reading: crate::events::StatusReading,
-        force_suppress_completion: bool,
+        policy: CompletionPolicy,
         update: F,
     ) -> Option<PaneStateUpdate>
     where
@@ -2271,12 +2302,26 @@ impl AppState {
             .workspaces
             .iter()
             .position(|ws| ws.pane_state(pane_id).is_some())?;
-        let terminal_id = self.workspaces[ws_idx]
-            .pane_state(pane_id)?
-            .attached_terminal_id
-            .clone();
-        let previous_seen = self.workspaces[ws_idx].pane_state(pane_id)?.seen;
-        let previous_reported_status = self.workspaces[ws_idx].pane_state(pane_id)?.agent_status();
+        let pane = self.workspaces[ws_idx].pane_state(pane_id)?;
+        let terminal_id = pane.attached_terminal_id.clone();
+        let previous_seen = pane.seen;
+        let previous_reported_status = pane.agent_status();
+        let now_unix = crate::pane::unix_now_secs();
+        let restoring = matches!(policy, CompletionPolicy::Detector { .. })
+            && pane.awaits_agent_status_resolution_at(now_unix);
+        // Observe the spinner so an incidental reconciliation cannot mistake
+        // it for new work. Explicit hook reports still settle immediately.
+        let reading = if matches!(
+            policy,
+            CompletionPolicy::Detector {
+                startup_screen: true
+            }
+        ) && pane.is_resume_settling_at(now_unix)
+        {
+            crate::events::StatusReading::Provisional
+        } else {
+            reading
+        };
         let now = Instant::now();
         let (
             mutation,
@@ -2287,6 +2332,7 @@ impl AppState {
             suppress_acquisition_completion,
             completion_reset,
             preserve_handoff_sequences,
+            handoff_transition,
         ) = {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_agent_name = terminal.agent_name.clone();
@@ -2331,8 +2377,11 @@ impl AppState {
                 suppress_acquisition_completion,
                 completion_reset,
                 preserve_handoff_sequences,
+                handoff_reading == crate::terminal::state::HandoffSequenceReading::Transition,
             )
         };
+        // A live handoff can prove a real transition from its sequence baseline.
+        let restoring = restoring && !handoff_transition;
         if completion_reset {
             self.pending_agent_notifications.remove(&pane_id);
             let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
@@ -2344,7 +2393,7 @@ impl AppState {
                     .effective_state_change
                     .as_ref()
                     .is_some_and(|change| change.previous_agent_label.is_none());
-            if !(reacquired && pane.holds_unread_restored_completion()) {
+            if !(restoring || reacquired && pane.holds_unread_restored_completion()) {
                 pane.seen = true;
                 pane.sync_delivery_snapshot();
             }
@@ -2375,7 +2424,8 @@ impl AppState {
         };
         let suppress_completion = debrief_quiet
             || preserve_handoff_sequences
-            || force_suppress_completion
+            || restoring
+            || matches!(policy, CompletionPolicy::Suppress)
             || (change.state == AgentState::Idle && suppress_acquisition_completion);
         if change.previous_state != change.state && !preserve_handoff_sequences {
             self.next_agent_state_change_seq += 1;
@@ -2388,11 +2438,17 @@ impl AppState {
                 .then_some(self.next_agent_state_change_seq);
             }
         }
-        let seen =
-            self.apply_pane_state_change(ws_idx, pane_id, &change, suppress_completion, reading)?;
+        let seen = self.apply_pane_state_change(
+            ws_idx,
+            pane_id,
+            &change,
+            suppress_completion,
+            reading,
+            restoring,
+        )?;
         let pane = self.workspaces[ws_idx].pane_state(pane_id)?;
         let (reported_status, reported_status_changed_at) = pane.agent_status_pair();
-        let status_unresolved = pane.agent_status_resolution_due_at().is_some();
+        let status_unresolved = pane.awaits_agent_status_resolution();
         let update = PaneStateUpdate {
             pane_id,
             ws_idx,
@@ -2443,7 +2499,11 @@ impl AppState {
         let update = self.update_terminal_state_with_completion_policy(
             pane_id,
             crate::events::StatusReading::Verdict,
-            suppress_completion,
+            if suppress_completion {
+                CompletionPolicy::Suppress
+            } else {
+                CompletionPolicy::Normal
+            },
             |terminal| {
                 let agent = terminal.effective_known_agent().or(terminal.detected_agent);
                 if agent.is_none() && !terminal.full_lifecycle_hook_authority_active() {
@@ -2470,6 +2530,7 @@ impl AppState {
         change: &EffectiveStateChange,
         suppress_completion: bool,
         reading: crate::events::StatusReading,
+        restoring: bool,
     ) -> Option<bool> {
         let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
         let suppress_active_tab_notifications =
@@ -2479,7 +2540,9 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
-        if change.state == AgentState::Unknown && pane.holds_unread_restored_completion() {
+        if restoring
+            || (change.state == AgentState::Unknown && pane.holds_unread_restored_completion())
+        {
             // Not activity: the pane has not been classified yet since it was
             // restored, so this says nothing about whether anyone read it.
         } else if change.state != AgentState::Idle {

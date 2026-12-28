@@ -602,6 +602,9 @@ impl App {
             None
         };
         let previous_toast = self.state.toast.clone();
+        if let AppEvent::StateChanged { pane_id, .. } = &ev {
+            self.reconcile_resume_input(*pane_id);
+        }
         let mut pane_updates = self.state.handle_app_event(ev);
         if update_ready.is_some() {
             self.state.latest_release_notes = crate::release_notes::load_latest();
@@ -1343,6 +1346,9 @@ impl App {
         &mut self,
         updates: Vec<crate::app::actions::PaneStateUpdate>,
     ) {
+        if !updates.is_empty() && self.state.session_dirty {
+            self.schedule_session_save();
+        }
         for update in updates {
             self.emit_pane_state_update(&update);
             self.emit_pane_updated(update.ws_idx, update.pane_id);

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,7 @@ const PRESERVED_INPUT_FOREGROUND_GRACE: Duration = Duration::from_secs(10);
 pub(crate) struct InputActivity {
     at: AtomicU64,
     seq: AtomicU64,
+    received_input: AtomicBool,
     foreground: AtomicU32,
     suppress_foreground_until: Mutex<Option<Instant>>,
 }
@@ -18,6 +19,7 @@ impl Default for InputActivity {
         Self {
             at: AtomicU64::new(crate::pane::unix_now_secs()),
             seq: AtomicU64::new(0),
+            received_input: AtomicBool::new(false),
             foreground: AtomicU32::new(0),
             suppress_foreground_until: Mutex::new(None),
         }
@@ -58,10 +60,16 @@ impl InputActivity {
 
     pub(crate) fn input_delivered(&self, record_activity: bool) {
         if record_activity {
+            self.received_input.store(true, Ordering::Release);
             self.record();
         } else {
             self.preserve();
         }
+    }
+
+    /// Unlike the activity sequence, this excludes foreground process changes.
+    pub(crate) fn received_input(&self) -> bool {
+        self.received_input.load(Ordering::Acquire)
     }
 
     fn preserve_at(&self, now: Instant) {

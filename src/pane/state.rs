@@ -9,6 +9,9 @@ use crate::terminal::TerminalId;
 /// reports, say. Without it a pane could report its captured status forever.
 const RESTORE_RESOLUTION_DEADLINE_SECS: u64 = 15;
 
+/// Maximum time for a newly launched resume to get past its startup screen.
+pub const AGENT_RESUME_SETTLE_DEADLINE_SECS: u64 = 90;
+
 /// How far back a test has to place a restore for its window to be past the
 /// deadline already.
 #[cfg(test)]
@@ -40,7 +43,9 @@ pub struct RestoreWindow {
     /// Carried in the snapshot rather than minted at each restore, so a
     /// manifest that takes half a minute to reach the new process arrives with
     /// a claim its reader can see has already expired.
-    resolve_by: u64,
+    /// None while a deferred resume is still queued without a runtime.
+    resolve_by: Option<u64>,
+    resume_settling: bool,
     /// Whether another known status was observed. Retained in snapshots for
     /// rollback to older processes; unpublished readings no longer re-date a
     /// confirmation of the captured status.
@@ -49,7 +54,8 @@ pub struct RestoreWindow {
 
 impl RestoreWindow {
     fn live_at(&self, now_unix: u64) -> bool {
-        now_unix < self.resolve_by
+        self.resolve_by
+            .is_none_or(|resolve_by| now_unix < resolve_by)
     }
 
     /// The date this window leaves behind when it closes on `status`.
@@ -61,7 +67,9 @@ impl RestoreWindow {
         if self.inherits(status) {
             self.captured.1
         } else {
-            now_unix.min(self.resolve_by).max(self.restored_at)
+            self.resolve_by
+                .map_or(now_unix, |due| now_unix.min(due))
+                .max(self.restored_at)
         }
     }
 
@@ -84,8 +92,7 @@ pub struct AgentStatusClaim {
     pub status: AgentStatus,
     pub changed_at: u64,
     /// Past this second the claim is not worth honouring. Absent when the
-    /// claim is not waiting on anything, which is the ordinary case for a
-    /// session saved while its panes were settled.
+    /// pane is settled or waiting for a deferred launch to arm its deadline.
     pub resolve_by: Option<u64>,
     /// Legacy continuity guard. A snapshot writer may set this conservatively
     /// for rollback even when no other known status was observed.
@@ -277,7 +284,8 @@ impl PaneState {
         let restore_window = Some(RestoreWindow {
             captured: (claim.status, changed_at),
             restored_at: now_unix,
-            resolve_by,
+            resolve_by: Some(resolve_by),
+            resume_settling: false,
             saw_other_status: claim.saw_other_status,
         });
         let delivery_snapshot = std::sync::Arc::new(std::sync::Mutex::new(PaneDeliverySnapshot {
@@ -338,9 +346,51 @@ impl PaneState {
     }
 
     /// Whether this pane is still waiting for something to classify it.
-    #[cfg(test)]
     pub fn awaits_agent_status_resolution(&self) -> bool {
         self.restore_window.is_some()
+    }
+
+    pub fn awaits_agent_status_resolution_at(&self, now_unix: u64) -> bool {
+        self.restore_window
+            .is_some_and(|window| window.live_at(now_unix))
+    }
+
+    pub fn hold_for_agent_resume(&mut self) {
+        if let Some(window) = &mut self.restore_window {
+            window.resolve_by = None;
+            self.sync_delivery_snapshot();
+        }
+    }
+
+    pub fn arm_agent_resume_settle(&mut self, now_unix: u64, settle_secs: u64) {
+        let due = now_unix.saturating_add(settle_secs);
+        match &mut self.restore_window {
+            Some(window) if window.live_at(now_unix) => {
+                window.resolve_by = Some(window.resolve_by.unwrap_or(0).max(due));
+                window.resume_settling = true;
+            }
+            _ => {
+                self.restore_window = Some(RestoreWindow {
+                    captured: self.agent_status_pair(),
+                    restored_at: now_unix,
+                    resolve_by: Some(due),
+                    saw_other_status: false,
+                    resume_settling: true,
+                });
+            }
+        }
+        self.sync_delivery_snapshot();
+    }
+
+    pub fn is_resume_settling_at(&self, now_unix: u64) -> bool {
+        self.restore_window
+            .is_some_and(|w| w.resume_settling && w.live_at(now_unix))
+    }
+
+    pub fn clear_resume_settling(&mut self) {
+        if let Some(window) = &mut self.restore_window {
+            window.resume_settling = false;
+        }
     }
 
     /// Backdate the pane's status clock so a test can tell a re-date apart
@@ -357,7 +407,7 @@ impl PaneState {
     /// classifies still resolves on time, rather than waiting for whatever
     /// request happens to arrive next.
     pub fn agent_status_resolution_due_at(&self) -> Option<u64> {
-        self.restore_window.map(|window| window.resolve_by)
+        self.restore_window.and_then(|window| window.resolve_by)
     }
 
     /// Whether this pane is a completion nobody has read, carried over from
@@ -366,8 +416,7 @@ impl PaneState {
     /// Holds while the pane is unseen, the session recorded it as done, and
     /// its restore window is live. It ends when a client views the pane, when
     /// a reading that settles the window classifies it, or at the window's
-    /// deadline: 15 seconds after the restore, or the deadline the claim
-    /// already carried from an earlier restore. Until then, what the new
+    /// deadline, which a deferred resume arms at launch. Until then, what the new
     /// process learns about the pane is recognition rather than activity:
     /// finding the agent again and the not-yet-classified readings that come
     /// first are not a client looking at the pane, so they must not mark the
@@ -453,13 +502,13 @@ impl PaneState {
 
     /// Same as [`PaneState::durable_agent_status`] with an explicit clock.
     /// Until resolution, even an expired window keeps its pair and original
-    /// deadline. A later adopter rejects it instead of renewing its lifetime.
+    /// deadline. Only a new deferred launch can replace that deadline.
     pub fn durable_agent_status_at(&self, _now_unix: u64) -> AgentStatusClaim {
         match self.restore_window {
             Some(window) => AgentStatusClaim {
                 status: window.captured.0,
                 changed_at: window.captured.1,
-                resolve_by: Some(window.resolve_by),
+                resolve_by: window.resolve_by,
                 saw_other_status: window.saw_other_status,
                 reported_through: Some(self.reported_through),
                 captured_pair_reported: true,
@@ -518,7 +567,7 @@ impl PaneState {
         match self.restore_window {
             Some(window) if window.live_at(now_unix) => false,
             // The deadline is a resolution of its own, dated at the deadline.
-            Some(window) => self.close_window_on(status, window.resolve_by),
+            Some(_) => self.close_window_on(status, now_unix),
             None if self.agent_status == status => false,
             None => {
                 let changed_at = self.fresh_date(now_unix);
@@ -829,6 +878,32 @@ mod tests {
     }
 
     #[test]
+    fn deferred_resume_holds_the_pair_until_launch_then_bounds_startup() {
+        let mut pane = restored_working();
+        pane.hold_for_agent_resume();
+        let launch = RESTORED_AT + 25;
+        let pair = (AgentStatus::Working, CAPTURED_AT);
+        assert!(pane.awaits_agent_status_resolution_at(launch));
+        assert_eq!(pane.agent_status_resolution_due_at(), None);
+        assert_eq!(pane.durable_agent_status_at(launch).resolve_by, None);
+        assert_eq!(
+            pane.reported_agent_status_pair_at(AgentStatus::Unknown, launch),
+            pair
+        );
+        pane.arm_agent_resume_settle(launch, AGENT_RESUME_SETTLE_DEADLINE_SECS);
+        assert_eq!(
+            pane.durable_agent_status_at(launch).resolve_by,
+            Some(launch + 90)
+        );
+        assert!(pane.is_resume_settling_at(launch + 89));
+        assert!(!pane.is_resume_settling_at(launch + 90));
+        assert!(!observe(&mut pane, AgentStatus::Idle, launch + 89));
+        assert_eq!(pane.agent_status_pair(), pair);
+        assert!(observe(&mut pane, AgentStatus::Idle, launch + 91));
+        assert_eq!(pane.agent_status_pair(), (AgentStatus::Idle, launch + 90));
+    }
+
+    #[test]
     fn reported_pairs_remain_monotone_through_restore_readings_and_deadline() {
         // Integer wrapping arithmetic gives deterministic, distinct sequences.
         let mut rng = 0x91ac_571du64;
@@ -849,6 +924,16 @@ mod tests {
                     captured_pair_reported: true,
                 };
                 let mut pane = PaneState::restored_from(TerminalId::alloc(), claim, RESTORED_AT);
+                let start = if trial % 4 < 2 {
+                    pane.hold_for_agent_resume();
+                    pane.arm_agent_resume_settle(
+                        RESTORED_AT + 25,
+                        AGENT_RESUME_SETTLE_DEADLINE_SECS,
+                    );
+                    RESTORED_AT + 25
+                } else {
+                    RESTORED_AT
+                };
                 let due = pane.agent_status_resolution_due_at().unwrap();
                 let mut before = (captured, CAPTURED_AT);
                 let mut dates = std::collections::BTreeMap::new();
@@ -861,7 +946,7 @@ mod tests {
                         StatusReading::Incidental,
                         StatusReading::Verdict,
                     ][next() % if trial % 2 == 0 { 2 } else { 4 }];
-                    let now = RESTORED_AT + step / 4;
+                    let now = start + step / 4;
                     pane.record_agent_status_at(status, now, reading);
                     let pair = pane.reported_agent_status_pair_at(status, now);
                     assert!(pair.1 >= before.1, "{before:?} -> {pair:?}");

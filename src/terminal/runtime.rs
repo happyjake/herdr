@@ -25,6 +25,10 @@ impl TerminalRuntime {
         self.0.input_or_command_seq()
     }
 
+    pub(crate) fn received_input(&self) -> bool {
+        self.0.received_input()
+    }
+
     pub(crate) fn restore_input_or_command_at(&self, at: u64) {
         self.0.restore_input_or_command_at(at);
     }

@@ -599,9 +599,9 @@ fn restore_tab(
             .is_some_and(|claim| claim.status != crate::api::schema::AgentStatus::Unknown);
         // Build the observed live status alongside the reported captured pair.
         // A resume pre-seed is provisional and must not become an API transition.
-        let restored_pane_state = |terminal: &TerminalState, imported: bool| {
+        let restored_pane_state = |terminal: &TerminalState, imported: bool, claim| {
             let now_unix = crate::pane::unix_now_secs();
-            let mut pane = match saved_agent_status_claim {
+            let mut pane = match claim {
                 Some(claim) => PaneState::restored_from(terminal.id.clone(), claim, now_unix),
                 None => PaneState::new_at(terminal.id.clone(), now_unix),
             };
@@ -737,7 +737,17 @@ fn restore_tab(
                     std::time::Instant::now(),
                 );
             }
-            panes.insert(*id, restored_pane_state(&terminal, false));
+            // A previous launch's deadline cannot classify a runtime that
+            // hasn't started yet. Legacy windows still need their rebase.
+            let claim = saved_agent_status_claim.map(|mut claim| {
+                if claim.captured_pair_reported {
+                    claim.resolve_by = None;
+                }
+                claim
+            });
+            let mut pane = restored_pane_state(&terminal, false, claim);
+            pane.hold_for_agent_resume();
+            panes.insert(*id, pane);
             terminals.push(terminal);
             continue;
         }
@@ -876,7 +886,10 @@ fn restore_tab(
                 if let Some((state_change_seq, completion_seq, baseline)) = handoff_sequences {
                     terminal.restore_handoff_sequences(state_change_seq, completion_seq, baseline);
                 }
-                panes.insert(*id, restored_pane_state(&terminal, was_imported));
+                panes.insert(
+                    *id,
+                    restored_pane_state(&terminal, was_imported, saved_agent_status_claim),
+                );
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
             }
@@ -2993,9 +3006,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_claim_does_not_survive_by_matching_the_resume_pre_seed() {
+    async fn restore_deferred_resume_reuses_only_reported_pairs_after_a_settle_deadline() {
         let cwd = std::env::current_dir().unwrap();
-        let snapshot = SessionSnapshot {
+        let mut snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
             workspaces: vec![WorkspaceSnapshot {
                 id: Some("workspace".into()),
@@ -3058,37 +3071,45 @@ mod tests {
             sidebar_section_split: None,
             collapsed_space_keys: Default::default(),
         };
-        let before = crate::pane::unix_now_secs();
-        let (events, _event_rx) = mpsc::channel(4);
+        for reported in [true, false] {
+            snapshot.workspaces[0].tabs[0]
+                .panes
+                .get_mut(&0)
+                .unwrap()
+                .agent_status_captured_pair_reported = reported;
+            let before = crate::pane::unix_now_secs();
+            let (events, _event_rx) = mpsc::channel(4);
 
-        let (workspaces, _terminals, _runtimes) = restore(
-            &snapshot,
-            None,
-            24,
-            80,
-            0,
-            test_restore_shell(),
-            crate::config::ShellModeConfig::NonLogin,
-            true,
-            events,
-            Arc::new(Notify::new()),
-            Arc::new(RenderSignal::new()),
-        );
+            let (workspaces, _terminals, _runtimes) = restore(
+                &snapshot,
+                None,
+                24,
+                80,
+                0,
+                test_restore_shell(),
+                crate::config::ShellModeConfig::NonLogin,
+                true,
+                events,
+                Arc::new(Notify::new()),
+                Arc::new(RenderSignal::new()),
+            );
 
-        let workspace = workspaces.first().expect("restored workspace");
-        let pane_id = workspace.tabs[0].root_pane;
-        let pane = workspace.pane_state(pane_id).expect("restored pane");
-
-        // The pre-seeded Idle matches what the dead claim recorded, but the
-        // claim was checked for life before that question was ever asked.
-        assert!(
-            !pane.awaits_agent_status_resolution(),
-            "an expired claim must not open a window"
-        );
-        assert!(
-            pane.agent_status_changed_at() >= before,
-            "a matching pre-seed must not resurrect an expired claim"
-        );
+            let workspace = workspaces.first().expect("restored workspace");
+            let pane_id = workspace.tabs[0].root_pane;
+            let pane = workspace.pane_state(pane_id).expect("restored pane");
+            if reported {
+                assert!(pane.awaits_agent_status_resolution());
+                assert_eq!(pane.agent_status_resolution_due_at(), None);
+                assert_eq!(
+                    pane.agent_status_pair(),
+                    (crate::api::schema::AgentStatus::Idle, 1_000)
+                );
+            } else {
+                // An expired legacy claim may already have published a newer pair.
+                assert!(!pane.awaits_agent_status_resolution());
+                assert!(pane.agent_status_changed_at() >= before);
+            }
+        }
     }
 
     #[tokio::test]

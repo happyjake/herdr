@@ -269,8 +269,9 @@ impl App {
         let unresolved = self
             .parse_current_public_pane_id(pane)
             .and_then(|(ws, id)| self.state.workspaces.get(ws)?.pane_state(id))
-            .and_then(|pane| pane.agent_status_resolution_due_at())
-            .is_some_and(|until| crate::pane::unix_now_secs() < until);
+            .is_some_and(|pane| {
+                pane.awaits_agent_status_resolution_at(crate::pane::unix_now_secs())
+            });
         if unresolved && !matches!(status, AgentStatus::Working | AgentStatus::Blocked) {
             return;
         }
@@ -735,10 +736,9 @@ impl App {
             else {
                 continue;
             };
-            let restoring = pane.restore_until.is_some_and(|until| now / 1000 < until);
             match step(
                 &state,
-                if restoring
+                if pane.restoring
                     && !matches!(state.phase, Phase::Settling { .. } | Phase::Quitting { .. })
                 {
                     AgentStatus::Unknown
@@ -753,7 +753,7 @@ impl App {
                 Step::Change(phase) => self.record_debrief_phase(&pane.pane_id, phase),
                 Step::QuitFailed(reason) => self.debrief_quit_failed(&pane.pane_id, reason),
                 Step::Quit => {
-                    if restoring {
+                    if pane.restoring {
                         continue;
                     }
                     let text = self.debrief_text(&pane.pane_id);
@@ -780,7 +780,7 @@ impl App {
                     );
                 }
                 Step::Close => {
-                    if restoring {
+                    if pane.restoring {
                         continue;
                     }
                     if let Some(result) = state.finished.or({

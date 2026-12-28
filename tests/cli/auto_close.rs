@@ -827,6 +827,123 @@ fn auto_close_split_workspace_siblings_name_the_single_pane_home() {
     }
 }
 
+#[test]
+fn auto_close_cold_resume_preserves_idle_and_unread_dormant_ages() {
+    let config = "[auto_close]\nmode = 'report'\ndormant_age_secs = 259200\npass_floor_secs = 1\ndebrief = false\n";
+    let mut session = Session::new(config);
+    let second = session.request("workspace.create", json!({"cwd":session.base}))["root_pane"]
+        ["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ids = [&session.pane, &second];
+    for (index, id) in ids.into_iter().enumerate() {
+        let dir = session.base.join(index.to_string());
+        let agent = session.agent_in(id, &dir, "pi");
+        session.request(
+            "pane.report_agent",
+            json!({"pane_id":id,"source":"custom:test","agent":"pi","state":"idle","seq":2,
+            "resume_argv":["sh", agent.command()]}),
+        );
+    }
+    session.stop();
+    let path = session
+        .base
+        .join("config")
+        .join(app_dir_name())
+        .join("session.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let old = now() - 1_300_000;
+    let cases = [("idle", old, old + 100), ("done", old + 200, old)];
+    let release = session.base.join("release");
+    for (index, (status, at, input)) in cases.iter().enumerate() {
+        let pane = snapshot["workspaces"][index]["tabs"][0]["panes"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        pane["agent_status"] = json!(status);
+        pane["agent_status_changed_at"] = json!(at);
+        pane["input_or_command_at"] = json!(input);
+        let dir = session.base.join(index.to_string());
+        let script = format!(
+            r#"#!/bin/sh
+export HERDR_AGENT=pi
+printf 'Working...\n'
+while [ ! -f '{}' ]; do sleep 0.1; done
+printf '\033[2J\033[H%s\n' '{}'
+while :; do sleep 1; done
+"#,
+            release.display(),
+            crate::support::empty_composer("pi")
+        );
+        fs::write(dir.join("pi"), script).unwrap();
+    }
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    session.start(config);
+    // Hold the spinner through the first debounced save. A second save
+    // must drop both deadlines even though neither reported pair moves.
+    let saved_deadlines = |armed: bool| {
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let workspaces = saved["workspaces"].as_array().unwrap();
+        workspaces.len() == 2
+            && workspaces.iter().all(|ws| {
+                let panes = ws["tabs"][0]["panes"].as_object().unwrap();
+                panes.len() == 1
+                    && panes
+                        .values()
+                        .all(|p| p["agent_status_resolve_by"].is_number() == armed)
+            })
+    };
+    assert!(wait_until(
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        || saved_deadlines(true)
+    ));
+    fs::write(&release, "ready").unwrap();
+    let mut plan = Value::Null;
+    assert!(
+        wait_until(Duration::from_secs(12), Duration::from_millis(100), || {
+            plan = session.plan();
+            plan["candidates"].as_array().unwrap().len() == 2
+        }),
+        "{plan}"
+    );
+    assert!(wait_until(
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || saved_deadlines(false)
+    ));
+    let before = now();
+    let plan = session.plan();
+    let after = now();
+    for (id, (status, at, input)) in [&session.pane, &second].into_iter().zip(cases) {
+        let pane = session.request("pane.get", json!({"pane_id":id}))["pane"].clone();
+        assert_eq!(pane["agent_status"], status, "{pane}");
+        assert_eq!(pane["agent_status_changed_at"], at);
+        assert_eq!(pane["input_or_command_at"], input);
+        let candidate = plan["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["pane_id"] == *id)
+            .unwrap();
+        assert_eq!(candidate["kind"], "dormant");
+        let since = at.max(input);
+        assert!(
+            (before - since..=after - since).contains(&candidate["age_secs"].as_u64().unwrap()),
+            "{plan}"
+        );
+    }
+}
+
 /// A restored agent pane whose resume has not run yet is spared.
 ///
 /// A restore window closes as soon as anything classifies the pane. A pane

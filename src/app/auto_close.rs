@@ -201,7 +201,8 @@ struct PaneSnapshot {
     pinned: bool,
     flagged: bool,
     desk_focused: bool,
-    restore_until: Option<u64>,
+    restoring: bool,
+    has_runtime: bool,
     single_pane_workspace: bool,
     main_checkout: Option<String>,
     group_refusal: bool,
@@ -229,6 +230,8 @@ impl PaneSnapshot {
             && self.ended == other.ended
             && self.ended_at == other.ended_at
             && self.restore_failed == other.restore_failed
+            && self.restoring == other.restoring
+            && self.has_runtime == other.has_runtime
             && self.pinned == other.pinned
             && self.flagged == other.flagged
             && self.desk_focused == other.desk_focused
@@ -429,7 +432,7 @@ fn decide(
             AgentStatus::Done | AgentStatus::Idle => {}
         }
     }
-    if pane.restore_until.is_some_and(|until| now < until)
+    if pane.restoring
         && pane
             .debrief
             .as_ref()
@@ -1132,7 +1135,8 @@ impl App {
                         pinned: terminal.pinned,
                         flagged: terminal.flag.is_some(),
                         desk_focused: self.auto_close.focused.contains(&id),
-                        restore_until: pane.agent_status_resolution_due_at(),
+                        restoring: pane.awaits_agent_status_resolution_at(now),
+                        has_runtime: runtime.is_some(),
                         single_pane_workspace,
                         main_checkout: facts.as_ref().and_then(|facts| facts.main_checkout.clone()),
                         group_refusal,
@@ -1595,7 +1599,8 @@ mod tests {
             pinned: false,
             flagged: false,
             desk_focused: false,
-            restore_until: None,
+            restoring: false,
+            has_runtime: true,
             single_pane_workspace: true,
             main_checkout: None,
             group_refusal: false,
@@ -1790,7 +1795,7 @@ mod tests {
         pane.pinned = true;
         pane.flagged = true;
         pane.desk_focused = true;
-        pane.restore_until = Some(200);
+        pane.restoring = true;
         pane.main_checkout = Some("checkout".into());
         pane.group_refusal = true;
         assert_eq!(decide(&pane, &[], &config, 150), Err("pinned"));
@@ -1809,6 +1814,7 @@ mod tests {
         }
         pane.status = AgentStatus::Idle;
         assert_eq!(decide(&pane, &[], &config, 199), Err("restore-window"));
+        pane.restoring = false;
         assert_eq!(
             decide(&pane, &[], &config, 200),
             Err("last-main-checkout-pane")

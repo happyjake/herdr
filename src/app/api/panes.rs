@@ -4220,6 +4220,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_agent_resume_accepts_explicit_work_and_detector_exits() {
+        use crate::api::schema::AgentStatus;
+        use crate::events::AppEvent;
+        for exit in [false, true] {
+            let now = crate::pane::unix_now_secs();
+            let (mut app, _, pane_id) = app_with_restored_status(now, AgentStatus::Idle);
+            app.state.workspaces[0]
+                .pane_state_mut(pane_id)
+                .unwrap()
+                .arm_agent_resume_settle(now, 90);
+            app.handle_internal_event(if exit {
+                AppEvent::StateChanged {
+                    pane_id,
+                    agent: None,
+                    state: AgentState::Unknown,
+                    process_exited: true,
+                    visible_blocker: false,
+                    visible_working: false,
+                    observed_at: std::time::Instant::now(),
+                    reading: crate::events::StatusReading::Verdict,
+                }
+            } else {
+                AppEvent::HookStateReported {
+                    pane_id,
+                    source: "custom:worker".into(),
+                    agent_label: "pi".into(),
+                    state: AgentState::Working,
+                    message: None,
+                    seq: Some(1),
+                    session_ref: None,
+                    cancelled: false,
+                }
+            });
+            let pane = app.state.workspaces[0].pane_state(pane_id).unwrap();
+            assert!(!pane.awaits_agent_status_resolution());
+            assert_eq!(
+                pane.agent_status(),
+                if exit {
+                    AgentStatus::Unknown
+                } else {
+                    AgentStatus::Working
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_agent_resume_only_real_input_lets_working_settle() {
+        use crate::api::schema::{AgentStatus, PaneSendTextParams};
+        let now = crate::pane::unix_now_secs();
+        let (mut app, public_id, pane_id) = app_with_restored_status(now, AgentStatus::Idle);
+        let (runtime, mut rx) =
+            crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                80, 24, 0, b"", 2,
+            );
+        app.state.insert_test_runtime(pane_id, runtime);
+        app.state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .arm_agent_resume_settle(now, 90);
+        for preserve_activity in [true, false] {
+            let response = app.handle_pane_send_text(
+                "input".into(),
+                PaneSendTextParams {
+                    pane_id: public_id.clone(),
+                    text: "a".into(),
+                    preserve_activity,
+                },
+            );
+            assert!(response.contains("result"), "{response}");
+            assert_eq!(rx.try_recv().unwrap().as_ref(), b"a");
+            publish_agent_state(
+                &mut app,
+                pane_id,
+                AgentState::Working,
+                crate::events::StatusReading::Verdict,
+            );
+            let pane = app.state.workspaces[0].pane_state(pane_id).unwrap();
+            assert_eq!(pane.is_resume_settling_at(now), preserve_activity);
+            assert_eq!(
+                pane.agent_status(),
+                if preserve_activity {
+                    AgentStatus::Idle
+                } else {
+                    AgentStatus::Working
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn restore_placeholders_emit_no_status_event_and_a_differing_verdict_emits_one() {
         use crate::api::schema::AgentStatus;
         use crate::detect::AgentState;
@@ -4256,9 +4347,9 @@ mod tests {
         // The live value does not change. The reported value does, exactly once.
         publish_agent_state(&mut app, pane_id, AgentState::Idle, StatusReading::Verdict);
         publish_agent_state(&mut app, pane_id, AgentState::Idle, StatusReading::Verdict);
-        assert_eq!(reported_status_events(&app), vec![AgentStatus::Done]);
+        assert_eq!(reported_status_events(&app), vec![AgentStatus::Idle]);
         let pane = requested_pane_info(&mut app, &public_id);
-        assert_eq!(pane["agent_status"], "done");
+        assert_eq!(pane["agent_status"], "idle");
         assert!(pane["agent_status_changed_at"].as_u64().unwrap() > SNAPSHOT_AT);
     }
 
@@ -4337,7 +4428,11 @@ mod tests {
                 let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
                 terminal.state = crate::detect::AgentState::Idle;
             }
+            app.state.session_dirty = false;
+            app.policy.persist_session = true;
             assert!(app.resolve_due_agent_status_windows(std::time::Instant::now()));
+            assert!(app.state.session_dirty);
+            assert!(app.session_save_deadline.is_some());
             assert!(!app.resolve_due_agent_status_windows(std::time::Instant::now()));
             let expected = if matches_capture {
                 vec![]
@@ -5058,11 +5153,10 @@ mod tests {
     #[tokio::test]
     async fn api_pane_info_dates_a_seen_driven_move_at_the_moment_it_happens() {
         let restored_at = crate::pane::unix_now_secs();
-        let (mut app, public_pane_id, pane_id) = app_with_restored_pane(restored_at);
-        // Put the pane in a background workspace so a completion lands unseen.
-        app.state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        // Only the snapshot can supply an unread completion during startup.
+        let (mut app, public_pane_id, pane_id) =
+            app_with_restored_status(restored_at, crate::api::schema::AgentStatus::Done);
         app.state.active = Some(0);
-        app.state.outer_terminal_focus = Some(false);
         publish_agent_state(
             &mut app,
             pane_id,
@@ -5076,7 +5170,7 @@ mod tests {
             crate::events::StatusReading::Provisional,
         );
         let done = requested_pane_info(&mut app, &public_pane_id);
-        assert_eq!(done["agent_status"], "working");
+        assert_eq!(done["agent_status"], "done");
         assert_eq!(done["agent_status_changed_at"], SNAPSHOT_AT);
 
         // Being seen at the desk turns Done into Idle. That is not a statement
