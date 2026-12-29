@@ -1,5 +1,5 @@
 use super::{index, CheckedDirectory, Child, DirectoryEntry, DiskLevel, Policy, LEVEL_LIMIT};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ pub(super) fn all_files(
         has_tracked: level.has_tracked,
         directory: None,
     };
-    let tracked: HashMap<_, _> = level
+    let mut tracked: HashMap<_, _> = level
         .files
         .into_iter()
         .map(|name| (name, false))
@@ -60,9 +60,12 @@ pub(super) fn all_files(
                 name,
                 folder,
                 untracked,
+                // A gitlink or a file replaced by a directory has no index children.
+                disk_folder: folder && tracked_folder != Some(true),
             });
         }
     };
+    let mut unmatched = Vec::new();
     for (at, name) in dir
         .names()?
         .filter(|name| !name.eq_ignore_ascii_case(".git"))
@@ -72,12 +75,34 @@ pub(super) fn all_files(
             result.truncated = true;
             break;
         }
-        if !tracked.contains_key(Path::new(&name)) {
+        if let Some((path, folder)) = tracked.remove_entry(Path::new(&name)) {
+            judge(path, Some(folder));
+        } else if tracked.is_empty() {
             judge(name.into(), None);
+        } else {
+            unmatched.push(name);
         }
     }
+    // Only an index spelling missing from the directory can be an alias.
+    // Exact matches must not suppress a separately named hard link.
+    let mut aliases = HashSet::new();
     for (name, folder) in tracked {
+        if !unmatched.is_empty() {
+            if let Ok(id) = dir.entry_identity(name.as_os_str()) {
+                aliases.insert(id);
+            }
+        }
         judge(name, Some(folder));
+    }
+    for name in unmatched {
+        if !aliases.is_empty()
+            && dir
+                .entry_identity(&name)
+                .is_ok_and(|id| aliases.contains(&id))
+        {
+            continue;
+        }
+        judge(name.into(), None);
     }
     result.entries.sort_unstable_by(|a, b| {
         b.folder

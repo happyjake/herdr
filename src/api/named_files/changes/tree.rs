@@ -165,6 +165,7 @@ struct Child {
     name: PathBuf,
     folder: bool,
     untracked: bool,
+    disk_folder: bool,
 }
 
 struct DiskLevel {
@@ -191,7 +192,7 @@ enum Location {
 enum FolderSource {
     RootOrNamed,
     Tracked,
-    Untracked,
+    Disk,
 }
 
 struct CheckoutTarget {
@@ -286,15 +287,15 @@ fn prepare(
             }
             (repo, relative)
         } else {
-            let (path, untracked) = table
+            let (path, disk_folder) = table
                 .changed_ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .folder(id)
                 .ok_or(PrepareError::Error("folder_unknown"))?;
             let repo = reached(&table, &context, &path.checkout, rules)?;
-            source = if untracked {
-                FolderSource::Untracked
+            source = if disk_folder {
+                FolderSource::Disk
             } else {
                 FolderSource::Tracked
             };
@@ -637,7 +638,7 @@ impl CheckoutLevel<'_> {
             cancelled: &|| false,
         };
         let all_files = self.all_files
-            || (self.source == FolderSource::Untracked && !index.tracks_folder(&self.relative));
+            || (self.source == FolderSource::Disk && !index.tracks_folder(&self.relative));
         let allowed = if all_files {
             None
         } else {
@@ -807,6 +808,7 @@ impl CheckoutLevel<'_> {
                     name,
                     folder,
                     untracked,
+                    disk_folder,
                 } = child;
                 let path = self.relative.join(name);
                 let changed = if *folder {
@@ -823,7 +825,7 @@ impl CheckoutLevel<'_> {
                         spelling: self.spelling.as_ref().map(|spelling| spelling.join(name)),
                     },
                     *folder,
-                    *folder && *untracked,
+                    *disk_folder,
                 )?;
                 let entry = if *folder {
                     TreeEntry::Folder {
@@ -910,6 +912,7 @@ fn judge_level(
                 name: path,
                 folder,
                 untracked: false,
+                disk_folder: false,
             });
         } else {
             result.total -= 1;
