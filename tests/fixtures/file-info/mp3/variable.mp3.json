@@ -1,0 +1,97 @@
+{
+  "format": "mp3",
+  "title": "MP3 sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.150"
+        },
+        {
+          "label": "Codec",
+          "value": "MP3, MPEG-1"
+        },
+        {
+          "label": "Bit rate",
+          "value": "75 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "97 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "LAME4.1"
+        },
+        {
+          "label": "Structure",
+          "value": "3 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "First frame": {
+              "at": 0,
+              "size": 417,
+              "codec": "MP3",
+              "profile": "MPEG-1",
+              "channels": 2,
+              "channel mode": "joint stereo",
+              "sample rate": 44100,
+              "bit rate": 128000,
+              "samples": 1152,
+              "Xing": {
+                "at": 36,
+                "size": 156,
+                "rate mode": "variable",
+                "frames": 7,
+                "bytes": 1823,
+                "quality": 50,
+                "table entries": 100,
+                "encoder": "LAME4.1",
+                "encoder delay": 576,
+                "encoder padding": 873
+              }
+            },
+            "Sound data": {
+              "at": 417,
+              "size": 1406,
+              "rate mode": "variable",
+              "frames": 7
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "mp3",
+    "duration_ms": 150,
+    "sound": true
+  }
+}

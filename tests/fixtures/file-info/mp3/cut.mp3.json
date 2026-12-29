@@ -1,0 +1,107 @@
+{
+  "format": "mp3",
+  "title": "MP3 sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Cut short",
+          "value": "The MPEG seek header names more bytes than are present."
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.150"
+        },
+        {
+          "label": "Codec",
+          "value": "MP3, MPEG-1"
+        },
+        {
+          "label": "Bit rate",
+          "value": "138 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "32 kHz"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "152 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "LAME4.1"
+        },
+        {
+          "label": "Structure",
+          "value": "3 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "First frame": {
+              "at": 0,
+              "size": 432,
+              "codec": "MP3",
+              "profile": "MPEG-1",
+              "channels": 2,
+              "channel mode": "joint stereo",
+              "sample rate": 32000,
+              "bit rate": 96000,
+              "samples": 1152,
+              "Info": {
+                "at": 36,
+                "size": 156,
+                "rate mode": "constant",
+                "frames": 6,
+                "bytes": 3024,
+                "quality": 57,
+                "table entries": 100,
+                "encoder": "LAME4.1",
+                "encoder delay": 576,
+                "encoder padding": 1536
+              }
+            },
+            "Sound data": {
+              "at": 432,
+              "size": 2422,
+              "rate mode": "constant",
+              "frames": 6
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "mp3",
+    "duration_ms": 150,
+    "sound": true
+  }
+}

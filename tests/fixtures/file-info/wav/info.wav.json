@@ -1,0 +1,148 @@
+{
+  "format": "wav",
+  "title": "WAV sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.096"
+        },
+        {
+          "label": "Codec",
+          "value": "PCM"
+        },
+        {
+          "label": "Codec tag",
+          "value": "0x0001",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "128 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "8 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {
+          "label": "Artist",
+          "value": "Tone Lab"
+        },
+        {
+          "label": "Comment",
+          "value": "Reference tone"
+        },
+        {
+          "label": "Date",
+          "value": "2003"
+        },
+        {
+          "label": "Title",
+          "value": "Test Tone"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "RIFF"
+        },
+        {
+          "label": "Bit rate",
+          "value": "141 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf63.16.100"
+        },
+        {
+          "label": "Structure",
+          "value": "8 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "fmt": {
+              "at": 12,
+              "size": 24,
+              "codec": "PCM",
+              "format": "0x0001",
+              "channels": 1,
+              "sample rate": 8000,
+              "bits": 16,
+              "block align": 2
+            },
+            "LIST": {
+              "at": 36,
+              "size": 108,
+              "kind": "INFO",
+              "IART": {
+                "at": 48,
+                "size": 17,
+                "Artist": "Tone Lab"
+              },
+              "ICMT": {
+                "at": 66,
+                "size": 23,
+                "Comment": "Reference tone"
+              },
+              "ICRD": {
+                "at": 90,
+                "size": 13,
+                "Date": "2003"
+              },
+              "INAM": {
+                "at": 104,
+                "size": 18,
+                "Title": "Test Tone"
+              },
+              "ISFT": {
+                "at": 122,
+                "size": 22,
+                "Writer": "Lavf63.16.100"
+              }
+            },
+            "data": {
+              "at": 144,
+              "size": 1544,
+              "bytes": 1536
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "1",
+    "duration_ms": 96,
+    "sound": true
+  }
+}

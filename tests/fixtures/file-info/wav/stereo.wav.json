@@ -1,0 +1,92 @@
+{
+  "format": "wav",
+  "title": "WAV sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.060"
+        },
+        {
+          "label": "Codec",
+          "value": "PCM"
+        },
+        {
+          "label": "Codec tag",
+          "value": "0x0001",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "512 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "16 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "RIFF"
+        },
+        {
+          "label": "Bit rate",
+          "value": "518 kbit/s"
+        },
+        {
+          "label": "Structure",
+          "value": "2 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "fmt": {
+              "at": 12,
+              "size": 24,
+              "codec": "PCM",
+              "format": "0x0001",
+              "channels": 2,
+              "sample rate": 16000,
+              "bits": 16,
+              "block align": 4
+            },
+            "data": {
+              "at": 36,
+              "size": 3848,
+              "bytes": 3840
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "1",
+    "duration_ms": 60,
+    "sound": true
+  }
+}

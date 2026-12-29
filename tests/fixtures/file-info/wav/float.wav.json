@@ -1,0 +1,97 @@
+{
+  "format": "wav",
+  "title": "WAV sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.064"
+        },
+        {
+          "label": "Codec",
+          "value": "IEEE float"
+        },
+        {
+          "label": "Codec tag",
+          "value": "0x0003",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "512 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "16 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "32 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "RIFF"
+        },
+        {
+          "label": "Bit rate",
+          "value": "519 kbit/s"
+        },
+        {
+          "label": "Structure",
+          "value": "3 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "fmt": {
+              "at": 12,
+              "size": 26,
+              "codec": "IEEE float",
+              "format": "0x0003",
+              "channels": 1,
+              "sample rate": 16000,
+              "bits": 32,
+              "block align": 4
+            },
+            "fact": {
+              "at": 38,
+              "size": 12,
+              "samples": 1024
+            },
+            "data": {
+              "at": 50,
+              "size": 4104,
+              "bytes": 4096
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "3",
+    "duration_ms": 64,
+    "sound": true
+  }
+}
