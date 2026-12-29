@@ -198,6 +198,12 @@ struct Edit {
     speed: i32,
 }
 
+impl Edit {
+    fn open_fragment(&self) -> bool {
+        self.duration == 0 && self.media_start >= 0
+    }
+}
+
 pub(super) struct Edits {
     entries: Vec<Edit>,
     duration: u64,
@@ -243,6 +249,28 @@ impl Edits {
 
     pub(super) fn length(&self, scale: u32) -> Option<Time> {
         Time::new(self.duration, scale)
+    }
+
+    pub(super) fn open_ended(&self) -> bool {
+        self.entries.iter().any(Edit::open_fragment)
+    }
+
+    /// For an open edit, count the earlier edits and the media remaining
+    /// between its in-point and the end of the fragments.
+    pub(super) fn open_fragment_length(&self, movie_scale: u32, decode_end: Time) -> Option<Time> {
+        let index = self.entries.iter().position(Edit::open_fragment)?;
+        let (leading, remaining) = self.entries.split_at_checked(index)?;
+        let edit = remaining.first()?;
+        let lead = leading
+            .iter()
+            .try_fold(0u64, |sum, edit| sum.checked_add(edit.duration))?;
+        let lead_ns = nanos(i128::from(lead), i128::from(movie_scale))?;
+        let tail = (i128::from(decode_end.ticks) - i128::from(edit.media_start)) * 65_536;
+        let tail_ns = nanos(
+            tail,
+            i128::from(decode_end.per_second) * i128::from(edit.speed),
+        )?;
+        ns_time(lead_ns.checked_add(tail_ns)?)
     }
 }
 
@@ -349,7 +377,7 @@ fn edited(
     let mut end = None;
     let mut tick_ns = 0;
 
-    for (index, edit) in edits.entries.iter().enumerate() {
+    for edit in &edits.entries {
         let duration = i128::from(edit.duration);
         let leading_ns = nanos(leading, movie_scale)?;
         let stop = nanos(leading + duration, movie_scale)?;
@@ -360,6 +388,7 @@ fn edited(
         if edit.speed < 0 || edit.media_start < -1 {
             return None;
         }
+        let open = fragmented && edit.open_fragment();
         if edit.speed == 0 {
             let at = samples.partition_point(|sample| sample.start <= edit.media_start);
             if duration > 0 && at != 0 {
@@ -367,7 +396,6 @@ fn edited(
                 end = Some(stop);
             }
         } else {
-            let open = fragmented && duration == 0 && index + 1 == edits.entries.len();
             let first = samples.partition_point(|sample| sample.start < edit.media_start);
             let visible = samples.get(first..)?;
             let speed = i128::from(edit.speed);
@@ -376,15 +404,16 @@ fn edited(
                 (u128::from(NS_PER_SECOND) * 65_536).div_ceil(u128::try_from(scaled).ok()?);
             tick_ns = tick_ns.max(u64::try_from(ns_per_tick).ok()?);
             if let Some(first) = visible.first() {
+                let origin = if open { edit.media_start } else { first.start };
                 for sample in visible {
                     let media = i128::from(sample.start);
                     let since_edit = (media - i128::from(edit.media_start)) * 65_536;
                     if !open && since_edit * movie_scale >= duration * scaled {
                         break;
                     }
-                    // A cut between pictures starts on the first picture the
-                    // edit keeps. Delays from empty edits still precede it.
-                    let relative = (media - i128::from(first.start)) * 65_536;
+                    // A finite cut starts on the first picture it keeps. An
+                    // open edit preserves time before a late fragment.
+                    let relative = (media - i128::from(origin)) * 65_536;
                     let start = leading_ns.checked_add(nanos(relative, scaled)?)?;
                     let finish = leading_ns.checked_add(nanos(
                         relative + i128::from(sample.duration) * 65_536,
@@ -397,6 +426,9 @@ fn edited(
                     end = Some(if open { finish } else { finish.min(stop) });
                 }
             }
+        }
+        if open {
+            break;
         }
         leading += duration;
     }

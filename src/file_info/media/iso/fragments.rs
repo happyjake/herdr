@@ -139,25 +139,25 @@ impl Fragments {
             } else {
                 sample_bit_rate(assembled.bytes, assembled.coded_ticks, track.scale)
             };
-            let edit_length = track
-                .edits
-                .as_ref()
+            let edits = track.edits.as_ref();
+            let edit_length = edits
+                .filter(|edits| !edits.open_ended())
                 .and_then(|edits| edits.length(movie_scale));
             track.track.length = if exhausted {
                 None
             } else {
-                edit_length.or_else(|| Time::new(assembled.decode_end?, track.scale))
+                edit_length.or_else(|| {
+                    let end = Time::new(assembled.decode_end?, track.scale)?;
+                    match edits.filter(|edits| edits.open_ended()) {
+                        Some(edits) => edits.open_fragment_length(movie_scale, end),
+                        None => Some(end),
+                    }
+                })
             };
             if let Kind::Video(picture) = &mut track.track.kind {
                 if !exhausted && (!track.edit_list_seen || track.edits.is_some()) {
                     picture.shown = assembled.samples.and_then(|samples| {
-                        timing::shown(
-                            samples,
-                            track.scale,
-                            movie_scale,
-                            track.edits.as_ref(),
-                            true,
-                        )
+                        timing::shown(samples, track.scale, movie_scale, edits, true)
                     });
                     if let Some(end) = picture
                         .shown

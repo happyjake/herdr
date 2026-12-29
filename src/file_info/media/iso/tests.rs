@@ -207,3 +207,57 @@ fn fragments_use_the_decode_origin_default_duration_and_signed_offsets() {
     assert_eq!(wire.first_frame_us, Some(400_000));
     assert_eq!(wire.frame_rate, Some([10, 1]));
 }
+
+fn simple_fragment(start: u32, edits: &[u8]) -> FormatInfo {
+    let video = track(1, b"vide", 0, &packet_table(&[], 0), edits);
+    let mvex = atom(b"mvex", &atom(b"trex", &words(&[0, 1, 1, 100, 100, 0])));
+    let mut file = movie(b"isom", 0, &[video, mvex].concat(), None);
+    let traf = [
+        atom(b"tfhd", &words(&[0x020000, 1])),
+        atom(b"tfdt", &words(&[0, start])),
+        atom(b"trun", &words(&[0, 10])),
+    ];
+    file.extend(atom(b"moof", &atom(b"traf", &traf.concat())));
+    file.extend(atom(b"mdat", &[0; 1000]));
+    info(file)
+}
+
+fn picture_row<'a>(info: &'a FormatInfo, label: &str) -> Option<&'a str> {
+    info.parts.iter().find_map(|part| match part {
+        InfoPart::Rows { title, rows } if title.as_deref() == Some("Picture") => rows
+            .iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_open_fragment_edit_extends_past_the_short_leading_edit() {
+    let edits = atom(
+        b"edts",
+        &atom(
+            b"elst",
+            &words(&[0, 2, 80, u32::MAX, 1 << 16, 0, 0, 1 << 16]),
+        ),
+    );
+    let found = simple_fragment(0, &edits);
+    assert_eq!(picture_row(&found, "Bit rate"), Some("8 kbit/s"));
+    let wire = found.media.unwrap();
+    assert_eq!(wire.duration_ms, Some(1080));
+    assert_eq!(wire.first_frame_us, Some(80_000));
+    assert_eq!(wire.frames, Some(10));
+}
+
+#[test]
+fn a_late_fragment_has_a_timeline_end_and_an_independent_coded_bitrate() {
+    let open = atom(b"edts", &atom(b"elst", &words(&[0, 1, 0, 0, 1 << 16])));
+    for edits in [b"".as_slice(), open.as_slice()] {
+        let found = simple_fragment(1000, edits);
+        assert_eq!(picture_row(&found, "Bit rate"), Some("8 kbit/s"));
+        let wire = found.media.unwrap();
+        assert_eq!(wire.duration_ms, Some(2000));
+        assert_eq!(wire.first_frame_us, Some(1_000_000));
+        assert_eq!(wire.frames, Some(10));
+    }
+}
