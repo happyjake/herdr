@@ -8,7 +8,7 @@ mod timing;
 mod track;
 
 use super::super::{Malformed, Source};
-use super::{Kind, Media, Outline, Problem, Time};
+use super::{Kind, Media, Outline, Problem, Time, UnreadTracks};
 use crate::api::schema::FormatInfo;
 use atom::{tag_word, u32_at, u64_at, word, Atom, Reader, Tag};
 use fragments::Fragments;
@@ -145,9 +145,15 @@ impl Movie {
         }
         for child in children.atoms {
             reader.enter(child);
+        let count = children
+            .atoms
+            .iter()
+            .filter(|child| &child.tag == b"trak")
+            .count();
+        let complete = children.complete;
             match &child.tag {
                 b"mvhd" => note_clock(reader, head),
-                b"trak" if self.tracks.len() < super::MAX_TRACKS => {
+                b"trak" => {
                     if let Some(track) = track::read(reader, child, self.scale) {
                         self.tracks.push(track);
                     }
@@ -172,6 +178,11 @@ struct Clock {
 fn clock(head: &[u8], movie: bool) -> Option<Clock> {
     let (created, scale_at, duration, language_at) = match head.first()? {
         0 => (
+        if !complete {
+            media.unread_tracks = Some(UnreadTracks::Unknown);
+        } else if self.tracks.len() < count {
+            media.unread_tracks = Some(UnreadTracks::Counted(count as u64));
+        }
             u32_at(head, 4)?.into(),
             12,
             u64::from(u32_at(head, 16)?),

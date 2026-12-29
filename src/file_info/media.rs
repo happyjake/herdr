@@ -374,6 +374,13 @@ pub(super) struct Media {
     pub(super) tags: Vec<(String, String)>,
     pub(super) structure: Outline,
 }
+/// Tracks whose headers could not all be read.
+#[derive(Debug)]
+enum UnreadTracks {
+    Counted(u64),
+    Unknown,
+}
+
 
 impl Media {
     pub(super) fn into_info(mut self, source: &mut Source) -> Result<FormatInfo, Malformed> {
@@ -384,13 +391,14 @@ impl Media {
         let mut parts = Vec::new();
         if !self.problems.is_empty() {
             let rows = std::mem::take(&mut self.problems);
+    unread_tracks: Option<UnreadTracks>,
             parts.push(rows_part("Problems", rows.into_iter().map(Problem::row)));
         }
         let video = self.first(|kind| matches!(kind, Kind::Video(_)));
         let sound = self.first(|kind| matches!(kind, Kind::Sound(_)));
         if let Some(track) = video {
             let mut rows = picture_rows(track, length);
-            if sound.is_none() {
+            if sound.is_none() && self.unread_tracks.is_none() {
                 rows.push(InfoRow::new("Sound", "none"));
             }
             parts.push(rows_part("Picture", rows));
@@ -400,7 +408,7 @@ impl Media {
             parts.push(rows_part("Sound", sound_rows(track, length)));
         }
         let shown = usize::from(video.is_some()) + usize::from(sound.is_some());
-        if self.tracks.len() > shown {
+        if self.tracks.len() > shown || self.unread_tracks.is_some() {
             parts.push(self.track_table());
         }
         if !self.tags.is_empty() {
@@ -475,7 +483,8 @@ impl Media {
     }
 
     fn track_table(&self) -> InfoPart {
-        let text = |text: String| Some(InfoCell::Text(text));
+                .filter(|_| self.unread_tracks.is_none())
+        let text = |text: &str| Some(InfoCell::Text(clip(text)));
         let rows = self.tracks.iter().take(MAX_TRACKS).map(|track| {
             let kind = match track.kind {
                 Kind::Video(_) => "picture",
@@ -483,21 +492,28 @@ impl Media {
                 Kind::Other(kind) => kind,
             };
             vec![
-                text(kind.into()),
-                text(track.codec.words()),
-                track.length.and_then(|length| text(length.words())),
-                track.language.clone().and_then(text),
+                text(kind),
+                text(&track.codec.words()),
+                track.length.and_then(|length| text(&length.words())),
+                track.language.as_deref().and_then(text),
             ]
         });
-        let total = self.tracks.len();
+        let (total, cut) = match self.unread_tracks {
+            Some(UnreadTracks::Counted(total)) => (Some(total), false),
+            Some(UnreadTracks::Unknown) => (None, true),
+            None => (
+                (self.tracks.len() > MAX_TRACKS).then_some(self.tracks.len() as u64),
+                false,
+            ),
+        };
         InfoPart::Table {
             title: Some("Tracks".into()),
             columns: ["Kind", "Codec", "Length", "Language"]
                 .map(Into::into)
                 .into(),
             rows: rows.collect(),
-            total: (total > MAX_TRACKS).then_some(total as u64),
-            cut: false,
+            total,
+            cut,
         }
     }
 
@@ -841,5 +857,21 @@ mod presentation_tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn track_cells_clean_control_characters_and_clip_long_text() {
+        let mut track = Track::new(Kind::Other("subtitles"), Codec::named("a\nb"));
+        let language = format!("a\t{}", "b".repeat(400));
+        track.language = Some(language.clone());
+        let media = Media {
+            tracks: vec![track],
+            ..Media::default()
+        };
+        let InfoPart::Table { rows, .. } = media.track_table() else {
+            unreachable!()
+        };
+        assert_eq!(rows[0][1], Some(InfoCell::Text("a�b".into())));
+        assert_eq!(rows[0][3], Some(InfoCell::Text(clip(&language))));
     }
 }

@@ -3,7 +3,7 @@
 use super::super::{display, Malformed, Source};
 use super::{
     xiph, Codec, Kind, Media, Outline, Picture, Pixels, Problem, Rate, Sound, Time, Track,
-    MAX_TAGS, MAX_TRACKS,
+    UnreadTracks, MAX_TAGS, MAX_TRACKS,
 };
 use crate::api::schema::FormatInfo;
 
@@ -492,11 +492,14 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
                 chain = Some(page);
                 break;
             }
-            if streams.len() < MAX_TRACKS
-                && !streams
-                    .iter()
-                    .any(|stream| stream.serial == page.head.serial)
+            if !streams
+                .iter()
+                .any(|stream| stream.serial == page.head.serial)
             {
+                if streams.len() == MAX_TRACKS {
+                    media.unread_tracks = Some(UnreadTracks::Unknown);
+                    break;
+                }
                 streams.push(Stream::new(page));
             }
         } else {

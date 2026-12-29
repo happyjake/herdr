@@ -218,3 +218,51 @@ fn quicktime_without_a_brand_can_find_a_late_index() {
     assert_eq!(status, Some(0), "{reply}");
     assert_eq!(reply["title"], "QuickTime video");
 }
+
+#[test]
+fn track_facts_include_tracks_beyond_the_table_limit() {
+    fn atoms(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+        std::iter::from_fn(move || {
+            let len = u32::from_be_bytes(*bytes.first_chunk()?) as usize;
+            let (atom, rest) = bytes.split_at_checked(len.max(8))?;
+            bytes = rest;
+            Some(atom)
+        })
+    }
+
+    let bytes = fs::read(fixtures().join("mp4/fast.mp4")).unwrap();
+    let mut many = Vec::new();
+    for atom in atoms(&bytes) {
+        if &atom[4..8] != b"moov" {
+            many.extend(atom);
+            continue;
+        }
+        let video = atoms(&atom[8..])
+            .find(|part| &part[4..8] == b"trak")
+            .unwrap();
+        let len = atom.len() + 63 * video.len();
+        many.extend((len as u32).to_be_bytes());
+        many.extend(b"moov");
+        for _ in 0..63 {
+            many.extend(video);
+        }
+        many.extend(&atom[8..]);
+    }
+    let dir = TempDir::new("tracks");
+    let path = dir.0.join("many.mp4");
+    fs::write(&path, many).unwrap();
+    let (status, reply) = info(&path);
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["media"]["sound"], true);
+    let codecs = reply["media"]["codecs"].as_str().unwrap();
+    assert_eq!(codecs.split(',').count(), 65);
+    assert!(codecs.ends_with(",mp4a.40.2"), "{codecs}");
+    let table = reply["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["title"] == "Tracks")
+        .unwrap();
+    assert_eq!(table["rows"].as_array().unwrap().len(), 64);
+    assert_eq!(table["total"], 65);
+}

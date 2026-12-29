@@ -7,7 +7,7 @@ mod metadata;
 mod track;
 
 use super::super::{Malformed, Source};
-use super::{Kind, Media, Problem, Rate, MAX_FRAME_TIMES, MAX_TRACKS};
+use super::{Kind, Media, Problem, Rate, UnreadTracks, MAX_FRAME_TIMES, MAX_TRACKS};
 use crate::api::schema::{FormatInfo, InfoPart};
 
 use ebml::{
@@ -129,6 +129,7 @@ struct Segment {
     info: metadata::Info,
     tags: Tags,
     tracks: Vec<track::Entry>,
+    track_entries: u64,
     walk: blocks::Walk,
 }
 
@@ -208,14 +209,22 @@ impl Segment {
 
     fn tracks(&mut self, reader: &mut Reader<'_>, element: Element, media: &mut Media) {
         let mut fields = element.children();
-        while self.tracks.len() < MAX_TRACKS {
-            let Ok(Some(track)) = reader.next(&mut fields) else {
-                break;
-            };
-            if track.id == 0xae {
+        while let Ok(Some(track)) = reader.next(&mut fields) {
+            if track.id != 0xae {
+                continue;
+            }
+            self.track_entries += 1;
+            if self.tracks.len() < MAX_TRACKS {
                 self.tracks
                     .extend(track::read(reader, track, &mut media.structure));
             }
+        }
+        if fields.at != fields.end || !element.complete() {
+            media.unread_tracks = Some(UnreadTracks::Unknown);
+        } else if self.track_entries > self.tracks.len() as u64
+            && !matches!(media.unread_tracks, Some(UnreadTracks::Unknown))
+        {
+            media.unread_tracks = Some(UnreadTracks::Counted(self.track_entries));
         }
     }
 
