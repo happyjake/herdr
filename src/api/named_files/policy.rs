@@ -54,7 +54,6 @@ pub(super) struct RejectedPath {
 pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
-    home_forms: Vec<Vec<String>>,
     protected: Vec<Vec<String>>,
     agent_dirs: Vec<(Vec<String>, &'static [&'static str])>,
     extra_secrets: Option<Vec<regex::Regex>>,
@@ -84,7 +83,6 @@ impl PartialEq for Policy {
         same_secrets
             && self.home == other.home
             && self.roots == other.roots
-            && self.home_forms == other.home_forms
             && self.protected == other.protected
             && self.agent_dirs == other.agent_dirs
     }
@@ -174,12 +172,6 @@ impl Policy {
     ) -> Self {
         let home = home.filter(|path| path.is_absolute());
         let home_root = home.clone().map(Root::new);
-        let home_forms = home_root
-            .iter()
-            .flat_map(Root::forms)
-            .map(fold_components)
-            .chain(home.iter().map(|path| fold_components(path)))
-            .collect();
         let roots = home_root
             .into_iter()
             .chain(
@@ -203,7 +195,6 @@ impl Policy {
         Self {
             home,
             roots,
-            home_forms,
             protected,
             agent_dirs: Vec::new(),
             extra_secrets: extra_secrets
@@ -644,9 +635,8 @@ impl Policy {
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
             || browser_store(parents)
-            || self.home_forms.iter().any(|home| {
-                shapes.get(home.len()..).is_some_and(private_library_store)
-                    && components.starts_with(home)
+            || shapes.iter().enumerate().any(|(index, part)| {
+                *part == "library" && private_library_store(&shapes[index..])
             })
             || if file || globs.is_empty() {
                 extra_secret(path, globs)
