@@ -129,23 +129,7 @@ impl PaneReach {
             }) else {
                 return false;
             };
-            if folder
-                .strip_prefix(root)
-                .ok()
-                .and_then(|relative| relative.iter().next())
-                .is_some_and(|first| {
-                    if !first.eq_ignore_ascii_case(".git") {
-                        return false;
-                    }
-                    let actual = crate::platform::named_file::directory_identity(&root.join(first));
-                    first == ".git"
-                        || (actual.is_some()
-                            && actual
-                                == crate::platform::named_file::directory_identity(
-                                    &root.join(".git"),
-                                ))
-                })
-            {
+            if folder.starts_with(root.join(".git")) {
                 return true;
             }
             let answer = seen
