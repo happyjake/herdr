@@ -216,6 +216,21 @@ impl Session {
         self.signals.forward(self.child.id() as libc::pid_t);
     }
 
+    pub(crate) fn terminate_group(&self) {
+        self.signal_group(libc::SIGTERM);
+    }
+
+    pub(crate) fn kill_group(&self) {
+        self.signal_group(libc::SIGKILL);
+    }
+
+    fn signal_group(&self, signal: libc::c_int) {
+        if !self.reaped {
+            // SAFETY: The unreaped child still owns this group ID.
+            unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
+        }
+    }
+
     pub(crate) fn exited(&self) -> io::Result<bool> {
         loop {
             // SAFETY: Zero is a valid initial siginfo_t. waitid writes the
@@ -253,8 +268,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.reaped {
-            // SAFETY: The unreaped child still owns this group ID.
-            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+            self.kill_group();
             let _ = self.child.wait();
         }
     }

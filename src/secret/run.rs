@@ -78,6 +78,7 @@ pub(crate) fn run(
 }
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
@@ -91,6 +92,13 @@ pub(crate) struct Process {
     exited: bool,
     drain_until: Option<Instant>,
     status: Option<i32>,
+    stop: Stop,
+}
+
+enum Stop {
+    Running,
+    Terminating(Instant),
+    Killed,
 }
 
 impl Process {
@@ -112,7 +120,24 @@ impl Process {
             exited: false,
             drain_until: None,
             status: None,
+            stop: Stop::Running,
         })
+    }
+
+    /// Send TERM to the process group. Keep polling to escalate to KILL and
+    /// reap the leader. Dropping the driver kills an unreaped group immediately.
+    // Reserved for callers that need to cancel a running command.
+    #[allow(dead_code)]
+    pub(crate) fn stop(&mut self) {
+        if self.status.is_none() && matches!(self.stop, Stop::Running) {
+            self.session.terminate_group();
+            self.stop = Stop::Terminating(Instant::now() + STOP_GRACE);
+        }
+    }
+
+    /// Whether the latest poll observed the leader exit, even during draining.
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exited
     }
 
     /// Forward signals and make one pass over the output streams. The watcher
@@ -127,15 +152,29 @@ impl Process {
             return Ok(self.status);
         }
         self.session.forward_signals();
-        if !self.exited && self.session.exited()? {
+        let mut timeout = timeout.min(POLL_INTERVAL);
+        if let Stop::Terminating(deadline) = self.stop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.session.kill_group();
+                self.stop = Stop::Killed;
+            } else {
+                timeout = timeout.min(remaining);
+            }
+        }
+        if !self.has_exited() && self.session.exited()? {
             self.exited = true;
             self.drain_until = Some(Instant::now() + Duration::from_secs(2));
         }
-        if self.exited && self.streams.iter().all(Stream::is_done) {
+        // A descendant may survive TERM with both output pipes closed. Keep
+        // the leader unreaped until KILL so the group ID stays reserved.
+        if self.exited
+            && self.streams.iter().all(Stream::is_done)
+            && !matches!(self.stop, Stop::Terminating(_))
+        {
             self.status = Some(self.session.wait()?);
             return Ok(self.status);
         }
-        let mut timeout = timeout.min(POLL_INTERVAL);
         if let Some(deadline) = self.drain_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -297,6 +336,7 @@ mod tests {
             unix::{
                 ffi::OsStrExt as _,
                 fs::{symlink, PermissionsExt as _},
+                net::{UnixListener, UnixStream},
                 process::CommandExt as _,
             },
         },
@@ -413,8 +453,12 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    // A process driver installs process-wide signal handlers.
+    static SIGNAL_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn watcher_sees_unmasked_output_in_order_on_each_stream() {
+        let _signals = SIGNAL_OWNER.lock().unwrap_or_else(|err| err.into_inner());
         let raw = serde_json::value::to_raw_value("fixture-secret").unwrap();
         let values = vec![(vec!["VALUE".into()], Password::from_json(&raw).unwrap())];
         let argv = [
@@ -449,6 +493,92 @@ mod tests {
         assert_eq!(status, 37);
         assert_eq!(stdout, b"first fixture-secret\nthird fixture-secret\n");
         assert_eq!(stderr, b"second fixture-secret\nfourth fixture-secret\n");
+    }
+
+    #[test]
+    fn stop_escalates_for_the_group_even_when_the_leader_exits_on_term() {
+        let _signals = SIGNAL_OWNER.lock().unwrap_or_else(|err| err.into_inner());
+        for leader_exits in ["stay", "exit"] {
+            let scratch = Scratch::new();
+            let socket = scratch.0.join("child.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let argv = vec![
+                "sh".into(),
+                "-c".into(),
+                r#"
+                    trap 'printf "leader received TERM\n"; if [ "$3" = exit ]; then exit 37; fi' TERM
+                    ( trap '' TERM
+                      SECRET_RUN_STOP_PROBE="$2" exec "$1" --exact secret::run::tests::stop_probe
+                    ) >/dev/null 2>&1 &
+                    while kill -0 "$!" 2>/dev/null; do wait "$!"; done
+                    exit 38
+                "#.into(),
+                "probe".into(),
+                env::current_exe().unwrap().into_os_string(),
+                socket.into_os_string(),
+                leader_exits.into(),
+            ];
+            let mut process =
+                Process::start(Path::new("/bin/sh"), &argv, Path::new("/"), Vec::new()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut descendant = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("descendant did not start: {err}"),
+                }
+            };
+            descendant.set_nonblocking(false).unwrap();
+
+            process.stop();
+            let mut seen = Vec::new();
+            let status = loop {
+                assert!(Instant::now() < deadline, "leader did not exit");
+                if let Some(status) = process
+                    .poll(Duration::from_millis(25), |_, bytes| {
+                        seen.extend_from_slice(bytes);
+                    })
+                    .unwrap()
+                {
+                    break status;
+                }
+            };
+            assert_eq!(seen, b"leader received TERM\n");
+            assert_eq!(
+                status,
+                if leader_exits == "exit" {
+                    37
+                } else {
+                    128 + libc::SIGKILL
+                }
+            );
+            // Only the descendant owns the other end of this connection.
+            descendant
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(
+                descendant.read(&mut [0]).expect("descendant survived stop"),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn stop_probe() {
+        let Some(path) = env::var_os("SECRET_RUN_STOP_PROBE") else {
+            return;
+        };
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(12)))
+            .unwrap();
+        // Closing the test end also releases the fixture after a failed assertion.
+        let _ = stream.read(&mut [0]);
     }
 
     #[test]
