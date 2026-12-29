@@ -18,7 +18,11 @@ pub(super) fn check(root: &Path, dir: &Path, common: &Path, policy: &Policy) -> 
     if policy.in_area(root) {
         return Ok(());
     }
-    let storage = Storage { dir, common };
+    let storage = Storage {
+        dir,
+        common,
+        policy,
+    };
     storage.check_dir(common)?;
     if dir != common {
         storage.check_dir(dir)?;
@@ -29,11 +33,15 @@ pub(super) fn check(root: &Path, dir: &Path, common: &Path, policy: &Policy) -> 
 struct Storage<'a> {
     dir: &'a Path,
     common: &'a Path,
+    policy: &'a Policy,
 }
 
 impl Storage<'_> {
     fn target(&self, path: &Path) -> Result<PathBuf, Why> {
-        let target = path.canonicalize().map_err(|_| GitElsewhere)?;
+        // Compare the same verified volume and marker spellings as admission.
+        let target = self
+            .policy
+            .first_name(&path.canonicalize().map_err(|_| GitElsewhere)?);
         if !target.starts_with(self.common) && !target.starts_with(self.dir) {
             return Err(GitElsewhere);
         }

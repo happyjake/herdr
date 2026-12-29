@@ -204,3 +204,28 @@ fn scoped_library_tree_follows_the_case_on_disk_when_the_index_differs() {
     assert!(rows.iter().any(|row| row["name"] == "source"), "{result}");
     assert!(!rows.iter().any(|row| row["name"] == "copy"), "{result}");
 }
+
+#[test]
+fn metadata_links_use_the_same_marker_identity_as_project_admission() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "project");
+    let other = external(&f, "other");
+    let marker = root.join(".git");
+    fs::rename(&marker, root.join(".GiT")).unwrap();
+    if !marker.is_dir() {
+        fs::rename(root.join(".GiT"), &marker).unwrap();
+    }
+    let pane = f.pane_at(&root);
+    let link = marker.join("alias");
+    symlink("HEAD", &link).unwrap();
+    let allowed = work(&f, &pane, true);
+    assert_eq!(
+        allowed["sections"][0]["checkout"]["name"], "project",
+        "{allowed}"
+    );
+    fs::remove_file(&link).unwrap();
+    symlink(other.join(".git/HEAD"), &link).unwrap();
+    let blocked = work(&f, &pane, true);
+    assert_eq!(blocked["blocked"][0]["why"], "git_elsewhere", "{blocked}");
+}
