@@ -1083,7 +1083,8 @@ impl Sniffed {
             Self::Archive(_) | Self::Listed(..) => {
                 crate::file_info::recognize_archive(&name, prefix)
             }
-            Self::Compressed(_) | Self::Raster(_) | Self::Image(_) | Self::Container(..) => None,
+            Self::Container(_, media_type) => crate::file_info::recognize_media(media_type),
+            Self::Compressed(_) | Self::Raster(_) | Self::Image(_) => None,
         }
     }
 }

@@ -86,6 +86,7 @@ fn info(source: &mut Source) -> Parsed<FormatInfo> {
         title: "Disk image".into(),
         parts,
         pages: Default::default(),
+        media: None,
     };
     if is_encrypted(source)? {
         let mut rows = vec![row("Encrypted", "yes".into())];

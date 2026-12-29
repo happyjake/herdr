@@ -388,6 +388,7 @@ fn info(component: bool, version: u8, found: Found) -> FormatInfo {
         title: format!("WebAssembly {kind}"),
         parts: vec![InfoPart::Rows { title: None, rows }],
         pages,
+        media: None,
     }
 }
 

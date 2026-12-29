@@ -147,5 +147,6 @@ fn one_row(value: String) -> FormatInfo {
             rows: vec![InfoRow::new("Bytes", value)],
         }],
         pages: Default::default(),
+        media: None,
     }
 }

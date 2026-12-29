@@ -178,6 +178,7 @@ impl OpenState {
                 trace.kind = Some(match kind {
                     Sniffed::Text => PaneFileKind::Text,
                     Sniffed::Archive(_) => PaneFileKind::Archive,
+                    Sniffed::Container(kind, _) => kind,
                     _ => PaneFileKind::Other,
                 });
                 trace.format = Some(format.name);
@@ -251,6 +252,7 @@ mod tests {
                     title: title.into(),
                     parts: Vec::new(),
                     pages: Default::default(),
+                    media: None,
                 }),
                 diagnostic: None,
                 origins: Vec::new(),

@@ -96,6 +96,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         title: format!("PE {kind}"),
         parts,
         pages: Default::default(),
+        media: None,
     };
     links.add_page(&mut info);
     Ok(info)

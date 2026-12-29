@@ -189,6 +189,7 @@ fn read_within(source: &mut Source, count_time: Duration) -> Result<FormatInfo, 
         title: "SQLite database".into(),
         parts,
         pages,
+        media: None,
     })
 }
 

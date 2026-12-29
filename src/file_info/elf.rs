@@ -140,6 +140,7 @@ fn info(kind: &str, mut rows: Vec<InfoRow>, links: Links) -> FormatInfo {
         title: format!("ELF {kind}"),
         parts: vec![InfoPart::Rows { title: None, rows }],
         pages: Default::default(),
+        media: None,
     };
     links.add_page(&mut info);
     info

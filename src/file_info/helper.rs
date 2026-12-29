@@ -40,7 +40,7 @@ const MAX_ANSWER_BYTES: usize = MAX_INFO_BYTES + (MAX_ORIGINS + 1) * MAX_ENTRY_B
 /// The shape of the conversation. Raise it whenever a request or an answer
 /// below changes shape, [`FormatInfo`] included: a server may start a program
 /// that was replaced under it, and must not misread its answer.
-const PROTOCOL: u32 = 10;
+const PROTOCOL: u32 = 11;
 
 /// The longest line before an entry's bytes.
 const MAX_ENTRY_LINE: u64 = 64;

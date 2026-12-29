@@ -369,6 +369,7 @@ pub(super) fn info(
             cut,
         }],
         pages: Default::default(),
+        media: None,
     })
 }
 

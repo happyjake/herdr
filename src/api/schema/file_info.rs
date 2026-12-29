@@ -39,6 +39,38 @@ pub struct FormatInfo {
     /// Further pages, by the key a row's `to` names.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pages: BTreeMap<String, InfoPage>,
+    /// What a player needs to know as numbers. Only a video or a sound file has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaFacts>,
+}
+
+/// The facts of a video or a sound file that a player computes with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MediaFacts {
+    /// The RFC 6381 words of the tracks with a picture or a sound, comma separated.
+    /// Absent when one of them has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// How many frames the first picture track has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u64>,
+    /// Its frames a second, as a numerator and a denominator. The average when `uneven`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<[u32; 2]>,
+    /// Its frames do not come evenly, so a frame has no time by its number alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uneven: bool,
+    /// When each frame of an `uneven` track starts, in microseconds and in the
+    /// order they are shown. Absent for one with more than 5,000 frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_times_us: Vec<u64>,
+    /// How far a player turns the picture clockwise: 90, 180 or 270.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turned: Option<u16>,
+    /// The file has a sound track.
+    pub sound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]

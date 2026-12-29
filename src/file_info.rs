@@ -17,6 +17,8 @@ pub(crate) mod helper;
 mod links;
 pub(crate) mod listing;
 mod macho;
+#[allow(dead_code)] // Until every reader below it is written.
+mod media;
 mod mobileprovision;
 pub(crate) mod package;
 mod pe;
@@ -198,6 +200,54 @@ const FORMATS: &[Format] = &[
         container: true,
         read: dmg::read,
     },
+    Format {
+        name: "mp4",
+        endings: &[],
+        matches: media::iso::matches,
+        info_first: false,
+        container: false,
+        read: media::iso::read,
+    },
+    Format {
+        name: "webm",
+        endings: &[],
+        matches: media::webm::matches,
+        info_first: false,
+        container: false,
+        read: media::webm::read,
+    },
+    Format {
+        name: "mp3",
+        endings: &[".mp3"],
+        matches: media::mpeg::matches,
+        info_first: false,
+        container: false,
+        read: media::mpeg::read,
+    },
+    Format {
+        name: "wav",
+        endings: &[],
+        matches: media::wav::matches,
+        info_first: false,
+        container: false,
+        read: media::wav::read,
+    },
+    Format {
+        name: "ogg",
+        endings: &[],
+        matches: media::ogg::matches,
+        info_first: false,
+        container: false,
+        read: media::ogg::read,
+    },
+    Format {
+        name: "flac",
+        endings: &[],
+        matches: media::flac::matches,
+        info_first: false,
+        container: false,
+        read: media::flac::read,
+    },
 ];
 
 /// Text formats, read whole and so only up to [`MAX_PARSED_BYTES`]. A name and
@@ -283,6 +333,20 @@ pub(crate) fn recognize_disk_image(
     let format = disk_image()?;
     let named = format.takes(&name.to_ascii_lowercase());
     (named && ((format.matches)(head) || dmg::has_trailer(size, read_at))).then_some(format)
+}
+
+/// The format of a video or a sound file, by the media type its bytes gave it.
+pub(crate) fn recognize_media(media_type: &str) -> Option<&'static Format> {
+    let name = match media_type {
+        "video/mp4" | "video/quicktime" | "audio/mp4" => "mp4",
+        "video/webm" | "audio/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "audio/wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        _ => return None,
+    };
+    FORMATS.iter().find(|format| format.name == name)
 }
 
 pub(crate) fn disk_image() -> Option<&'static Format> {
@@ -575,6 +639,7 @@ mod tests {
                 },
             )]
             .into(),
+            media: None,
         };
         assert!(cut_to_fit(&mut info, 3000).unwrap());
         let len = serde_json::to_vec(&info).unwrap().len();
@@ -611,6 +676,7 @@ mod tests {
                 },
             ],
             pages: Default::default(),
+            media: None,
         };
         assert!(cut_to_fit(&mut info, 1000).unwrap());
         let InfoPart::List {
@@ -638,6 +704,7 @@ mod tests {
             title: "Test".into(),
             parts: vec![list(100, None)],
             pages: Default::default(),
+            media: None,
         };
         let sent = |info: &FormatInfo| {
             let result = crate::api::schema::ResponseResult::PaneFileInfo(info.clone());

@@ -335,6 +335,7 @@ fn info(format: &str, slices: &[Slice], links: Names) -> FormatInfo {
         title: format!("Mach-O {kind}"),
         parts,
         pages,
+        media: None,
     }
 }
 

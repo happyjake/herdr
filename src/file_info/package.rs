@@ -162,6 +162,7 @@ fn info(title: &str, rows: Vec<InfoRow>) -> FormatInfo {
         title: title.into(),
         parts: vec![InfoPart::Rows { title: None, rows }],
         pages: Default::default(),
+        media: None,
     }
 }
 

@@ -84,6 +84,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         title: "Dex file".into(),
         parts: vec![InfoPart::Rows { title: None, rows }],
         pages: Default::default(),
+        media: None,
     })
 }
 

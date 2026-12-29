@@ -114,6 +114,7 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
         title,
         parts,
         pages,
+        media: None,
     })
 }
 
