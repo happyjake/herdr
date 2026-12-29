@@ -11,12 +11,13 @@ use crate::secret::{
 use super::CommandOutcome;
 
 pub(super) const RUN_USAGE: &str =
-    "herdr secret run (--key|--password|--code) NAME [--for TEXT] … -- PROGRAM [ARG…]";
+    "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME …] … -- PROGRAM [ARG…]";
 pub(super) const SAVE_USAGE: &str =
     "herdr secret save (--key|--password) NAME [--for TEXT] --file FILE";
 
 pub(super) const HELP: &str = "Examples
   herdr secret run --key API_KEY --for 'service setup' -- setup-tool --check
+  herdr secret run --password DB_PASSWORD --also PGPASSWORD -- migrate-tool
   herdr secret save --key API_KEY --for 'local development' --file .env
 
 Place secret immediately after herdr. Run it inside a pane on the local server.
@@ -30,8 +31,11 @@ letters, digits or underscores. --for is optional, takes 1 to 200 characters
 and describes the preceding name. Programs, arguments and paths must be UTF-8.
 
 Run requests 1 to 5 distinct names in order and starts PROGRAM only after
-every answer. The program gets the values as environment variables and runs
-without a terminal. Standard input from a terminal is replaced by empty input.
+every answer. Each --also NAME gives the preceding request's value to the
+program under another name without asking again. It can be repeated, before or
+after --for. All names must differ, with at most 16 in all.
+The program gets the values as environment variables and runs without a
+terminal. Standard input from a terminal is replaced by empty input.
 Herdr never prints the value and masks exact copies of it in both output
 streams. The program can store or transmit it.
 
@@ -52,10 +56,23 @@ on failure.
   4  An answer was given and herdr could not run the program or save the file.
 Herdr's own failure line distinguishes these from a program exiting 2, 3 or 4.";
 
+const MAX_REQUESTS: usize = 5;
+/// Counts the requested names and their `--also` names together.
+const MAX_NAMES: usize = 16;
+const INVALID_NAME: &str = "a name must start with an ASCII letter or underscore and contain up to 64 ASCII letters, digits or underscores";
+
 struct Request<'a> {
     kind: Kind,
     name: &'a str,
     purpose: Option<&'a str>,
+    /// More variables that get the same value. The person is not asked again.
+    also: Vec<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+        std::iter::once(self.name).chain(self.also.iter().copied())
+    }
 }
 
 enum Invocation<'a> {
@@ -68,6 +85,23 @@ fn valid_name(name: &str) -> bool {
         && matches!(name.as_bytes(), [first, rest @ ..]
             if (first.is_ascii_alphabetic() || *first == b'_')
                 && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'))
+}
+
+fn check_new_name(requests: &[Request<'_>], name: &str) -> Result<(), &'static str> {
+    if !valid_name(name) {
+        return Err(INVALID_NAME);
+    }
+    if requests
+        .iter()
+        .flat_map(Request::names)
+        .any(|used| used == name)
+    {
+        return Err("each name can be used only once");
+    }
+    if requests.iter().flat_map(Request::names).count() == MAX_NAMES {
+        return Err("run takes at most 16 names, including --also names");
+    }
+    Ok(())
 }
 
 fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
@@ -125,28 +159,42 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
                 request.purpose = Some(purpose);
                 continue;
             }
+            "--also" if saving => return Err("--also can only be used with run"),
+            "--also" => {
+                if requests.is_empty() {
+                    return Err("--also must follow a name");
+                }
+                let name = attached
+                    .or_else(|| args.next().map(String::as_str))
+                    .ok_or("give a name after --also")?;
+                check_new_name(&requests, name)?;
+                if let Some(request) = requests.last_mut() {
+                    request.also.push(name);
+                }
+                continue;
+            }
             _ if saving => return Err("save accepts --key, --password, --for and --file"),
-            _ => return Err("run accepts --key, --password and --code with --for before --"),
+            _ => {
+                return Err(
+                    "run accepts --key, --password and --code with --for and --also before --",
+                )
+            }
         };
         let name = attached
             .or_else(|| args.next().map(String::as_str))
             .ok_or("give a name after --key, --password or --code")?;
-        if !valid_name(name) {
-            return Err("a name must start with an ASCII letter or underscore and contain up to 64 ASCII letters, digits or underscores");
-        }
         if saving && !requests.is_empty() {
             return Err("save takes exactly one name");
         }
-        if requests.iter().any(|request| request.name == name) {
-            return Err("each name can be used only once");
-        }
-        if requests.len() == 5 {
-            return Err("run takes at most five names");
+        check_new_name(&requests, name)?;
+        if requests.len() == MAX_REQUESTS {
+            return Err("run takes at most five requested names");
         }
         requests.push(Request {
             kind,
             name,
             purpose: None,
+            also: Vec::new(),
         });
     }
     if !saving {
@@ -232,10 +280,12 @@ fn run(requests: Vec<Request<'_>>, argv: &[String], cwd: &Path) -> i32 {
     let steps = requests.len() as u8;
     let mut values = Vec::with_capacity(requests.len());
     for (index, request) in requests.into_iter().enumerate() {
+        let names = request.names().map(str::to_owned).collect();
         let Request {
             kind,
             name,
             purpose,
+            ..
         } = request;
         let value = match client::ask(&Ask {
             kind,
@@ -252,7 +302,7 @@ fn run(requests: Vec<Request<'_>>, argv: &[String], cwd: &Path) -> i32 {
             Err(failure) => return ask_failed(failure, &format!("{program} was not started")),
         };
         say(&format!("herdr: {name} was received"));
-        values.push((name.to_owned(), value));
+        values.push((names, value));
     }
     match run::run(&path, &argv, cwd, values) {
         Ok(status) => status,
@@ -268,6 +318,7 @@ fn save(request: Request<'_>, file: &str, cwd: &Path) -> i32 {
         kind,
         name,
         purpose,
+        ..
     } = request;
     let label = display(file);
     let plan_file = || -> Result<Plan, String> {
@@ -448,6 +499,140 @@ mod tests {
         ] {
             let words: Vec<_> = args.iter().map(|word| (*word).to_owned()).collect();
             assert!(parse(&words).is_err(), "{args:?}");
+        }
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn names(args: &[&str]) -> Vec<(String, Vec<String>, Option<String>)> {
+        match parse(&words(args)) {
+            Ok(Invocation::Run(requests, _)) => requests
+                .into_iter()
+                .map(|request| {
+                    (
+                        request.name.to_owned(),
+                        request.also.into_iter().map(str::to_owned).collect(),
+                        request.purpose.map(str::to_owned),
+                    )
+                })
+                .collect(),
+            Ok(Invocation::Save(..)) => panic!("{args:?} parsed as save"),
+            Err(message) => panic!("{args:?}: {message}"),
+        }
+    }
+
+    fn refusal(args: &[&str]) -> &'static str {
+        match parse(&words(args)) {
+            Ok(_) => panic!("{args:?} should be refused"),
+            Err(message) => message,
+        }
+    }
+
+    #[test]
+    fn also_names_join_the_preceding_request_on_either_side_of_its_purpose() {
+        assert_eq!(
+            names(&[
+                "run",
+                "--password",
+                "A",
+                "--also",
+                "A1",
+                "--for",
+                "text",
+                "--also=A2",
+                "--key=B",
+                "--code",
+                "C",
+                "--for=more",
+                "--also",
+                "C1",
+                "--",
+                "program",
+                "--also",
+                "ARG",
+            ]),
+            [
+                (
+                    "A".into(),
+                    vec!["A1".into(), "A2".into()],
+                    Some("text".into())
+                ),
+                ("B".into(), vec![], None),
+                ("C".into(), vec!["C1".into()], Some("more".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn also_names_count_toward_sixteen_names_but_not_five_requests() {
+        let also: Vec<_> = (0..12).map(|index| format!("--also=N{index}")).collect();
+        let args = |requests: &[&'static str], also: &[String]| {
+            let mut args = vec!["run".to_owned()];
+            args.extend(requests.iter().map(|name| format!("--key={name}")));
+            args.extend_from_slice(also);
+            args.extend(["--".to_owned(), "program".to_owned()]);
+            args
+        };
+        let five = ["A", "B", "C", "D", "E"];
+        assert!(parse(&args(&five, &also[..11])).is_ok());
+        assert_eq!(
+            parse(&args(&five, &also)).err(),
+            Some("run takes at most 16 names, including --also names")
+        );
+        assert_eq!(
+            parse(&args(&["A", "B", "C", "D", "E", "F"], &[])).err(),
+            Some("run takes at most five requested names")
+        );
+
+        // A request can also be the name that passes the limit.
+        let mut late: Vec<_> = (0..15).map(|index| format!("--also=N{index}")).collect();
+        late.insert(0, "run".into());
+        late.insert(1, "--key=A".into());
+        late.extend(["--key=B".into(), "--".into(), "program".into()]);
+        assert_eq!(
+            parse(&late).err(),
+            Some("run takes at most 16 names, including --also names")
+        );
+        late.remove(2);
+        assert!(parse(&late).is_ok());
+    }
+
+    #[test]
+    fn refuses_misplaced_invalid_and_repeated_also_names() {
+        for args in [
+            &["run", "--also", "B", "--key", "A", "--", "program"][..],
+            &["run", "--also=B", "--", "program"],
+        ] {
+            assert_eq!(refusal(args), "--also must follow a name");
+        }
+        for args in [
+            &["save", "--key", "A", "--also", "B", "--file", ".env"][..],
+            &["save", "--also=B", "--key", "A", "--file", ".env"],
+        ] {
+            assert_eq!(refusal(args), "--also can only be used with run");
+        }
+        for name in ["9B", "É", "", "B=C", "--"] {
+            assert_eq!(
+                refusal(&["run", "--key", "A", "--also", name, "--", "program"]),
+                INVALID_NAME
+            );
+        }
+        assert_eq!(
+            refusal(&["run", "--key", "A", "--also"]),
+            "give a name after --also"
+        );
+        for args in [
+            &["run", "--key", "A", "--also", "A", "--", "program"][..],
+            &["run", "--key=A", "--also=B", "--also=B", "--", "program"],
+            &["run", "--key=A", "--also=B", "--key=B", "--", "program"],
+            &["run", "--key=A", "--key=B", "--also=A", "--", "program"],
+            &[
+                "run", "--key=A", "--also=C", "--key=B", "--also=C", "--", "program",
+            ],
+        ] {
+            assert_eq!(refusal(args), "each name can be used only once");
         }
     }
 }

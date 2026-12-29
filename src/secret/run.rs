@@ -1,7 +1,7 @@
 //! Starts the approved command with the values in its environment.
 
 use super::mask::Mask;
-use crate::password_request::{wipe, Password};
+use crate::password_request::{wipe, Password, SecretBytes};
 use crate::platform::secret_run::{self, Ready, Session};
 use std::{
     env,
@@ -61,15 +61,17 @@ pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     Err(error)
 }
 
-/// argv includes the command name as the first word.
+/// argv includes the command name as the first word. The program gets each
+/// value under all of its names.
 pub(crate) fn run(
     path: &Path,
     argv: &[OsString],
     cwd: &Path,
-    values: Vec<(String, Password)>,
+    values: Vec<(Vec<String>, Password)>,
 ) -> io::Result<i32> {
     let passwords: Vec<_> = values.iter().map(|(_, value)| value.bytes()).collect();
     let masks = [Mask::new(&passwords), Mask::new(&passwords)];
+    let values = name_values(values)?;
     let (session, pipes) = Session::spawn(path, argv, cwd, &values)?;
     drop(values);
 
@@ -120,6 +122,30 @@ pub(crate) fn run(
     }
     drop(streams);
     session.wait()
+}
+
+fn name_values(values: Vec<(Vec<String>, Password)>) -> io::Result<Vec<(String, Password)>> {
+    let mut named = Vec::new();
+    for (mut names, value) in values {
+        let last = names.pop();
+        for name in names {
+            named.push((name, copy(&value)?));
+        }
+        if let Some(last) = last {
+            named.push((last, value));
+        }
+    }
+    Ok(named)
+}
+
+/// Copies a value through storage that is wiped on every exit path.
+fn copy(value: &Password) -> io::Result<Password> {
+    let text = std::str::from_utf8(value.bytes()).map_err(io::Error::other)?;
+    // JSON writes a byte as at most six characters.
+    let mut json = SecretBytes::with_capacity(6 * text.len() + 2);
+    serde_json::to_writer(&mut json, text)?;
+    let raw = serde_json::from_slice(json.bytes())?;
+    Password::from_json(raw).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
@@ -384,7 +410,11 @@ mod tests {
             .map(|name| {
                 let word = format!("test-{:016x}", getrandom::u64().unwrap());
                 let raw = serde_json::value::to_raw_value(&word).unwrap();
-                (name.to_owned(), Password::from_json(&raw).unwrap())
+                let mut names = vec![name.to_owned()];
+                if name == "FIRST_VALUE" && env::var_os("SECRET_RUN_TEST_ALSO").is_some() {
+                    names.extend(["ALSO_VALUE".to_owned(), "OTHER_ALSO_VALUE".to_owned()]);
+                }
+                (names, Password::from_json(&raw).unwrap())
             })
             .collect();
         let (program, argv) = if let Some(program) = env::var_os("SECRET_RUN_TEST_PROGRAM") {
@@ -520,6 +550,54 @@ mod tests {
         assert_eq!(output.status.code(), Some(37), "{stdout}\n{stderr}");
         assert!(stdout.ends_with("first=••••\n"), "{stdout}");
         assert_eq!(stderr, "second=••••\n");
+    }
+
+    #[test]
+    fn gives_every_name_of_a_value_the_same_bytes_and_masks_each_copy() {
+        let output = wrapper(
+            r#"
+                [ -n "$FIRST_VALUE" ] && [ "$FIRST_VALUE" != previous ] || exit 11
+                [ "$ALSO_VALUE" = "$FIRST_VALUE" ] || exit 12
+                [ "$OTHER_ALSO_VALUE" = "$FIRST_VALUE" ] || exit 13
+                [ -n "$SECOND_VALUE" ] && [ "$SECOND_VALUE" != "$FIRST_VALUE" ] || exit 14
+                [ "$(/usr/bin/env | grep -c '^ALSO_VALUE=')" = 1 ] || exit 15
+                for value in "$FIRST_VALUE" "$ALSO_VALUE" "$OTHER_ALSO_VALUE" "$SECOND_VALUE"; do
+                    printf 'out=%s\n' "$value"
+                    printf 'err=%s\n' "$value" >&2
+                done
+                exit 37
+            "#,
+            Path::new("/"),
+        )
+        .env("SECRET_RUN_TEST_ALSO", "1")
+        .env("ALSO_VALUE", "previous")
+        .output()
+        .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(37), "{stdout}\n{stderr}");
+        assert!(stdout.ends_with(&"out=••••\n".repeat(4)), "{stdout}");
+        assert_eq!(stderr, "err=••••\n".repeat(4));
+    }
+
+    #[test]
+    fn copies_a_value_that_needs_json_escapes_exactly() {
+        let text = "a\"b\\c\u{1}\t/é🔑";
+        let raw = serde_json::value::to_raw_value(text).unwrap();
+        let value = Password::from_json(&raw).unwrap();
+        let named = name_values(vec![(vec!["A".into(), "B".into(), "C".into()], value)]).unwrap();
+        let named: Vec<_> = named
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.bytes()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("A", text.as_bytes()),
+                ("B", text.as_bytes()),
+                ("C", text.as_bytes())
+            ]
+        );
     }
 
     #[test]
