@@ -229,9 +229,9 @@ if [ "${cwd##*/}" = checkout ] || [ -n "$CHANGE_TEST_EVERY_CHECKOUT" ]; then
             fi
             while [ -e "$cwd/.git/stall-hunks-retry" ]; do sleep .04; done;;
     esac
-    if [ -e "$cwd/.git/stall" ]; then
-        while [ -e "$cwd/.git/stall" ]; do sleep .04; done
-    fi
+    stall="$cwd/.git/stall"
+    if [ -f "$cwd/.git" ]; then stall="$cwd/.stall"; fi
+    while [ -e "$stall" ]; do sleep .04; done
     if [ -n "$CHANGE_TEST_LOG_ENDS" ]; then
         exit_code=0
         /usr/bin/git "$@" || exit_code=$?
