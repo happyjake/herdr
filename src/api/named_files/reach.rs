@@ -32,6 +32,7 @@ pub(crate) struct PaneReach {
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     pub(crate) family: Vec<FamilyPane>,
+    pub(super) deadline: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -173,10 +174,10 @@ impl PaneReach {
         let mut seen = HashMap::new();
         let since = Instant::now();
         let (deadline, confirm) = match request {
-            Request::Poll { confirm } => (
-                since + super::changes::HOLD - Duration::from_millis(30),
-                confirm,
-            ),
+            Request::Poll { confirm } => {
+                let hold = since + super::changes::HOLD - Duration::from_millis(30);
+                (self.deadline.map_or(hold, |end| hold.min(end)), confirm)
+            }
             Request::ExternalFile => (since + FILE_HOLD, true),
         };
         let family_deadline = OnceLock::new();
@@ -399,7 +400,14 @@ mod tests {
         }
         folders.push((&home, "too_wide"));
         for (folder, code) in folders {
-            let why = project(folder, &policy, 1, &std::sync::Mutex::default()).unwrap_err();
+            let why = project(
+                folder,
+                &policy,
+                1,
+                &std::sync::Mutex::default(),
+                &Projects::common_key(folder, &policy),
+            )
+            .unwrap_err();
             grants.block(&mut blocked, &policy, folder, why, None);
             let row = blocked.last().unwrap();
             assert_eq!(row.why, code, "{row:?}");

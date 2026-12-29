@@ -469,3 +469,78 @@ fn scoped_git_links_recheck_external_admin_levels_for_a_local_worktree() {
     let blocked = work(&f, &pane, true);
     assert_eq!(blocked["blocked"][0]["why"], "git_elsewhere", "{blocked}");
 }
+
+fn simultaneous_marks(f: &NamedFileServer, roots: &[PathBuf]) {
+    let socket = &f.server.as_ref().unwrap().socket_path;
+    let panes: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            let pane = f.pane_at(root);
+            f.print(&pane, "base.txt\nrows ready\n");
+            pane
+        })
+        .collect();
+    let start = &std::sync::Barrier::new(panes.len());
+    thread::scope(|scope| {
+        for pane in &panes {
+            scope.spawn(move || {
+                let read = request(
+                    "pane.read",
+                    json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+                );
+                start.wait();
+                let reply = unix_request(socket, &read);
+                assert_eq!(
+                    reply["result"]["read"]["files"][0]["parts"][0]["text"], "base.txt",
+                    "{reply}"
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn pane_reach_cold_folders_share_a_healthy_drive_without_losing_marks() {
+    let _lock = test_lock();
+    let f = server();
+    let roots: Vec<_> = (0..6)
+        .map(|n| external(&f, &format!("mount/project-{n}")))
+        .collect();
+    simultaneous_marks(&f, &roots);
+}
+
+#[test]
+fn pane_reach_concurrent_worktrees_keep_their_own_marks() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "mount/project");
+    let side = main.with_file_name("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    simultaneous_marks(&f, &[main, side]);
+}
+
+#[test]
+fn pane_reach_warm_work_counts_survive_concurrent_pane_lookups() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "project");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let panes: Vec<_> = (0..6).map(|_| f.pane_at(&root)).collect();
+    assert_eq!(work(&f, &panes[0], true)["total"], 1);
+    let socket = &f.server.as_ref().unwrap().socket_path;
+    let start = &std::sync::Barrier::new(panes.len());
+    thread::scope(|scope| {
+        for pane in &panes {
+            scope.spawn(move || {
+                let message = request("pane.work", json!({"pane_id":pane, "count_only":true}));
+                start.wait();
+                let reply = unix_request(socket, &message);
+                assert_eq!(reply["result"]["sections"][0]["total"], 1, "{reply}");
+                assert_eq!(reply["result"]["partial"], false, "{reply}");
+            });
+        }
+    });
+}

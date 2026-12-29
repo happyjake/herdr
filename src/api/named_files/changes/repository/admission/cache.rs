@@ -11,7 +11,6 @@ pub(in crate::api::named_files) struct Projects {
     roots: HashMap<PathBuf, Arc<Project>>,
     below: HashMap<PathBuf, (PathBuf, Instant)>,
     paths: usize,
-    checking: std::collections::HashSet<PathBuf>,
 }
 
 impl Projects {
@@ -71,23 +70,11 @@ impl Projects {
             self.roots.insert(root.clone(), project.clone());
         }
     }
-}
 
-// Distinct live folders can resolve to one project. Reserve the common
-// directory only for the full check, without holding the lock over I/O.
-pub(super) struct Checking<'a> {
-    projects: &'a Mutex<Projects>,
-    pub(super) common: PathBuf,
-}
-
-impl<'a> Checking<'a> {
-    pub(super) fn begin(
-        projects: &'a Mutex<Projects>,
-        root: &Path,
-        policy: &Policy,
-    ) -> Option<Self> {
+    // This is only a key for coalescing checks. Admission verifies the pointers.
+    pub(in crate::api::named_files) fn common_key(root: &Path, policy: &Policy) -> PathBuf {
         let marker = root.join(".git");
-        let common = if marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        if marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             pointer(policy, &marker, true)
                 .ok()
                 .and_then(|admin| {
@@ -101,26 +88,7 @@ impl<'a> Checking<'a> {
                 .unwrap_or(marker)
         } else {
             marker
-        };
-        if !projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .checking
-            .insert(common.clone())
-        {
-            return None;
         }
-        Some(Self { projects, common })
-    }
-}
-
-impl Drop for Checking<'_> {
-    fn drop(&mut self) {
-        self.projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .checking
-            .remove(&self.common);
     }
 }
 

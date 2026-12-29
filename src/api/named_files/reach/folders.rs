@@ -22,16 +22,33 @@ impl Folder {
 struct Flight {
     drive: Option<PathBuf>,
     deadline: Instant,
-    result: OnceLock<Arc<Folder>>,
-    done: Condvar,
+    started: Instant,
+    common: OnceLock<PathBuf>,
+    result: OnceLock<Result<Arc<Folder>, Arc<Flight>>>,
 }
 
 type Jobs = HashMap<PathBuf, (u64, Arc<Flight>)>;
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(Mutex::default);
 
+static AVAILABLE: Condvar = Condvar::new();
+
+impl Flight {
+    // Different live folders may resolve to the same common directory.
+    // Return the current owner to the caller, freeing this worker first.
+    fn claim(&self, generation: u64, common: PathBuf) -> Result<&Path, Arc<Flight>> {
+        let jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, owner)) = jobs
+            .values()
+            .find(|(held, job)| *held == generation && job.common.get() == Some(&common))
+        {
+            return Err(owner.clone());
+        }
+        Ok(self.common.get_or_init(|| common))
+    }
+}
+
 struct PendingFolder {
     key: PathBuf,
-    flight: Arc<Flight>,
 }
 
 impl Drop for PendingFolder {
@@ -39,7 +56,7 @@ impl Drop for PendingFolder {
         JOBS.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.key);
-        self.flight.done.notify_all();
+        AVAILABLE.notify_all();
     }
 }
 
@@ -51,76 +68,102 @@ pub(super) fn lookup(
     confirm: bool,
     deadline: Instant,
 ) -> Option<Arc<Folder>> {
-    let (cached, below, drive) = {
-        let projects = base.projects.lock().unwrap_or_else(PoisonError::into_inner);
-        // Ancestors only help budget the job. A nested folder still needs
-        // its own marker walk before it can use any grant.
-        let drive = if snapshot.policy.in_area(path) {
-            path.ancestors()
-                .find_map(|root| projects.get(root, snapshot.generation))
-                .and_then(|p| {
-                    p.roots
-                        .first()
-                        .or(p.bare.as_ref())
-                        .map(|root| drive_key(root))
-                })
-        } else {
-            Some(drive_key(path))
+    loop {
+        let (cached, below, drive) = {
+            let projects = base.projects.lock().unwrap_or_else(PoisonError::into_inner);
+            // Ancestors only help budget the job. A nested folder still needs
+            // its own marker walk before it can use any grant.
+            let drive = if snapshot.policy.in_area(path) {
+                path.ancestors()
+                    .find_map(|root| projects.get(root, snapshot.generation))
+                    .and_then(|p| {
+                        p.roots
+                            .first()
+                            .or(p.bare.as_ref())
+                            .map(|root| drive_key(root))
+                    })
+            } else {
+                Some(drive_key(path))
+            };
+            let cached = projects.get(path, snapshot.generation);
+            let below = if cached.is_none() {
+                projects.below(path, snapshot.generation)
+            } else {
+                None
+            };
+            (cached, below, drive)
         };
-        let cached = projects.get(path, snapshot.generation);
-        let below = if cached.is_none() {
-            projects.below(path, snapshot.generation)
-        } else {
-            None
-        };
-        (cached, below, drive)
-    };
-    #[cfg(debug_assertions)]
-    let confirm = confirm || std::env::var_os("HERDR_TEST_REACH_CHECKS").is_some();
-    let known = cached.as_ref().or_else(|| below.as_ref().map(|(p, _)| p));
-    if let Some(project) = known {
-        let marker_fresh = below
-            .as_ref()
-            .is_none_or(|(_, at)| since.saturating_duration_since(*at) < Duration::from_secs(2));
-        if marker_fresh && project.fresh(since, confirm) {
-            return Some(Arc::new(Folder::checked(path, project.clone())));
-        }
-    }
-    // Serve the old local answer while one worker checks the project.
-    // A fresh explicit name can request an early confirmation.
-    let local = known.filter(|p| p.local_root().is_some()).cloned();
-    let background = local.as_ref().and_then(|p| {
-        if confirm && p.fresh(since, false) {
-            None
-        } else if below.is_some() {
-            Some(path)
-        } else {
-            p.local_root()
-        }
-    });
-    let base = base.clone();
-    let snapshot = snapshot.clone();
-    let generation = snapshot.generation;
-    let answer = probe(
-        background.unwrap_or(path),
-        generation,
-        drive,
-        background.is_none().then_some(deadline),
-        move |key| {
-            if let Some(project) = cached.as_ref().filter(|project| project.current()) {
-                return Some(Folder::checked(key, project.clone()));
+        #[cfg(debug_assertions)]
+        let confirm = confirm || std::env::var_os("HERDR_TEST_REACH_CHECKS").is_some();
+        let known = cached.as_ref().or_else(|| below.as_ref().map(|(p, _)| p));
+        if let Some(project) = known {
+            let marker_fresh = below.as_ref().is_none_or(|(_, at)| {
+                since.saturating_duration_since(*at) < Duration::from_secs(2)
+            });
+            if marker_fresh && project.fresh(since, confirm) {
+                return Some(Arc::new(Folder::checked(path, project.clone())));
             }
-            let result = inspect(&base, &snapshot.policy, generation, key, since, confirm)?;
-            if let Some(old) = &cached {
-                base.projects
+        }
+        // Serve the old local answer while one worker checks the project.
+        // A fresh explicit name can request an early confirmation.
+        let local = known.filter(|p| p.local_root().is_some()).cloned();
+        let background = local.as_ref().and_then(|p| {
+            if confirm && p.fresh(since, false) {
+                None
+            } else if below.is_some() {
+                Some(path)
+            } else {
+                p.local_root()
+            }
+        });
+        let worker_base = base.clone();
+        let worker_snapshot = snapshot.clone();
+        let generation = snapshot.generation;
+        let answer = probe(
+            background.unwrap_or(path),
+            generation,
+            drive,
+            since,
+            deadline,
+            background.is_some(),
+            move |key, flight| {
+                let base = worker_base;
+                let snapshot = worker_snapshot;
+                // A check may have finished while we waited for capacity.
+                let latest = base
+                    .projects
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .forget(old);
-            }
-            Some(result)
-        },
-    );
-    answer.or_else(|| local.map(|old| Arc::new(Folder::checked(path, old))))
+                    .get(key, generation);
+                if let Some(project) =
+                    latest.filter(|project| project.fresh(since, confirm) || project.current())
+                {
+                    return Ok(Folder::checked(key, project));
+                }
+                let result = inspect(
+                    &base,
+                    &snapshot.policy,
+                    generation,
+                    key,
+                    since,
+                    confirm,
+                    flight,
+                )?;
+                if let Some(old) = &cached {
+                    base.projects
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .forget(old);
+                }
+                Ok(result)
+            },
+        );
+        match answer {
+            Some(Probe::Ready(answer)) => return Some(answer),
+            Some(Probe::Retry) if local.is_none() && Instant::now() < deadline => continue,
+            _ => return local.map(|old| Arc::new(Folder::checked(path, old))),
+        }
+    }
 }
 
 // A mount may be asleep. Never query its device or resolve names here.
@@ -142,68 +185,109 @@ fn drive_key(path: &Path) -> PathBuf {
     path.components().take(parts).collect()
 }
 
+enum Probe {
+    Ready(Arc<Folder>),
+    Retry,
+}
+
+// The last deadline among the jobs holding a full quota. An exhausted
+// quota held entirely by overdue probes must not charge every new poll.
+fn full_until(jobs: &Jobs, drive: Option<&Path>) -> Option<Instant> {
+    let blocking = |limit, same_drive| {
+        let active = jobs
+            .values()
+            .map(|(_, job)| job)
+            .filter(|job| {
+                if same_drive {
+                    job.drive.as_deref() == drive
+                } else {
+                    job.drive.is_some()
+                }
+            })
+            .map(|job| job.deadline);
+        (active.clone().count() >= limit)
+            .then(|| active.max())
+            .flatten()
+    };
+    if drive.is_none() {
+        blocking(4, true)
+    } else {
+        blocking(2, true).or_else(|| blocking(6, false))
+    }
+}
+
 fn probe(
     path: &Path,
     generation: u64,
     drive: Option<PathBuf>,
-    deadline: Option<Instant>,
-    work: impl FnOnce(&Path) -> Option<Folder> + Send + 'static,
-) -> Option<Arc<Folder>> {
+    since: Instant,
+    deadline: Instant,
+    background: bool,
+    work: impl FnOnce(&Path, &Flight) -> Result<Folder, Arc<Flight>> + Send + 'static,
+) -> Option<Probe> {
     let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    let flight = if let Some((held_generation, job)) = jobs.get(path) {
-        if *held_generation != generation || Instant::now() >= job.deadline {
+    let flight = loop {
+        let now = Instant::now();
+        if now >= deadline {
             return None;
         }
-        job.clone()
-    } else {
-        let external = jobs.values().filter(|(_, job)| job.drive.is_some()).count();
-        let full = match &drive {
-            Some(key) => {
-                external >= 6
-                    || jobs
-                        .values()
-                        .filter(|(_, job)| job.drive.as_ref() == Some(key))
-                        .count()
-                        >= 2
+        if let Some((held_generation, job)) = jobs.get(path) {
+            if *held_generation != generation || now >= job.deadline {
+                return None;
             }
-            None => jobs.len() - external >= 4,
-        };
-        if full {
-            return None;
+            break job.clone();
+        }
+        if let Some(until) = full_until(&jobs, drive.as_deref()) {
+            if background {
+                return None;
+            }
+            let wait = deadline.min(until).checked_duration_since(now)?;
+            jobs = AVAILABLE
+                .wait_timeout(jobs, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            continue;
         }
         let flight = Arc::new(Flight {
             drive,
-            deadline: deadline.unwrap_or_else(Instant::now),
+            started: now,
+            deadline,
+            common: OnceLock::new(),
             result: OnceLock::new(),
-            done: Condvar::new(),
         });
         let job = flight.clone();
         let key = path.to_owned();
         crate::thread_spawn::spawn_named("herdr-file-folder", move || {
-            let pending = PendingFolder { key, flight: job };
-            if let Some(folder) = work(&pending.key) {
-                let _ = pending.flight.result.set(Arc::new(folder));
-            }
+            let pending = PendingFolder { key };
+            let result = work(&pending.key, &job);
+            let _ = job.result.set(result.map(Arc::new));
         })
         .ok()?;
         jobs.insert(path.to_owned(), (generation, flight.clone()));
-        flight
+        break flight;
     };
-    let deadline = deadline?;
-    // Removal completes this flight even on unwind. A later job for
-    // the same path must not keep its predecessor's waiters asleep.
-    let (_jobs, _) = flight
-        .done
-        .wait_timeout_while(
-            jobs,
-            deadline.saturating_duration_since(Instant::now()),
-            |jobs| {
-                jobs.get(path)
-                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &flight))
-            },
-        )
-        .unwrap_or_else(PoisonError::into_inner);
-    flight.result.get().cloned()
+    if background {
+        return None;
+    }
+    let wait_for = |jobs, target: &Arc<Flight>| {
+        let active = |jobs: &Jobs| jobs.values().any(|(_, job)| Arc::ptr_eq(job, target));
+        let (jobs, _) = AVAILABLE
+            .wait_timeout_while(
+                jobs,
+                deadline
+                    .min(target.deadline)
+                    .saturating_duration_since(Instant::now()),
+                |jobs| active(jobs),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        (!active(&jobs)).then_some(jobs)
+    };
+    let jobs = wait_for(jobs, &flight)?;
+    match flight.result.get()? {
+        Ok(answer) if flight.started >= since => Some(Probe::Ready(answer.clone())),
+        Ok(_) => Some(Probe::Retry),
+        Err(owner) => wait_for(jobs, owner).map(|_| Probe::Retry),
+    }
 }
 
 fn inspect(
@@ -213,14 +297,15 @@ fn inspect(
     folder: &Path,
     since: Instant,
     confirm: bool,
-) -> Option<Folder> {
+    flight: &Flight,
+) -> Result<Folder, Arc<Flight>> {
     let mut answer = Folder {
         path: folder.to_owned(),
         checkout: None,
         flat: false,
     };
     let Ok(canonical) = folder.canonicalize() else {
-        return Some(answer);
+        return Ok(answer);
     };
     answer.path = policy.first_name(&canonical);
     let Some(root) =
@@ -233,10 +318,10 @@ fn inspect(
             })
     else {
         answer.flat = super::super::changes::admits_folder(&answer.path, policy);
-        return Some(answer);
+        return Ok(answer);
     };
     if answer.path.starts_with(root.join(".git")) {
-        return Some(answer);
+        return Ok(answer);
     }
     // A nested working folder still has to find its nearest marker.
     // The common records have already been checked at the checkout root.
@@ -250,7 +335,10 @@ fn inspect(
     };
     let result = match cached {
         Some(held) if held.fresh(since, confirm) || held.current() => Ok(held),
-        _ => project(root, policy, generation, &base.projects).transpose()?,
+        _ => {
+            let common = flight.claim(generation, Projects::common_key(root, policy))?;
+            project(root, policy, generation, &base.projects, common)
+        }
     };
     if root != folder
         && policy.in_area(folder)
@@ -263,7 +351,7 @@ fn inspect(
             .remember_folder(folder, root);
     }
     answer.checkout = Some((root.to_owned(), result));
-    Some(answer)
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -283,8 +371,10 @@ mod tests {
             &path,
             snapshot.generation,
             None,
-            Some(deadline),
-            move |_| {
+            Instant::now(),
+            deadline,
+            false,
+            move |_, _| {
                 started.send(()).unwrap();
                 panic!("folder inspection failed");
             },

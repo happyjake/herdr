@@ -53,7 +53,7 @@ const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Default)]
 pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
-    resolving: Arc<AtomicUsize>,
+    resolving: Arc<ResolverPool>,
     requests: Arc<Requests>,
     confirming: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
@@ -427,7 +427,7 @@ pub(in crate::api::named_files) struct PaneResolvers {
 
 #[derive(Debug)]
 struct PaneSlot {
-    _permit: ResolverSlot,
+    _permit: ResolverPermit,
     request: bool,
     helper: bool,
 }
@@ -485,9 +485,8 @@ impl PaneResolvers {
             }
             slot.helper = true;
         } else {
-            let permit = lane
-                .resolver_slot(JOBS - 1)
-                .or_else(|| local().then(|| lane.resolver_slot(JOBS)).flatten())?;
+            let limit = if local() { JOBS } else { JOBS - 1 };
+            let permit = lane.resolving.claim(limit, request_deadline)?;
             *held = Some(PaneSlot {
                 _permit: permit,
                 request: !helper,
@@ -535,18 +534,22 @@ impl PaneRequest {
             + Send
             + 'static,
     ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
+        let deadline = self.deadline;
         self.resolve_with(
-            |context, base| Ok((context.listing(base), ())),
-            move |context, listing, ()| prepare(context, listing),
+            move |context, base| Ok((context.listing(base), (), deadline)),
+            move |context, listing, (), _| prepare(context, listing),
         )
     }
 
     pub(super) fn resolve_with<T: Send + 'static, S>(
         self,
-        scope: impl FnOnce(&super::Context, &Arc<Listing>) -> Result<(Arc<Listing>, S), super::PrepareError>
+        scope: impl FnOnce(
+                &super::Context,
+                &Arc<Listing>,
+            ) -> Result<(Arc<Listing>, S, Instant), super::PrepareError>
             + Send
             + 'static,
-        prepare: impl FnOnce(super::Context, Arc<Listing>, S) -> Result<T, super::PrepareError>
+        prepare: impl FnOnce(super::Context, Arc<Listing>, S, Instant) -> Result<T, super::PrepareError>
             + Send
             + 'static,
     ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
@@ -574,19 +577,20 @@ impl PaneRequest {
         };
         // Bound app lookups as before, but release the slot before
         // waiting for any disk probe. The per-pane guard stays in force.
-        let Some(lookup) = self.lane.resolver_slot(JOBS) else {
+        let Some(lookup) = self.lane.resolving.claim(JOBS, Some(self.deadline)) else {
             let _ = send.send(Err(PrepareError::Pending));
             return Some(receive);
         };
         crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = (|| {
-                let context = super::lookup_pane(self.id, self.pane, &self.api)?;
+                let mut context = super::lookup_pane(self.id, self.pane, &self.api)?;
                 drop(lookup);
+                context.reach.deadline = Some(self.deadline);
                 let table = context
                     .table
                     .upgrade()
                     .ok_or(PrepareError::Error("pane_not_found"))?;
-                let (scoped, selected) = scope(&context, &self.listing)?;
+                let (scoped, selected, deadline) = scope(&context, &self.listing)?;
                 if context.reach.partial() && context.working_folder().is_none() {
                     return Err(PrepareError::Pending);
                 }
@@ -601,10 +605,10 @@ impl PaneRequest {
                                 .get()
                                 .is_some_and(|snapshot| context.reach.local_to(&snapshot.policy))
                         },
-                        Some(self.deadline),
+                        Some(deadline),
                     )
                     .ok_or(PrepareError::Pending)?;
-                prepare(context, scoped, selected)
+                prepare(context, scoped, selected, deadline)
             })();
             drop(pending);
             let _ = send.send(result);
@@ -614,17 +618,67 @@ impl PaneRequest {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct ResolverSlot(Arc<AtomicUsize>);
+#[derive(Debug, Default)]
+struct ResolverPool {
+    deadlines: Mutex<Vec<Instant>>,
+    released: Condvar,
+}
 
-impl Drop for ResolverSlot {
+#[derive(Debug)]
+struct ResolverPermit(Arc<ResolverPool>, Instant);
+
+impl Drop for ResolverPermit {
+    fn drop(&mut self) {
+        let mut held = self
+            .0
+            .deadlines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = held.iter().position(|deadline| *deadline == self.1) {
+            held.swap_remove(index);
+        }
+        self.0.released.notify_all();
+    }
+}
+
+impl ResolverPool {
+    fn claim(self: &Arc<Self>, limit: usize, deadline: Option<Instant>) -> Option<ResolverPermit> {
+        let mut held = self
+            .deadlines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while held.len() >= limit {
+            // Helpers never queue. A foreground request can use the
+            // remainder of its hold while another request finishes.
+            let until = deadline?.min(*held.iter().max()?);
+            let wait = until.checked_duration_since(Instant::now())?;
+            held = self
+                .released
+                .wait_timeout(held, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let now = Instant::now();
+        let until = deadline.unwrap_or(now + super::HOLD);
+        if now >= until {
+            return None;
+        }
+        held.push(until);
+        Some(ResolverPermit(self.clone(), until))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ConfirmationSlot(Arc<AtomicUsize>);
+
+impl Drop for ConfirmationSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl Lane {
-    pub(super) fn confirmation_slot(&self) -> Option<ResolverSlot> {
+    pub(super) fn confirmation_slot(&self) -> Option<ConfirmationSlot> {
         let limit = JOBS * 2;
         #[cfg(debug_assertions)]
         let limit = std::env::var("HERDR_TEST_CONFIRMATION_SLOTS")
@@ -637,7 +691,7 @@ impl Lane {
                 (active < limit).then_some(active + 1)
             })
             .ok()
-            .map(|_| ResolverSlot(self.confirming.clone()))
+            .map(|_| ConfirmationSlot(self.confirming.clone()))
     }
 
     pub(super) fn discard_hunks_answer(&self, root: &Path, ready: &Ready) {
@@ -977,15 +1031,6 @@ impl Lane {
             api: api.clone(),
             listing: listing.clone(),
         }
-    }
-
-    fn resolver_slot(&self, limit: usize) -> Option<ResolverSlot> {
-        self.resolving
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                (active < limit).then_some(active + 1)
-            })
-            .ok()?;
-        Some(ResolverSlot(self.resolving.clone()))
     }
 
     pub(in crate::api::named_files) fn resolve_disk<T: Send + 'static>(

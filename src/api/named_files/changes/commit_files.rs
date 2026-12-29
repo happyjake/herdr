@@ -593,16 +593,14 @@ fn handle(
                 }
                 (listing, deadline)
             };
-            Ok((listing, (entry, deadline)))
+            Ok((listing, entry, deadline))
         }
     };
     let job = {
         let response_id = id.clone();
         let request = request.clone();
         let shared = shared.clone();
-        move |context: super::Context,
-              listing: Arc<Listing>,
-              (entry, deadline): (Entry, Instant)| {
+        move |context: super::Context, listing: Arc<Listing>, entry: Entry, deadline: Instant| {
             let table = pane_table(&context)?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let policy = &policy.policy;

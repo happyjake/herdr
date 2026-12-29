@@ -399,10 +399,8 @@ pub(in crate::api::named_files) fn project(
     policy: &Policy,
     generation: u64,
     projects: &Mutex<Projects>,
-) -> Result<Option<Arc<Project>>, Why> {
-    let Some(check) = cache::Checking::begin(projects, root, policy) else {
-        return Ok(None);
-    };
+    common: &Path,
+) -> Result<Arc<Project>, Why> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HERDR_TEST_PROJECT_WALKS") {
         use std::io::Write as _;
@@ -415,7 +413,7 @@ pub(in crate::api::named_files) fn project(
         }
     }
     let mut members = HashMap::new();
-    let mut before = cache::Observed::observe(root, policy, &check.common, &mut members);
+    let mut before = cache::Observed::observe(root, policy, common, &mut members);
     let mut project = match project_roots(root, policy, &mut members) {
         Ok(project) => project,
         // Broken backlinks cannot add roots or override configured discovery.
@@ -452,5 +450,5 @@ pub(in crate::api::named_files) fn project(
             .unwrap_or_else(PoisonError::into_inner)
             .insert(generation, &project);
     }
-    Ok(Some(project))
+    Ok(project)
 }
