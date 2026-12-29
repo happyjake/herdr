@@ -455,7 +455,9 @@ fn handle(
         return failure(id, "named_files_off");
     }
     let lane = shared.changes.clone();
-    let resolve = shared.changes.pane_request(&id, &pane_id, api_tx, &listing);
+    let resolve = shared
+        .changes
+        .pane_request(&id, &pane_id, api_tx, &listing, deadline);
     let request_params = params.clone();
     let access = shared.access.clone();
     let written = Arc::new(OnceLock::new());

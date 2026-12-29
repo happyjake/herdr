@@ -841,7 +841,7 @@ pub(in crate::api) fn handle_work(
     let shared_copy = shared.clone();
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let count_only = params.count_only;
     let written = Arc::new(OnceLock::new());
     let capture = written.clone();

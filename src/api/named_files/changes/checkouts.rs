@@ -1230,7 +1230,7 @@ pub(in crate::api) fn handle_checkouts(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         let lane = shared.changes.clone();
         let access = shared.access.clone();

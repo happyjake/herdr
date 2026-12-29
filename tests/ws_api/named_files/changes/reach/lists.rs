@@ -398,3 +398,50 @@ fn pane_reach_external_reads_stay_busy_until_a_started_folder_is_judged() {
     let gone = opened(f, &pane, &file);
     assert_eq!(gone["error"]["code"], "file_refused", "{gone}");
 }
+
+#[test]
+fn pane_reach_overlapping_requests_keep_warm_checkout_answers() {
+    let _lock = test_lock();
+    let f = server();
+    let root = f.home.join("project");
+    repo(&root, "main");
+    for n in 0..30 {
+        fs::write(root.join(format!("file-{n}.txt")), "text").unwrap();
+    }
+    commit(&root);
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let pane = f.pane_at(&root);
+    name_files(&f, &pane, &["base.txt".into()]);
+    let file = id(&f, &pane, "base.txt");
+    let params = json!({"pane_id":pane});
+    let history = json!({"pane_id":pane,"file_id":file});
+    let requests = [
+        ("pane.work", &params, "sections"),
+        ("pane.tree", &params, "entries"),
+        ("pane.changes", &params, "files"),
+        ("pane.commits", &params, "landed"),
+        ("pane.checkouts", &params, "checkouts"),
+        ("pane.file.history", &history, "commits"),
+    ];
+    for (method, params, key) in requests {
+        let warm = complete(&f, method, params.clone());
+        assert!(warm["result"][key][0].is_object(), "{method} {warm}");
+    }
+    let socket = &f.server.as_ref().unwrap().socket_path;
+    for count in [2, 3, 6] {
+        let start = &std::sync::Barrier::new(count);
+        thread::scope(|scope| {
+            for &(method, params, key) in &requests[..count] {
+                scope.spawn(move || {
+                    let message = request(method, params.clone());
+                    start.wait();
+                    let reply = unix_request(socket, &message);
+                    assert!(
+                        reply["result"][key][0].is_object(),
+                        "{count} concurrent, {method} {reply}"
+                    );
+                });
+            }
+        });
+    }
+}

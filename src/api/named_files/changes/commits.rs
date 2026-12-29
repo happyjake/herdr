@@ -688,7 +688,7 @@ pub(in crate::api) fn handle_commits(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         move |context: Context, listing: Arc<Listing>| {
             let table = context
@@ -829,7 +829,7 @@ pub(in crate::api) fn handle_commit_card(
     let commit = params.id.clone();
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         move |context: Context, listing: Arc<Listing>| {
             let table = context

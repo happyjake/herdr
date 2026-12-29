@@ -282,7 +282,7 @@ pub(in crate::api) fn handle_commit_files(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let job = {
         let shared = shared.clone();
         move |context: super::Context, listing: Arc<Listing>| {
@@ -521,7 +521,7 @@ pub(in crate::api) fn unsupported(
     let start = Instant::now();
     let Some(resolved) = shared
         .changes
-        .pane_request(&id, &pane, api_tx, &shared.current())
+        .pane_request(&id, &pane, api_tx, &shared.current(), start + HOLD)
         .resolve(move |context, _| {
             let table = pane_table(&context)?;
             let held = table
@@ -560,7 +560,9 @@ fn handle(
     {
         return failure(id, "invalid_params");
     }
-    let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
+    let resolve = shared
+        .changes
+        .pane_request(&id, &pane, api_tx, &listing, deadline);
     // Only an external preview can spend extra time on reach. Keep the
     // ordinary Git hold for local previews and patch requests.
     let extended = Arc::new(OnceLock::new());

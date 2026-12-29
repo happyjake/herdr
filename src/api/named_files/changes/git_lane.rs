@@ -421,44 +421,94 @@ impl Flight {
 // response. Keep its slot until both the request and the judgment end.
 #[derive(Default, Debug)]
 pub(in crate::api::named_files) struct PaneResolvers {
-    slot: Mutex<Weak<ResolverSlot>>,
-    helper: Arc<tokio::sync::Mutex<()>>,
+    slot: Mutex<Option<PaneSlot>>,
+    done: Condvar,
+}
+
+#[derive(Debug)]
+struct PaneSlot {
+    _permit: ResolverSlot,
+    request: bool,
+    helper: bool,
+}
+
+struct Claim {
+    owner: Arc<PaneResolvers>,
+    helper: bool,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut held = self
+            .owner
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = held.as_mut() {
+            if self.helper {
+                slot.helper = false;
+            } else {
+                slot.request = false;
+            }
+            if !slot.request && !slot.helper {
+                *held = None;
+                self.owner.done.notify_all();
+            }
+        }
+    }
 }
 
 impl PaneResolvers {
     fn claim(
-        &self,
+        self: &Arc<Self>,
         lane: &Lane,
         local: impl FnOnce() -> bool,
-        follow_up: bool,
-    ) -> Option<Arc<ResolverSlot>> {
-        let mut held = self.slot.try_lock().ok()?;
-        if let Some(current) = held.upgrade() {
-            return follow_up.then_some(current);
+        request_deadline: Option<Instant>,
+    ) -> Option<Claim> {
+        let mut held = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(deadline) = request_deadline {
+            // A tree level can still be on disk after its resolver returned.
+            // Only a new request waits. A helper can share its request's slot.
+            held = self
+                .done
+                .wait_timeout_while(held, super::remaining(deadline), |held| held.is_some())
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            if held.is_some() {
+                return None;
+            }
         }
-        let slot = Arc::new(
-            lane.resolver_slot(JOBS - 1)
-                .or_else(|| local().then(|| lane.resolver_slot(JOBS)).flatten())?,
-        );
-        *held = Arc::downgrade(&slot);
-        Some(slot)
+        let helper = request_deadline.is_none();
+        if let Some(slot) = held.as_mut() {
+            if slot.helper {
+                return None;
+            }
+            slot.helper = true;
+        } else {
+            let permit = lane
+                .resolver_slot(JOBS - 1)
+                .or_else(|| local().then(|| lane.resolver_slot(JOBS)).flatten())?;
+            *held = Some(PaneSlot {
+                _permit: permit,
+                request: !helper,
+                helper,
+            });
+        }
+        Some(Claim {
+            owner: self.clone(),
+            helper,
+        })
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::api::named_files::changes) enum SearchKind {
-    Files,
-    Work,
 }
 
 #[derive(Default)]
 struct Requests {
-    active: Mutex<HashMap<String, Option<SearchKind>>>,
+    active: Mutex<HashSet<String>>,
     done: Condvar,
 }
 
 pub(super) struct PaneRequest {
-    search: Option<(SearchKind, Instant)>,
+    deadline: Instant,
     lane: Lane,
     id: String,
     pane: String,
@@ -479,10 +529,6 @@ impl Drop for PendingPane {
 }
 
 impl PaneRequest {
-    pub(super) fn search(mut self, kind: SearchKind, deadline: Instant) -> Self {
-        self.search = Some((kind, deadline));
-        self
-    }
     pub(super) fn resolve<T: Send + 'static>(
         self,
         prepare: impl FnOnce(super::Context, Arc<Listing>) -> Result<T, super::PrepareError>
@@ -508,29 +554,22 @@ impl PaneRequest {
         let (send, receive) = std::sync::mpsc::channel();
         let pending = {
             let requests = &self.lane.requests;
-            let mut active = requests
+            let active = requests
                 .active
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            // Switching between work and file search has already cancelled
-            // the old search. Let it release its slot within this request's
-            // hold. An ordinary retry never queues or takes a second slot.
-            if let Some((kind, deadline)) = self.search {
-                active = requests
-                    .done
-                    .wait_timeout_while(
-                        active,
-                        super::remaining(deadline),
-                        |jobs| matches!(jobs.get(&self.pane),Some(Some(other)) if *other!=kind),
-                    )
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-            if active.contains_key(&self.pane) {
+            // Wait on the caller's thread, before taking a slot. Each request
+            // still looks up the pane anew once its predecessor finishes.
+            let (mut active, _) = requests
+                .done
+                .wait_timeout_while(active, super::remaining(self.deadline), |jobs| {
+                    jobs.contains(&self.pane)
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            if Instant::now() >= self.deadline || !active.insert(self.pane.clone()) {
                 let _ = send.send(Err(PrepareError::Pending));
                 return Some(receive);
             }
-            active.insert(self.pane.clone(), self.search.map(|(kind, _)| kind));
             PendingPane(self.lane.requests.clone(), self.pane.clone())
         };
         // Bound app lookups as before, but release the slot before
@@ -562,7 +601,7 @@ impl PaneRequest {
                                 .get()
                                 .is_some_and(|snapshot| context.reach.local_to(&snapshot.policy))
                         },
-                        false,
+                        Some(self.deadline),
                     )
                     .ok_or(PrepareError::Pending)?;
                 prepare(context, scoped, selected)
@@ -575,6 +614,7 @@ impl PaneRequest {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct ResolverSlot(Arc<AtomicUsize>);
 
 impl Drop for ResolverSlot {
@@ -927,9 +967,10 @@ impl Lane {
         pane: &str,
         api: &crate::api::ApiRequestSender,
         listing: &Arc<Listing>,
+        deadline: Instant,
     ) -> PaneRequest {
         PaneRequest {
-            search: None,
+            deadline,
             lane: self.clone(),
             id: id.to_owned(),
             pane: pane.to_owned(),
@@ -953,13 +994,11 @@ impl Lane {
         local: bool,
         prepare: impl FnOnce() -> T + Send + 'static,
     ) -> Option<std::sync::mpsc::Receiver<T>> {
-        let helper = pane.resolving.helper.clone().try_lock_owned().ok()?;
-        let slot = pane.resolving.claim(self, || local, true)?;
+        let slot = pane.resolving.claim(self, || local, None)?;
         let (send, receive) = std::sync::mpsc::channel();
         crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = prepare();
             drop(slot);
-            drop(helper);
             let _ = send.send(result);
         })
         .ok()?;

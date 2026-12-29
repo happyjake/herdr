@@ -441,7 +441,7 @@ pub(in crate::api) fn handle_tree(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let lookup = {
         let shared = shared.clone();
         move |context: Context, listing: Arc<Listing>| {

@@ -871,7 +871,7 @@ pub(in crate::api) fn handle_named_commits(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         let api_tx = api_tx.clone();
         let pane = params.pane_id.clone();

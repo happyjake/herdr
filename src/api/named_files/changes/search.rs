@@ -361,12 +361,9 @@ fn handle(
         Request::Search(_) => None,
         Request::Related(file) | Request::Find { file, .. } => Some(file.clone()),
     };
-    let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
-    let resolve = if search_request.is_some() {
-        resolve.search(super::git_lane::SearchKind::Files, deadline)
-    } else {
-        resolve
-    };
+    let resolve = shared
+        .changes
+        .pane_request(&id, &pane, api_tx, &listing, deadline);
     let resolver = {
         let shared = shared.clone();
         let cancelled = search_request.as_ref().map(|guard| guard.cancelled.clone());

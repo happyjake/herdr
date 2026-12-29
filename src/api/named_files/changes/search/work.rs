@@ -364,8 +364,7 @@ pub(in crate::api) fn handle_work_search(
     let question = question.expect("a grouped search has terms");
     let resolve = shared
         .changes
-        .pane_request(&id, &pane, api_tx, &listing)
-        .search(super::super::git_lane::SearchKind::Work, deadline);
+        .pane_request(&id, &pane, api_tx, &listing, deadline);
     let resolver = {
         let shared = shared.clone();
         let cancelled = request.cancelled.clone();

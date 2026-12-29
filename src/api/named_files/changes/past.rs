@@ -763,7 +763,7 @@ pub(in crate::api) fn handle_line_change(
     let line = params.line;
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         let access = shared.access.clone();
         move |context: Context, listing: Arc<super::Listing>| {
@@ -929,7 +929,7 @@ pub(in crate::api) fn handle_file_history(
     }
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         move |context: Context, listing: Arc<super::Listing>| {
             let table = table_of(&context)?;
@@ -1095,7 +1095,7 @@ pub(in crate::api) fn handle_commit_change(
     let commit = params.id.clone();
     let resolve = shared
         .changes
-        .pane_request(&id, &params.pane_id, api_tx, &listing);
+        .pane_request(&id, &params.pane_id, api_tx, &listing, deadline);
     let resolver = {
         move |context: Context, listing: Arc<super::Listing>| {
             let table = table_of(&context)?;
