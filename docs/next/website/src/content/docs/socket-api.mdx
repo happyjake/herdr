@@ -1407,6 +1407,11 @@ display limit as a command line. A replacement adds
 ` (replaces the one there)`, and a save that appends to an existing file has
 no suffix. Clients that display `secret.save` omit this line.
 
+Projected paths abbreviate the home directory as `~`, and the
+display escapes control and direction characters in paths and purpose.
+`again` is omitted. An answered save request records delivery of the
+value to the caller.
+
 #### Sign-in requests
 
 Check for `pong.capabilities.sign_in_requests: true` before sending a sign-in
@@ -1432,9 +1437,12 @@ as the other checked requests.
 }
 ```
 
-`path`, `argv`, and `cwd` use the rules for `run`. `purpose` is optional and
-has 1 to 200 characters. `code_back` is a required boolean. Send a valid absolute
-`https://` link with a host, no user information, and at most 2,000 characters.
+Send `"prompt": ""`. `path`, `argv`, and `cwd` use the rules for `run`.
+`purpose` is optional and has 1 to 200 characters. `code_back` is a required
+boolean. The link must begin with `https://`, contain a host, and have at most
+2,000 characters. The server refuses links it cannot parse and links with
+user information, empty ports, backslashes, whitespace, control characters,
+or bidirectional formatting controls. It passes accepted links through as sent.
 Send plain `words` with at most 2,000 characters and at most 20 lines joined
 by LF. Other line separators, terminal escape sequences, control characters,
 and bidirectional formatting controls are refused. The caller omits `name`,
@@ -1468,10 +1476,6 @@ The sign-in record contains `id`, `asks`, `checked`, `requester`, `command`,
 declines. Answered records carry `with: "typed"`. The record omits the link,
 the tool's words, `purpose`, `prompt`, and the code. Private panes leave no
 record line.
-Projected paths abbreviate the home directory as `~`, and the
-display escapes control and direction characters in paths and purpose.
-`again` is omitted. An answered save request records delivery of the
-value to the caller.
 
 The server gives each WebSocket message up to five seconds to write. For a
 message larger than 64 KiB, it adds one second per 64 KiB of payload, rounded

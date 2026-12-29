@@ -81,8 +81,8 @@ fn sign_in_request_capability_is_advertised_on_both_transports() {
 fn sign_in_request_site_matches_the_url_host() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
-    fixture.install_stand_in_helper();
     let pane = fixture.pane();
+    fixture.install_stand_in_helper();
     let cwd = &fixture.server().base;
     let mut ws = fixture.ws();
 
@@ -111,6 +111,26 @@ fn sign_in_request_site_matches_the_url_host() {
             "ipv6-host",
             "https://[2001:0DB8:0:0::1]/activate",
             "[2001:db8::1]",
+        ),
+        (
+            "pipe-query",
+            "https://example.com/oauth/authorize?scope=openid|profile",
+            "example.com",
+        ),
+        (
+            "bracket-query",
+            "https://example.com/oauth/authorize?redirect_uri=http://[::1]:8080/cb",
+            "example.com",
+        ),
+        (
+            "hash-route-fragment",
+            "https://example.com/#/activate#code",
+            "example.com",
+        ),
+        (
+            "percent-in-query",
+            "https://example.com/activate?code=%zz",
+            "example.com",
         ),
     ] {
         let params = claim(cwd, link, "Open the link", false);
@@ -413,6 +433,97 @@ fn sign_in_record_reads_unknown_outcomes_and_answer_sources() {
 }
 
 #[test]
+fn sign_in_record_keeps_pane_metadata_and_pages_across_request_kinds() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let mut ws = fixture.ws();
+    let mut decline = |dir: &Path, id: &str| {
+        let reply = ws.request(&call(
+            "decline",
+            "password_request.decline",
+            json!({"request_id": id}),
+        ));
+        assert_eq!(reply["result"]["type"], "ok");
+        assert_eq!(
+            helper_reply(dir, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+            "declined"
+        );
+    };
+
+    let password_pane = fixture.pane();
+    let (password_dir, password_id) = open_one(&fixture, &password_pane, "wait", "record-password");
+    decline(&password_dir, &password_id);
+
+    fixture.install_stand_in_helper();
+    let sign_in_pane = fixture.pane();
+    assert_ne!(password_pane, sign_in_pane);
+    let label = "Deployment pane";
+    let renamed = fixture.local(
+        "pane.rename",
+        json!({"pane_id": sign_in_pane, "label": label}),
+    );
+    assert_eq!(renamed["result"]["pane"]["label"], label);
+    let reported = fixture.local("pane.report_agent", json!({
+        "pane_id": sign_in_pane, "source": "record-fixture", "agent": "codex", "state": "working"
+    }));
+    assert_eq!(reported["result"]["type"], "ok", "{reported}");
+    let mut params = claim(
+        &fixture.server().base,
+        "https://example.com/",
+        "Open the link",
+        false,
+    );
+    params["secret"]["sign_in"]["argv"] = json!(["true", "authenticate", "x".repeat(4100)]);
+    let (sign_in_dir, opened) = launch(&fixture, &sign_in_pane, "record-sign-in", &params);
+    let sign_in_id = opened["result"]["request_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{opened}"));
+    decline(&sign_in_dir, sign_in_id);
+
+    let mut page = |params| {
+        let reply = ws.request(&call("record", "password_request.record", params));
+        assert_eq!(reply["result"]["type"], "password_request_record");
+        reply["result"].clone()
+    };
+    let filtered = page(json!({"pane_id": sign_in_pane}));
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    let sign_in = &filtered["entries"][0];
+    assert_eq!(sign_in["id"], sign_in_id);
+    assert_eq!(sign_in["pane_id"], sign_in_pane);
+    assert_eq!(sign_in["asks"], "sign-in");
+    assert_eq!(sign_in["pane_label"], label);
+    assert_eq!(sign_in["agent"], "codex");
+    assert_eq!(sign_in["command_cut"], true);
+    let command_prefix = "true authenticate ";
+    assert_eq!(
+        sign_in["command"],
+        format!(
+            "{command_prefix}{}",
+            "x".repeat(4096 - command_prefix.len())
+        )
+    );
+
+    let first = page(json!({"limit": 1}));
+    assert_eq!(first["entries"], json!([sign_in]));
+    let next = first["next"].as_str().unwrap();
+    assert_eq!(next, format!("1.{sign_in_id}"));
+    let second = page(json!({"limit": 1, "before": next}));
+    assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+    let password = &second["entries"][0];
+    assert_eq!(password["id"], password_id);
+    assert_eq!(password["pane_id"], password_pane);
+    assert_eq!(password["prompt"], r"Fixture\n\u{202e}prompt");
+    assert!(second.get("next").is_none());
+
+    let raw = fs::read_to_string(fixture.record_path()).unwrap();
+    let rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows, vec![password.clone(), sign_in.clone()]);
+}
+
+#[test]
 fn sign_in_request_rejects_invalid_claims_and_foreign_callers() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -486,9 +597,14 @@ fn sign_in_request_rejects_invalid_claims_and_foreign_callers() {
             json!(r"https://example.com\activate"),
         ),
         (
-            "invalid-percent-escape",
+            "backslash-in-query",
             "/secret/sign_in/link",
-            json!("https://example.com/activate?code=%zz"),
+            json!(r"https://example.com/activate?code=a\b"),
+        ),
+        (
+            "invalid-percent-escape-in-host",
+            "/secret/sign_in/link",
+            json!("https://%zz.example/activate"),
         ),
         (
             "long-link",

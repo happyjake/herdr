@@ -307,13 +307,16 @@ pub(super) mod local {
             || link.chars().count() > 2000
             || link
                 .chars()
-                .any(|ch| needs_escape(ch) || ch.is_whitespace())
+                .any(|ch| ch == '\\' || needs_escape(ch) || ch.is_whitespace())
         {
             return None;
         }
         let invalid = Cell::new(false);
         let url = url::Url::options()
-            .syntax_violation_callback(Some(&|_| invalid.set(true)))
+            .syntax_violation_callback(Some(&|violation| match violation {
+                url::SyntaxViolation::NonUrlCodePoint | url::SyntaxViolation::PercentDecode => {}
+                _ => invalid.set(true),
+            }))
             .parse(link)
             .ok()?;
         if invalid.get() {
