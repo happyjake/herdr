@@ -163,6 +163,7 @@ pub(crate) struct Session {
     child: Child,
     signals: Signals,
     reaped: bool,
+    bounded_cleanup: bool,
 }
 
 pub(crate) enum Input {
@@ -211,6 +212,7 @@ impl Session {
             child,
             signals,
             reaped: false,
+            bounded_cleanup: false,
         };
         let stdout = session
             .child
@@ -242,19 +244,36 @@ impl Session {
         self.signals.forward(self.child.id() as libc::pid_t);
     }
 
-    pub(crate) fn terminate_group(&self) {
-        self.signal_group(libc::SIGTERM);
+    pub(crate) fn terminate_group(&mut self) -> io::Result<()> {
+        self.bounded_cleanup = true;
+        self.signal_group(libc::SIGTERM)
     }
 
-    pub(crate) fn kill_group(&self) {
-        self.signal_group(libc::SIGKILL);
+    pub(crate) fn kill_group(&self) -> io::Result<()> {
+        self.signal_group(libc::SIGKILL)
     }
 
-    fn signal_group(&self, signal: libc::c_int) {
-        if !self.reaped {
-            // SAFETY: The unreaped child still owns this group ID.
-            unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
+    fn signal_group(&self, signal: libc::c_int) -> io::Result<()> {
+        if self.reaped {
+            return Ok(());
         }
+        // SAFETY: The unreaped child still owns this group ID.
+        if unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if error.raw_os_error() == Some(libc::EPERM)
+            && self.exited().is_ok_and(|exited| exited)
+            && group_has_no_live_members(self.child.id())
+        {
+            // Darwin reports EPERM when the group contains only zombies.
+            return Ok(());
+        }
+        Err(error)
     }
 
     pub(crate) fn exited(&self) -> io::Result<bool> {
@@ -291,11 +310,28 @@ impl Session {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn group_has_no_live_members(leader: u32) -> bool {
+    // The leader created this session. A live member that we cannot place
+    // in another group is enough to preserve the original signal error.
+    super::macos::live_session_members(leader).is_ok_and(|members| {
+        members.into_iter().all(|pid| {
+            // SAFETY: getpgid only looks up the given PID.
+            let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+            group > 0 && group as u32 != leader
+        })
+    })
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if !self.reaped {
-            self.kill_group();
-            let _ = self.child.wait();
+            let killed = self.kill_group().is_ok();
+            if self.bounded_cleanup || !killed {
+                let _ = self.child.try_wait();
+            } else {
+                let _ = self.child.wait();
+            }
         }
     }
 }
@@ -312,7 +348,20 @@ struct Signals(Vec<(libc::c_int, libc::sigaction)>);
 impl Signals {
     fn install() -> io::Result<Self> {
         PENDING_SIGNALS.store(0, Ordering::Relaxed);
-        let mut installed = Self(Vec::with_capacity(SIGNALS.len()));
+        let mut installed = Self(Vec::with_capacity(SIGNALS.len() + 1));
+        // An inherited SIG_IGN or SA_NOCLDWAIT can auto-reap the leader. Keep
+        // its PID reserved until wait so a delayed group signal stays safe.
+        // SAFETY: Both action structures are valid for sigaction.
+        unsafe {
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGCHLD, &action, &mut previous) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            installed.0.push((libc::SIGCHLD, previous));
+        }
         for signal in SIGNALS {
             // SAFETY: Both action structures are initialized, with a handler
             // that only sets a bit in a lock-free atomic.
@@ -470,4 +519,26 @@ pub(crate) fn write_output(stream: usize, output: &[u8]) -> io::Result<usize> {
     } else {
         Ok(written as usize)
     }
+}
+
+pub(crate) fn try_write_output(stream: usize, output: &[u8]) -> io::Result<usize> {
+    let fd = OUTPUT_FDS[stream];
+    // SAFETY: fcntl returns an error if the inherited descriptor is invalid.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK != 0 {
+        return write_output(stream, output);
+    }
+    // A different writer may fill a pipe after poll. Scope nonblocking mode
+    // to this write because the inherited descriptor can be shared.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = write_output(stream, output);
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
 }

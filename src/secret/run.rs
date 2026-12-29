@@ -82,6 +82,7 @@ pub(crate) fn run(
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STOP_GRACE: Duration = Duration::from_millis(250);
+const STOP_REAP_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
@@ -109,7 +110,8 @@ struct PendingLine {
 enum Stop {
     Running,
     Terminating(Instant),
-    Killed,
+    Killing(Instant),
+    Failed(io::Error),
 }
 
 impl Process {
@@ -144,7 +146,8 @@ impl Process {
     #[allow(dead_code)]
     pub(crate) fn stop(&mut self) {
         if self.status.is_none() && matches!(self.stop, Stop::Running) {
-            self.session.terminate_group();
+            // Still try KILL after the grace period if TERM was refused.
+            let _ = self.session.terminate_group();
             self.stop = Stop::Terminating(Instant::now() + STOP_GRACE);
             self.close_input();
         }
@@ -219,7 +222,8 @@ impl Process {
 
     /// Drive signals, queued input and output for one poll interval. The watcher
     /// sees raw bytes before masking, in read order within each stream. The exit
-    /// status is returned after output has been drained.
+    /// status follows output draining. An explicit stop makes draining best
+    /// effort and returns an error if the group cannot be stopped.
     pub(crate) fn poll(
         &mut self,
         timeout: Duration,
@@ -228,13 +232,18 @@ impl Process {
         if self.status.is_some() {
             return Ok(self.status);
         }
+        if let Stop::Failed(error) = &self.stop {
+            return Err(stop_error(error));
+        }
         self.session.forward_signals();
         let mut timeout = timeout.min(POLL_INTERVAL);
         if let Stop::Terminating(deadline) = self.stop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.session.kill_group();
-                self.stop = Stop::Killed;
+                if let Err(error) = self.session.kill_group() {
+                    return Err(self.fail_stop(error, &mut watch));
+                }
+                self.stop = Stop::Killing(Instant::now() + STOP_REAP_LIMIT);
             } else {
                 timeout = timeout.min(remaining);
             }
@@ -244,46 +253,107 @@ impl Process {
             self.drain_until = Some(Instant::now() + Duration::from_secs(2));
             self.close_input();
         }
-        // A descendant may survive TERM with both output pipes closed. Keep
-        // the leader unreaped until KILL so the group ID stays reserved.
-        if self.exited
-            && self.streams.iter().all(Stream::is_done)
-            && !matches!(self.stop, Stop::Terminating(_))
-        {
-            self.status = Some(self.session.wait()?);
-            return Ok(self.status);
-        }
-        self.flush_input()?;
-        if let Some(deadline) = self.drain_until {
+        if let Stop::Killing(deadline) = self.stop {
+            if self.exited {
+                // Reap only after the group signal, even if the leader exited
+                // during the grace period and its descendants closed the pipes.
+                self.drain_stopped_output(&mut watch);
+                self.status = Some(self.session.wait()?);
+                return Ok(self.status);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                finish_ready_output(&mut self.streams)?;
-                self.drain_until = None;
-                return Ok(None);
+                return Err(self.fail_stop(io::ErrorKind::TimedOut.into(), &mut watch));
             }
             timeout = timeout.min(remaining);
         }
+        if matches!(self.stop, Stop::Running) {
+            if self.exited && self.streams.iter().all(Stream::is_done) {
+                self.status = Some(self.session.wait()?);
+                return Ok(self.status);
+            }
+            self.flush_input()?;
+            if let Some(deadline) = self.drain_until {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    finish_ready_output(&mut self.streams)?;
+                    self.drain_until = None;
+                    return Ok(None);
+                }
+                timeout = timeout.min(remaining);
+            }
+        }
+        self.pump_output(timeout, !matches!(self.stop, Stop::Running), &mut watch)?;
+        Ok(None)
+    }
+
+    fn fail_stop(&mut self, cause: io::Error, watch: &mut impl FnMut(Output, &[u8])) -> io::Error {
+        self.drain_stopped_output(watch);
+        if self.exited {
+            let _ = self.session.wait();
+        }
+        let error = stop_error(&cause);
+        self.stop = Stop::Failed(cause);
+        error
+    }
+
+    fn drain_stopped_output(&mut self, watch: &mut impl FnMut(Output, &[u8])) {
+        let deadline = Instant::now() + POLL_INTERVAL;
+        // Even a descendant outside the group may still write to these pipes.
+        while Instant::now() < deadline
+            && self
+                .pump_output(Duration::ZERO, true, watch)
+                .unwrap_or(false)
+        {}
+        for stream in &mut self.streams {
+            stream.finish();
+        }
+        while Instant::now() < deadline
+            && self
+                .pump_output(Duration::ZERO, true, watch)
+                .unwrap_or(false)
+        {}
+        for stream in &mut self.streams {
+            stream.close();
+        }
+    }
+
+    fn pump_output(
+        &mut self,
+        timeout: Duration,
+        nonblocking: bool,
+        watch: &mut impl FnMut(Output, &[u8]),
+    ) -> io::Result<bool> {
         let ready = secret_run::poll_output(
             self.streams
                 .each_ref()
                 .map(|stream| (stream.pipe.as_ref(), !stream.output.is_empty())),
             timeout,
         )?;
+        let mut progressed = false;
         for (index, (stream, ready)) in self.streams.iter_mut().zip(ready).enumerate() {
             match ready {
                 Ready::Read => {
                     let source = [Output::Stdout, Output::Stderr][index];
                     stream.read(|bytes| watch(source, bytes))?;
+                    progressed = true;
                 }
                 Ready::Write => {
-                    stream.write(index);
+                    progressed |= stream.write(index, nonblocking);
                 }
-                Ready::Closed => stream.close(),
+                Ready::Closed => {
+                    stream.close();
+                    progressed = true;
+                }
                 Ready::Idle => {}
             }
         }
-        Ok(None)
+        Ok(progressed)
     }
+}
+
+fn stop_error(cause: &io::Error) -> io::Error {
+    io::Error::new(cause.kind(), format!("could not stop the program: {cause}"))
 }
 
 fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
@@ -306,7 +376,7 @@ fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
             match ready {
                 Ready::Write => {
                     tried_write = true;
-                    if !stream.write(index) {
+                    if !stream.write(index, false) {
                         stream.close();
                     }
                 }
@@ -370,8 +440,14 @@ impl Stream {
         self.mask.finish(&mut self.output);
     }
 
-    fn write(&mut self, index: usize) -> bool {
-        match secret_run::write_output(index, &self.output[self.written..]) {
+    fn write(&mut self, index: usize, nonblocking: bool) -> bool {
+        let output = &self.output[self.written..];
+        let result = if nonblocking {
+            secret_run::try_write_output(index, output)
+        } else {
+            secret_run::write_output(index, output)
+        };
+        match result {
             Ok(count) if count > 0 => {
                 self.written += count;
                 if self.written == self.output.len() {
@@ -595,6 +671,10 @@ mod tests {
                 "-c".into(),
                 r#"
                     trap 'printf "leader received TERM\n"; if [ "$3" = exit ]; then exit 37; fi' TERM
+                    ( SECRET_RUN_STOP_ROLE=ack
+                      export SECRET_RUN_STOP_ROLE
+                      SECRET_RUN_STOP_PROBE="$2" exec "$1" --exact secret::run::tests::stop_probe
+                    ) >/dev/null 2>&1 &
                     ( trap '' TERM
                       SECRET_RUN_STOP_PROBE="$2" exec "$1" --exact secret::run::tests::stop_probe
                     ) >/dev/null 2>&1 &
@@ -615,26 +695,64 @@ mod tests {
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            let mut descendant = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err)
-                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(5));
+            let mut ignoring = None;
+            let mut acknowledging = None;
+            for _ in 0..2 {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("descendant did not start: {err}"),
                     }
-                    Err(err) => panic!("descendant did not start: {err}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                // Set the timeout while the peer is still connected.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut role = [0];
+                stream.read_exact(&mut role).unwrap();
+                match role[0] {
+                    b'i' => ignoring = Some(stream),
+                    b'a' => acknowledging = Some(stream),
+                    role => panic!("unexpected descendant role: {role}"),
                 }
-            };
-            descendant.set_nonblocking(false).unwrap();
-            // Set the timeout while the peer is still connected. macOS can
-            // reject the change after the descendant dies.
-            descendant
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            }
+            let mut descendant = ignoring.unwrap();
+            let mut acknowledging = acknowledging.unwrap();
 
             process.stop();
+            let mut acknowledgement = [0];
+            acknowledging.read_exact(&mut acknowledgement).unwrap();
+            assert_eq!(acknowledgement, *b"T");
             let mut seen = Vec::new();
+            // Keep the escalation clock out of the signal-delivery assertions.
+            // Observe TERM before making the next driver poll eligible for KILL.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !seen.ends_with(b"leader received TERM\n")
+                || (leader_exits == "exit" && !process.session.exited().unwrap())
+            {
+                assert!(Instant::now() < deadline, "leader did not handle TERM");
+                process
+                    .pump_output(Duration::from_millis(25), true, &mut |_, bytes| {
+                        seen.extend_from_slice(bytes);
+                    })
+                    .unwrap();
+            }
+            descendant.set_nonblocking(true).unwrap();
+            assert_eq!(
+                descendant.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            descendant.set_nonblocking(false).unwrap();
+            process.stop = Stop::Terminating(Instant::now());
+
+            let deadline = Instant::now() + Duration::from_secs(5);
             let status = loop {
                 assert!(Instant::now() < deadline, "leader did not exit");
                 if let Some(status) = process
@@ -668,7 +786,43 @@ mod tests {
         let Some(path) = env::var_os("SECRET_RUN_STOP_PROBE") else {
             return;
         };
+        let acknowledge = env::var_os("SECRET_RUN_STOP_ROLE").is_some();
+        if acknowledge {
+            // SAFETY: This fixture process handles TERM with a lock-free atomic.
+            unsafe {
+                libc::signal(
+                    libc::SIGTERM,
+                    probe_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+                );
+            }
+        }
         let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .write_all(if acknowledge { b"a" } else { b"i" })
+            .unwrap();
+        if acknowledge {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if PROBE_SIGNAL.load(Ordering::Relaxed) == libc::SIGTERM {
+                    stream.write_all(b"T").unwrap();
+                    return;
+                }
+                match stream.read(&mut [0]) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                        ) => {}
+                    _ => return,
+                }
+            }
+            return;
+        }
         stream
             .set_read_timeout(Some(Duration::from_secs(12)))
             .unwrap();
@@ -809,6 +963,22 @@ mod tests {
         }
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(37), "{output:?}");
+    }
+
+    #[test]
+    fn preserves_the_exit_status_when_sigchld_was_ignored_at_launch() {
+        let mut command = wrapper("exit 37", Path::new("/"));
+        // SAFETY: Only the fixture wrapper inherits this disposition.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut running = Running::spawn(&mut command);
+        assert_eq!(running.wait(), 37);
     }
 
     #[test]
@@ -1234,6 +1404,92 @@ mod tests {
         // SAFETY: FIONREAD writes one integer for this pipe descriptor.
         assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut bytes) }, 0);
         bytes as usize
+    }
+
+    #[test]
+    fn explicit_stop_discards_output_when_the_downstream_pipe_stays_full() {
+        let (sink, mut writer) = io::pipe().unwrap();
+        let mut running = Running(
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "secret::run::tests::blocked_output_probe",
+                    "--nocapture",
+                ])
+                .env("SECRET_RUN_BLOCKED_OUTPUT_PROBE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(writer.try_clone().unwrap()))
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut sink = BufReader::new(sink);
+        expect_harness_start(&mut sink);
+        let filled = fill_pipe(&mut writer);
+        assert!(filled > 0);
+        writeln!(running.0.stdin.as_mut().unwrap(), "start").unwrap();
+        let status = running.wait();
+        let mut stderr = String::new();
+        running
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status, 37, "{stderr}");
+        assert_eq!(pipe_bytes(sink.get_ref().as_raw_fd()), filled);
+    }
+
+    #[test]
+    fn blocked_output_probe() {
+        if env::var_os("SECRET_RUN_BLOCKED_OUTPUT_PROBE").is_none() {
+            return;
+        }
+        let mut gate = String::new();
+        io::stdin().read_line(&mut gate).unwrap();
+        assert_eq!(gate, "start\n");
+        let argv = [
+            "sh".into(),
+            "-c".into(),
+            "printf '%04096d' 0; exit 37".into(),
+        ];
+        let mut process = Process::start(
+            Path::new("/bin/sh"),
+            &argv,
+            Path::new("/"),
+            Vec::new(),
+            Input::Null,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bytes_seen = 0;
+        while bytes_seen == 0 || !process.has_exited() {
+            assert!(
+                Instant::now() < deadline,
+                "tool did not exit with queued output"
+            );
+            assert!(process
+                .poll(Duration::from_millis(25), |_, bytes| bytes_seen +=
+                    bytes.len())
+                .unwrap()
+                .is_none());
+        }
+        process.stop();
+        loop {
+            if Instant::now() >= deadline {
+                eprintln!("blocked output prevented stop");
+                std::process::exit(1);
+            }
+            match process.poll(Duration::from_millis(25), |_, _| {}) {
+                Ok(None) => {}
+                Ok(Some(status)) => std::process::exit(status),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 
     fn wait_for(mut condition: impl FnMut() -> bool) -> bool {

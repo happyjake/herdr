@@ -152,6 +152,10 @@ fn a_program_that_never_reads_the_line_can_still_be_polled_and_stopped() {
             .is_none());
     }
     process.stop();
+    while !process.session.exited().unwrap() {
+        assert!(Instant::now() < deadline, "program did not exit on TERM");
+        thread::sleep(Duration::from_millis(5));
+    }
     loop {
         assert!(Instant::now() < deadline, "program did not stop");
         if let Some(status) = process.poll(Duration::from_millis(25), |_, _| {}).unwrap() {
