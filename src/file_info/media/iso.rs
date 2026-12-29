@@ -118,16 +118,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
                 return None;
             };
             let shown = picture.shown.as_ref()?;
-            let last = shown.last_ns()?;
-            // Without an edit, a reordered last picture can carry a gap
-            // between earlier decode times. The final decode interval is
-            // the closing frame interval when the header gives no usable end.
-            let end = track
-                .final_decode_interval
-                .and_then(timing::time_ns)
-                .and_then(|interval| last.checked_add(interval))
-                .or_else(|| shown.end_ns());
-            Some((last, end))
+            Some((shown.last_ns()?, shown.end_ns()))
         })
         .max();
     let length = media.length.or_else(|| {

@@ -55,14 +55,6 @@ impl Tables {
         self.decode.as_ref().map(|decode| decode.ticks)
     }
 
-    pub(super) fn final_decode_delta(&self) -> Option<u32> {
-        let decode = self.decode.as_ref()?;
-        if decode.frames > MAX_STARTS as u64 {
-            return None;
-        }
-        decode.runs.last().map(|&(_, delta)| delta)
-    }
-
     pub(super) fn samples(&self, reader: &mut Reader<'_>) -> Option<Vec<Sample>> {
         let decode = self.decode.as_ref()?;
         if decode.frames > MAX_STARTS as u64
@@ -316,6 +308,16 @@ pub(super) fn shown(
     if scale == 0 {
         return None;
     }
+    // In an unedited sample table, the final decode interval closes the
+    // presentation. A reordered last picture can carry an earlier decode gap.
+    let final_interval = if !fragmented && edits.is_none() {
+        samples
+            .last()
+            .map(|sample| sample.duration)
+            .filter(|&duration| duration != 0)
+    } else {
+        None
+    };
     samples.sort_unstable_by_key(|sample| sample.start);
     if let Some(edits) = edits.filter(|edits| !edits.entries.is_empty()) {
         return edited(&samples, scale, movie_scale, edits, fragmented);
@@ -327,7 +329,10 @@ pub(super) fn shown(
         return Some(Shown::counted(0));
     };
     let scale = i128::from(scale);
-    let end = nanos(i128::from(last.start) + i128::from(last.duration), scale);
+    let end = nanos(
+        i128::from(last.start) + i128::from(final_interval.unwrap_or(last.duration)),
+        scale,
+    );
     // The latest conversion has the largest value. If it fits, all starts fit.
     nanos(i128::from(last.start), scale)?;
     Shown::from_starts(

@@ -196,7 +196,7 @@ fn a_short_declared_length_reaches_the_end_of_the_last_picture() {
         let wire = found.media.unwrap();
         assert_eq!(wire.frame_times_us.last(), Some(&1_100_000));
         assert_eq!(wire.duration_ms, Some(1200));
-        assert_eq!(wire.frame_rate, Some([35, 6]));
+        assert_eq!(wire.frame_rate, Some([7, 1]));
     }
 }
 

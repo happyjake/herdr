@@ -25,7 +25,6 @@ pub(super) struct MovieTrack {
     pub(super) edits: Option<Edits>,
     pub(super) edit_list_seen: bool,
     pub(super) past_end: bool,
-    pub(super) final_decode_interval: Option<Time>,
 }
 
 pub(super) fn read(
@@ -137,13 +136,6 @@ pub(super) fn read(
         sample_bytes,
         decode_ticks,
         initial,
-        final_decode_interval: if fragmented || edit_list_seen {
-            None
-        } else {
-            tables
-                .final_decode_delta()
-                .and_then(|delta| Time::new(delta.into(), scale))
-        },
         edits,
         edit_list_seen,
         past_end,
