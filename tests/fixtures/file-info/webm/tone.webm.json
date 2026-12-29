@@ -139,6 +139,7 @@
     }
   },
   "media": {
+    "codecs": "opus",
     "duration_ms": 258,
     "sound": true
   }

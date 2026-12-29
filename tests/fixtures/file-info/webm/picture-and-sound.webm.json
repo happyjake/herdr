@@ -8,23 +8,15 @@
       "rows": [
         {
           "label": "Size",
-          "value": "96 × 54"
-        },
-        {
-          "label": "Shape",
-          "value": "16:9"
+          "value": "96 × 54 · 16:9"
         },
         {
           "label": "Length",
-          "value": "0:00.408"
-        },
-        {
-          "label": "Frames",
-          "value": "12"
+          "value": "0:00.408 · 12 frames"
         },
         {
           "label": "Frame rate",
-          "value": "30 a second"
+          "value": "30 fps, steady"
         },
         {
           "label": "Codec",

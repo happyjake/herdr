@@ -8,7 +8,7 @@
       "rows": [
         {
           "label": "Uneven frame rate",
-          "value": "The frames come uneven, 8.33 to 25 a second, 18.18 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 18.18 out.mp4"
+          "value": "The frame rate is uneven, 8.33 to 25 fps, 18.18 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 18.18 out.mp4"
         }
       ]
     },
@@ -18,23 +18,15 @@
       "rows": [
         {
           "label": "Size",
-          "value": "96 × 54"
-        },
-        {
-          "label": "Shape",
-          "value": "16:9"
+          "value": "96 × 54 · 16:9"
         },
         {
           "label": "Length",
-          "value": "0:00.480"
-        },
-        {
-          "label": "Frames",
-          "value": "9"
+          "value": "0:00.480 · 9 frames"
         },
         {
           "label": "Frame rate",
-          "value": "uneven, 8.33 to 25 a second, 18.18 on average"
+          "value": "uneven, 8.33 to 25 fps, 18.18 on average"
         },
         {
           "label": "Codec",
@@ -48,6 +40,10 @@
         {
           "label": "Bit rate",
           "value": "55 kbit/s"
+        },
+        {
+          "label": "Sound",
+          "value": "none"
         }
       ]
     },

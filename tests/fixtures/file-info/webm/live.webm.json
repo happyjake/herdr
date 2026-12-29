@@ -8,23 +8,15 @@
       "rows": [
         {
           "label": "Size",
-          "value": "96 × 54"
-        },
-        {
-          "label": "Shape",
-          "value": "16:9"
+          "value": "96 × 54 · 16:9"
         },
         {
           "label": "Length",
-          "value": "0:00.400"
-        },
-        {
-          "label": "Frames",
-          "value": "12"
+          "value": "0:00.400 · 12 frames"
         },
         {
           "label": "Frame rate",
-          "value": "29.97 a second"
+          "value": "29.97 fps, steady"
         },
         {
           "label": "Codec",
@@ -38,6 +30,10 @@
         {
           "label": "Bit rate",
           "value": "73 kbit/s"
+        },
+        {
+          "label": "Sound",
+          "value": "none"
         }
       ]
     },

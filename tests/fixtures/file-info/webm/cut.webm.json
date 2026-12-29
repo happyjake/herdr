@@ -18,11 +18,7 @@
       "rows": [
         {
           "label": "Size",
-          "value": "96 × 54"
-        },
-        {
-          "label": "Shape",
-          "value": "16:9"
+          "value": "96 × 54 · 16:9"
         },
         {
           "label": "Length",
@@ -30,7 +26,7 @@
         },
         {
           "label": "Frame rate",
-          "value": "30 a second"
+          "value": "30 fps, steady"
         },
         {
           "label": "Codec",
