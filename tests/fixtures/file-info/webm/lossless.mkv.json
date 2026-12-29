@@ -1,0 +1,156 @@
+{
+  "format": "webm",
+  "title": "Matroska sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Matroska",
+          "value": "Phones do not play it.\nffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.340"
+        },
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Codec tag",
+          "value": "A_FLAC",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "329 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "32 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "24 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "matroska"
+        },
+        {
+          "label": "Bit rate",
+          "value": "344 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "12 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 40,
+              "DocType": "matroska"
+            },
+            "Segment": {
+              "at": 40,
+              "size": 14563,
+              "SeekHead": {
+                "at": 52,
+                "size": 69
+              },
+              "Void": {
+                "at": 121,
+                "size": 92
+              },
+              "Info": {
+                "at": 213,
+                "size": 43,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.340"
+              },
+              "Tracks": {
+                "at": 256,
+                "size": 135,
+                "TrackEntry": {
+                  "at": 268,
+                  "size": 123,
+                  "Kind": "sound",
+                  "Codec": "A_FLAC",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 32000000,
+                  "Audio": {
+                    "at": 323,
+                    "size": 19,
+                    "Channels": 2,
+                    "Bit depth": 24,
+                    "Sampling frequency (Hz)": "32000"
+                  }
+                }
+              },
+              "Tags": {
+                "at": 391,
+                "size": 89,
+                "Tag": {
+                  "at": 402,
+                  "size": 78,
+                  "Track UID": 1,
+                  "Duration": "0:00.340"
+                },
+                "Tags": 1
+              },
+              "Cluster": {
+                "at": 480,
+                "size": 14095,
+                "Timestamp": 0,
+                "Blocks": 11
+              },
+              "Cues": {
+                "at": 14575,
+                "size": 28
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "duration_ms": 340,
+    "sound": true
+  }
+}
