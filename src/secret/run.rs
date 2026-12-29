@@ -95,6 +95,7 @@ pub(crate) struct Process {
     session: Session,
     streams: [Stream; 2],
     input: Option<ChildPipe>,
+    line_available: bool,
     line: Option<PendingLine>,
     exited: bool,
     drain_until: Option<Instant>,
@@ -131,6 +132,7 @@ impl Process {
                 Stream::new(stdout, stdout_mask),
                 Stream::new(stderr, stderr_mask),
             ],
+            line_available: input.is_some(),
             input,
             line: None,
             exited: false,
@@ -165,18 +167,23 @@ impl Process {
         }
     }
 
-    /// Queue one masked line for piped stdin. Polling writes the line and
-    /// closes stdin once all of it has been sent.
+    /// Mask the value in output and queue one line for piped stdin. Polling
+    /// writes the line and closes stdin. A line for a program that has ended
+    /// is dropped and its value is still masked in any remaining output.
     // Reserved for callers sending an answer to a running command.
     #[allow(dead_code)]
     pub(crate) fn write_line(&mut self, value: &Password) -> io::Result<()> {
-        if self.input.is_none() || self.line.is_some() {
+        if !self.line_available || (self.input.is_none() && !self.exited) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the program cannot take another line",
             ));
         }
         self.add_mask(value);
+        self.line_available = false;
+        if self.exited {
+            return Ok(());
+        }
         let mut bytes = SecretBytes::with_capacity(value.bytes().len() + 1);
         bytes.write_all(value.bytes())?;
         bytes.write_all(b"\n")?;
@@ -207,7 +214,7 @@ impl Process {
             }
             Err(error) => {
                 self.close_input();
-                if error.kind() == io::ErrorKind::BrokenPipe && self.session.exited()? {
+                if error.kind() == io::ErrorKind::BrokenPipe {
                     return Ok(());
                 }
                 Err(error)

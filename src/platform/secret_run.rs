@@ -241,7 +241,9 @@ impl Session {
     }
 
     pub(crate) fn forward_signals(&self) {
-        self.signals.forward(self.child.id() as libc::pid_t);
+        if !self.reaped {
+            self.signals.forward(self.child.id() as libc::pid_t);
+        }
     }
 
     pub(crate) fn terminate_group(&mut self) -> io::Result<()> {
