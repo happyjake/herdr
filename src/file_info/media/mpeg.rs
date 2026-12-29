@@ -10,10 +10,6 @@ const MAX_TEXT: u64 = 4_096;
 const MAX_PICTURE_HEADER: u64 = 1_024;
 const MAX_OLD_UNSYNC_BYTES: u64 = 512 * 1024;
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
-    head.starts_with(b"ID3") || matches!(head, [0xff, second, ..] if second & 0xe0 == 0xe0)
-}
-
 pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut media = Media::default();
     let mut tag_end = 0;

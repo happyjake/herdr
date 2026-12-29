@@ -67,7 +67,7 @@ pub(crate) struct Format {
     /// Lowercase name endings, dot included. Empty takes any name.
     endings: &'static [&'static str],
     /// Whether the first bytes, at most [`HEAD_BYTES`], confirm the format.
-    matches: fn(&[u8]) -> bool,
+    matches: Option<fn(&[u8]) -> bool>,
     /// A text file of this format opens on its info, with the source second.
     pub(crate) info_first: bool,
     /// The format is an archive's. An archive's first bytes can be the name of
@@ -81,7 +81,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "macho",
         endings: &[],
-        matches: macho::matches,
+        matches: Some(macho::matches),
         info_first: false,
         container: false,
         read: macho::read,
@@ -89,7 +89,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "elf",
         endings: &[],
-        matches: elf::matches,
+        matches: Some(elf::matches),
         info_first: false,
         container: false,
         read: elf::read,
@@ -97,7 +97,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "pe",
         endings: &[],
-        matches: pe::matches,
+        matches: Some(pe::matches),
         info_first: false,
         container: false,
         read: pe::read,
@@ -106,7 +106,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "plist",
         endings: &[],
-        matches: plist::matches,
+        matches: Some(plist::matches),
         info_first: false,
         container: false,
         read: plist::read,
@@ -114,7 +114,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "class",
         endings: &[],
-        matches: class::matches,
+        matches: Some(class::matches),
         info_first: false,
         container: false,
         read: class::read,
@@ -122,7 +122,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "dex",
         endings: &[],
-        matches: dex::matches,
+        matches: Some(dex::matches),
         info_first: false,
         container: false,
         read: dex::read,
@@ -130,7 +130,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "wasm",
         endings: &[],
-        matches: wasm::matches,
+        matches: Some(wasm::matches),
         info_first: false,
         container: false,
         read: wasm::read,
@@ -138,7 +138,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "font",
         endings: &[".ttf", ".otf", ".ttc", ".woff", ".woff2"],
-        matches: font::matches,
+        matches: Some(font::matches),
         info_first: false,
         container: false,
         read: font::read,
@@ -146,7 +146,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "sqlite",
         endings: &[],
-        matches: sqlite::matches,
+        matches: Some(sqlite::matches),
         info_first: false,
         container: false,
         read: sqlite::read,
@@ -154,7 +154,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "x509",
         endings: &[".cer", ".crt", ".der", ".pem"],
-        matches: x509::matches,
+        matches: Some(x509::matches),
         info_first: true,
         container: false,
         read: x509::read,
@@ -162,7 +162,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "mobileprovision",
         endings: &[".mobileprovision", ".provisionprofile"],
-        matches: mobileprovision::matches,
+        matches: Some(mobileprovision::matches),
         info_first: false,
         container: false,
         read: mobileprovision::read,
@@ -170,7 +170,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "apk",
         endings: &[".apk"],
-        matches: package::matches,
+        matches: Some(package::matches),
         info_first: false,
         container: true,
         read: package::apk::read,
@@ -178,7 +178,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "ipa",
         endings: &[".ipa"],
-        matches: package::matches,
+        matches: Some(package::matches),
         info_first: false,
         container: true,
         read: package::ipa::read,
@@ -186,7 +186,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "jar",
         endings: &[".jar"],
-        matches: package::matches,
+        matches: Some(package::matches),
         info_first: false,
         container: true,
         read: package::jar::read,
@@ -194,7 +194,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "dmg",
         endings: &[".dmg"],
-        matches: dmg::matches,
+        matches: Some(dmg::matches),
         info_first: false,
         container: true,
         read: dmg::read,
@@ -202,7 +202,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "mp4",
         endings: &[],
-        matches: media::iso::matches,
+        matches: None,
         info_first: false,
         container: false,
         read: media::iso::read,
@@ -210,15 +210,15 @@ const FORMATS: &[Format] = &[
     Format {
         name: "webm",
         endings: &[],
-        matches: media::webm::matches,
+        matches: None,
         info_first: false,
         container: false,
         read: media::webm::read,
     },
     Format {
         name: "mp3",
-        endings: &[".mp3"],
-        matches: media::mpeg::matches,
+        endings: &[],
+        matches: None,
         info_first: false,
         container: false,
         read: media::mpeg::read,
@@ -226,7 +226,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "wav",
         endings: &[],
-        matches: media::wav::matches,
+        matches: None,
         info_first: false,
         container: false,
         read: media::wav::read,
@@ -234,7 +234,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "ogg",
         endings: &[],
-        matches: media::ogg::matches,
+        matches: None,
         info_first: false,
         container: false,
         read: media::ogg::read,
@@ -242,7 +242,7 @@ const FORMATS: &[Format] = &[
     Format {
         name: "flac",
         endings: &[],
-        matches: media::flac::matches,
+        matches: None,
         info_first: false,
         container: false,
         read: media::flac::read,
@@ -255,7 +255,7 @@ const PARSED: &[Format] = &[
     Format {
         name: "yaml",
         endings: &[".yaml", ".yml"],
-        matches: tree::matches,
+        matches: Some(tree::matches),
         info_first: false,
         container: false,
         read: yaml::read,
@@ -263,7 +263,7 @@ const PARSED: &[Format] = &[
     Format {
         name: "toml",
         endings: &[".toml"],
-        matches: tree::matches,
+        matches: Some(tree::matches),
         info_first: false,
         container: false,
         read: toml::read,
@@ -271,7 +271,7 @@ const PARSED: &[Format] = &[
     Format {
         name: "xml",
         endings: &[".xml"],
-        matches: xml::matches,
+        matches: Some(xml::matches),
         info_first: false,
         container: false,
         read: xml::read,
@@ -331,7 +331,9 @@ pub(crate) fn recognize_disk_image(
 ) -> Option<&'static Format> {
     let format = disk_image()?;
     let named = format.takes(&name.to_ascii_lowercase());
-    (named && ((format.matches)(head) || dmg::has_trailer(size, read_at))).then_some(format)
+    (named
+        && (format.matches.is_some_and(|matches| matches(head)) || dmg::has_trailer(size, read_at)))
+    .then_some(format)
 }
 
 /// The format of a video or a sound file, by the media type its bytes gave it.
@@ -358,7 +360,8 @@ fn recognize_among(
     head: &[u8],
 ) -> Option<&'static Format> {
     let name = name.to_ascii_lowercase();
-    formats.find(|format| format.takes(&name) && (format.matches)(head))
+    formats
+        .find(|format| format.takes(&name) && format.matches.is_some_and(|matches| matches(head)))
 }
 
 /// The file does not read as its format.

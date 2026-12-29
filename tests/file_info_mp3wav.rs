@@ -155,3 +155,66 @@ fn rf64_and_bw64_use_the_64_bit_data_size() {
         assert_eq!(outline["data"]["bytes"], DATA);
     }
 }
+
+#[test]
+fn media_recognition_leaves_images_and_text_to_their_readers() {
+    let dir = TempDir::new("signatures");
+    let avif = include_bytes!("ws_api/named_files/fixtures/tiled.avif");
+    for (name, bytes, expected) in [
+        ("still.avif", avif.as_slice(), None),
+        ("still.mp4", avif.as_slice(), None),
+        (
+            "prose.mp4",
+            b"The ftyp box in MP4 files names brands.\n",
+            None,
+        ),
+        ("file.toml", b"testftype = \"ok\"\n", Some("toml")),
+        ("file.yaml", b"fLaC: true\n", Some("yaml")),
+        ("sound.yaml", b"OggS: title\n", Some("yaml")),
+        ("prose.mp3", b"ID3 tags in MP3 files...\n", None),
+    ] {
+        let path = dir.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        let (_, reply) = info(&path);
+        match expected {
+            Some(format) => assert_eq!(reply["format"], format, "{name}"),
+            None => assert_eq!(reply["error"]["code"], "info_unavailable", "{name}"),
+        }
+    }
+}
+
+#[test]
+fn tagged_and_untagged_mp3s_do_not_need_an_mp3_extension() {
+    let dir = TempDir::new("renamed");
+    let path = dir.0.join("renamed.bin");
+    for fixture in ["mp3/tagged.mp3", "mp3/plain.mp3"] {
+        fs::copy(fixtures().join(fixture), &path).unwrap();
+        let (status, reply) = info(&path);
+        assert_eq!(status, Some(0), "{fixture}: {reply}");
+        assert_eq!(reply["format"], "mp3");
+    }
+}
+
+#[test]
+fn quicktime_without_a_brand_can_find_a_late_index() {
+    let mut bytes = fs::read(fixtures().join("mp4/tail.mp4")).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    bytes[4..8].copy_from_slice(b"free");
+    let mut at = 0;
+    loop {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        if &bytes[at + 4..at + 8] == b"mdat" {
+            let padding = 8192;
+            bytes[at..at + 4].copy_from_slice(&((len + padding) as u32).to_be_bytes());
+            bytes.splice(at + len..at + len, std::iter::repeat_n(0, padding));
+            break;
+        }
+        at += len;
+    }
+    let dir = TempDir::new("legacy-mov");
+    let path = dir.0.join("tail.mov");
+    fs::write(&path, bytes).unwrap();
+    let (status, reply) = info(&path);
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["title"], "QuickTime video");
+}

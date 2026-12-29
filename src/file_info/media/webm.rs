@@ -16,10 +16,6 @@ use ebml::{
 };
 use metadata::{ns_time, Tags, DEFAULT_SCALE};
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
-    head.starts_with(&HEADER.to_be_bytes())
-}
-
 pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let size = source.size;
     let mut reader = Reader::new(source);

@@ -121,6 +121,11 @@ fn read(path: &Path, cli: bool) -> Result<FormatInfo, ReadError> {
     let read_at = |bytes: &mut [u8], at| named_file::read_exact_at(&file, bytes, at);
     let format = file_info::recognize_disk_image(&name, &head, size, read_at)
         .or_else(|| file_info::recognize(&name, &head, size))
+        .or_else(|| {
+            crate::api::named_files::sniff_media_format(&head, path, size, |buf, at| {
+                read_at(buf, at).ok()
+            })
+        })
         .filter(|format| file_info::package::has_manifest(format, &file, size) != Some(false))
         .ok_or(("info_unavailable", "no format reader takes this file", None))?;
     let tree = if cli {

@@ -25,6 +25,7 @@ pub(super) use copies::MAX_ENTRY_BYTES;
 pub(in crate::api) use entries::{handle_entries, is_entry, unsupported_entry};
 pub(super) use entries::{EntryIds, FoundEntry, MAX_DEPTH};
 pub(in crate::api) use info::handle_info;
+pub(crate) use media::sniff_media_format;
 pub(in crate::api) use ticket::{
     handle_ticket, handle_ticket_drop, open_ticket, TicketRead, TicketReadError, TICKET_TTL_MS,
 };

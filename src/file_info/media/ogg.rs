@@ -19,10 +19,6 @@ const HEAD_BUDGET: usize = 4 * 1024 * 1024;
 const TAIL_STEP: u64 = 128 * 1024;
 const TAIL_STEPS: usize = 16;
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
-    head.starts_with(CAPTURE)
-}
-
 #[derive(Clone, Copy)]
 struct PageHead {
     flags: u8,
@@ -720,7 +716,7 @@ fn cut_page(bytes: &[u8], at: u64, file_size: u64) -> bool {
     if bytes.len() < CAPTURE.len() {
         return CAPTURE.starts_with(bytes);
     }
-    if !matches(bytes) || bytes.get(4).is_some_and(|&version| version != 0) {
+    if !bytes.starts_with(CAPTURE) || bytes.get(4).is_some_and(|&version| version != 0) {
         return false;
     }
     let available = file_size - at;

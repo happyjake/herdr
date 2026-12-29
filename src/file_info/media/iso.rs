@@ -16,34 +16,6 @@ use track::MovieTrack;
 
 const MAX_TOP_BOXES: usize = 8192;
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
-    // Old QuickTime files can begin with an index or a wide atom before mdat.
-    let mut at = 0;
-    for _ in 0..32 {
-        let Some(bytes) = head.get(at..) else { break };
-        match word(bytes, 4).as_ref() {
-            Some(b"ftyp") => return true,
-            Some(b"moov") => {
-                return matches!(word(bytes, 12).as_ref(), Some(b"mvhd" | b"trak" | b"cmov"))
-            }
-            Some(b"wide") if u32_at(bytes, 0) == Some(8) && word(bytes, 12) == Some(*b"mdat") => {
-                return true
-            }
-            Some(b"free" | b"skip" | b"wide" | b"mdat") => {
-                let Some(size) = u32_at(bytes, 0).filter(|&size| size >= 8) else {
-                    break;
-                };
-                let Some(next) = at.checked_add(size as usize) else {
-                    break;
-                };
-                at = next;
-            }
-            _ => break,
-        }
-    }
-    false
-}
-
 #[derive(Default)]
 struct Movie {
     tracks: Vec<MovieTrack>,

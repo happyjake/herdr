@@ -7,10 +7,6 @@ use crate::api::schema::FormatInfo;
 const MAX_BLOCKS: usize = 1024;
 const COMMENT_BUDGET: u64 = 4 * 1024 * 1024;
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
-    head.starts_with(b"fLaC")
-}
-
 pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut media = Media {
         title: "FLAC sound".into(),

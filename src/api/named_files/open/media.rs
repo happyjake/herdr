@@ -6,6 +6,19 @@ use crate::api::schema::{PaneFileArchiveFormat, PaneFileKind};
 
 use super::{accepts_text, archive, image, raster, text_media_type, OpenedFile, Sniffed};
 
+/// The same media classification the file-open path uses.
+pub(crate) fn sniff_media_format(
+    bytes: &[u8],
+    path: &Path,
+    size: u64,
+    read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
+) -> Option<&'static crate::file_info::Format> {
+    match sniff_source(bytes, path, size, read_at) {
+        Sniffed::Container(_, media_type) => crate::file_info::recognize_media(media_type),
+        _ => None,
+    }
+}
+
 pub(super) fn sniff_level_two(bytes: &[u8], path: &Path, opened: &OpenedFile) -> Sniffed {
     sniff_source(bytes, path, opened.size, |buf, at| {
         opened.content.read_exact_at(buf, at).ok()
@@ -113,12 +126,14 @@ fn container(
     bytes: &[u8],
     path: &Path,
     file_size: u64,
-    read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
+    mut read_at: impl FnMut(&mut [u8], u64) -> Option<()>,
 ) -> Option<(PaneFileKind, &'static str)> {
     use PaneFileKind::{Audio, Image, Video};
 
-    if let Some((kind, media_type)) = iso_media(bytes, file_size) {
-        return Some((kind, media_type));
+    if let Some(media) =
+        iso_media(bytes, file_size).or_else(|| legacy_quicktime(bytes, file_size, &mut read_at))
+    {
+        return Some(media);
     }
     if has_ebml_header(bytes, file_size) {
         let audio = path
@@ -130,13 +145,15 @@ fn container(
             (Video, "video/webm")
         });
     }
+    if matches!(bytes.get(..4), Some(b"RIFF" | b"RF64" | b"BW64"))
+        && bytes.get(8..12) == Some(b"WAVE")
+    {
+        return has_wave_header(bytes, file_size).then_some((Audio, "audio/wav"));
+    }
     if bytes.starts_with(b"RIFF") {
         let (format, chunk, length) = riff_first_chunk(bytes, file_size)?;
-        return match format {
-            b"WAVE" if chunk != b"fmt " || length >= 16 => Some((Audio, "audio/wav")),
-            b"WEBP" if has_webp_header(bytes, chunk, length) => Some((Image, "image/webp")),
-            _ => None,
-        };
+        return (format == b"WEBP" && has_webp_header(bytes, chunk, length))
+            .then_some((Image, "image/webp"));
     }
 
     let media_type = if has_ogg_header(bytes, file_size) {
@@ -175,6 +192,28 @@ fn has_webp_header(bytes: &[u8], chunk: &[u8; 4], length: u64) -> bool {
             .is_some_and(|header| header[0] & 0xc1 == 0 && header[1..] == [0; 3]),
         _ => false,
     }
+}
+
+fn has_wave_header(bytes: &[u8], file_size: u64) -> bool {
+    let Some(head) = bytes.first_chunk::<20>() else {
+        return false;
+    };
+    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let chunk_size = u64::from(u32::from_le_bytes([head[16], head[17], head[18], head[19]]));
+    let chunk = &head[12..16];
+    if &head[..4] != b"RIFF" {
+        return size == u32::MAX
+            && chunk == b"ds64"
+            && chunk_size >= 28
+            && 20 + chunk_size <= file_size;
+    }
+    let end = match size {
+        0 | u32::MAX => file_size,
+        size => (u64::from(size) + 8).min(file_size),
+    };
+    chunk.iter().all(|byte| (b' '..=b'~').contains(byte))
+        && (chunk != b"fmt " || chunk_size >= 16)
+        && 20 + chunk_size + chunk_size % 2 <= end
 }
 
 fn riff_first_chunk(bytes: &[u8], file_size: u64) -> Option<(&[u8; 4], &[u8; 4], u64)> {
@@ -222,10 +261,10 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
         }
         size => (8, u64::from(size)),
     };
-    if box_size < start as u64 + 8 || box_size > file_size {
+    if box_size < start as u64 + 8 || box_size > file_size || box_size % 4 != 0 {
         return None;
     }
-    let end = box_size.min(bytes.len() as u64) as usize;
+    let end = usize::try_from(box_size).ok()?;
     let brands = bytes.get(start..end)?;
     let major = brands.get(..4)?;
     if !major.iter().all(|byte| (b' '..=b'~').contains(byte)) {
@@ -242,6 +281,17 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
     };
     Some(if has_brand(b"avif", b"avis") {
         (Image, "image/avif")
+    } else if [
+        (b"heic", b"heix"),
+        (b"hevc", b"hevx"),
+        (b"heim", b"heis"),
+        (b"hevm", b"hevs"),
+        (b"mif1", b"msf1"),
+    ]
+    .into_iter()
+    .any(|(a, b)| has_brand(a, b))
+    {
+        return None;
     } else if has_brand(b"M4A ", b"M4B ") {
         (Audio, "audio/mp4")
     } else if major == b"qt  " {
@@ -249,6 +299,56 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
     } else {
         (Video, "video/mp4")
     })
+}
+
+fn legacy_quicktime(
+    bytes: &[u8],
+    file_size: u64,
+    read_at: &mut impl FnMut(&mut [u8], u64) -> Option<()>,
+) -> Option<(PaneFileKind, &'static str)> {
+    let mut header_at = |at: u64| {
+        if at.checked_add(8)? > file_size {
+            return None;
+        }
+        if let Ok(start) = usize::try_from(at) {
+            if let Some(head) = bytes.get(start..).and_then(<[u8]>::first_chunk::<8>) {
+                return Some(*head);
+            }
+        }
+        let mut head = [0; 8];
+        read_at(&mut head, at)?;
+        Some(head)
+    };
+    let mut at = 0;
+    for _ in 0..32 {
+        let [a, b, c, d, tag @ ..] = header_at(at)?;
+        if &tag == b"ftyp" {
+            return iso_media(bytes.get(usize::try_from(at).ok()?..)?, file_size - at);
+        }
+        let (size, header_len) = match u32::from_be_bytes([a, b, c, d]) {
+            1 => (u64::from_be_bytes(header_at(at + 8)?), 16),
+            size => (u64::from(size), 8),
+        };
+        let end = at.checked_add(size)?;
+        if size < header_len || end > file_size {
+            return None;
+        }
+        match &tag {
+            b"moov" => {
+                if size - header_len < 8 {
+                    return None;
+                }
+                let [a, b, c, d, child @ ..] = header_at(at + header_len)?;
+                let length = u64::from(u32::from_be_bytes([a, b, c, d]));
+                return ((8..=size - header_len).contains(&length)
+                    && matches!(&child, b"mvhd" | b"trak" | b"cmov"))
+                .then_some((PaneFileKind::Video, "video/quicktime"));
+            }
+            b"free" | b"skip" | b"wide" | b"mdat" => at = end,
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub(super) fn ticket_kind(

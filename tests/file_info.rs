@@ -121,12 +121,19 @@ fn every_fixture_gives_the_info_beside_it() {
 }
 
 #[test]
-fn every_damaged_fixture_is_malformed() {
+fn every_damaged_fixture_is_refused() {
     for format in formats() {
         let fixtures = files(&format.join("refused"));
         assert!(!fixtures.is_empty(), "{}", format.display());
         for fixture in fixtures {
-            assert_eq!(refusal(&fixture), "info_malformed", "{}", fixture.display());
+            // These end before the shared media sniffer can identify the format.
+            let code = match fixture.file_name().and_then(|name| name.to_str()) {
+                Some("no-head.flac" | "no-head.ogg" | "tag-only.mp3" | "empty.wav") => {
+                    "info_unavailable"
+                }
+                _ => "info_malformed",
+            };
+            assert_eq!(refusal(&fixture), code, "{}", fixture.display());
         }
     }
 }

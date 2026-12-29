@@ -10,13 +10,13 @@ const MAX_CHUNKS: usize = 2_048;
 const MAX_TEXT: u64 = 1_024;
 const SIZE_SENTINEL: u64 = u32::MAX as u64;
 
-pub(in super::super) fn matches(head: &[u8]) -> bool {
+fn wave_header(head: &[u8]) -> bool {
     matches!(head.get(..4), Some(b"RIFF" | b"RF64" | b"BW64")) && head.get(8..12) == Some(b"WAVE")
 }
 
 pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let head = source.bytes(0, 12)?;
-    if !matches(&head) {
+    if !wave_header(&head) {
         return Err(Malformed);
     }
     let brand = String::from_utf8_lossy(head.get(..4).ok_or(Malformed)?);

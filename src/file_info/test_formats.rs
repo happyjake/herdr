@@ -12,7 +12,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-sleep",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:sleep\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:sleep\n")),
         info_first: false,
         container: false,
         read: |_| loop {
@@ -22,7 +22,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-panic",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:panic\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:panic\n")),
         info_first: false,
         container: false,
         read: |_| panic!("the reader stops here"),
@@ -30,7 +30,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-flood",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:flood\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:flood\n")),
         info_first: false,
         container: false,
         // Past the child's own checks, as a broken helper would.
@@ -45,7 +45,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-large",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:large\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:large\n")),
         info_first: false,
         container: false,
         read: |_| Ok(one_row("x".repeat(super::MAX_INFO_BYTES - 125))),
@@ -54,7 +54,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-pictures",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:pictures\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:pictures\n")),
         info_first: false,
         container: false,
         read: |_| Ok(pictures()),
@@ -63,7 +63,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-late",
         endings: &[],
-        matches: |head| head.starts_with(b"\0herdr-test:late\n"),
+        matches: Some(|head| head.starts_with(b"\0herdr-test:late\n")),
         info_first: false,
         container: false,
         read: |source| {
@@ -74,7 +74,7 @@ pub(super) const FORMATS: &[Format] = &[
     Format {
         name: "test-text",
         endings: &[".herdr-test-text"],
-        matches: |_| true,
+        matches: Some(|_| true),
         info_first: true,
         container: false,
         read: text,
