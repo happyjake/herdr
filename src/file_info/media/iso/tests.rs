@@ -103,6 +103,49 @@ fn a_chunk_can_start_inside_the_file_but_name_bytes_past_the_end() {
 }
 
 #[test]
+fn only_the_referenced_text_track_is_a_chapter_track() {
+    // The reference can come after the text tracks it names.
+    let tracks = [
+        track(2, b"text", 1000, &[], &[]),
+        track(3, b"text", 1000, &[], &[]),
+        track(
+            1,
+            b"vide",
+            1000,
+            &[],
+            &atom(b"tref", &atom(b"chap", &words(&[2]))),
+        ),
+    ]
+    .concat();
+    let found = info(movie(b"isom", 1000, &tracks, None));
+    let rows = found
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            InfoPart::Table { title, rows, .. } if title.as_deref() == Some("Tracks") => Some(rows),
+            _ => None,
+        })
+        .unwrap();
+    let kinds: Vec<_> = rows.iter().map(|row| row.first().unwrap()).collect();
+    use crate::api::schema::InfoCell;
+    assert_eq!(
+        kinds,
+        [
+            &Some(InfoCell::Text("chapters".into())),
+            &Some(InfoCell::Text("subtitles".into())),
+            &Some(InfoCell::Text("picture".into())),
+        ]
+    );
+}
+
+#[test]
+fn a_quicktime_file_with_only_sound_says_so() {
+    let audio = track(1, b"soun", 1000, &[], &[]);
+    let found = info(movie(b"qt  ", 1000, &audio, None));
+    assert_eq!(found.title, "QuickTime sound");
+}
+
+#[test]
 fn the_wire_includes_exactly_five_thousand_uneven_times() {
     for count in [5000, 5001] {
         let runs = [(2500, 20), (count - 2500, 21)];

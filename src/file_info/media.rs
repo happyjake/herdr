@@ -213,6 +213,8 @@ pub(super) struct Picture {
     pub(super) stored: Option<(u32, u32)>,
     /// How far a player turns it clockwise: 0, 90, 180 or 270.
     pub(super) turned: u16,
+    /// Whether the display transform reflects the image.
+    pub(super) mirrored: bool,
     shown: Option<shown::Shown>,
     /// What the container says. The codec's own is used where this is none.
     pub(super) colour: Option<Colour>,
@@ -577,7 +579,9 @@ fn picture_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
     if let Some((width, height)) = picture.stored {
         rows.push(InfoRow::new("Stored as", format!("{width} × {height}")));
     }
-    if picture.turned != 0 {
+    if picture.mirrored {
+        rows.push(InfoRow::new("Turned", "mirrored"));
+    } else if picture.turned != 0 {
         rows.push(InfoRow::new(
             "Turned",
             format!("{}° clockwise", picture.turned),

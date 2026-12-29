@@ -11,6 +11,8 @@ mod track;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use super::super::{Malformed, Source};
 use super::{Kind, Media, Outline, Problem, Time, UnreadTracks};
 use crate::api::schema::FormatInfo;
@@ -175,6 +177,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         .any(|track| matches!(track.kind, Kind::Sound(_)));
     media.title = match (brand.as_ref(), has_video, has_sound) {
         (Some(b"M4A " | b"M4B " | b"M4P "), false, _) => "M4A sound",
+        (Some(b"qt  ") | None, false, true) => "QuickTime sound",
         (Some(b"qt  "), _, _) | (None, true, _) => "QuickTime video",
         (_, false, true) => "MP4 sound",
         _ => "MP4 video",
@@ -236,12 +239,18 @@ impl Movie {
             media.length = clock.length;
             media.created = created(clock.created);
         }
+        let mut chapters = HashSet::new();
+        for &track in children.atoms.iter().filter(|child| &child.tag == b"trak") {
+            track::chapter_references(reader, track, &mut chapters);
+        }
         for child in children.atoms {
             reader.enter(child);
             match &child.tag {
                 b"mvhd" => note_clock(reader, head),
                 b"trak" => {
-                    if let Some(track) = track::read(reader, child, self.scale, fragmented) {
+                    if let Some(track) =
+                        track::read(reader, child, self.scale, fragmented, &chapters)
+                    {
                         self.tracks.push(track);
                     }
                 }

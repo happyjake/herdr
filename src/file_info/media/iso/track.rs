@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::super::shown::Shown;
 use super::super::{rate_of, Codec, Kind, Picture, Problem, Sound, Time, Track};
 use super::atom::{tag_word, u16_at, u32_at, u64_at, word, Tag};
@@ -9,7 +11,7 @@ struct Header {
     id: Option<u32>,
     duration: Option<Time>,
     size: Option<(u32, u32)>,
-    turned: u16,
+    transform: Transform,
 }
 
 pub(super) struct MovieTrack {
@@ -31,6 +33,7 @@ pub(super) fn read(
     atom: Atom,
     movie_scale: u32,
     fragmented: bool,
+    chapters: &HashSet<u32>,
 ) -> Option<MovieTrack> {
     let mut header = Header::default();
     let mut media = None;
@@ -67,15 +70,34 @@ pub(super) fn read(
     let sample_bytes = tables.sizes.and_then(|sizes| sizes.bytes);
     let decode_ticks = tables.decode_ticks();
     let past_end = tables.index.past_end(reader);
+    if matches!(track.kind, Kind::Other("subtitles"))
+        && header.id.is_some_and(|id| chapters.contains(&id))
+    {
+        track.kind = Kind::Other("chapters");
+    }
     track.bit_rate = sample_bit_rate(sample_bytes, decode_ticks, scale);
     let mut initial = None;
     if let Kind::Video(picture) = &mut track.kind {
-        picture.turned = header.turned;
         let stored = picture.size;
-        picture.size = display_size(stored, header.size, aspect);
-        picture.stored = stored.filter(|&(width, height)| {
-            picture.size != stored || (matches!(header.turned, 90 | 270) && width != height)
-        });
+        let size = display_size(stored, header.size, aspect);
+        let swapped = match header.transform {
+            Transform::Turn(turned) => {
+                picture.turned = turned;
+                picture.size = size;
+                matches!(turned, 90 | 270)
+            }
+            Transform::Mirror(swap) => {
+                picture.mirrored = true;
+                picture.size = if swap {
+                    size.map(|(w, h)| (h, w))
+                } else {
+                    size
+                };
+                swap
+            }
+        };
+        picture.stored = stored
+            .filter(|&(width, height)| picture.size != stored || (swapped && width != height));
         if !past_end && (!edit_list_seen || edits.is_some()) {
             match tables.samples(reader) {
                 decoded if fragmented => initial = decoded,
@@ -169,6 +191,33 @@ impl MovieTrack {
             )
         {
             problems.push(Problem::refused_format(name));
+        }
+    }
+}
+
+pub(super) fn chapter_references(reader: &mut Reader<'_>, atom: Atom, tracks: &mut HashSet<u32>) {
+    for refs in reader
+        .children(atom, 0)
+        .atoms
+        .into_iter()
+        .filter(|child| &child.tag == b"tref")
+    {
+        for chap in reader
+            .children(refs, 0)
+            .atoms
+            .into_iter()
+            .filter(|child| &child.tag == b"chap")
+        {
+            if chap.len() > 4096 {
+                continue;
+            }
+            if let Some(bytes) = reader.bytes(chap, 0, chap.len()) {
+                for &id in bytes.as_chunks::<4>().0 {
+                    if tracks.len() < 4096 {
+                        tracks.insert(u32::from_be_bytes(id));
+                    }
+                }
+            }
         }
     }
 }
@@ -308,9 +357,11 @@ fn track_header(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Option
         .zip(height)
         .map(|(w, h)| (fixed_pixels(w), fixed_pixels(h)))
         .filter(|&(w, h)| w != 0 && h != 0);
-    let turned = rotation(bytes.get(matrix_at..).unwrap_or_default()).unwrap_or(0);
-    if turned != 0 {
-        reader.outline.fact("clockwise turn", u32::from(turned));
+    let transform = orientation(bytes.get(matrix_at..).unwrap_or_default()).unwrap_or_default();
+    match transform {
+        Transform::Turn(0) => {}
+        Transform::Turn(degrees) => reader.outline.fact("clockwise turn", u32::from(degrees)),
+        Transform::Mirror(_) => reader.outline.fact("orientation", "mirrored"),
     }
     let id = u32_at(&bytes, id_at).filter(|&id| id != 0);
     Some(Header {
@@ -319,7 +370,7 @@ fn track_header(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Option
             .then(|| Time::new(duration, movie_scale))
             .flatten(),
         size,
-        turned,
+        transform,
     })
 }
 
@@ -327,16 +378,30 @@ fn fixed_pixels(value: u32) -> u32 {
     (value >> 16) + u32::from((value & 0xffff) >= 0x8000)
 }
 
-fn rotation(matrix: &[u8]) -> Option<u16> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transform {
+    Turn(u16),
+    Mirror(bool),
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::Turn(0)
+    }
+}
+
+fn orientation(matrix: &[u8]) -> Option<Transform> {
     let a = u32_at(matrix, 0)? as i32;
     let b = u32_at(matrix, 4)? as i32;
     let c = u32_at(matrix, 12)? as i32;
     let d = u32_at(matrix, 16)? as i32;
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
-        (1, 0, 0, 1) => Some(0),
-        (0, 1, -1, 0) => Some(90),
-        (-1, 0, 0, -1) => Some(180),
-        (0, -1, 1, 0) => Some(270),
+        (1, 0, 0, 1) => Some(Transform::Turn(0)),
+        (0, 1, -1, 0) => Some(Transform::Turn(90)),
+        (-1, 0, 0, -1) => Some(Transform::Turn(180)),
+        (0, -1, 1, 0) => Some(Transform::Turn(270)),
+        (1, 0, 0, -1) | (-1, 0, 0, 1) => Some(Transform::Mirror(false)),
+        (0, 1, 1, 0) | (0, -1, -1, 0) => Some(Transform::Mirror(true)),
         _ => None,
     }
 }
@@ -399,6 +464,19 @@ fn language(code: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflected_matrices_can_swap_axes_without_a_clockwise_turn() {
+        for (a, b, c, d, swapped) in [
+            (1i32, 0, 0, -1, false),
+            (-1, 0, 0, 1, false),
+            (0, 1, 1, 0, true),
+            (0, -1, -1, 0, true),
+        ] {
+            let matrix = [a, b, 0, c, d].map(i32::to_be_bytes).concat();
+            assert_eq!(orientation(&matrix), Some(Transform::Mirror(swapped)));
+        }
+    }
 
     #[test]
     fn sample_bitrate_does_not_take_playback_duration() {
