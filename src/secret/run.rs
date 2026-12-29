@@ -69,48 +69,94 @@ pub(crate) fn run(
     cwd: &Path,
     values: Vec<(Vec<String>, Password)>,
 ) -> io::Result<i32> {
-    let passwords: Vec<_> = values.iter().map(|(_, value)| value.bytes()).collect();
-    let masks = [Mask::new(&passwords), Mask::new(&passwords)];
-    let (session, pipes) = Session::spawn(path, argv, cwd, &values)?;
-    drop(values);
-
-    let [stdout, stderr] = pipes;
-    let [stdout_mask, stderr_mask] = masks;
-    let mut streams = [
-        Stream::new(stdout, stdout_mask),
-        Stream::new(stderr, stderr_mask),
-    ];
-    let mut exited = false;
-    let mut drain_until = None;
+    let mut process = Process::start(path, argv, cwd, values)?;
     loop {
-        session.forward_signals();
-        if !exited && session.exited()? {
-            exited = true;
-            drain_until = Some(Instant::now() + Duration::from_secs(2));
+        if let Some(status) = process.poll(POLL_INTERVAL, |_, _| {})? {
+            return Ok(status);
         }
-        if exited && streams.iter().all(Stream::is_done) {
-            break;
+    }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    Stdout,
+    Stderr,
+}
+
+pub(crate) struct Process {
+    session: Session,
+    streams: [Stream; 2],
+    exited: bool,
+    drain_until: Option<Instant>,
+    status: Option<i32>,
+}
+
+impl Process {
+    pub(crate) fn start(
+        path: &Path,
+        argv: &[OsString],
+        cwd: &Path,
+        values: Vec<(Vec<String>, Password)>,
+    ) -> io::Result<Self> {
+        let passwords: Vec<_> = values.iter().map(|(_, value)| value.bytes()).collect();
+        let [stdout_mask, stderr_mask] = [Mask::new(&passwords), Mask::new(&passwords)];
+        let (session, [stdout, stderr]) = Session::spawn(path, argv, cwd, &values)?;
+        Ok(Self {
+            session,
+            streams: [
+                Stream::new(stdout, stdout_mask),
+                Stream::new(stderr, stderr_mask),
+            ],
+            exited: false,
+            drain_until: None,
+            status: None,
+        })
+    }
+
+    /// Forward signals and make one pass over the output streams. The watcher
+    /// sees raw bytes before masking, in read order within each stream.
+    /// The exit status is returned after output has been drained.
+    pub(crate) fn poll(
+        &mut self,
+        timeout: Duration,
+        mut watch: impl FnMut(Output, &[u8]),
+    ) -> io::Result<Option<i32>> {
+        if self.status.is_some() {
+            return Ok(self.status);
         }
-        let interval = Duration::from_millis(25);
-        let mut timeout = interval;
-        if let Some(deadline) = drain_until {
+        self.session.forward_signals();
+        if !self.exited && self.session.exited()? {
+            self.exited = true;
+            self.drain_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if self.exited && self.streams.iter().all(Stream::is_done) {
+            self.status = Some(self.session.wait()?);
+            return Ok(self.status);
+        }
+        let mut timeout = timeout.min(POLL_INTERVAL);
+        if let Some(deadline) = self.drain_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                finish_ready_output(&mut streams)?;
-                drain_until = None;
-                continue;
-            } else {
-                timeout = interval.min(remaining);
+                finish_ready_output(&mut self.streams)?;
+                self.drain_until = None;
+                return Ok(None);
             }
+            timeout = timeout.min(remaining);
         }
         let ready = secret_run::poll_output(
-            [&streams[0], &streams[1]]
+            self.streams
+                .each_ref()
                 .map(|stream| (stream.pipe.as_ref(), !stream.output.is_empty())),
             timeout,
         )?;
-        for (index, (stream, ready)) in streams.iter_mut().zip(ready).enumerate() {
+        for (index, (stream, ready)) in self.streams.iter_mut().zip(ready).enumerate() {
             match ready {
-                Ready::Read => stream.read()?,
+                Ready::Read => {
+                    let source = [Output::Stdout, Output::Stderr][index];
+                    stream.read(|bytes| watch(source, bytes))?;
+                }
                 Ready::Write => {
                     stream.write(index);
                 }
@@ -118,9 +164,8 @@ pub(crate) fn run(
                 Ready::Idle => {}
             }
         }
+        Ok(None)
     }
-    drop(streams);
-    session.wait()
 }
 
 fn finish_ready_output(streams: &mut [Stream; 2]) -> io::Result<()> {
@@ -184,7 +229,7 @@ impl Stream {
         self.pipe.is_none() && self.output.is_empty()
     }
 
-    fn read(&mut self) -> io::Result<()> {
+    fn read(&mut self, watch: impl FnOnce(&[u8])) -> io::Result<()> {
         let Some(pipe) = &mut self.pipe else {
             return Ok(());
         };
@@ -192,6 +237,7 @@ impl Stream {
         match pipe.read(&mut buffer) {
             Ok(0) => self.finish(),
             Ok(count) => {
+                watch(&buffer[..count]);
                 self.mask.push(&buffer[..count], &mut self.output);
                 wipe(&mut buffer[..count]);
             }
@@ -365,6 +411,44 @@ mod tests {
     fn write_executable(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn watcher_sees_unmasked_output_in_order_on_each_stream() {
+        let raw = serde_json::value::to_raw_value("fixture-secret").unwrap();
+        let values = vec![(vec!["VALUE".into()], Password::from_json(&raw).unwrap())];
+        let argv = [
+            "sh".into(),
+            "-c".into(),
+            r#"
+                printf 'first %s\n' "$VALUE"
+                printf 'second %s\n' "$VALUE" >&2
+                printf 'third %s\n' "$VALUE"
+                printf 'fourth %s\n' "$VALUE" >&2
+                exit 37
+            "#
+            .into(),
+        ];
+        let mut process =
+            Process::start(Path::new("/bin/sh"), &argv, Path::new("/"), values).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            assert!(Instant::now() < deadline, "program did not exit");
+            if let Some(status) = process
+                .poll(Duration::from_millis(25), |source, bytes| match source {
+                    Output::Stdout => stdout.extend_from_slice(bytes),
+                    Output::Stderr => stderr.extend_from_slice(bytes),
+                })
+                .unwrap()
+            {
+                break status;
+            }
+        };
+        assert_eq!(status, 37);
+        assert_eq!(stdout, b"first fixture-secret\nthird fixture-secret\n");
+        assert_eq!(stderr, b"second fixture-secret\nfourth fixture-secret\n");
     }
 
     #[test]

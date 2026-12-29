@@ -241,7 +241,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn wait(mut self) -> io::Result<i32> {
+    pub(crate) fn wait(&mut self) -> io::Result<i32> {
         let status = self.child.wait()?;
         self.reaped = true;
         Ok(status
