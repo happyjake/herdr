@@ -2880,7 +2880,7 @@ includes the escaping used to carry the JSON document as a string.
 Clients can omit `tree_text` for the original `value` form. Its keys are
 sorted by name and the last value of a repeated property-list key is kept.
 A cut TOML or XML `value` drops keys from the end of that sorted order.
-`herdr file info --json` prints the tree under `value` in source order.
+`herdr file info --json` prints standalone trees under `value` in source order.
 
 The server reads Mach-O executables and libraries: the format, type, CPUs,
 minimum OS, linked libraries, build id, whether symbols were stripped, and
@@ -3008,10 +3008,13 @@ has rows for the picture, its colour, the sound and the file, each only when
 the file has something to say there, a table of the tracks when there is more
 than one of a kind, and the tags. A group of rows titled `Problems` comes
 first when something keeps the file from playing well. Such a row says what is
-wrong, and a second line of its value is a command that repairs it. The row
-`Structure` leads to a page with the parts of the file as a `tree`.
+wrong. A second line, when there is one, is a command that repairs it. The row
+`Structure` leads to a page with the parts of the file as a `tree`. For video and
+sound files, `herdr file info --json` prints those parts under `value` sorted by
+name. Clients that ask for `tree_text` receive them in file order.
 
-Such an info also carries `media`, the facts a player computes with:
+The `media` object carries the facts a player computes with. The `frames` field
+counts the frames that are shown.
 
 ```json
 { "codecs": "avc1.64001f,mp4a.40.2", "duration_ms": 2500, "frames": 75,
@@ -3020,14 +3023,17 @@ Such an info also carries `media`, the facts a player computes with:
 
 | Field | Meaning |
 | --- | --- |
-| `codecs` | The RFC 6381 names of the tracks with a picture or a sound, comma separated. Absent when one of them has none. |
+| `codecs` | The RFC 6381 names of the tracks with a picture or a sound, comma separated. Absent when one of them has none or the reader could not read all tracks. |
 | `duration_ms` | The length. |
-| `frames` | How many frames the first picture track has. |
+| `frames` | How many frames the first picture track shows. |
+| `first_frame_us` | When the first frame is shown, in microseconds. Absent when it is 0 and when `frame_times_us` says it. |
 | `frame_rate` | Its frames a second as `[numerator, denominator]`. The average when `uneven`. |
 | `uneven` | `true` when the frames do not come evenly. Absent otherwise. |
 | `frame_times_us` | When each frame of an `uneven` track starts, in microseconds, in the order they are shown. Absent for one with more than 5,000 frames. |
 | `turned` | How far a player turns the picture clockwise: 90, 180, or 270. |
 | `sound` | Whether the file has a sound track. Always present. |
+
+After playback fails, ask the player with `codecs` to help name the reason, since\nan empty answer alone does not show whether the file can be played.
 
 A fact the file does not state is absent. Ignore fields you do not know.
 
