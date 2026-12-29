@@ -1033,3 +1033,54 @@ fn pane_authority_disables_external_git_filters_including_includes() {
     );
     assert!(!witness.exists());
 }
+
+#[test]
+fn pane_authority_reserves_capacity_while_external_projects_wait() {
+    let _lock = test_lock();
+    let probe = checkouts::stand_in(&[
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+    ]);
+    let f = &probe.fixture;
+    let local = f.home.join("project");
+    repo(&local, "main");
+    let here = f.pane_at(&local);
+    let mut held = Vec::new();
+    for n in 0..4 {
+        let root = external(f, &format!("external-{n}"));
+        let pane = f.pane_at(&root);
+        let lock = root.join(".git/stall");
+        fs::write(&lock, "").unwrap();
+        held.push((pane, lock));
+    }
+    let count = |pane: &str| f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    let reports: Vec<_> = held.iter().map(|(pane, _)| count(pane)).collect();
+    let retry = count(&held[0].0);
+    let calls = checkouts::lane_calls(&probe);
+    let busy = calls
+        .iter()
+        .filter(|line| line.contains("/external-"))
+        .count();
+    let ready = if busy == 3 {
+        Some((
+            work(f, &here, true),
+            complete(f, "pane.tree", json!({"pane_id":here})),
+        ))
+    } else {
+        None
+    };
+    for (_, lock) in &held {
+        fs::remove_file(lock).unwrap();
+    }
+    assert_eq!(busy, 3, "unexpected number of blocked reads");
+    for report in reports.iter().chain([&retry]) {
+        assert_eq!(report["result"]["partial"], true, "{report}");
+        assert_eq!(report["result"]["retry_ms"], 500, "{report}");
+    }
+    let (answer, tree) = ready.unwrap();
+    assert_eq!(
+        answer["sections"][0]["checkout"]["name"], "project",
+        "{answer}"
+    );
+    assert_eq!(tree["result"]["total"], 1, "{tree}");
+}

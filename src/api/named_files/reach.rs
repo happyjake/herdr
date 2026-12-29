@@ -75,6 +75,18 @@ impl PaneReach {
         super::changes::admits_folder(folder, policy).then(|| folder.to_owned())
     }
 
+    // Decide whether to use the last slot before touching a mount. These
+    // are kernel paths, not reports. A missing probe gets no preference.
+    pub(super) fn local_to(&self, policy: &Policy) -> bool {
+        self.live_folder().is_some_and(|path| policy.in_area(path))
+            && self.family.iter().all(|pane| {
+                pane.probe
+                    .as_ref()
+                    .and_then(PaneProcessProbe::working_folder)
+                    .is_some_and(|path| policy.in_area(&path))
+            })
+    }
+
     pub(super) fn listing(&self, base: &Arc<Listing>, table: &PaneFiles) -> Arc<Listing> {
         let Some(snapshot) = base.policy.get() else {
             return base.clone();

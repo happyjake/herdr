@@ -275,14 +275,12 @@ pub(in crate::api) fn handle_commit_files(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let job = {
-        let request = id.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(request, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = pane_table(&context)?;
             let commit = table
                 .commits
@@ -370,8 +368,7 @@ pub(in crate::api) fn handle_commit_files(
             })
         }
     };
-    match shared
-        .changes
+    match resolve
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
@@ -553,15 +550,12 @@ fn handle(
     {
         return failure(id, "invalid_params");
     }
+    let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
     let job = {
         let response_id = id.clone();
         let request = request.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(response_id.clone(), pane, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = pane_table(&context)?;
             let entry = table
                 .commit_files
@@ -738,8 +732,7 @@ fn handle(
             ))
         }
     };
-    match shared
-        .changes
+    match resolve
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {

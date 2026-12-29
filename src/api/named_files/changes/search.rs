@@ -36,8 +36,8 @@ use super::commits::{facts_of, NoFacts};
 use super::git_lane::{Lane, Ready, Submission};
 use super::repository::DiscoveryError;
 use super::{
-    checkout_id, checkouts, chosen_checkout, lookup_pane, remaining, reply, ChangedPath, Context,
-    PrepareError, Repository, HOLD, RETRY_MS,
+    checkout_id, checkouts, chosen_checkout, remaining, reply, ChangedPath, Context, PrepareError,
+    Repository, HOLD, RETRY_MS,
 };
 
 const POLL: Duration = Duration::from_millis(5);
@@ -361,26 +361,22 @@ fn handle(
         Request::Search(_) => None,
         Request::Related(file) | Request::Find { file, .. } => Some(file.clone()),
     };
+    let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
     let resolver = {
         let shared = shared.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
         let cancelled = search_request.as_ref().map(|guard| guard.cancelled.clone());
-        move || {
+        move |context, listing| {
             prepare(
-                id,
-                pane,
+                context,
                 kind,
                 checkout,
-                &api_tx,
                 &shared,
                 listing,
                 cancelled.as_deref(),
             )
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let prepared = hold
@@ -591,17 +587,13 @@ fn hold() -> Duration {
 }
 
 fn prepare(
-    id: String,
-    pane: String,
+    context: Context,
     file: Option<String>,
     checkout: Option<String>,
-    api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
     listing: Arc<Listing>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Prepared, PrepareError> {
-    let context = lookup_pane(id, pane, api_tx)?;
-    let listing = context.listing(&listing);
     let table = context
         .table
         .upgrade()

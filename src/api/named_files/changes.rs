@@ -105,12 +105,8 @@ pub(super) fn read_issue_base(
     if table.is_retired() {
         return None;
     }
-    let cwd = context.reach.working_folder()?;
-    let issue_base = shared
-        .changes
-        .trackers
-        .lookup(listing, &cwd, false)
-        .cached();
+    let cwd = context.reach.canonical_folder()?;
+    let issue_base = shared.changes.trackers.lookup(listing, cwd, false).cached();
     if listing.current_under(&shared.current()) {
         issue_base
     } else {
@@ -449,16 +445,12 @@ fn handle(
         return failure(id, "named_files_off");
     }
     let lane = shared.changes.clone();
-    let policy = listing.clone();
-    let request_id = id.clone();
+    let resolve = shared.changes.pane_request(&id, &pane_id, api_tx, &listing);
     let request_params = params.clone();
-    let api_tx = api_tx.clone();
     let access = shared.access.clone();
     let written = Arc::new(OnceLock::new());
     let capture = written.clone();
-    let Some(receiver) = shared.changes.resolve(move || {
-        let context = lookup_pane(request_id, pane_id, &api_tx)?;
-        let policy = context.listing(&policy);
+    let Some(receiver) = resolve.resolve(move |context, policy| {
         if matches!(request_params, QueryParams::List { .. }) {
             if let Some(owner) = context.table.upgrade() {
                 context.written.watch_outside(&owner, &policy);
@@ -1117,6 +1109,31 @@ mod tests {
             );
             assert!(matches!(result, Err(PrepareError::Pending)));
         }
+    }
+
+    #[test]
+    fn pane_authority_one_resolver_per_waiting_pane() {
+        let (api, mut inbox) = crate::api::request_channel();
+        let shared = SharedNamedFiles::default();
+        for name in ["waiting", "waiting", "waiting", "waiting", "other"] {
+            let response = handle_work(
+                name.into(),
+                crate::api::schema::PaneWorkParams {
+                    pane_id: name.into(),
+                    count_only: true,
+                },
+                &api,
+                &shared,
+            );
+            let result: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(result["result"]["retry_ms"], RETRY_MS, "{response}");
+        }
+        let mut looked_up = Vec::new();
+        while let Ok(msg) = inbox.try_recv() {
+            looked_up.push(msg.request.id);
+            let _ = msg.respond_to.send(String::new());
+        }
+        assert_eq!(looked_up, ["waiting", "other"]);
     }
 
     #[test]

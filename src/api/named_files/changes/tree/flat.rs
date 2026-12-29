@@ -35,6 +35,7 @@ impl FlatLists {
         folder: &str,
         generation: u64,
         lane: &Lane,
+        local: bool,
         walk: impl FnOnce() -> Option<FlatListing> + Send + 'static,
     ) -> Option<Request> {
         self.collect();
@@ -47,7 +48,7 @@ impl FlatLists {
         if let Some((finished, listing)) = self.fresh(folder, generation) {
             return Some(Request::Cached(finished, listing));
         }
-        let job = Job::start(lane, walk)?;
+        let job = Job::start(lane, local, walk)?;
         self.walks
             .insert(folder.to_owned(), (generation, job.clone()));
         Some(Request::Walking(job))

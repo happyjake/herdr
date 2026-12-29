@@ -72,6 +72,7 @@ const SNIFF_BYTES: usize = crate::file_info::HEAD_BYTES;
 pub(super) struct OpenState {
     pub(super) max_bytes: u64,
     readers: Semaphore,
+    external_readers: Semaphore,
     version_key: OnceLock<Option<[u8; 32]>>,
     text_windows: text::Cache,
     trace: OnceLock<Trace>,
@@ -95,6 +96,7 @@ impl Default for OpenState {
         Self {
             max_bytes,
             readers: Semaphore::new(FILE_READS),
+            external_readers: Semaphore::new(FILE_READS - 1),
             version_key: OnceLock::new(),
             text_windows: text::Cache::default(),
             trace: OnceLock::new(),
@@ -429,6 +431,16 @@ impl OpenState {
         self.version(judged.facts).ok()
     }
 
+    fn external_slot(&self, external: bool) -> Result<Option<SemaphorePermit<'_>>, Failure> {
+        external
+            .then(|| {
+                self.external_readers
+                    .try_acquire()
+                    .map_err(|_| Failure::Busy)
+            })
+            .transpose()
+    }
+
     fn admit(&self) -> Result<SemaphorePermit<'_>, Failure> {
         self.readers.try_acquire().map_err(|_| Failure::Busy)
     }
@@ -529,6 +541,7 @@ impl OpenState {
         let deadline = Instant::now() + helper::TIME_LIMIT;
         let AdmittedFile {
             mut permit,
+            external: _external,
             snapshot,
             disk,
             listed,
@@ -605,7 +618,6 @@ impl OpenState {
             .entry
             .as_ref()
             .map(|entry| entry.key.file_id().to_owned());
-        let permit = admit()?;
         let current = shared.current();
         if !current.config.enabled {
             return Err(Failure::Off);
@@ -615,13 +627,29 @@ impl OpenState {
             .as_ref()
             .map(|context| context.listing(&current))
             .unwrap_or(current);
-        let snapshot = current.policy.get().ok_or(Failure::Refused)?;
+        let snapshot = current.policy.get();
+        // Resolve the pane before spending a file slot on a sleeping mount.
+        let external = self.external_slot(snapshot.as_ref().is_some_and(|snapshot| {
+            !matches!(listed.scope, super::FileScope::PromptPicture(_))
+                && (!snapshot.policy.in_area(&listed.file.canonical)
+                    || !snapshot.policy.in_area(&listed.file.spelling))
+        }))?;
+        let permit = admit()?;
+        let latest = shared.current();
+        if !latest.config.enabled {
+            return Err(Failure::Off);
+        }
+        if !current.current_under(&latest) {
+            return Err(Failure::Refused);
+        }
+        let snapshot = snapshot.ok_or(Failure::Refused)?;
         let policy = &snapshot.policy;
         if let super::FileScope::PromptPicture(picture) = &listed.scope {
             let disk = self.admit_picture(picture, content)?;
             trace.size = Some(disk.facts.size);
             return Ok(AdmittedFile {
                 permit,
+                external,
                 snapshot,
                 disk,
                 listed,
@@ -673,6 +701,7 @@ impl OpenState {
         }
         Ok(AdmittedFile {
             permit,
+            external,
             snapshot,
             disk,
             listed,
@@ -1026,6 +1055,7 @@ fn version_for(key: &[u8; 32], facts: Facts) -> String {
 /// A file on disk that may be read, and its turn among the file reads.
 struct AdmittedFile<'a> {
     permit: SemaphorePermit<'a>,
+    external: Option<SemaphorePermit<'a>>,
     snapshot: Arc<PolicySnapshot>,
     disk: OnDisk,
     listed: FileLookup,
@@ -1661,6 +1691,46 @@ mod tests {
             inspected.unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn pane_authority_reserves_one_reader_for_the_server_area() {
+        let (dir, path) = fixture();
+        let area = dir.join("inside");
+        std::fs::create_dir(&area).unwrap();
+        let local = area.join("file.txt");
+        std::fs::write(&local, "ok").unwrap();
+        let shared = SharedNamedFiles::default();
+        shared.current().policy.publish(
+            Policy::new(Some(area), [], &[], &[], []).with_roots(std::slice::from_ref(&dir)),
+        );
+        let state = &shared.access;
+        let read = |path: &Path| {
+            state.admit_file(
+                &shared,
+                || {
+                    Ok(Some(FileLookup {
+                        file: super::super::ListedFile {
+                            canonical: path.to_owned(),
+                            spelling: path.to_owned(),
+                        },
+                        pane: Default::default(),
+                        scope: super::super::FileScope::Named,
+                        context: None,
+                        entry: None,
+                    }))
+                },
+                || state.admit(),
+                Content::Read(None),
+                &mut OpenFacts::default(),
+            )
+        };
+        let held: Vec<_> = (1..FILE_READS).map(|_| read(&path).unwrap()).collect();
+        assert!(matches!(read(&path), Err(Failure::Busy)));
+        assert!(read(&local).is_ok());
+        drop(held);
+        assert!(read(&path).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

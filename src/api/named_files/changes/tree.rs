@@ -22,9 +22,9 @@ use super::super::policy_cache::PolicySnapshot;
 use super::git_lane::{Ready, Submission};
 use super::search::{index, Hold};
 use super::{
-    checkout_id, checkouts, chosen_checkout, failure, lookup_pane, ms, remaining, reply, Answer,
-    ChangedPath, Context, DiscoveryError, Listing, PaneFiles, PrepareError, Query, Repository,
-    SharedNamedFiles, Work, HOLD, RETRY_MS,
+    checkout_id, checkouts, chosen_checkout, failure, ms, remaining, reply, Answer, ChangedPath,
+    Context, DiscoveryError, Listing, PaneFiles, PrepareError, Query, Repository, SharedNamedFiles,
+    Work, HOLD, RETRY_MS,
 };
 pub(super) use state::Judgment;
 pub(in crate::api::named_files) use state::TreeState;
@@ -428,14 +428,12 @@ pub(in crate::api) fn handle_tree(
     if !listing.config.enabled || !cfg!(unix) {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let lookup = {
-        let request_id = id.clone();
-        let api_tx = api_tx.clone();
         let shared = shared.clone();
-        let listing = listing.clone();
-        move || {
-            let context = lookup_pane(request_id, params.pane_id.clone(), &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<Listing>| {
             let selected = prepare(context, &shared, listing.clone(), params)?;
             if let Location::Flat { root, folder } = &selected.location {
                 let key = folder
@@ -459,8 +457,7 @@ pub(in crate::api) fn handle_tree(
             Ok((listing, selected))
         }
     };
-    let selected = shared
-        .changes
+    let selected = resolve
         .resolve(lookup)
         .and_then(|receive| receive.recv_timeout(remaining(deadline)).ok());
     let mut result = pending();
@@ -673,11 +670,11 @@ impl CheckoutLevel<'_> {
             directory: self.directory,
             spelling: self.spelling.clone(),
         };
-        let job = self
-            .table
-            .tree
-            .lock()
-            .level_job(key, &self.shared.changes, {
+        let job = self.table.tree.lock().level_job(
+            key,
+            &self.shared.changes,
+            self.policy.policy.in_area(&self.repo.root),
+            {
                 let policy = self.policy.clone();
                 let answer = ready.answer.clone();
                 let folder = self.relative.clone();
@@ -718,7 +715,8 @@ impl CheckoutLevel<'_> {
                     )
                     .ok()
                 }
-            });
+            },
+        );
         let Some(job) = job else { return Ok(result) };
         let Some(judged) = job.wait(self.deadline) else {
             return Ok(result);
@@ -943,12 +941,16 @@ fn render_flat(
         if folder.id.is_some() && state.named_folder(id).is_none() {
             return Err("folder_unknown");
         }
-        state
-            .flats
-            .request(id, policy.generation, &shared.changes, {
+        state.flats.request(
+            id,
+            policy.generation,
+            &shared.changes,
+            policy.policy.in_area(&root.folder.canonical),
+            {
                 let policy = policy.clone();
                 move || walk_flat(root, &policy.policy).ok()
-            })
+            },
+        )
     };
     let ready = match request {
         Some(flat::Request::Cached(finished, listing)) => Some(Ok((finished, listing))),

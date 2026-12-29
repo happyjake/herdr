@@ -54,6 +54,7 @@ const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
     resolving: Arc<AtomicUsize>,
+    requests: Arc<Mutex<HashSet<String>>>,
     confirming: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
     pub(super) cards: Arc<Cards>,
@@ -416,6 +417,81 @@ impl Flight {
     }
 }
 
+pub(super) struct PaneRequest {
+    lane: Lane,
+    id: String,
+    pane: String,
+    api: crate::api::ApiRequestSender,
+    listing: Arc<Listing>,
+}
+
+struct PendingPane(Arc<Mutex<HashSet<String>>>, String);
+impl Drop for PendingPane {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
+impl PaneRequest {
+    pub(super) fn resolve<T: Send + 'static>(
+        self,
+        prepare: impl FnOnce(super::Context, Arc<Listing>) -> Result<T, super::PrepareError>
+            + Send
+            + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
+        use super::PrepareError;
+        let (send, receive) = std::sync::mpsc::channel();
+        let pending = {
+            let mut active = self
+                .lane
+                .requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if active.contains(&self.pane) || active.len() >= JOBS {
+                let _ = send.send(Err(PrepareError::Pending));
+                return Some(receive);
+            }
+            active.insert(self.pane.clone());
+            PendingPane(self.lane.requests.clone(), self.pane.clone())
+        };
+        crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
+            let result = (|| {
+                let context = super::lookup_pane(self.id, self.pane, &self.api)?;
+                let table = context
+                    .table
+                    .upgrade()
+                    .ok_or(PrepareError::Error("pane_not_found"))?;
+                // Two spellings can name the same live pane.
+                let _pane = table
+                    .resolving
+                    .try_lock()
+                    .map_err(|_| PrepareError::Pending)?;
+                let _slot = self
+                    .lane
+                    .resolver_slot(JOBS - 1)
+                    .or_else(|| {
+                        let snapshot = self.listing.policy.get()?;
+                        if context.reach.local_to(&snapshot.policy) {
+                            self.lane.resolver_slot(JOBS)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or(PrepareError::Pending)?;
+                let scoped = context.listing(&self.listing);
+                prepare(context, scoped)
+            })();
+            drop(pending);
+            let _ = send.send(result);
+        })
+        .ok()?;
+        Some(receive)
+    }
+}
+
 pub(super) struct ResolverSlot(Arc<AtomicUsize>);
 
 impl Drop for ResolverSlot {
@@ -759,16 +835,44 @@ impl Lane {
             })
     }
 
+    pub(super) fn pane_request(
+        &self,
+        id: &str,
+        pane: &str,
+        api: &crate::api::ApiRequestSender,
+        listing: &Arc<Listing>,
+    ) -> PaneRequest {
+        PaneRequest {
+            lane: self.clone(),
+            id: id.to_owned(),
+            pane: pane.to_owned(),
+            api: api.clone(),
+            listing: listing.clone(),
+        }
+    }
+
+    fn resolver_slot(&self, limit: usize) -> Option<ResolverSlot> {
+        self.resolving
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
+                (active < limit).then_some(active + 1)
+            })
+            .ok()?;
+        Some(ResolverSlot(self.resolving.clone()))
+    }
+
     pub(in crate::api::named_files) fn resolve<T: Send + 'static>(
         &self,
         prepare: impl FnOnce() -> T + Send + 'static,
     ) -> Option<std::sync::mpsc::Receiver<T>> {
-        self.resolving
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                (active < JOBS).then_some(active + 1)
-            })
-            .ok()?;
-        let slot = ResolverSlot(self.resolving.clone());
+        self.resolve_disk(false, prepare)
+    }
+
+    pub(super) fn resolve_disk<T: Send + 'static>(
+        &self,
+        local: bool,
+        prepare: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<T>> {
+        let slot = self.resolver_slot(if local { JOBS } else { JOBS - 1 })?;
         let (send, receive) = std::sync::mpsc::channel();
         crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = prepare();

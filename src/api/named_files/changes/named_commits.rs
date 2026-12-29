@@ -864,15 +864,14 @@ pub(in crate::api) fn handle_named_commits(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
         let api_tx = api_tx.clone();
-        let id = id.clone();
         let pane = params.pane_id.clone();
-        let listing = listing.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(id, pane.clone(), &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = context
                 .table
                 .upgrade()
@@ -1023,7 +1022,7 @@ pub(in crate::api) fn handle_named_commits(
             ))
         }
     };
-    let Some(resolved) = shared.changes.resolve(resolver) else {
+    let Some(resolved) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (table, groups, granted) = match resolved.recv_timeout(remaining(deadline)) {
