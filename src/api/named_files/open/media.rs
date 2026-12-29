@@ -264,7 +264,8 @@ fn iso_media(bytes: &[u8], file_size: u64) -> Option<(PaneFileKind, &'static str
     if box_size < start as u64 + 8 || box_size > file_size || box_size % 4 != 0 {
         return None;
     }
-    let end = usize::try_from(box_size).ok()?;
+    // A long list of brands is judged on the part in the bytes at hand.
+    let end = box_size.min(bytes.len() as u64) as usize;
     let brands = bytes.get(start..end)?;
     let major = brands.get(..4)?;
     if !major.iter().all(|byte| (b' '..=b'~').contains(byte)) {

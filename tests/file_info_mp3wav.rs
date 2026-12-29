@@ -220,6 +220,21 @@ fn quicktime_without_a_brand_can_find_a_late_index() {
 }
 
 #[test]
+fn a_brand_list_longer_than_the_first_bytes_is_still_an_mp4() {
+    let mut bytes = fs::read(fixtures().join("mp4/fast.mp4")).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    let len = u32::from_be_bytes(*bytes.first_chunk().unwrap()) as usize;
+    bytes.splice(len..len, b"isom".repeat(2500));
+    bytes[..4].copy_from_slice(&((len + 10_000) as u32).to_be_bytes());
+    let dir = TempDir::new("long-brands");
+    let path = dir.0.join("long.mp4");
+    fs::write(&path, bytes).unwrap();
+    let (status, reply) = info(&path);
+    assert_eq!(status, Some(0), "{reply}");
+    assert_eq!(reply["title"], "MP4 video");
+}
+
+#[test]
 fn track_facts_include_tracks_beyond_the_table_limit() {
     fn atoms(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         std::iter::from_fn(move || {
