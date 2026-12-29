@@ -5,6 +5,7 @@ use super::Rate;
 pub(super) const MAX_STARTS: usize = 1_000_000;
 const MAX_FRAME_TIMES: usize = 5000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
+const NS_PER_MILLISECOND: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Shown {
@@ -32,7 +33,15 @@ impl Shown {
         shown.first_ns = Some(first);
         let mut clock = Clock::default();
         clock.observe(0, 0, tick_ns);
-        let mut even = true;
+        // A remux can retain millisecond-rounded starts in a finer clock.
+        // Keep that interpretation only if every start is on its grid.
+        let mut milliseconds = (tick_ns != NS_PER_MILLISECOND
+            && first.is_multiple_of(NS_PER_MILLISECOND))
+        .then(|| {
+            let mut clock = Clock::default();
+            clock.observe(0, 0, NS_PER_MILLISECOND);
+            clock
+        });
         let mut previous = first;
         let mut shortest = u64::MAX;
         let mut longest = 0;
@@ -44,9 +53,13 @@ impl Shown {
             }
             shortest = shortest.min(gap);
             longest = longest.max(gap);
-            if even {
+            if clock.even() {
                 clock.observe(frames, start - first, tick_ns);
-                even = clock.even();
+            }
+            if !start.is_multiple_of(NS_PER_MILLISECOND) {
+                milliseconds = None;
+            } else if let Some(clock) = milliseconds.as_mut().filter(|clock| clock.even()) {
+                clock.observe(frames, start - first, NS_PER_MILLISECOND);
             }
             frames += 1;
             if frames <= MAX_FRAME_TIMES as u64 {
@@ -57,10 +70,12 @@ impl Shown {
         shown.frames = Some(frames);
         shown.last_ns = Some(previous);
         shown.end_ns = end_ns.filter(|&end| end > previous);
+        let clock = milliseconds.as_ref().unwrap_or(&clock);
+        let even = clock.even();
         shown.uneven = !even;
         shown.rate = if even {
             clock_rate(
-                &clock,
+                clock,
                 frames - 1,
                 previous - first,
                 shown.end_ns.map(|end| end - first),
@@ -400,6 +415,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown.rate(), Rate::even(24, 1));
+    }
+
+    #[test]
+    fn a_millisecond_grid_survives_remuxing_to_a_finer_clock() {
+        let starts = (0..30).map(|index| (index * 1000 + 15) / 30 * 1_000_000);
+        let shown = Shown::from_starts(starts, Some(1_000_000_000), 62_500).unwrap();
+        assert!(!shown.uneven());
+        assert_eq!(shown.rate(), Rate::even(30, 1));
+
+        let real_gap = [0, 100, 200, 500].map(|ms| ms * 1_000_000);
+        assert!(Shown::from_starts(real_gap, None, 62_500).unwrap().uneven());
+
+        let off_grid =
+            (0..30).map(|index| (index * 1000 + 15) / 30 * 1_000_000 + u64::from(index == 29));
+        assert!(Shown::from_starts(off_grid, None, 62_500).unwrap().uneven());
     }
 
     #[test]
