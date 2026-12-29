@@ -109,7 +109,7 @@ herdr pane read w1:p2 --source recent --lines 50
 
 `agent.wait` 由服务器拥有并由事件驱动。它会固定到已解析的窗格占用者,因此替换后的智能体不能满足该等待。`agent.prompt` 接受可选的 `wait` 对象,其中包含 `until` 和 `timeout_ms`;这样可在一个请求中提交提示并开始等待,避免两个独立调用之间的竞态。如果解析出的智能体已经是 `blocked`,`agent.prompt` 不会发送输入或开始等待,而是返回 `agent_blocked`。
 
-`pane.history` 读取服务器的会话日志。可选参数 `pane_id`、`label` 和 `agent_session` 在窗格 ID 上取交集。`label` 对历史标签执行不区分大小写的子串匹配。`agent_session` 按同样方式匹配 `label_worn` 和 `session_reported` 事件中的会话键值，或 `pane_closed` 事件中的会话 ID。省略所有条件时也包含父子关系事件。`pane_history` 结果的 `events` 数组包含最新的 `limit` 条匹配原始事件，按日志文件顺序排列。默认上限为 50，可指定 0 到 500。日志文件缺失时返回空数组。
+`pane.history` 读取服务器的会话日志。可选参数 `pane_id`、`label` 和 `agent_session` 在窗格 ID 上取交集。`label` 对历史标签执行不区分大小写的子串匹配。`agent_session` 按同样方式匹配 `label_worn`、`session_reported` 和 `terminal_restored` 事件中的会话键值，或 `pane_closed` 事件中的会话 ID。省略所有条件时也包含父子关系事件。`pane_history` 结果的 `events` 数组包含最新的 `limit` 条匹配原始事件，按日志文件顺序排列。默认上限为 50，可指定 0 到 500。日志文件缺失时返回空数组。
 
 ```json
 {"id":"req_history","method":"pane.history","params":{"label":"build","limit":10}}

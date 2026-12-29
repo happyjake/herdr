@@ -18,6 +18,7 @@ pub(super) fn read(path: &Path) -> std::io::Result<BTreeMap<SearchSessionKey, Se
     logbook::for_each_event(path, |event| match event {
         Event::PaneMoved { .. }
         | Event::TerminalRestored { .. }
+        | Event::TerminalSeen { .. }
         | Event::WouldClose { .. }
         | Event::DebriefSent { .. }
         | Event::DebriefProgress { .. }

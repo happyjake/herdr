@@ -234,7 +234,7 @@ herdr pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--f
 herdr pane close <pane_id>
 ```
 
-`pane history` は、閉じたペインのイベントも含めてサーバーのセッション履歴を読み取ります。ペイン ID または過去のラベルの一部で絞り込めます。`--agent-session` は `label_worn` と `session_reported` のセッションキー値、または `pane_closed` のセッション ID に部分一致します。部分一致は大文字と小文字を区別しません。複数の条件を指定した場合は同じペインがすべての条件に一致する必要があります。条件を省略すると親子関係も含まれます。JSON の `.result.events` は最新の一致イベントをログの順序で返します。上限は既定で 50 件で、0 から 500 まで指定できます。
+`pane history` は、閉じたペインのイベントも含めてサーバーのセッション履歴を読み取ります。ペイン ID または過去のラベルの一部で絞り込めます。`--agent-session` は `label_worn`、`session_reported`、`terminal_restored` のセッションキー値、または `pane_closed` のセッション ID に部分一致します。部分一致は大文字と小文字を区別しません。複数の条件を指定した場合は同じペインがすべての条件に一致する必要があります。条件を省略すると親子関係も含まれます。JSON の `.result.events` は最新の一致イベントをログの順序で返します。上限は既定で 50 件で、0 から 500 まで指定できます。
 
 `herdr pane current` はプロセスから呼び出し元のペインを特定できると、`HERDR_PANE_ID` にかかわらずそのペインを返し、`.result.caller_placed` を `true` にします。非公開ペインからの呼び出しや所属を特定できない呼び出しでは、指定のペイン、指定がなければフォーカス中のペインを返し、値は `false` になります。
 

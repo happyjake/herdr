@@ -436,7 +436,7 @@ mod tests {
             home: None,
             processes: Box::new(|| Ok(Vec::new())),
             registry_retry_sleep: Box::new(std::thread::sleep),
-            logbook: history,
+            logbook: history.clone(),
         });
         let search = |since_ms| {
             catalog.refresh();
@@ -468,10 +468,15 @@ mod tests {
         assert_eq!(search(Some(1500)), [("newer".to_owned(), 2000)]);
 
         report(&mut app, unreported, "unreported", 1, "startup");
+        report(&mut app, restored, "older", 1, "resume");
+        assert!(crate::persist::logbook::read(&history).unwrap().iter().any(|event| {
+            matches!(event, crate::persist::logbook::Event::TerminalSeen { pane, .. } if pane == &restored_pane)
+        }));
         let filtered = search(Some(1500));
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].0, "unreported");
         assert_eq!(filtered[1], ("newer".to_owned(), 2000));
+        assert_eq!(search(None).last(), Some(&("older".to_owned(), 1000)));
     }
 
     #[test]

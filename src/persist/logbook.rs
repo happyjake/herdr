@@ -93,6 +93,12 @@ pub enum Event {
         key: SessionKey,
         at: u64,
     },
+    /// A repeated report refreshed terminal history without new session activity.
+    TerminalSeen {
+        pane: String,
+        terminal: TerminalId,
+        at: u64,
+    },
     LabelWorn {
         key: SessionKey,
         pane: String,
@@ -152,7 +158,8 @@ impl Event {
         match self {
             Self::SessionReported { terminal, pane, .. }
             | Self::PaneMoved { terminal, pane, .. }
-            | Self::TerminalRestored { terminal, pane, .. } => Some((terminal, pane)),
+            | Self::TerminalRestored { terminal, pane, .. }
+            | Self::TerminalSeen { terminal, pane, .. } => Some((terminal, pane)),
             _ => None,
         }
     }
@@ -284,6 +291,7 @@ pub(crate) struct Writer {
     sessions: HashMap<(String, SessionKey), TerminalId>,
     labels: HashMap<(String, SessionKey), (Option<String>, LabelSource)>,
     parents: HashSet<(SessionKey, SessionKey)>,
+    latest_terminal: Option<(TerminalId, String)>,
 }
 
 impl Writer {
@@ -307,6 +315,7 @@ impl Writer {
             sessions: HashMap::new(),
             labels: HashMap::new(),
             parents: HashSet::new(),
+            latest_terminal: None,
         };
         let mut replayed_panes = RecentPanes::default();
         for_each_event(path, |event| {
@@ -367,7 +376,8 @@ impl Writer {
     }
 
     pub(crate) fn append(&mut self, event: &Event) -> io::Result<()> {
-        match event {
+        let seen;
+        let event = match event {
             Event::Parent { child, parent }
                 if self.parents.contains(&(child.clone(), parent.clone())) =>
             {
@@ -377,8 +387,25 @@ impl Writer {
                 pane,
                 key,
                 terminal,
+                at,
                 ..
-            } if self.sessions.get(&(pane.clone(), key.clone())) == Some(terminal) => return Ok(()),
+            } if self.sessions.get(&(pane.clone(), key.clone())) == Some(terminal) => {
+                // Replay only needs another row when this terminal would move
+                // to the back of the recent history order.
+                if self
+                    .latest_terminal
+                    .as_ref()
+                    .is_some_and(|(id, previous)| id == terminal && previous == pane)
+                {
+                    return Ok(());
+                }
+                seen = Event::TerminalSeen {
+                    pane: pane.clone(),
+                    terminal: terminal.clone(),
+                    at: *at,
+                };
+                &seen
+            }
             Event::LabelWorn {
                 pane,
                 key,
@@ -390,8 +417,8 @@ impl Writer {
             {
                 return Ok(())
             }
-            _ => {}
-        }
+            _ => event,
+        };
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
         if !std::fs::symlink_metadata(&self.path)?.is_file() {
@@ -412,6 +439,9 @@ impl Writer {
     }
 
     fn remember(&mut self, event: &Event) {
+        if let Some((terminal, pane)) = event.terminal_pane() {
+            self.latest_terminal = Some((terminal.clone(), pane.to_owned()));
+        }
         match event {
             Event::SessionReported {
                 pane,
@@ -451,6 +481,7 @@ impl Writer {
                     .retain(|(recorded_pane, _), _| recorded_pane != pane);
             }
             Event::PaneMoved { .. }
+            | Event::TerminalSeen { .. }
             | Event::WouldClose { .. }
             | Event::DebriefSent { .. }
             | Event::DebriefProgress { .. }
@@ -497,6 +528,14 @@ fn seed_once(path: &Path, seed: &[Event]) -> io::Result<()> {
 #[cfg(test)]
 mod terminal_history_tests {
     use super::*;
+
+    struct TestLogbook(PathBuf);
+
+    impl Drop for TestLogbook {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn terminal_history_evicts_old_terminals_and_keeps_recent_moves() {
@@ -548,5 +587,80 @@ mod terminal_history_tests {
         assert_eq!(recent.pane(next_oldest.as_str()), None);
         assert_eq!(recent.pane(terminal.as_str()), Some("w1:p1"));
         assert_eq!(recent.pane(replacement.as_str()), Some("w1:p1"));
+    }
+
+    #[test]
+    fn terminal_history_replays_same_session_recency_after_writer_replacement() {
+        use std::time::Duration;
+
+        let temp = TestLogbook(std::env::temp_dir().join(TerminalId::alloc().as_str()));
+        let path = temp.0.join("logbook.jsonl");
+        let live = HashSet::from(["w1:p1".to_owned()]);
+        let original = TerminalId::alloc();
+        let replacement = TerminalId::alloc();
+        let report = |terminal: &TerminalId, at| Event::SessionReported {
+            pane: "w1:p1".into(),
+            terminal: terminal.clone(),
+            key: SessionKey {
+                agent: "claude".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: "same-session".into(),
+            },
+            cwd: "/".into(),
+            project: None,
+            at,
+        };
+        let first_report = report(&original, 1000);
+        let next_oldest = TerminalId::alloc();
+        let mut seed = vec![first_report.clone()];
+        seed.extend(
+            std::iter::once(next_oldest.clone())
+                .chain((2..RECENT_TERMINAL_LIMIT).map(|_| TerminalId::alloc()))
+                .map(|terminal| Event::PaneMoved {
+                    pane: "w2:p1".into(),
+                    terminal,
+                    at: 2000,
+                }),
+        );
+        let timeout = Duration::from_secs(5);
+        let predecessor = BackgroundWriter::start(path.clone(), seed, live.clone()).unwrap();
+        assert!(predecessor.drain_timeout(timeout));
+        predecessor.append(vec![report(&original, 3000), report(&original, 3001)]);
+        assert!(predecessor.drain_timeout(timeout));
+        drop(predecessor);
+
+        let successor =
+            BackgroundWriter::start(path.clone(), vec![report(&replacement, 4000)], live).unwrap();
+        assert!(successor.drain_timeout(timeout));
+        for terminal in [&original, &replacement] {
+            assert_eq!(
+                successor.pane_for_terminal(terminal.as_str()),
+                TerminalPaneLookup::Found("w1:p1".into())
+            );
+        }
+        assert_eq!(
+            successor.pane_for_terminal(next_oldest.as_str()),
+            TerminalPaneLookup::Missing
+        );
+        let original_events: Vec<_> = read(&path)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event
+                    .terminal_pane()
+                    .is_some_and(|(terminal, _)| terminal == &original)
+            })
+            .collect();
+        assert_eq!(
+            original_events,
+            [
+                first_report,
+                Event::TerminalSeen {
+                    pane: "w1:p1".into(),
+                    terminal: original,
+                    at: 3000,
+                }
+            ]
+        );
     }
 }

@@ -555,7 +555,7 @@ pub(super) const LEAVES: &[Leaf] = &[
                     .long("agent-session")
                     .value_name("VALUE")
                     .allow_hyphen_values(true)
-                    .help("Match session values in label_worn or session_reported, or session IDs in pane_closed"),
+                    .help("Match session key values in label_worn, session_reported, or terminal_restored, or session IDs in pane_closed"),
                 Arg::new("limit")
                     .long("limit")
                     .value_name("N")

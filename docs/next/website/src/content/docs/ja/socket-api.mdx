@@ -109,7 +109,7 @@ herdr pane read w1:p2 --source recent --lines 50
 
 `agent.wait` はサーバー所有でイベント駆動です。解決したペイン占有者に固定されるため、置換されたエージェントが待機を満たすことはありません。`agent.prompt` は `until` と `timeout_ms` を持つ省略可能な `wait` オブジェクトを受け付けます。これにより、プロンプト送信と待機開始を 1 つのリクエストで行い、別々の呼び出し間の競合を避けられます。解決したエージェントがすでに `blocked` の場合、`agent.prompt` は入力を送信せず、待機も開始せずに `agent_blocked` を返します。
 
-`pane.history` はサーバーのセッション履歴を読み取ります。省略可能な `pane_id`、`label`、`agent_session` は同じペイン ID に対して AND で適用されます。`label` は過去のラベルに大文字と小文字を区別せずに部分一致します。`agent_session` は同じ方法で `label_worn` と `session_reported` のセッションキー値、または `pane_closed` のセッション ID に一致します。条件をすべて省略すると親子関係も含まれます。`pane_history` の結果の `events` には、最新の `limit` 件の一致イベントがログファイルの順序でそのまま入ります。上限は既定で 50 件で、0 から 500 まで指定できます。ログファイルがない場合は空の配列を返します。
+`pane.history` はサーバーのセッション履歴を読み取ります。省略可能な `pane_id`、`label`、`agent_session` は同じペイン ID に対して AND で適用されます。`label` は過去のラベルに大文字と小文字を区別せずに部分一致します。`agent_session` は同じ方法で `label_worn`、`session_reported`、`terminal_restored` のセッションキー値、または `pane_closed` のセッション ID に一致します。条件をすべて省略すると親子関係も含まれます。`pane_history` の結果の `events` には、最新の `limit` 件の一致イベントがログファイルの順序でそのまま入ります。上限は既定で 50 件で、0 から 500 まで指定できます。ログファイルがない場合は空の配列を返します。
 
 ```json
 {"id":"req_history","method":"pane.history","params":{"label":"build","limit":10}}

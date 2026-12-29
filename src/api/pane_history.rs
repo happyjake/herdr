@@ -126,6 +126,7 @@ fn event_pane(event: &Event) -> Option<&str> {
         Event::LabelWorn { pane, .. }
         | Event::SessionReported { pane, .. }
         | Event::TerminalRestored { pane, .. }
+        | Event::TerminalSeen { pane, .. }
         | Event::PaneMoved { pane, .. }
         | Event::PaneClosed { pane, .. }
         | Event::WouldClose { pane, .. }
@@ -186,7 +187,9 @@ mod tests {
 {"type":"pane_closed","pane":"p1","session":null,"at":6}
 {"type":"pane_closed","pane":"p4","at":"invalid"}
 {"type":"would_close","pane":"p4","by":"api","reason":"idle","age_secs":60,"session":{"agent":"claude","id":"resume-a"},"at":8}
-{"type":"pane_closed","pane":"p5","at":9"#;
+{"type":"terminal_restored","pane":"p5","terminal":"t5","key":{"agent":"claude","kind":"id","value":"restore-only"},"at":9}
+{"type":"terminal_seen","pane":"p5","terminal":"t5","at":10}
+{"type":"pane_closed","pane":"p5","at":11"#;
         std::fs::write(logbook.path(), contents).unwrap();
         let raw = |indices: &[usize]| -> Value {
             Value::Array(
@@ -197,12 +200,13 @@ mod tests {
             )
         };
         let cases = [
-            (json!({}), raw(&[0, 1, 2, 3, 4, 5, 6, 8])),
+            (json!({}), raw(&[0, 1, 2, 3, 4, 5, 6, 8, 9, 10])),
             (json!({"pane_id": "p1"}), raw(&[0, 1, 4, 6])),
             (json!({"label": "bUiLd"}), raw(&[0, 1, 2, 4, 6])),
             (json!({"agent_session": "WoRK-A"}), raw(&[0, 1, 4, 6])),
             (json!({"agent_session": "WORK-B"}), raw(&[2])),
             (json!({"agent_session": "RESUME-A"}), raw(&[5])),
+            (json!({"agent_session": "RESTORE-ONLY"}), raw(&[9, 10])),
             (
                 json!({"label": "renamed", "agent_session": "work-a"}),
                 raw(&[0, 1, 4, 6]),

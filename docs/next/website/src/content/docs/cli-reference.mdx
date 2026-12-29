@@ -265,7 +265,7 @@ herdr pane move <pane_id> --new-workspace [--label TEXT] [--tab-label TEXT] [--f
 herdr pane close <pane_id>
 ```
 
-`pane history` reads the server's session logbook, including events for closed panes. Supply a pane ID or a case-insensitive substring of any historical label. `--agent-session` matches case-insensitive substrings of session key values in `label_worn` and `session_reported` events or session IDs in `pane_closed` events. When combined, the selectors must all match the same pane. With no selectors, the command includes all event types, including parent relationships. The JSON response's `.result.events` array contains the newest matching events in logbook order. The limit defaults to 50 and accepts values from 0 to 500.
+`pane history` reads the server's session logbook, including events for closed panes. Supply a pane ID or a case-insensitive substring of any historical label. `--agent-session` matches case-insensitive substrings of session key values in `label_worn`, `session_reported`, and `terminal_restored` events or session IDs in `pane_closed` events. When combined, the selectors must all match the same pane. With no selectors, the command includes all event types, including parent relationships. The JSON response's `.result.events` array contains the newest matching events in logbook order. The limit defaults to 50 and accepts values from 0 to 500.
 
 A client that needs its own pane can run `herdr pane current` and check
 `.result.caller_placed`. When true, `.result.pane` identifies the calling
