@@ -941,6 +941,9 @@ fn all_files_work_reports_named_files_except_the_session_record() {
             assert_eq!(work["result"]["named"], Value::Bool(expected), "{work}");
         }
     };
+    let initial =
+        super::checkouts::complete(&fixture, WORK, json!({"pane_id":pane,"count_only":true}));
+    assert!(initial["result"].get("named").is_none(), "{initial}");
     let scan = fixture.request(
         READ,
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":24}),
