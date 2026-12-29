@@ -30,8 +30,8 @@ pub(crate) struct RecordPane {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum RecordEntry {
-    SignIn(SignInRecordEntry),
-    Password(PasswordRecordEntry),
+    SignIn(Box<SignInRecordEntry>),
+    Password(Box<PasswordRecordEntry>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -154,7 +154,7 @@ impl RecordEntry {
             .as_ref()
             .and_then(|secret| Some((secret, secret.sign_in.as_ref()?)))
         {
-            return Self::SignIn(SignInRecordEntry {
+            return Self::SignIn(Box::new(SignInRecordEntry {
                 id: info.id,
                 asks: SignInKind::SignIn,
                 checked: info.facts.checked,
@@ -183,7 +183,7 @@ impl RecordEntry {
                 outcome,
                 with: (outcome == Outcome::Answered).then_some(PasswordAnswerSource::Typed),
                 by,
-            });
+            }));
         }
         let (with, opened_grace, grace_of) = match answer.filter(|_| outcome == Outcome::Answered) {
             Some(RecordAnswer::Person {
@@ -199,7 +199,7 @@ impl RecordEntry {
             Some(RecordAnswer::Grace(id)) => (Some("grace".into()), false, Some(id)),
             None => (None, false, None),
         };
-        Self::Password(PasswordRecordEntry {
+        Self::Password(Box::new(PasswordRecordEntry {
             id: info.id,
             facts: info.facts,
             prompt: info.prompt,
@@ -220,7 +220,7 @@ impl RecordEntry {
             opened_grace,
             grace_of,
             by,
-        })
+        }))
     }
 
     fn id(&self) -> &str {
@@ -251,7 +251,7 @@ pub(crate) enum RecordPageError {
 }
 
 enum Job {
-    Append(Box<RecordEntry>),
+    Append(RecordEntry),
     Page(Query, Instant, Sender<io::Result<Page>>),
     Drain(Sender<()>),
 }
@@ -349,7 +349,7 @@ impl Record {
 
     pub(super) fn append(&self, entry: RecordEntry) {
         if let Some(worker) = &self.worker {
-            let _ = worker.send(Job::Append(Box::new(entry)));
+            let _ = worker.send(Job::Append(entry));
         }
     }
 
