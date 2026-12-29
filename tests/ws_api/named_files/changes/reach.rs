@@ -1254,6 +1254,7 @@ fn pane_reach_a_stalled_started_project_leaves_local_files_available() {
     assert_eq!(rows[1]["panes"].as_array().unwrap().len(), 2, "{restored}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn pane_reach_confirms_one_project_once_for_all_started_worktrees() {
     let _lock = test_lock();

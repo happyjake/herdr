@@ -621,8 +621,24 @@ pub(super) struct Grant {
 
 impl Grant {
     pub(super) fn check(repo: &Repository, policy: &Policy) -> Option<Self> {
+        Self::recheck(repo, policy, None)
+    }
+
+    pub(super) fn recheck(
+        repo: &Repository,
+        policy: &Policy,
+        project: Option<&super::repository::Project>,
+    ) -> Option<Self> {
         let place = policy.judge_place(&repo.root).ok()?;
-        if place != repo.root || Repository::at(&place, policy).ok().as_ref() != Some(repo) {
+        if place != repo.root {
+            return None;
+        }
+        // For a single external checkout the same complete set of
+        // stamps can confirm it again after waiting for Git.
+        let confirmed = project.is_some_and(|held| {
+            held.roots.len() == 1 && held.main.as_ref() == Some(repo) && held.current()
+        });
+        if !confirmed && Repository::at(&place, policy).ok().as_ref() != Some(repo) {
             return None;
         }
         let main = main_checkout(repo, policy).ok()?.map(|main| main.root);

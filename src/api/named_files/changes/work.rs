@@ -15,7 +15,7 @@ use crate::api::ApiRequestSender;
 use super::super::{written::View, Listing, PaneFiles, SharedNamedFiles};
 use super::checkouts::{self, Walk};
 use super::git_lane::{Flight, Lane, Ready, WorkEvidence};
-use super::repository::Repository;
+use super::repository::{Project, Repository};
 use super::{
     checkout_id, failure, file_rows_from, ms, remaining, reply, Answer, Context, FamilyPane,
     PrepareError, Query, Work, HOLD, RETRY_MS,
@@ -100,6 +100,7 @@ impl Candidate {
 }
 
 struct Prepared {
+    main: Option<Arc<Project>>,
     blocked: Vec<crate::api::schema::BlockedCheckout>,
     named: Option<bool>,
     cwd: Option<PathBuf>,
@@ -135,7 +136,8 @@ fn candidates(
     let written_repos = written.repos();
     // Admission already confirmed every record for this external main
     // checkout. The final grant and Git jobs still check it independently.
-    let mut reach = match context.reach.main() {
+    let main = context.reach.main();
+    let mut reach = match main.and_then(|project| project.main.as_ref()) {
         Some(repo) if policy.judge_place(&repo.root).as_ref().ok() == Some(&repo.root) => {
             checkouts::from_family(Some(repo.clone()), &family)
         }
@@ -188,6 +190,7 @@ fn candidates(
         )
     };
     Ok(Prepared {
+        main: main.cloned(),
         blocked: context.reach.blocked().to_vec(),
         named,
         cwd,
@@ -597,6 +600,7 @@ struct Entry {
 }
 
 struct Queued {
+    main: Option<Arc<Project>>,
     blocked: Vec<crate::api::schema::BlockedCheckout>,
     named: Option<bool>,
     cwd: Option<PathBuf>,
@@ -733,6 +737,7 @@ fn queue(
         );
     }
     Queued {
+        main: prepared.main,
         blocked: prepared.blocked,
         named: prepared.named,
         cwd: prepared.cwd,
@@ -970,6 +975,7 @@ fn render(
     deadline: Instant,
 ) -> Option<PaneWork> {
     let Queued {
+        main,
         blocked,
         named,
         cwd,
@@ -1050,7 +1056,8 @@ fn render(
             }
             continue;
         };
-        let Some(grant) = checkouts::Grant::check(&candidate.repo, policy) else {
+        let Some(grant) = checkouts::Grant::recheck(&candidate.repo, policy, main.as_deref())
+        else {
             continue;
         };
         if !candidate.definite()

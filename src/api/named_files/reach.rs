@@ -1,7 +1,7 @@
 //! A request carries probes, never a permission saved with a file id.
 //! Only the reader resolves the pane and the open panes it started.
 pub(super) use super::changes::repository::Projects;
-use super::changes::repository::{project, Project, Repository, Why};
+use super::changes::repository::{project, Project, Why};
 use crate::api::schema::{BlockedCheckout, WorkPane};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ struct Resolved {
     generation: u64,
     listing: Scoped,
     blocked: Vec<BlockedCheckout>,
-    main: Option<Repository>,
+    main: Option<Arc<Project>>,
     partial: bool,
 }
 
@@ -102,7 +102,7 @@ impl PaneReach {
         self.resolved.get().map_or(&[], |answer| &answer.blocked)
     }
 
-    pub(super) fn main(&self) -> Option<&Repository> {
+    pub(super) fn main(&self) -> Option<&Arc<Project>> {
         self.resolved.get()?.main.as_ref()
     }
 
@@ -178,7 +178,7 @@ impl PaneReach {
                                 .main
                                 .as_ref()
                                 .filter(|repo| repo.root == *root)
-                                .cloned();
+                                .map(|_| project.clone());
                         }
                         grants.roots.extend(project.roots.iter().cloned());
                         grants.storage.extend(project.bare.iter().cloned());
