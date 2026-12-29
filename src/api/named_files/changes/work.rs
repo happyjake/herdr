@@ -771,6 +771,7 @@ fn not_known(id: String, written: Option<WrittenState>) -> String {
     reply(
         id,
         ResponseResult::PaneWork(PaneWork {
+            folder: None,
             named: None,
             sections: None,
             total: None,
@@ -1146,6 +1147,10 @@ fn render(
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
     let status = (!count_only).then(|| written.status()).flatten();
     Some(PaneWork {
+        folder: cwd
+            .as_deref()
+            .filter(|_| reach.own.is_none())
+            .and_then(|path| super::tree::live::describe(path, policy)),
         named: table.has_named_row(&written, policy),
         sections: Some(sections),
         total: Some(total),

@@ -60,7 +60,15 @@ pub(crate) struct Policy {
 }
 
 #[derive(PartialEq, Eq)]
+pub(super) enum AreaRoot {
+    Home,
+    Temp,
+    Listed,
+}
+
+#[derive(PartialEq, Eq)]
 struct Root {
+    kind: AreaRoot,
     lexical: PathBuf,
     canonical: Option<PathBuf>,
 }
@@ -90,10 +98,11 @@ impl PartialEq for Policy {
 }
 
 impl Root {
-    fn new(spelling: PathBuf) -> Self {
+    fn new(spelling: PathBuf, kind: AreaRoot) -> Self {
         let path = PathSpelling::new(&spelling);
         let canonical = path.canonical().ok().filter(|root| root.is_dir());
         Self {
+            kind,
             lexical: path.lexical,
             canonical,
         }
@@ -163,7 +172,7 @@ impl Policy {
         protected: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         let home = home.filter(|path| path.is_absolute());
-        let home_root = home.clone().map(Root::new);
+        let home_root = home.clone().map(|root| Root::new(root, AreaRoot::Home));
         let home_forms = home_root
             .iter()
             .flat_map(Root::forms)
@@ -175,13 +184,15 @@ impl Policy {
             .chain(
                 temp_roots
                     .into_iter()
-                    .chain(
-                        extra_roots
-                            .iter()
-                            .filter_map(|root| expand(root, home.as_deref())),
-                    )
                     .filter(|root| root.is_absolute())
-                    .map(Root::new),
+                    .map(|root| Root::new(root, AreaRoot::Temp)),
+            )
+            .chain(
+                extra_roots
+                    .iter()
+                    .filter_map(|root| expand(root, home.as_deref()))
+                    .filter(|root| root.is_absolute())
+                    .map(|root| Root::new(root, AreaRoot::Listed)),
             )
             .collect();
         let protected = protected
@@ -348,13 +359,15 @@ impl Policy {
         Err(Refusal::Refused)
     }
 
+    pub(super) fn area_root(&self, canonical: &Path) -> Option<&AreaRoot> {
+        self.roots
+            .iter()
+            .find(|root| root.forms().any(|path| canonical == path))
+            .map(|root| &root.kind)
+    }
+
     fn may_name_folder(&self, canonical: &Path) -> bool {
-        canonical.parent().is_some()
-            && !self
-                .roots
-                .iter()
-                .flat_map(Root::forms)
-                .any(|root| canonical == root)
+        canonical.parent().is_some() && self.area_root(canonical).is_none()
     }
 
     pub(super) fn named_folder(&self, file: &ListedFile) -> Result<PathBuf, Refusal> {
@@ -558,7 +571,7 @@ impl Policy {
         self.holds_canonical(canonical) && !self.is_secret_file(canonical, rule)
     }
 
-    fn holds_canonical(&self, canonical: &Path) -> bool {
+    pub(super) fn holds_canonical(&self, canonical: &Path) -> bool {
         self.roots
             .iter()
             .filter_map(|root| root.canonical.as_ref())
@@ -585,7 +598,7 @@ impl Policy {
         self.is_secret_kind(path, true)
     }
 
-    fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
+    pub(super) fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
         self.is_secret_shape(path, file, ContentRule::Ending)
     }
 

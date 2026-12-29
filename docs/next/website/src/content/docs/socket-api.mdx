@@ -2243,6 +2243,13 @@ path without following links. The background walk visits at most 5,000
 entries and descends at most eight folders. It skips links, repositories,
 and protected directories.
 
+When `capabilities.named_files.reach` is true and the pane is outside
+every checkout, asking with just `pane_id` uses that same flat listing for
+its live working folder. The reply omits `checkout` and `folder.id`.
+Moving out of the folder makes its file ids unusable, even when the last
+list is still cached. A closed folder returns `reason: "no_checkout"`
+without a listing.
+
 A listing reports `total`, `hidden`, `more`, and `partial: false`. A cut
 index or walk adds `truncated: true`. While work is incomplete, the result
 contains only `type: "pane_tree"`, `partial: true`, `retry_ms: 500`,
@@ -2387,6 +2394,14 @@ A pane with no checkout and no qualifying sections gets
 With `capabilities.named_files.reach: true`, both full and count-only
 replies include `named` when known. It is true if the pane's Named list
 has a file other than a session record, false if it has none.
+
+A pane outside every checkout also gets `folder: {name, path, closed?}`.
+The path abbreviates the home folder as `~`. When `closed` is absent,
+`pane.tree` can list this folder. Otherwise `closed` identifies the home
+folder (`home`), a temporary root (`temp`), a drive root or `/` (`drive`),
+the root of a configured folder (`listed`), a system directory (`system`),
+a protected path (`private`), a directory owned by another user
+(`other_owner`), or a directory the server cannot read (`unreadable`).
 
 List sections use the changed-file shape and order of `pane.changes`,
 with `printed` relative to the asking pane or abbreviated with `~`.

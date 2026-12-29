@@ -968,7 +968,7 @@ enum FileScope {
     WrittenOutside,
     PromptPicture(Arc<prompt_pictures::Found>),
     Checkout,
-    Flat(PathBuf),
+    Flat(changes::FlatRoot),
 }
 
 impl PartialEq for FileLookup {

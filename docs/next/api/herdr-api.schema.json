@@ -16907,6 +16907,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "folder": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WorkFolder"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The pane's working folder when it sits outside any checkout."
+            },
             "hidden": {
               "format": "uint",
               "minimum": 0,
@@ -22285,7 +22296,7 @@
         "TreeFolder": {
           "properties": {
             "id": {
-              "description": "Omitted at the checkout root, including when opened by a Named folder id.",
+              "description": "Omitted at the checkout root and for a pane's own flat listing.",
               "type": [
                 "string",
                 "null"
@@ -22398,6 +22409,28 @@
             "name",
             "on_default",
             "repo"
+          ],
+          "type": "object"
+        },
+        "WorkFolder": {
+          "properties": {
+            "closed": {
+              "description": "Why the server cannot list this working folder. Omitted when it can.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "path"
           ],
           "type": "object"
         },

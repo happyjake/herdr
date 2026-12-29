@@ -1,5 +1,6 @@
 mod flat;
 mod level;
+pub(super) mod live;
 mod state;
 
 use std::collections::{HashMap, HashSet};
@@ -144,8 +145,23 @@ const FLAT_LIMIT: usize = 200;
 const WALK_LIMIT: usize = 5_000;
 const WALK_DEPTH: usize = 8;
 
+#[derive(Clone, Debug)]
+pub(in crate::api::named_files) struct FlatRoot {
+    folder: Arc<ListedFile>,
+    live: Option<live::Live>,
+}
+
+impl PartialEq for FlatRoot {
+    fn eq(&self, other: &Self) -> bool {
+        self.folder == other.folder && self.live.is_some() == other.live.is_some()
+    }
+}
+
+impl Eq for FlatRoot {}
+
 #[derive(Clone)]
 struct FlatListing {
+    root: FlatRoot,
     files: Vec<crate::api::schema::FlatFile>,
     paths: HashMap<String, PathBuf>,
     total: usize,
@@ -176,10 +192,7 @@ struct Selected {
 
 enum Location {
     Checkout(Box<CheckoutTarget>),
-    Flat {
-        named: Arc<ListedFile>,
-        folder: TreeFolder,
-    },
+    Flat { root: FlatRoot, folder: TreeFolder },
 }
 
 struct CheckoutTarget {
@@ -249,7 +262,10 @@ fn prepare(
                                 id: params.folder_id,
                                 path: rules.display_spelling(&named.spelling),
                             },
-                            named,
+                            root: FlatRoot {
+                                folder: named,
+                                live: None,
+                            },
                         },
                         table,
                         policy,
@@ -297,7 +313,38 @@ fn prepare(
             }
             repo
         } else {
-            chosen_checkout(&context, &table, None, rules)?.0
+            match chosen_checkout(&context, &table, None, rules) {
+                Ok((repo, _)) => repo,
+                Err(error @ PrepareError::NoCheckout(_)) => {
+                    let Some(path) = context.working_folder() else {
+                        return Err(error);
+                    };
+                    let Some(description) = live::describe(&path, rules) else {
+                        return Err(error);
+                    };
+                    if description.closed.is_some() {
+                        return Err(PrepareError::NoCheckout(ChangeListReason::NoCheckout));
+                    }
+                    return Ok(Selected {
+                        location: Location::Flat {
+                            root: FlatRoot {
+                                folder: Arc::new(ListedFile {
+                                    spelling: path.clone(),
+                                    canonical: path,
+                                }),
+                                live: Some(live::Live::new(context)),
+                            },
+                            folder: TreeFolder {
+                                id: None,
+                                path: description.path,
+                            },
+                        },
+                        table,
+                        policy,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         };
         (repo, PathBuf::new())
     };
@@ -446,8 +493,8 @@ pub(in crate::api) fn handle_tree(
             };
             query.render(result, submission)
         }
-        Location::Flat { named, folder } => {
-            render_flat(result, named, folder, &table, &policy, shared, deadline)
+        Location::Flat { root, folder } => {
+            render_flat(result, root, folder, &table, &policy, shared, deadline)
         }
     };
     if table.is_retired() {
@@ -848,26 +895,30 @@ fn judge_level(
 
 fn render_flat(
     mut result: PaneTree,
-    named: Arc<ListedFile>,
+    root: FlatRoot,
     folder: TreeFolder,
     table: &PaneFiles,
     policy: &Arc<PolicySnapshot>,
     shared: &SharedNamedFiles,
     deadline: Instant,
 ) -> Result<PaneTree, &'static str> {
-    let Some(id) = &folder.id else {
-        return Err("folder_unknown");
-    };
+    // Named ids and path keys have distinct prefixes. A walk for a previous
+    // working directory can finish after the pane has moved.
+    let key = folder
+        .id
+        .clone()
+        .unwrap_or_else(|| checkout_id(&root.folder.canonical));
+    let id = key.as_str();
     let request = {
         let mut state = table.tree.lock();
-        if state.named_folder(id).is_none() {
+        if folder.id.is_some() && state.named_folder(id).is_none() {
             return Err("folder_unknown");
         }
         state
             .flats
             .request(id, policy.generation, &shared.changes, {
                 let policy = policy.clone();
-                move || walk_flat(&named, &policy.policy).ok()
+                move || walk_flat(root, &policy.policy).ok()
             })
     };
     let ready = match request {
@@ -875,7 +926,7 @@ fn render_flat(
         Some(flat::Request::Walking(job)) => {
             let finished = job.wait(deadline).is_some();
             let mut state = table.tree.lock();
-            if state.named_folder(id).is_none() {
+            if folder.id.is_some() && state.named_folder(id).is_none() {
                 return Err("folder_unknown");
             }
             finished
@@ -925,10 +976,15 @@ fn outside_repositories(path: &Path) -> bool {
 
 pub(in crate::api::named_files) fn flat_file_allowed(
     policy: &Policy,
-    root: &Path,
+    source: &FlatRoot,
     file: &ListedFile,
 ) -> bool {
-    file.canonical.starts_with(root)
+    let root = &source.folder.canonical;
+    source
+        .live
+        .as_ref()
+        .is_none_or(|live| live.still_here(root, policy))
+        && file.canonical.starts_with(root)
         && file
             .canonical
             .parent()
@@ -1000,7 +1056,8 @@ impl Walk<'_> {
     }
 }
 
-fn walk_flat(named: &ListedFile, policy: &Policy) -> io::Result<FlatListing> {
+fn walk_flat(source: FlatRoot, policy: &Policy) -> io::Result<FlatListing> {
+    let named = &source.folder;
     let root = &named.canonical;
     let start = Instant::now();
     let mut walk = Walk {
@@ -1037,6 +1094,7 @@ fn walk_flat(named: &ListedFile, policy: &Policy) -> io::Result<FlatListing> {
         "read flat folder"
     );
     Ok(FlatListing {
+        root: source,
         files,
         paths,
         total,
