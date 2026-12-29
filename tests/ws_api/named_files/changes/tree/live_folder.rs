@@ -183,3 +183,32 @@ fn live_folder_closes_other_owner() {
         closed(&fixture, shared, "other_owner");
     }
 }
+
+#[test]
+fn live_folder_opens_owned_files_outside_the_configured_roots() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let dir = base.join("outside");
+    let fixture =
+        NamedFileServer::start_with(base, "", &[("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")]);
+    write(&dir, "note.txt", "reachable");
+    write(&dir, ".env", "hidden");
+    let pane = fixture.pane_at(&dir);
+    let result = work(&fixture, &pane, true);
+    assert_eq!(result["folder"]["name"], "outside", "{result}");
+    assert!(result["folder"].get("closed").is_none(), "{result}");
+    let list = root_level(&fixture, &pane);
+    assert_eq!(rows(&list, "files"), ["note.txt"]);
+    assert_eq!(list["hidden"], 1);
+    let id = &list["files"][0]["id"];
+    assert_eq!(
+        file_open(&fixture, &pane, id)["result"]["text"]["content"],
+        "reachable"
+    );
+    let stat = || fixture.request("pane.file.stat", json!({"pane_id":pane,"file_id":id}));
+    let before = stat();
+    assert!(before.get("error").is_none(), "{before}");
+    move_pane(&fixture, &pane, &fixture.home);
+    assert!(file_open(&fixture, &pane, id).get("error").is_some());
+    assert!(stat().get("error").is_some());
+}

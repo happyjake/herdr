@@ -1,6 +1,6 @@
 mod flat;
 mod level;
-pub(super) mod live;
+pub(in crate::api::named_files) mod live;
 mod state;
 
 use std::collections::{HashMap, HashSet};

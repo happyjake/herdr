@@ -53,7 +53,7 @@ pub(in crate::api) use search::work::handle_work_search;
 pub(super) use search::work::Question as SearchQuestion;
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use tree::handle_tree;
-pub(super) use tree::{flat_file_allowed, FlatRoot, TreeState};
+pub(super) use tree::{flat_file_allowed, live::admits_folder, FlatRoot, TreeState};
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
 

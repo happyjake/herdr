@@ -929,7 +929,7 @@ fn written_files_work_search_keeps_written_reach_ahead_of_named_reach() {
 #[test]
 fn all_files_work_reports_named_files_except_the_session_record() {
     let _lock = test_lock();
-    let fixture = NamedFileServer::start();
+    let fixture = NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT]);
     let pane = fixture.pane();
     let check = |expected| {
         for count_only in [true, false] {
@@ -942,10 +942,22 @@ fn all_files_work_reports_named_files_except_the_session_record() {
         }
     };
     check(false);
+    let gate = hold(&fixture);
     let transcript = record(&fixture, "session");
     write_record(&transcript, "");
     report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
     name_file(&fixture, &pane, &transcript);
+    assert_eq!(state(&ask(&fixture, &pane, NAMED)), "reading");
+    expect_record_open(&fixture, 0);
+    for count_only in [true, false] {
+        let work = super::checkouts::complete(
+            &fixture,
+            WORK,
+            json!({"pane_id":pane,"count_only":count_only}),
+        );
+        assert!(work["result"].get("named").is_none(), "{work}");
+    }
+    fs::remove_file(gate).unwrap();
     let named = ready(&fixture, &pane, NAMED);
     assert_eq!(rows(&named)[0]["record"], true);
     check(false);

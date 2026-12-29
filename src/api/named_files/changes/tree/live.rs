@@ -6,6 +6,10 @@ use crate::platform::named_file::{system_folder, CheckedDirectory};
 
 use super::{checkouts, outside_repositories};
 
+pub(in crate::api::named_files) fn admits_folder(path: &Path, policy: &Policy) -> bool {
+    !policy.holds_canonical(path) && check(path, policy).is_ok() && outside_repositories(path)
+}
+
 pub(in crate::api::named_files::changes) fn describe(
     path: &Path,
     policy: &Policy,
@@ -44,7 +48,6 @@ pub(super) fn check(path: &Path, policy: &Policy) -> Result<(), &'static str> {
         if !dir.owned_by_server().map_err(|_| "unreadable")? {
             return Err("other_owner");
         }
-        return Err("unreadable");
     }
     dir.names().map_err(|_| "unreadable")?;
     Ok(())

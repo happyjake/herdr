@@ -2246,7 +2246,9 @@ and protected directories.
 When `capabilities.named_files.reach` is true and the pane is outside
 every checkout, asking with just `pane_id` uses that same flat listing for
 its live working folder. The reply omits `checkout` and `folder.id`.
-Moving out of the folder makes its file ids unusable, even when the last
+The server can list a working folder outside its configured roots when
+its user owns the folder and the folder passes the system and protected
+path checks. Moving out makes its file ids unusable, even when the last
 list is still cached. A closed folder returns `reason: "no_checkout"`
 without a listing.
 

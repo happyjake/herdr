@@ -45,8 +45,9 @@ impl PaneReach {
         }
     }
 
-    fn folder_root(&self, _policy: &Policy) -> Option<PathBuf> {
-        None
+    fn folder_root(&self, policy: &Policy) -> Option<PathBuf> {
+        let folder = self.working_folder()?.canonicalize().ok()?;
+        super::changes::admits_folder(&folder, policy).then_some(folder)
     }
 
     pub(super) fn listing(&self, base: &Arc<Listing>, table: &PaneFiles) -> Arc<Listing> {
