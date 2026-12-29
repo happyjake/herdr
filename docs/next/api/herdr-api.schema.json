@@ -14124,6 +14124,10 @@
               "description": "Sent prompt pictures can be marked and opened by id.",
               "type": "boolean"
             },
+            "reach": {
+              "description": "Live project and folder access, blocked checkout reports, and all-files tree listings.",
+              "type": "boolean"
+            },
             "stat": {
               "description": "The server supports `pane.file.stat`.",
               "type": "boolean"

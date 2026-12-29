@@ -614,3 +614,56 @@ fn pane_reach_bare_storage_never_grants_its_parent_or_its_contents() {
         );
     }
 }
+
+#[test]
+fn pane_reach_starter_loses_search_and_commit_ids_when_a_descendant_closes() {
+    let _lock = test_lock();
+    let f = server();
+    let project = external(&f, "project");
+    fs::write(project.join("base.txt"), "edited\n").unwrap();
+    let pane = f.pane();
+    let by = agent(&f, &pane);
+    let middle = started(&by, &pane, &f.home);
+    by.stop();
+    let by = agent(&f, &middle);
+    let holder = started(&by, &middle, &project);
+    by.stop();
+    let answer = work(&f, &pane, false);
+    let section = &answer["sections"][0];
+    assert_eq!(section["panes"][0]["id"], holder, "{answer}");
+    let changed = &section["files"][0]["id"];
+    let checkout = &section["checkout"]["id"];
+    let params = json!({"pane_id":pane,"checkout_id":checkout});
+    let commits = complete(&f, "pane.commits", params.clone());
+    let commit = &commits["result"]["landed"][0]["id"];
+    assert!(commit.is_string(), "{commits}");
+    let card = json!({"pane_id":pane,"id":commit});
+    assert_eq!(
+        complete(&f, "pane.commit.card", card.clone())["result"]["landed"],
+        true
+    );
+    let find = json!({"pane_id":pane,"query":"base"});
+    let search = complete(&f, "pane.work.search", find.clone());
+    let found = &search["result"]["groups"][0]["files"][0]["id"];
+    assert!(found.is_string(), "{search}");
+    assert!(opened(&f, &pane, found)["result"].is_object());
+    assert!(open(&f, &pane, changed)["result"]["patch"].is_string());
+    assert_eq!(
+        complete(&f, "pane.tree", params.clone())["result"]["total"],
+        1
+    );
+    work::close(&f, &holder);
+    assert_eq!(work(&f, &pane, true)["reason"], "no_checkout");
+    let gone = complete(&f, "pane.work.search", find);
+    assert_eq!(gone["result"]["groups"], json!([]), "{gone}");
+    assert_eq!(opened(&f, &pane, found)["error"]["code"], "file_refused");
+    assert_eq!(open(&f, &pane, changed)["error"]["code"], "change_unknown");
+    assert_eq!(
+        complete(&f, "pane.tree", params)["error"]["code"],
+        "checkout_unknown"
+    );
+    assert_eq!(
+        complete(&f, "pane.commit.card", card)["error"]["code"],
+        "commit_unknown"
+    );
+}

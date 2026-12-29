@@ -416,6 +416,9 @@ pub struct NamedFilesCapability {
     /// The server supports `pane.work` and marks work checkouts in `pane.checkouts`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work: bool,
+    /// Live project and folder access, blocked checkout reports, and all-files tree listings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reach: bool,
     /// The server supports `pane.work.search`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_search: bool,
