@@ -20,8 +20,7 @@ use super::git_lane::{Command, Git, GitFailure, Ready, Submission};
 use super::repository::Repository;
 use super::search::{history::Head, index, Hold};
 use super::{
-    checkout_id, chosen_checkout, failure, lookup_pane, remaining, reply, Context, PrepareError,
-    HOLD, RETRY_MS,
+    checkout_id, chosen_checkout, failure, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
 };
 
 const LANDED: usize = 30;
@@ -687,13 +686,11 @@ pub(in crate::api) fn handle_commits(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<Listing>| {
             let table = context
                 .table
                 .upgrade()
@@ -709,7 +706,7 @@ pub(in crate::api) fn handle_commits(
             Ok((listing, context, table, repo))
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (listing, context, table, repo) = match receiver.recv_timeout(remaining(deadline)) {
@@ -830,13 +827,11 @@ pub(in crate::api) fn handle_commit_card(
         return failure(id, "named_files_off");
     }
     let commit = params.id.clone();
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<Listing>| {
             let table = context
                 .table
                 .upgrade()
@@ -855,7 +850,7 @@ pub(in crate::api) fn handle_commit_card(
             Ok((listing, context, table, entry, repo))
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (listing, context, table, entry, repo) = match receiver.recv_timeout(remaining(deadline)) {

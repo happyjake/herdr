@@ -690,7 +690,10 @@ pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Op
 }
 
 pub(super) fn bare(repo: &Repository) -> io::Result<bool> {
-    bare_storage(&repo.common_dir)
+    match &repo.external {
+        Some(config) => Ok(config.bare),
+        None => bare_storage(&repo.common_dir),
+    }
 }
 
 pub(super) fn bare_storage(dir: &Path) -> io::Result<bool> {
@@ -703,11 +706,6 @@ fn is_bare(value: Option<String>) -> bool {
             .iter()
             .any(|bare| value.eq_ignore_ascii_case(bare))
     })
-}
-
-pub(super) fn core_layout(dir: &Path) -> io::Result<(bool, Option<String>)> {
-    let [bare, worktree] = batch::settings_at(&dir.join("config"), "core", ["bare", "worktree"])?;
-    Ok((is_bare(bare), worktree))
 }
 
 pub(super) fn reached(
@@ -866,15 +864,14 @@ pub(in crate::api) fn handle_named_commits(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
         let api_tx = api_tx.clone();
-        let id = id.clone();
         let pane = params.pane_id.clone();
-        let listing = listing.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(id, pane.clone(), &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = context
                 .table
                 .upgrade()
@@ -1025,7 +1022,7 @@ pub(in crate::api) fn handle_named_commits(
             ))
         }
     };
-    let Some(resolved) = shared.changes.resolve(resolver) else {
+    let Some(resolved) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (table, groups, granted) = match resolved.recv_timeout(remaining(deadline)) {

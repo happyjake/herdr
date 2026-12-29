@@ -19,6 +19,8 @@ use super::search::index;
 use super::search::Searches;
 use crate::api::schema::{ChangeCheckout, WorkCheckout};
 
+mod config;
+pub(super) use config::{external_config, ExternalConfig};
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
 const INDEX_CHECKOUTS: usize = 16;
@@ -52,6 +54,7 @@ const METADATA_LIMIT: u64 = 128 * 1024 * 1024;
 pub(in crate::api::named_files) struct Lane {
     state: Arc<Mutex<State>>,
     resolving: Arc<AtomicUsize>,
+    requests: Arc<Requests>,
     confirming: Arc<AtomicUsize>,
     pub(super) searches: Arc<Searches>,
     pub(super) cards: Arc<Cards>,
@@ -414,6 +417,139 @@ impl Flight {
     }
 }
 
+// A pane can start a follow-up disk judgment while formatting the
+// response. Keep its slot until both the request and the judgment end.
+#[derive(Default, Debug)]
+pub(in crate::api::named_files) struct PaneResolvers {
+    slot: Mutex<Weak<ResolverSlot>>,
+    helper: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl PaneResolvers {
+    fn claim(
+        &self,
+        lane: &Lane,
+        local: impl FnOnce() -> bool,
+        follow_up: bool,
+    ) -> Option<Arc<ResolverSlot>> {
+        let mut held = self.slot.try_lock().ok()?;
+        if let Some(current) = held.upgrade() {
+            return follow_up.then_some(current);
+        }
+        let slot = Arc::new(
+            lane.resolver_slot(JOBS - 1)
+                .or_else(|| local().then(|| lane.resolver_slot(JOBS)).flatten())?,
+        );
+        *held = Arc::downgrade(&slot);
+        Some(slot)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::api::named_files::changes) enum SearchKind {
+    Files,
+    Work,
+}
+
+#[derive(Default)]
+struct Requests {
+    active: Mutex<HashMap<String, Option<SearchKind>>>,
+    done: Condvar,
+}
+
+pub(super) struct PaneRequest {
+    search: Option<(SearchKind, Instant)>,
+    lane: Lane,
+    id: String,
+    pane: String,
+    api: crate::api::ApiRequestSender,
+    listing: Arc<Listing>,
+}
+
+struct PendingPane(Arc<Requests>, String);
+impl Drop for PendingPane {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+        self.0.done.notify_all();
+    }
+}
+
+impl PaneRequest {
+    pub(super) fn search(mut self, kind: SearchKind, deadline: Instant) -> Self {
+        self.search = Some((kind, deadline));
+        self
+    }
+    pub(super) fn resolve<T: Send + 'static>(
+        self,
+        prepare: impl FnOnce(super::Context, Arc<Listing>) -> Result<T, super::PrepareError>
+            + Send
+            + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
+        use super::PrepareError;
+        let (send, receive) = std::sync::mpsc::channel();
+        let pending = {
+            let requests = &self.lane.requests;
+            let mut active = requests
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Switching between work and file search has already cancelled
+            // the old search. Let it release its slot within this request's
+            // hold. An ordinary retry never queues or takes a second slot.
+            if let Some((kind, deadline)) = self.search {
+                active = requests
+                    .done
+                    .wait_timeout_while(
+                        active,
+                        super::remaining(deadline),
+                        |jobs| matches!(jobs.get(&self.pane),Some(Some(other)) if *other!=kind),
+                    )
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            if active.contains_key(&self.pane) || active.len() >= JOBS {
+                let _ = send.send(Err(PrepareError::Pending));
+                return Some(receive);
+            }
+            active.insert(self.pane.clone(), self.search.map(|(kind, _)| kind));
+            PendingPane(self.lane.requests.clone(), self.pane.clone())
+        };
+        crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
+            let result = (|| {
+                let context = super::lookup_pane(self.id, self.pane, &self.api)?;
+                let table = context
+                    .table
+                    .upgrade()
+                    .ok_or(PrepareError::Error("pane_not_found"))?;
+                // Two spellings can name the same live pane.
+                let _slot = table
+                    .resolving
+                    .claim(
+                        &self.lane,
+                        || {
+                            self.listing
+                                .policy
+                                .get()
+                                .is_some_and(|snapshot| context.reach.local_to(&snapshot.policy))
+                        },
+                        false,
+                    )
+                    .ok_or(PrepareError::Pending)?;
+                let scoped = context.listing(&self.listing);
+                prepare(context, scoped)
+            })();
+            drop(pending);
+            let _ = send.send(result);
+        })
+        .ok()?;
+        Some(receive)
+    }
+}
+
 pub(super) struct ResolverSlot(Arc<AtomicUsize>);
 
 impl Drop for ResolverSlot {
@@ -757,20 +893,45 @@ impl Lane {
             })
     }
 
-    pub(in crate::api::named_files) fn resolve<T: Send + 'static>(
+    pub(super) fn pane_request(
         &self,
-        prepare: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<std::sync::mpsc::Receiver<T>> {
+        id: &str,
+        pane: &str,
+        api: &crate::api::ApiRequestSender,
+        listing: &Arc<Listing>,
+    ) -> PaneRequest {
+        PaneRequest {
+            search: None,
+            lane: self.clone(),
+            id: id.to_owned(),
+            pane: pane.to_owned(),
+            api: api.clone(),
+            listing: listing.clone(),
+        }
+    }
+
+    fn resolver_slot(&self, limit: usize) -> Option<ResolverSlot> {
         self.resolving
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                (active < JOBS).then_some(active + 1)
+                (active < limit).then_some(active + 1)
             })
             .ok()?;
-        let slot = ResolverSlot(self.resolving.clone());
+        Some(ResolverSlot(self.resolving.clone()))
+    }
+
+    pub(in crate::api::named_files) fn resolve_disk<T: Send + 'static>(
+        &self,
+        pane: &PaneFiles,
+        local: bool,
+        prepare: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<T>> {
+        let helper = pane.resolving.helper.clone().try_lock_owned().ok()?;
+        let slot = pane.resolving.claim(self, || local, true)?;
         let (send, receive) = std::sync::mpsc::channel();
         crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = prepare();
             drop(slot);
+            drop(helper);
             let _ = send.send(result);
         })
         .ok()?;
@@ -2180,33 +2341,16 @@ impl PinnedGit<'_> {
         (self.check)()?;
         let repo = self.repo;
         repo.recheck(self.policy)?;
-        let mut command = crate::noninteractive_process::command("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                command.env_remove(key);
-            }
+        let mut command = git_command();
+        // A search leaves files out by pathspec magic.
+        command.arg(if matches!(operation, Command::Grep) {
+            "--noglob-pathspecs"
+        } else {
+            "--literal-pathspecs"
+        });
+        if let Some(config) = &repo.external {
+            config.pin(&mut command);
         }
-        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        command
-            .args([
-                "--no-optional-locks",
-                "--no-pager",
-                // A search leaves files out by pathspec magic; every pathspec
-                // stays free of wildcards.
-                if matches!(operation, Command::Grep) {
-                    "--noglob-pathspecs"
-                } else {
-                    "--literal-pathspecs"
-                },
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "diff.autoRefreshIndex=false",
-                "-c",
-            ])
-            .arg(format!("core.hooksPath={null}"));
         if matches!(
             operation,
             Command::ContentIds
@@ -2230,20 +2374,18 @@ impl PinnedGit<'_> {
             .arg(&repo.root)
             .arg(git_dir)
             .arg(work_tree)
-            .args(operation.args());
+            .args(operation.args().iter().map(|&arg| {
+                if repo.external.is_some() && arg == "--ignore-submodules=none" {
+                    "--ignore-submodules=dirty"
+                } else {
+                    arg
+                }
+            }));
         if matches!(operation, Command::CheckedPatch) {
             command.arg("--full-index");
         }
         command
             .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("LC_ALL", "C")
             .stdin(
                 if matches!(operation, Command::NamedObjects | Command::CommitBlob) {
                     Stdio::piped()
@@ -2275,86 +2417,129 @@ impl PinnedGit<'_> {
         if matches!(operation, Command::Excludes) {
             if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
                 command.env("GIT_CONFIG_GLOBAL", global);
+            } else {
+                command.env_remove("GIT_CONFIG_GLOBAL");
             }
-        } else {
-            command.env("GIT_CONFIG_GLOBAL", null);
         }
-        crate::platform::git_job::configure(&mut command);
-        let process = GitChild {
-            child: command.spawn()?,
-            reaped: false,
-        };
-        std::thread::scope(|scope| {
-            // Drop the guard in the scope body, before scope waits for the pipe reader.
-            let mut process = process;
-            let stdout = process
-                .child
-                .stdout
-                .take()
-                .ok_or(io::ErrorKind::BrokenPipe)?;
-            let stdin = process.child.stdin.take();
-            let reader = std::thread::Builder::new()
-                .name("herdr-git-output".into())
-                .spawn_scoped(scope, move || read(stdin, stdout))?;
-            let mut reader = Some(reader);
-            let mut joined = None;
-            let status = loop {
-                (self.check)()?;
-                // A descendant holding stdout open must remain in the killable group.
-                if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
-                    if let Some(reader) = reader.take() {
-                        joined = Some(reader.join().map_err(|_| io::ErrorKind::Other)??);
-                    }
-                    if matches!(joined, Some((_, true))) {
-                        // Stopped early: dropping the process kills and reaps it.
-                        drop(process);
-                        let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
-                        return Ok(Some(output));
-                    }
-                    if let Some(status) = process.child.try_wait()? {
-                        process.reaped = true;
-                        break status;
-                    }
-                }
-                std::thread::sleep(POLL);
-            };
-            let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
-            if status.success() {
-                return Ok(Some(output));
-            }
-            if status.code() == Some(128) {
-                match operation {
-                    Command::Blame
-                    | Command::CommitPatch
-                    | Command::CommitPatchAlone
-                    | Command::Message
-                    | Command::IsAncestor
-                    | Command::CommitFiles
-                    | Command::CommitFilePatch { .. } => {
-                        let kind = io::ErrorKind::NotFound;
-                        return Err(io::Error::new(kind, GitFailure { kind }));
-                    }
-                    _ => {}
-                }
-            }
-            if status.code() == Some(1)
-                && matches!(
-                    operation,
-                    Command::OriginHead
-                        | Command::Default
-                        | Command::Excludes
-                        | Command::MergeBase
-                        | Command::IsAncestor
-                        | Command::OriginUrl
-                        | Command::IssueTracker
-                        | Command::Grep
-                )
-            {
-                return Ok(None);
-            }
-            Err(io::ErrorKind::InvalidData.into())
-        })
+        run_child(command, operation, self.check, read)
     }
+}
+
+fn git_command() -> std::process::Command {
+    let mut command = crate::noninteractive_process::command("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    command
+        .args([
+            "--no-optional-locks",
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "-c",
+        ])
+        .arg(format!("core.hooksPath={null}"));
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_GLOBAL", null);
+    command
+}
+
+fn run_child<T: Send>(
+    mut command: std::process::Command,
+    operation: Command,
+    check: &dyn Fn() -> io::Result<()>,
+    read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
+) -> io::Result<Option<T>> {
+    crate::platform::git_job::configure(&mut command);
+    let process = GitChild {
+        child: command.spawn()?,
+        reaped: false,
+    };
+    std::thread::scope(|scope| {
+        // Drop the guard in the scope body, before scope waits for the pipe reader.
+        let mut process = process;
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or(io::ErrorKind::BrokenPipe)?;
+        let stdin = process.child.stdin.take();
+        let reader = std::thread::Builder::new()
+            .name("herdr-git-output".into())
+            .spawn_scoped(scope, move || read(stdin, stdout))?;
+        let mut reader = Some(reader);
+        let mut joined = None;
+        let status = loop {
+            check()?;
+            // A descendant holding stdout open must remain in the killable group.
+            if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
+                if let Some(reader) = reader.take() {
+                    joined = Some(reader.join().map_err(|_| io::ErrorKind::Other)??);
+                }
+                if matches!(joined, Some((_, true))) {
+                    // Stopped early: dropping the process kills and reaps it.
+                    drop(process);
+                    let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
+                    return Ok(Some(output));
+                }
+                if let Some(status) = process.child.try_wait()? {
+                    process.reaped = true;
+                    break status;
+                }
+            }
+            std::thread::sleep(POLL);
+        };
+        let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
+        if status.success() {
+            return Ok(Some(output));
+        }
+        if status.code() == Some(128) {
+            match operation {
+                Command::Blame
+                | Command::CommitPatch
+                | Command::CommitPatchAlone
+                | Command::Message
+                | Command::IsAncestor
+                | Command::CommitFiles
+                | Command::CommitFilePatch { .. } => {
+                    let kind = io::ErrorKind::NotFound;
+                    return Err(io::Error::new(kind, GitFailure { kind }));
+                }
+                _ => {}
+            }
+        }
+        if status.code() == Some(1)
+            && matches!(
+                operation,
+                Command::OriginHead
+                    | Command::Default
+                    | Command::Excludes
+                    | Command::MergeBase
+                    | Command::IsAncestor
+                    | Command::OriginUrl
+                    | Command::IssueTracker
+                    | Command::Grep
+            )
+        {
+            return Ok(None);
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    })
 }
 
 /// Whether a tree entry, `<mode> <type> <id>\t<path>`, is a file's.

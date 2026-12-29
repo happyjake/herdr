@@ -449,6 +449,8 @@ impl State {
         &mut self,
         key: LevelKey,
         lane: &Lane,
+        pane: &super::PaneFiles,
+        local: bool,
         judge: impl FnOnce() -> Option<DiskLevel> + Send + 'static,
     ) -> Option<Arc<Job<DiskLevel>>> {
         self.levels.retain(|(held, job)| {
@@ -467,7 +469,7 @@ impl State {
                 .position(|(_, job)| job.ready().is_some())?;
             self.levels.remove(oldest);
         }
-        let job = Job::start(lane, judge)?;
+        let job = Job::start(lane, pane, local, judge)?;
         self.levels.push((key, job.clone()));
         Some(job)
     }
@@ -507,6 +509,8 @@ pub(super) struct Job<T> {
 impl<T: Send + Sync + 'static> Job<T> {
     pub(super) fn start(
         lane: &Lane,
+        pane: &super::PaneFiles,
+        local: bool,
         run: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> Option<Arc<Self>> {
         let job = Arc::new(Self {
@@ -514,7 +518,7 @@ impl<T: Send + Sync + 'static> Job<T> {
             changed: Condvar::new(),
         });
         let worker = job.clone();
-        lane.resolve(move || {
+        lane.resolve_disk(pane, local, move || {
             let result = run();
             let finished = Instant::now();
             *worker.ready.lock().unwrap_or_else(PoisonError::into_inner) =

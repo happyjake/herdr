@@ -72,6 +72,7 @@ pub(super) enum AreaRoot {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Root {
+    identity: Option<crate::platform::named_file::FileIdentity>,
     kind: AreaRoot,
     lexical: PathBuf,
     canonical: Option<PathBuf>,
@@ -110,6 +111,9 @@ impl Root {
         let canonical = path.canonical().ok().filter(|root| root.is_dir());
         Self {
             kind,
+            identity: canonical
+                .as_deref()
+                .and_then(crate::platform::named_file::directory_identity),
             lexical: path.lexical,
             canonical,
         }
@@ -118,6 +122,33 @@ impl Root {
     fn forms(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.lexical.as_path()).chain(self.canonical.as_deref())
     }
+}
+
+// Treat .git as the same marker only when the filesystem resolves
+// both names to the same entry. A case-sensitive sibling stays distinct.
+fn git_marker_case(path: PathBuf) -> PathBuf {
+    use crate::platform::named_file::{directory_identity, inspect};
+    for marker in path.ancestors() {
+        let Some(name) = marker.file_name() else {
+            continue;
+        };
+        if name == ".git" || !name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let usual = marker.with_file_name(".git");
+        let identity = |path: &Path| {
+            directory_identity(path).or_else(|| inspect(path).ok().map(|facts| facts.identity))
+        };
+        if identity(marker).is_some_and(|id| Some(id) == identity(&usual)) {
+            if marker == path {
+                return usual;
+            }
+            if let Ok(suffix) = path.strip_prefix(marker) {
+                return usual.join(suffix);
+            }
+        }
+    }
+    path
 }
 
 impl Policy {
@@ -139,12 +170,49 @@ impl Policy {
         self.withheld = roots;
     }
 
+    /// Bind mounts and volume aliases can survive canonicalization.
+    /// Rebase at the nearest directory with an established server name.
+    pub(super) fn first_name(&self, path: &Path) -> PathBuf {
+        let path = git_marker_case(crate::platform::named_file::volume_path(path));
+        for ancestor in path.ancestors() {
+            if self
+                .roots
+                .iter()
+                .any(|root| root.canonical.as_deref() == Some(ancestor))
+            {
+                break;
+            }
+            let Some(identity) = crate::platform::named_file::directory_identity(ancestor) else {
+                continue;
+            };
+            if let Some(root) = self
+                .roots
+                .iter()
+                .find(|root| root.identity == Some(identity))
+            {
+                if let (Some(original), Ok(suffix)) = (&root.canonical, path.strip_prefix(ancestor))
+                {
+                    if crate::platform::named_file::directory_identity(original) != Some(identity) {
+                        continue;
+                    }
+                    if suffix.as_os_str().is_empty() {
+                        return original.clone();
+                    }
+                    return original.join(suffix);
+                }
+            }
+        }
+        path
+    }
+
     pub(super) fn is_home(&self, path: &Path) -> bool {
         self.home.is_some()
-            && self
-                .roots
-                .first()
-                .is_some_and(|root| root.forms().any(|form| form == path))
+            && self.roots.first().is_some_and(|root| {
+                root.forms().any(|form| form == path)
+                    || root.identity.is_some_and(|id| {
+                        Some(id) == crate::platform::named_file::directory_identity(path)
+                    })
+            })
     }
 
     pub(super) fn private_folder(&self, path: &Path) -> bool {
@@ -556,6 +624,8 @@ impl Policy {
     // A bare repository is storage for Git only. No client path, even
     // the parent of a bare repository named .git, gains area membership.
     pub(super) fn judge_git_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
+        let normalized = self.git_spelling(spelling)?;
+        let spelling = normalized.as_path();
         if !self.git_storage.is_empty() {
             let path = PathSpelling::new(spelling);
             for storage in &self.git_storage {
@@ -568,24 +638,43 @@ impl Policy {
                     || relative == Path::new("objects/info/alternates"))
                     || self.is_secret_kind(spelling, true)
                     || self.is_secret_kind(&path.lexical, true)
-                    || path.canonical().map_err(refusal_for_io)? != path.lexical
+                    || git_marker_case(path.canonical().map_err(refusal_for_io)?) != path.lexical
                 {
                     return Err(Refusal::Refused);
                 }
                 return Ok(path.lexical);
             }
         }
-        self.judge_place(spelling)
+        self.judge_normalized(spelling)
+    }
+
+    fn git_spelling(&self, path: &Path) -> Result<PathBuf, Refusal> {
+        if self.is_secret_kind(path, true) {
+            return Err(Refusal::Refused);
+        }
+        let canonical = path.canonicalize().map_err(refusal_for_io)?;
+        let original = self.first_name(&canonical);
+        if original != canonical
+            || (!self.holds_lexical(path, &PathSpelling::new(path).lexical)
+                && self.first_name(path) == original)
+        {
+            return Ok(original);
+        }
+        Ok(path.to_owned())
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
+        self.judge_normalized(&self.git_spelling(spelling)?)
+    }
+
+    fn judge_normalized(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
         let place = self
             .resolve_absolute(spelling, ContentRule::Ending)
             .map_err(|rejected| rejected.reason)?;
         if self.flat_only(&place.canonical) {
             return Err(Refusal::Refused);
         }
-        Ok(place.canonical)
+        Ok(git_marker_case(place.canonical))
     }
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
@@ -609,7 +698,7 @@ impl Policy {
                 .chain(self.reached.iter().map(PathBuf::as_path))
                 .chain(self.flat.as_deref())
                 .any(|root| ascii_prefix(lexical, root))
-            && !self.withheld.iter().any(|root| lexical.starts_with(root))
+            && self.not_withheld(lexical)
     }
 
     fn resolve_absolute(
@@ -690,6 +779,20 @@ impl Policy {
                 .is_some_and(super::changes::outside_repositories)
     }
 
+    fn not_withheld(&self, path: &Path) -> bool {
+        if self.withheld.is_empty() || self.in_area(path) {
+            return true;
+        }
+        self.withheld
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .all(|blocked| {
+                self.reached.iter().any(|root| {
+                    root != blocked && root.starts_with(blocked) && path.starts_with(root)
+                })
+            })
+    }
+
     fn holds_canonical(&self, canonical: &Path) -> bool {
         (self.in_area(canonical)
             || self
@@ -697,7 +800,7 @@ impl Policy {
                 .iter()
                 .chain(&self.flat)
                 .any(|root| canonical.starts_with(root)))
-            && !self.withheld.iter().any(|root| canonical.starts_with(root))
+            && self.not_withheld(canonical)
     }
 
     /// Whether the secret rules refuse an archive entry, by its path inside
@@ -774,7 +877,7 @@ impl Policy {
             || SECRET_TREES
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
-            || browser_store(parents)
+            || browser_store(if file { parents } else { &shapes })
             || shapes.iter().enumerate().any(|(index, part)| {
                 if *part != "library" || !private_library_store(&shapes[index..]) {
                     return false;
@@ -785,8 +888,9 @@ impl Policy {
                 path.ancestors()
                     .nth(shapes.len() - index - 1)
                     .is_some_and(|library| {
-                        library.parent().is_some_and(|parent| self.is_home(parent))
-                            || is_library(library)
+                        library.parent().is_some_and(|parent| {
+                            matches!(self.area_root(parent), Some(AreaRoot::Home))
+                        }) || is_library(library)
                     })
             })
             || if file || globs.is_empty() {
@@ -909,7 +1013,9 @@ impl<'a> PathSpelling<'a> {
     }
 
     fn canonical(&self) -> std::io::Result<PathBuf> {
-        self.original.canonicalize()
+        self.original
+            .canonicalize()
+            .map(|path| crate::platform::named_file::volume_path(&path))
     }
 }
 

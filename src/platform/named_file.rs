@@ -382,6 +382,57 @@ pub(crate) fn descriptor_facts(file: &File) -> io::Result<Facts> {
     unix_facts(metadata)
 }
 
+pub(crate) fn directory_identity(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        let metadata = path.metadata().ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+        Some(unix_facts(metadata).ok()?.identity)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(crate) fn volume_path(path: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(relative) = path.strip_prefix("/System/Volumes/Data") {
+        let short = Path::new("/").join(relative);
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(original), Ok(candidate)) = (path.symlink_metadata(), short.symlink_metadata()) {
+            if original.dev() == candidate.dev() && original.ino() == candidate.ino() {
+                return short;
+            }
+        }
+    }
+    path.to_owned()
+}
+
+pub(crate) fn system_volume(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path.starts_with("/System")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn volume_top(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if path == Path::new("/System/Volumes/Data") {
+        return true;
+    }
+    path.parent().is_none()
+        || directory_identity(path).is_some_and(|id| Some(id) == directory_identity(Path::new("/")))
+}
+
 pub(crate) fn directory_facts(path: &Path) -> io::Result<Facts> {
     #[cfg(unix)]
     {

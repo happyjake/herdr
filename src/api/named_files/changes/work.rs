@@ -17,8 +17,8 @@ use super::checkouts::{self, Walk};
 use super::git_lane::{Flight, Lane, Ready, WorkEvidence};
 use super::repository::Repository;
 use super::{
-    checkout_id, failure, file_rows_from, lookup_pane, ms, remaining, reply, Answer, Context,
-    FamilyPane, PrepareError, Query, Work, HOLD, RETRY_MS,
+    checkout_id, failure, file_rows_from, ms, remaining, reply, Answer, Context, FamilyPane,
+    PrepareError, Query, Work, HOLD, RETRY_MS,
 };
 
 mod named;
@@ -825,15 +825,13 @@ pub(in crate::api) fn handle_work(
         return failure(id, "named_files_off");
     }
     let shared_copy = shared.clone();
-    let snapshot = listing.clone();
-    let request_id = id.clone();
-    let api_tx = api_tx.clone();
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let count_only = params.count_only;
     let written = Arc::new(OnceLock::new());
     let capture = written.clone();
-    let Some(receiver) = shared.changes.resolve(move || {
-        let context = lookup_pane(request_id, params.pane_id, &api_tx)?;
-        let snapshot = context.listing(&snapshot);
+    let Some(receiver) = resolve.resolve(move |context, snapshot| {
         if let Some(owner) = context.table.upgrade() {
             context.written.watch_outside(&owner, &snapshot);
         }

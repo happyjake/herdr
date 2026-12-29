@@ -35,7 +35,7 @@ pub(super) fn check(path: &Path, policy: &Policy) -> Result<(), &'static str> {
 }
 
 fn eligible(path: &Path, policy: &Policy) -> Result<(), &'static str> {
-    if path.parent().is_none() {
+    if crate::platform::named_file::volume_top(path) {
         return Err("drive");
     }
     match policy.area_root(path) {

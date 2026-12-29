@@ -22,9 +22,7 @@ use super::commits::{checkout_facts, cut_subject, wait, Commit, CommitEntry, Giv
 use super::git_lane::{path_from_git, Command, Git, GitFailure, FAILED_READ_KEPT};
 use super::repository::Repository;
 use super::search::{history::Head, read_record, resolve_file, ResolvedFile};
-use super::{
-    checkout_id, failure, lookup_pane, remaining, reply, Context, PrepareError, HOLD, RETRY_MS,
-};
+use super::{checkout_id, failure, remaining, reply, Context, PrepareError, HOLD, RETRY_MS};
 
 const HISTORY: usize = 50;
 const UNLANDED_READ: &str = "1000";
@@ -763,14 +761,12 @@ pub(in crate::api) fn handle_line_change(
         return failure(id, "named_files_off");
     }
     let line = params.line;
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
         let access = shared.access.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<super::Listing>| {
             let table = table_of(&context)?;
             let file = resolve_file(&context, &table, &params.file_id, &listing)?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
@@ -789,7 +785,7 @@ pub(in crate::api) fn handle_line_change(
             Ok((listing, context, table, file, version))
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (listing, context, table, file, version) = match receiver.recv_timeout(remaining(deadline))
@@ -931,19 +927,17 @@ pub(in crate::api) fn handle_file_history(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<super::Listing>| {
             let table = table_of(&context)?;
             let file = resolve_file(&context, &table, &params.file_id, &listing)?;
             Ok((listing, context, table, file))
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (listing, context, table, file) = match receiver.recv_timeout(remaining(deadline)) {
@@ -1099,13 +1093,11 @@ pub(in crate::api) fn handle_commit_change(
         return failure(id, "named_files_off");
     }
     let commit = params.id.clone();
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<super::Listing>| {
             let table = table_of(&context)?;
             // The commit id is settled first, through the reach judgment.
             let entry: CommitEntry = table
@@ -1155,7 +1147,7 @@ pub(in crate::api) fn handle_commit_change(
             Ok((listing, context, table, entry, commit_repo, file, path_then))
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let (listing, context, table, entry, repo, file, path_then) =

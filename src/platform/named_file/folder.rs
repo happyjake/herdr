@@ -12,9 +12,9 @@ impl CheckedDirectory {
 
     #[cfg(unix)]
     pub(crate) fn owned_by_server(&self) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt as _;
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        Ok(self.file.metadata()?.uid() == unsafe { libc::geteuid() })
+        Ok(crate::platform::git_job::owned_by_server(
+            &self.file.metadata()?,
+        ))
     }
 
     #[cfg(not(unix))]
@@ -31,7 +31,6 @@ impl CheckedDirectory {
 #[cfg(target_os = "macos")]
 pub(crate) fn system_folder(path: &Path) -> bool {
     const SYSTEM: &[&str] = &[
-        "/System",
         "/Library",
         "/Applications",
         "/private/etc",
@@ -43,7 +42,7 @@ pub(crate) fn system_folder(path: &Path) -> bool {
         "/cores",
         "/opt",
     ];
-    SYSTEM.iter().any(|root| path.starts_with(root))
+    super::system_volume(path) || SYSTEM.iter().any(|root| path.starts_with(root))
 }
 
 #[cfg(not(target_os = "macos"))]

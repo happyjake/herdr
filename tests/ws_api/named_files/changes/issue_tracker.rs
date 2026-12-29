@@ -461,3 +461,35 @@ fn a_delayed_tracker_keeps_a_cached_commit_file_preview_available() {
         assert_eq!(renders.lines().count(), 1, "{renders}");
     }
 }
+
+#[test]
+fn pane_authority_shares_external_trackers_and_keeps_commit_previews_scoped() {
+    let _lock = test_lock();
+    let f = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")],
+    );
+    let root = f.home.parent().unwrap().join("project");
+    repo(&root, "main");
+    local_config(&root, "herdr.issueTracker", TRACKER);
+    let pane = f.pane_at(&root);
+    let second = f.pane_at(&root);
+    read_with_base(&f, &pane, true, Some(TRACKER_BASE));
+    assert_base(
+        &read(&f, &second, true)["result"]["read"],
+        Some(TRACKER_BASE),
+    );
+    assert_base(
+        &read(&f, &pane, false)["result"]["read"],
+        Some(TRACKER_BASE),
+    );
+    let id = commits(&f, &pane)["landed"][0]["id"].clone();
+    let files = complete(&f, "pane.commit.files", json!({"pane_id":pane,"id":id}));
+    let file = &files["result"]["files"][0]["id"];
+    let reply = until(|| {
+        let response = f.request("pane.file.open", json!({"pane_id":pane,"file_id":file}));
+        (response["error"]["code"] != "file_busy").then_some(response)
+    });
+    assert_base(&reply["result"], Some(TRACKER_BASE));
+}

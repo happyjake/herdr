@@ -437,6 +437,7 @@ impl From<Failure> for TicketReadError {
 
 pub(in crate::api) struct TicketRead<'a> {
     state: &'a OpenState,
+    external: bool,
     disk: OnDisk,
     /// The entry to read. No copy of it is held here, or a peer that takes its
     /// bytes slowly would keep the memory from every other entry.
@@ -485,22 +486,29 @@ fn open_ticket_with_admission<'a>(
         ..OpenFacts::default()
     };
     let file = (|| {
-        let mut slot = Some(wait_for_reader()?);
+        let mut slot = Some(wait_for_reader);
         state.tickets.check_live(ticket, &binding)?;
         state.with_admitted_file(
             shared,
             || binding.lookup(),
-            || slot.take().map_or_else(|| state.wait_for_reader(), Ok),
+            || {
+                let permit = slot
+                    .take()
+                    .map_or_else(|| state.wait_for_reader(), |wait| wait())?;
+                state.tickets.check_live(ticket, &binding)?;
+                Ok(permit)
+            },
             Content::Read(Some(&binding.version)),
             &mut trace,
-            |_, _, opened, _, listed| {
+            |_, policy, opened, _, listed| {
                 // Making a copy takes a while, and the ticket may be gone.
                 state.tickets.check_live(ticket, &binding)?;
                 let picture = match opened.content {
                     Body::Entry(copy) if opened.disk.picture.is_some() => Some(copy.into_inner()),
                     _ => None,
                 };
-                Ok((opened.disk, listed.entry, opened.size, picture))
+                let external = picture.is_none() && !policy.in_area(&opened.disk.path);
+                Ok((opened.disk, listed.entry, opened.size, picture, external))
             },
         )
     })();
@@ -511,7 +519,8 @@ fn open_ticket_with_admission<'a>(
         &mut trace,
     );
     match file {
-        Ok((disk, entry, size, picture)) => Ok(TicketRead {
+        Ok((disk, entry, size, picture, external)) => Ok(TicketRead {
+            external,
             picture,
             state,
             disk,
@@ -579,6 +588,7 @@ impl TicketRead<'_> {
         let result = (|| {
             self.state.tickets.check_live(self.ticket, &self.binding)?;
             let content = self.content()?;
+            let _external = self.state.external_slot(self.external)?;
             let _slot = self.state.wait_for_reader()?;
             self.state.tickets.check_live(self.ticket, &self.binding)?;
             let read = content.read_exact_at(bytes, offset);

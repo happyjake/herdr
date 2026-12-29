@@ -24,8 +24,7 @@ use super::git_lane::{Command, Git, Lane, Ready};
 use super::repository::{DiscoveryError, Repository};
 use super::search::{history, index};
 use super::{
-    checkout_id, failure, lookup_pane, remaining, reply, Context, FamilyPane, PrepareError, HOLD,
-    RETRY_MS,
+    checkout_id, failure, remaining, reply, Context, FamilyPane, PrepareError, HOLD, RETRY_MS,
 };
 
 const CHECKOUT_LIMIT: usize = 40;
@@ -1194,19 +1193,15 @@ pub(in crate::api) fn handle_checkouts(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let resolver = {
         let lane = shared.changes.clone();
-        let listing = listing.clone();
         let access = shared.access.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
-        move || {
-            let context = lookup_pane(id, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
-            prepare(&lane, context, listing, access)
-        }
+        move |context: Context, listing: Arc<Listing>| prepare(&lane, context, listing, access)
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let prepared = match receiver.recv_timeout(remaining(deadline)) {

@@ -9,6 +9,9 @@ pub(crate) fn executable(metadata: &std::fs::Metadata) -> bool {
 }
 
 pub(crate) fn drive_root(path: &Path) -> io::Result<bool> {
+    if super::named_file::volume_top(path) {
+        return Ok(true);
+    }
     let Some(parent) = path.parent() else {
         return Ok(true);
     };
@@ -18,18 +21,24 @@ pub(crate) fn drive_root(path: &Path) -> io::Result<bool> {
 }
 
 pub(crate) fn owns_paths(paths: &[&Path]) -> io::Result<bool> {
-    // SAFETY: geteuid has no arguments or preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let sudo_uid = (uid == 0)
-        .then(|| std::env::var("SUDO_UID").ok()?.parse::<libc::uid_t>().ok())
-        .flatten();
     for path in paths {
-        let owner = path.symlink_metadata()?.uid();
-        if owner != uid && Some(owner) != sudo_uid {
+        if !owned_by_server(&path.symlink_metadata()?) {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn owned_by_server(metadata: &std::fs::Metadata) -> bool {
+    // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let owner = metadata.uid();
+    owner == uid
+        || (uid == 0
+            && std::env::var("SUDO_UID")
+                .ok()
+                .and_then(|value| value.parse::<libc::uid_t>().ok())
+                == Some(owner))
 }
 
 pub(crate) fn configure(command: &mut Command) {

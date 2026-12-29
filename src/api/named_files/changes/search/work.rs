@@ -362,15 +362,14 @@ pub(in crate::api) fn handle_work_search(
     let pane = params.pane_id;
     let (request, question) = shared.changes.searches.begin(&pane, Some(terms));
     let question = question.expect("a grouped search has terms");
+    let resolve = shared
+        .changes
+        .pane_request(&id, &pane, api_tx, &listing)
+        .search(super::super::git_lane::SearchKind::Work, deadline);
     let resolver = {
         let shared = shared.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
-        let id = id.clone();
         let cancelled = request.cancelled.clone();
-        move || {
-            let context = lookup_pane(id, pane, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: Context, listing: Arc<Listing>| {
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let SearchCheckouts {
                 table,
@@ -446,7 +445,7 @@ pub(in crate::api) fn handle_work_search(
             Ok(response)
         }
     };
-    let Some(receiver) = shared.changes.resolve(resolver) else {
+    let Some(receiver) = resolve.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
     let cancelled = || request.cancelled.load(Ordering::Acquire);

@@ -21,10 +21,7 @@ use super::checkout::{Answer, Query, Work};
 use super::commits::ObjectStamp;
 use super::git_lane::{Lane, Ready};
 use super::repository::Repository;
-use super::{
-    checkout_id, failure, lookup_pane, named_commits, remaining, reply, PrepareError, HOLD,
-    RETRY_MS,
-};
+use super::{checkout_id, failure, named_commits, remaining, reply, PrepareError, HOLD, RETRY_MS};
 
 pub(super) use blob::{read_blob, BlobQuery, Bytes, BytesCache};
 pub(super) use diff::{read_files, read_patch, Diff, Files, PatchQuery};
@@ -74,6 +71,7 @@ struct View {
 
 fn visible_rows(
     lane: &Lane,
+    pane: &PaneFiles,
     listing: &Arc<Listing>,
     files: &Arc<Files>,
     root: &Path,
@@ -142,7 +140,14 @@ fn visible_rows(
             let request_files = files.clone();
             let root = root.to_owned();
             if lane
-                .resolve(move || judge_visibility(&request_listing, &request_files, &root))
+                .resolve_disk(
+                    pane,
+                    listing
+                        .policy
+                        .get()
+                        .is_some_and(|s| s.policy.in_area(&root)),
+                    move || judge_visibility(&request_listing, &request_files, &root),
+                )
                 .is_none()
             {
                 state.running = false;
@@ -275,14 +280,12 @@ pub(in crate::api) fn handle_commit_files(
     if !listing.config.enabled {
         return failure(id, "named_files_off");
     }
+    let resolve = shared
+        .changes
+        .pane_request(&id, &params.pane_id, api_tx, &listing);
     let job = {
-        let request = id.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(request, params.pane_id, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = pane_table(&context)?;
             let commit = table
                 .commits
@@ -324,7 +327,8 @@ pub(in crate::api) fn handle_commit_files(
                 .unwrap_or_else(PoisonError::into_inner)
                 .keep_files(&repo, &commit.oid, stamp.clone(), files.clone());
 
-            let (visible, total) = visible_rows(&shared.changes, &listing, &files, &repo.root)?;
+            let (visible, total) =
+                visible_rows(&shared.changes, &table, &listing, &files, &repo.root)?;
             if table.is_retired() {
                 return Err(PrepareError::Error("pane_not_found"));
             }
@@ -370,8 +374,7 @@ pub(in crate::api) fn handle_commit_files(
             })
         }
     };
-    match shared
-        .changes
+    match resolve
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
@@ -513,18 +516,19 @@ pub(in crate::api) fn unsupported(
         return failure(id, "named_files_off");
     }
     let start = Instant::now();
-    let api_tx = api_tx.clone();
-    let request_id = id.clone();
-    let Some(resolved) = shared.changes.resolve(move || {
-        let context = lookup_pane(request_id, pane, &api_tx)?;
-        let table = pane_table(&context)?;
-        let held = table
-            .commit_files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&file);
-        Ok(held)
-    }) else {
+    let Some(resolved) = shared
+        .changes
+        .pane_request(&id, &pane, api_tx, &shared.current())
+        .resolve(move |context, _| {
+            let table = pane_table(&context)?;
+            let held = table
+                .commit_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&file);
+            Ok(held)
+        })
+    else {
         return failure(id, "changes_busy");
     };
     match resolved.recv_timeout(remaining(start + HOLD)) {
@@ -553,15 +557,12 @@ fn handle(
     {
         return failure(id, "invalid_params");
     }
+    let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
     let job = {
         let response_id = id.clone();
         let request = request.clone();
-        let listing = listing.clone();
-        let api_tx = api_tx.clone();
         let shared = shared.clone();
-        move || {
-            let context = lookup_pane(response_id.clone(), pane, &api_tx)?;
-            let listing = context.listing(&listing);
+        move |context: super::Context, listing: Arc<Listing>| {
             let table = pane_table(&context)?;
             let entry = table
                 .commit_files
@@ -732,15 +733,17 @@ fn handle(
             if !listing.current_under(&shared.current()) {
                 return Err(PrepareError::Pending);
             }
-            Ok((result, tracker_folder.map(|folder| (folder, table))))
+            Ok((
+                result,
+                tracker_folder.map(|folder| (folder, table, listing)),
+            ))
         }
     };
-    match shared
-        .changes
+    match resolve
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
-        Some(Ok((result, Some((folder, table))))) => {
+        Some(Ok((result, Some((folder, table, listing))))) => {
             let issue_base = super::wait_for_issue_base(shared, &listing, &table, &folder);
             if table.is_retired() {
                 return failure(id, "pane_not_found");
