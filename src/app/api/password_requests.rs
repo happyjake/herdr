@@ -17,6 +17,13 @@ impl App {
         let Some(ask) = ask.take() else {
             return closed(id);
         };
+        // A checked sign-in is placed by the socket peer's ancestry. The
+        // caller can belong to a private pane hidden by the local API view.
+        let public = self.public_request && !ask.judgment.is_sign_in();
+        self.with_public_view(public, |app| app.place_password_request(id, ask))
+    }
+
+    fn place_password_request(&mut self, id: String, ask: Ask) -> String {
         let pane = self
             .state
             .workspaces
@@ -369,10 +376,9 @@ impl App {
     }
 
     fn password_request_index(&self, request_id: &str) -> Option<usize> {
-        self.password_requests
-            .open
-            .iter()
-            .position(|request| request.info.id == request_id)
+        self.password_requests.open.iter().position(|request| {
+            request.info.id == request_id && (!self.public_request || request.record_pane.is_some())
+        })
     }
 
     fn password_request_ended(&mut self, index: usize) -> Option<Outcome> {

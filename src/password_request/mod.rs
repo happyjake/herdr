@@ -160,6 +160,10 @@ pub(crate) struct Judgment {
 }
 
 impl Judgment {
+    pub(crate) fn is_sign_in(&self) -> bool {
+        self.facts.sign_in_code_back().is_some()
+    }
+
     /// A pane that leaves no record also has no kept password and no grace.
     fn for_record(mut self, record_pane: Option<&RecordPane>) -> Self {
         if record_pane.is_none() {

@@ -597,6 +597,15 @@ fn start_ws_test_server_at(
     base: PathBuf,
     extra_env: &[(&str, &str)],
 ) -> WsTestServer {
+    start_ws_test_server_at_with_config(executable, base, "", extra_env)
+}
+
+fn start_ws_test_server_at_with_config(
+    executable: &Path,
+    base: PathBuf,
+    config_tail: &str,
+    extra_env: &[(&str, &str)],
+) -> WsTestServer {
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
     let socket_path = runtime_dir.join("herdr.sock");
@@ -609,7 +618,7 @@ fn start_ws_test_server_at(
         &runtime_dir,
         Some(&socket_path),
         None,
-        &websocket_section(ws_port),
+        &format!("{}\n{config_tail}", websocket_section(ws_port)),
         extra_env,
     );
     wait_for_socket(&socket_path, PATIENCE);

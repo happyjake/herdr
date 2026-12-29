@@ -24,6 +24,10 @@ impl Fixture {
     }
 
     fn start_at(base: PathBuf, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with_config(base, "", extra_env)
+    }
+
+    fn start_with_config(base: PathBuf, config_tail: &str, extra_env: &[(&str, &str)]) -> Self {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
         let bin = base.join("bin");
@@ -42,7 +46,12 @@ impl Fixture {
             ("PATH", bin.to_str().unwrap()),
         ];
         env.extend_from_slice(extra_env);
-        let server = start_ws_test_server_at(Path::new(env!("CARGO_BIN_EXE_herdr")), base, &env);
+        let server = start_ws_test_server_at_with_config(
+            Path::new(env!("CARGO_BIN_EXE_herdr")),
+            base,
+            config_tail,
+            &env,
+        );
         let log_path = server_log_path(&server.config_home);
         let config_dir = log_path.parent().unwrap();
         let session = extra_env
@@ -244,7 +253,7 @@ fn ask_child() {
     let mut pending = Vec::new();
     for index in 0..count {
         let mut helper = JsonLineReader::connect(&socket);
-        let params = if mode == "raw" {
+        let params = if matches!(mode.as_str(), "raw" | "raw-disconnect") {
             serde_json::from_str(&prompt).unwrap()
         } else {
             json!({"prompt": prompt})
@@ -260,7 +269,7 @@ fn ask_child() {
             pending.push((index, helper));
         }
     }
-    if mode == "disconnect" {
+    if matches!(mode.as_str(), "disconnect" | "raw-disconnect") {
         wait_for(ASK_TIMEOUT, || dir.join("release").exists().then_some(()));
         drop(pending);
         wait_for(ASK_TIMEOUT, || dir.join("finished").exists().then_some(()));
