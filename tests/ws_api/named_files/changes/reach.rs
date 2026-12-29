@@ -550,3 +550,67 @@ fn pane_reach_follows_a_worktree_move_across_the_area_boundary() {
         "file_refused"
     );
 }
+
+#[test]
+fn pane_reach_bare_storage_never_grants_its_parent_or_its_contents() {
+    let _lock = test_lock();
+    let f = server();
+    let source = f.home.join("source");
+    repo(&source, "main");
+    for admin in [".git", "store.git"] {
+        let home = f
+            .home
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(format!("data-{admin}"));
+        fs::create_dir(&home).unwrap();
+        let bare = home.join(admin);
+        git(&source, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+        let first = home.join("first");
+        let second = home.join("second");
+        git(
+            &bare,
+            &["worktree", "add", "-qb", "one", first.to_str().unwrap()],
+        );
+        git(
+            &bare,
+            &["worktree", "add", "-qb", "two", second.to_str().unwrap()],
+        );
+        fs::write(home.join("private-note.txt"), "unrelated").unwrap();
+        fs::write(bare.join("record.txt"), "internal").unwrap();
+        fs::write(first.join("base.txt"), "edited\n").unwrap();
+        let pane = f.pane_at(&first);
+        let paths = [
+            home.join("private-note.txt"),
+            bare.join("record.txt"),
+            first.join("base.txt"),
+            second.join("base.txt"),
+        ];
+        f.print(
+            &pane,
+            &format!(
+                "{}\nrows ready\n",
+                paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        );
+        let found = marks(&f, &pane);
+        assert_eq!(found.as_array().unwrap().len(), 2, "{found}");
+        assert!(!found.to_string().contains("private-note"), "{found}");
+        assert!(!found.to_string().contains("record.txt"), "{found}");
+        assert_eq!(listed(&f, &pane)["total"], 1);
+        assert_eq!(work(&f, &pane, true)["total"], 1);
+        assert_eq!(
+            checkouts::checkouts(&f, &pane)["checkouts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}

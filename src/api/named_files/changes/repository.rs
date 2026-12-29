@@ -143,7 +143,7 @@ impl Repository {
             return Err(DiscoveryError::Refused);
         }
         let marker_path = root.join(".git");
-        let marker = place(policy, &marker_path)?;
+        let marker = policy.judge_place(&marker_path).map_err(place_error)?;
         let metadata = marker
             .symlink_metadata()
             .map_err(|_| DiscoveryError::Invalid)?;
@@ -216,12 +216,14 @@ impl Repository {
 }
 
 fn place(policy: &Policy, spelling: &Path) -> Result<PathBuf, DiscoveryError> {
-    policy
-        .judge_place(spelling)
-        .map_err(|refusal| match refusal {
-            Refusal::Refused => DiscoveryError::Refused,
-            Refusal::Gone => DiscoveryError::Invalid,
-        })
+    policy.judge_git_place(spelling).map_err(place_error)
+}
+
+fn place_error(refusal: Refusal) -> DiscoveryError {
+    match refusal {
+        Refusal::Refused => DiscoveryError::Refused,
+        Refusal::Gone => DiscoveryError::Invalid,
+    }
 }
 
 fn directory(policy: &Policy, spelling: &Path) -> Result<PathBuf, DiscoveryError> {

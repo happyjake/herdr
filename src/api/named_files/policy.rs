@@ -55,6 +55,7 @@ pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
     reached: Vec<PathBuf>,
+    git_storage: Vec<PathBuf>,
     withheld: Vec<PathBuf>,
     protected: Vec<Vec<String>>,
     agent_dirs: Vec<(Vec<String>, &'static [&'static str])>,
@@ -86,6 +87,7 @@ impl PartialEq for Policy {
             && self.home == other.home
             && self.roots == other.roots
             && self.reached == other.reached
+            && self.git_storage == other.git_storage
             && self.withheld == other.withheld
             && self.protected == other.protected
             && self.agent_dirs == other.agent_dirs
@@ -112,6 +114,14 @@ impl Policy {
         let mut policy = self.clone();
         policy.reached = roots.to_vec();
         policy
+    }
+
+    pub(super) fn add_git_storage(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if !self.in_area(&path) {
+                self.git_storage.push(path);
+            }
+        }
     }
 
     pub(super) fn withhold(&mut self, roots: Vec<PathBuf>) {
@@ -220,6 +230,7 @@ impl Policy {
             home,
             roots,
             reached: Vec::new(),
+            git_storage: Vec::new(),
             withheld: Vec::new(),
             protected,
             agent_dirs: Vec::new(),
@@ -518,6 +529,31 @@ impl Policy {
             || self
                 .resolve_absolute(&file.spelling, ContentRule::Ending)
                 .is_ok_and(|current| current.canonical == file.canonical)
+    }
+
+    // A bare repository is storage for Git only. No client path, even
+    // the parent of a bare repository named .git, gains area membership.
+    pub(super) fn judge_git_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
+        if !self.git_storage.is_empty() {
+            let path = PathSpelling::new(spelling);
+            for storage in &self.git_storage {
+                let Ok(relative) = path.lexical.strip_prefix(storage) else {
+                    continue;
+                };
+                if !(relative.as_os_str().is_empty()
+                    || relative.starts_with("worktrees")
+                    || relative == Path::new("objects")
+                    || relative == Path::new("objects/info/alternates"))
+                    || self.is_secret_kind(spelling, true)
+                    || self.is_secret_kind(&path.lexical, true)
+                    || path.canonical().map_err(refusal_for_io)? != path.lexical
+                {
+                    return Err(Refusal::Refused);
+                }
+                return Ok(path.lexical);
+            }
+        }
+        self.judge_place(spelling)
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {

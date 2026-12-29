@@ -673,7 +673,7 @@ impl Job {
 /// or a bare repository's administrative directory.
 pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Option<PathBuf> {
     if bare(repo).ok()? {
-        return policy.judge_place(&repo.common_dir).ok();
+        return policy.judge_git_place(&repo.common_dir).ok();
     }
     let root = if repo.git_dir == repo.common_dir {
         // The Git directory of a main checkout can lie apart from it, as a
@@ -690,13 +690,24 @@ pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Op
 }
 
 pub(super) fn bare(repo: &Repository) -> io::Result<bool> {
-    Ok(
-        batch::local_setting(repo, "core", "bare")?.is_some_and(|value| {
-            ["true", "yes", "on", "1"]
-                .iter()
-                .any(|bare| value.eq_ignore_ascii_case(bare))
-        }),
-    )
+    bare_storage(&repo.common_dir)
+}
+
+pub(super) fn bare_storage(dir: &Path) -> io::Result<bool> {
+    Ok(is_bare(setting_at(&dir.join("config"), "core", "bare")?))
+}
+
+fn is_bare(value: Option<String>) -> bool {
+    value.is_some_and(|value| {
+        ["true", "yes", "on", "1"]
+            .iter()
+            .any(|bare| value.eq_ignore_ascii_case(bare))
+    })
+}
+
+pub(super) fn core_layout(dir: &Path) -> io::Result<(bool, Option<String>)> {
+    let [bare, worktree] = batch::settings_at(&dir.join("config"), "core", ["bare", "worktree"])?;
+    Ok((is_bare(bare), worktree))
 }
 
 pub(super) fn reached(

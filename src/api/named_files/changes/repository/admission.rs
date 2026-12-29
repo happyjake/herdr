@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::super::named_commits::setting_at;
+use super::super::named_commits::{bare_storage, core_layout, setting_at};
 use super::{
     disk_path, git_job, io, named_file, read_metadata, trim_line_end, DiscoveryError, Path,
     PathBuf, Policy, Repository,
@@ -212,11 +212,15 @@ fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> 
         return Err(GitElsewhere);
     }
     owner(&[common])?;
-    if !policy.in_area(root)
-        && (configured(common, "config")?.is_some_and(|path| path != root)
-            || configured(common, "config.worktree")?.is_some_and(|path| path != root))
-    {
-        return Err(GitElsewhere);
+    if !policy.in_area(root) {
+        let (bare, worktree) = core_layout(common)?;
+        if bare
+            || worktree
+                .is_some_and(|path| common.join(path).canonicalize().as_deref().ok() != Some(root))
+            || configured(common, "config.worktree")?.is_some_and(|path| path != root)
+        {
+            return Err(GitElsewhere);
+        }
     }
     Ok(())
 }
@@ -266,7 +270,16 @@ pub(super) fn check_layout(
 ) -> Result<(), Why> {
     if dir != common {
         linked(root, dir, common)?;
-        check_common(common.parent().ok_or(GitElsewhere)?, common, policy)
+        let (bare, worktree) = core_layout(common)?;
+        if bare {
+            eligible(common, policy)?;
+            if worktree.is_some() {
+                return Err(GitElsewhere);
+            }
+            Ok(())
+        } else {
+            check_common(common.parent().ok_or(GitElsewhere)?, common, policy)
+        }
     } else if dir == root.join(".git") {
         check_common(root, common, policy)
     } else {
@@ -276,20 +289,28 @@ pub(super) fn check_layout(
     }
 }
 
-fn checked(root: &Path, policy: &Policy, roots: &[PathBuf]) -> Result<Repository, Why> {
-    let scoped;
-    let rules = if roots.is_empty() {
+#[derive(Debug, Default)]
+pub(in crate::api::named_files) struct Project {
+    pub(in crate::api::named_files) roots: Vec<PathBuf>,
+    pub(in crate::api::named_files) bare: Option<PathBuf>,
+}
+
+fn checked(root: &Path, policy: &Policy, project: &Project) -> Result<Repository, Why> {
+    let mut scoped;
+    let rules = if project.roots.is_empty() && project.bare.is_none() {
         policy
     } else {
-        scoped = policy.with_roots(roots);
+        scoped = policy.with_roots(&project.roots);
+        scoped.add_git_storage(project.bare.iter().cloned());
         &scoped
     };
     Repository::at(root, rules).map_err(Why::from)
 }
 
-fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
+fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
     // Modules may be nested, including in a linked worktree. Each step
     // climbs to a strictly enclosing checkout with its own checked layout.
+    let mut project = Project::default();
     let mut modules = Vec::new();
     let mut top = root.to_owned();
     let main = loop {
@@ -316,15 +337,23 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
             .is_some_and(|parent| parent.ends_with("worktrees"))
         {
             let common = pointer(&dir.join("commondir"), false)?;
+            linked(&top, &dir, &common)?;
+            if policy.private_folder(&common) {
+                return Err(GitElsewhere);
+            }
+            if bare_storage(&common)? {
+                eligible(&common, policy)?;
+                project.bare = Some(common);
+                break top.clone();
+            }
             if common.ends_with(".git") {
-                linked(&top, &dir, &common)?;
                 let main = common.parent().ok_or(GitElsewhere)?;
                 check_common(main, &common, policy)?;
                 break main.to_owned();
             }
         }
-        // Preserve separate storage and bare repositories already allowed
-        // by the server. Neither is evidence for adding another root.
+        // Preserve separate storage already allowed
+        // by the server. It is not evidence for adding another root.
         if listed {
             break top.clone();
         }
@@ -332,16 +361,15 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
         modules.push(top);
         top = parent;
     };
-    let mut roots = Vec::new();
     if !policy.in_area(&top) {
-        roots.push(top.clone());
+        project.roots.push(top.clone());
     }
     if main != top && !policy.in_area(&main) {
-        roots.push(main.clone());
+        project.roots.push(main.clone());
     }
-    let repo = checked(&top, policy, &roots)?;
+    let repo = checked(&top, policy, &project)?;
     let common = if main != top {
-        let main_repo = checked(&main, policy, &roots)?;
+        let main_repo = checked(&main, policy, &project)?;
         if repo.common_dir != main_repo.common_dir {
             return Err(GitElsewhere);
         }
@@ -350,14 +378,14 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
         repo.common_dir
     };
     for module in modules.iter().rev() {
-        checked(module, policy, &roots)?;
+        checked(module, policy, &project)?;
     }
-    if common != main.join(".git") {
-        return Ok(roots);
+    if common != main.join(".git") && project.bare.as_ref() != Some(&common) {
+        return Ok(project);
     }
     let entries = common.join("worktrees");
     if !present(&entries)? {
-        return Ok(roots);
+        return Ok(project);
     }
     let folder = named_file::CheckedDirectory::open(&entries)?;
     for name in folder.names()?.take(256) {
@@ -370,14 +398,14 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
         {
             continue;
         }
-        roots.push(side.clone());
-        if !checked(&side, policy, &roots)
+        project.roots.push(side.clone());
+        if !checked(&side, policy, &project)
             .is_ok_and(|sibling| sibling.git_dir == admin && sibling.common_dir == common)
         {
-            roots.pop();
+            project.roots.pop();
         }
     }
-    Ok(roots)
+    Ok(project)
 }
 
 pub(in crate::api::named_files) fn project(
@@ -385,7 +413,7 @@ pub(in crate::api::named_files) fn project(
     policy: &Policy,
     generation: u64,
     ordinary: &Mutex<Ordinary>,
-) -> Result<Vec<PathBuf>, Why> {
+) -> Result<Project, Why> {
     if !policy.in_area(root) {
         return project_roots(root, policy);
     }
@@ -398,12 +426,14 @@ pub(in crate::api::named_files) fn project(
             .cloned()
     };
     if held.is_some_and(|seen| seen.current()) {
-        return Ok(Vec::new());
+        return Ok(Project::default());
     }
     eligible(root, policy)?;
     let before = Observed::observe(root, policy);
-    let roots = project_roots(root, policy)?;
-    if let Some(before) = before.filter(|seen| roots.is_empty() && seen.current()) {
+    let project = project_roots(root, policy)?;
+    if let Some(before) =
+        before.filter(|seen| project.roots.is_empty() && project.bare.is_none() && seen.current())
+    {
         let paths = before.directories.len() + before.files.len();
         let mut cache = ordinary.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != generation || cache.paths + paths > 1024 {
@@ -416,5 +446,5 @@ pub(in crate::api::named_files) fn project(
             cache.paths -= old.directories.len() + old.files.len();
         }
     }
-    Ok(roots)
+    Ok(project)
 }

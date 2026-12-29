@@ -1989,7 +1989,9 @@ plus any configured roots. With `capabilities.named_files.reach: true`, a
 pane also reaches the project containing its live working folder on any
 drive. The same applies to the live folders of open panes it started,
 directly or indirectly. This includes linked worktrees with matching Git
-records in both directions. A submodule's Git directory must belong to
+records in both directions. For a bare repository the server uses the
+shared Git storage to verify its worktrees. Only the checkout roots
+become readable through the pane. A submodule's Git directory must belong to
 its parent project and point back to the module. A home directory and
 the root of a filesystem cannot be projects.
 

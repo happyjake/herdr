@@ -514,7 +514,7 @@ pub(super) fn main_checkout(
     }
     if super::named_commits::bare(repo).map_err(|_| DiscoveryError::Refused)? {
         return policy
-            .judge_place(&repo.common_dir)
+            .judge_git_place(&repo.common_dir)
             .map(|_| None)
             .map_err(|_| DiscoveryError::Refused);
     }

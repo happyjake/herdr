@@ -119,7 +119,10 @@ impl PaneReach {
                 .entry(root.to_owned())
                 .or_insert_with(|| project(root, policy, snapshot.generation, &table.ordinary));
             match answer {
-                Ok(roots) => grants.roots.extend(roots.iter().cloned()),
+                Ok(project) => {
+                    grants.roots.extend(project.roots.iter().cloned());
+                    grants.storage.extend(project.bare.iter().cloned());
+                }
                 Err(why) => grants.block(policy, root, *why, member),
             }
         };
@@ -140,7 +143,11 @@ impl PaneReach {
         let mut cached = table.scoped.lock().unwrap_or_else(PoisonError::into_inner);
         // Tree judgments compare generations monotonically, even when a
         // move removes the last extra root and restores the server area.
-        if cached.is_none() && grants.roots.is_empty() && grants.blocked.is_empty() {
+        if cached.is_none()
+            && grants.roots.is_empty()
+            && grants.storage.is_empty()
+            && grants.blocked.is_empty()
+        {
             return base.clone();
         }
         if let Some(held) = cached.as_ref() {
@@ -155,6 +162,7 @@ impl PaneReach {
             ..Listing::default()
         });
         let mut policy = policy.with_roots(&grants.roots.iter().cloned().collect::<Vec<_>>());
+        policy.add_git_storage(grants.storage.iter().cloned());
         policy.withhold(grants.denied.clone());
         listing.policy.publish(policy);
         *cached = Some(Scoped {
@@ -169,6 +177,7 @@ impl PaneReach {
 #[derive(Default, PartialEq, Eq)]
 struct Grants {
     roots: BTreeSet<PathBuf>,
+    storage: BTreeSet<PathBuf>,
     denied: Vec<PathBuf>,
     blocked: Vec<BlockedCheckout>,
 }

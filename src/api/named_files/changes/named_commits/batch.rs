@@ -188,15 +188,24 @@ pub(in crate::api::named_files::changes) fn setting_at(
     section: &str,
     key: &str,
 ) -> io::Result<Option<String>> {
+    let [value] = settings_at(path, section, [key])?;
+    Ok(value)
+}
+
+pub(super) fn settings_at<const N: usize>(
+    path: &std::path::Path,
+    section: &str,
+    keys: [&str; N],
+) -> io::Result<[Option<String>; N]> {
+    let mut found = std::array::from_fn(|_| None);
     match path.symlink_metadata() {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(found),
         Ok(metadata) if metadata.is_file() => {}
         _ => return Err(invalid()),
     }
     let bytes = super::super::repository::read_metadata(path).map_err(|_| invalid())?;
     let config = String::from_utf8_lossy(&bytes);
     let mut in_section = false;
-    let mut found = None;
     let mut continued = String::new();
     for raw in config.lines() {
         if let Some(prefix) = raw.strip_suffix('\\') {
@@ -210,16 +219,14 @@ pub(in crate::api::named_files::changes) fn setting_at(
                 .split_once(']')
                 .is_some_and(|(name, _)| name.trim_ascii().eq_ignore_ascii_case(section));
         } else if in_section {
-            if let Some((name, value)) = line.split_once('=') {
-                if name.trim_ascii().eq_ignore_ascii_case(key) {
-                    found = Some(config_value(value)?);
-                }
-            } else if line
-                .split([';', '#'])
-                .next()
-                .is_some_and(|name| name.trim_ascii().eq_ignore_ascii_case(key))
+            let (name, value) = line
+                .split_once('=')
+                .unwrap_or_else(|| (line.split([';', '#']).next().unwrap_or_default(), "true"));
+            if let Some(at) = keys
+                .iter()
+                .position(|key| name.trim_ascii().eq_ignore_ascii_case(key))
             {
-                found = Some("true".into());
+                found[at] = Some(config_value(value)?);
             }
         }
         continued.clear();
