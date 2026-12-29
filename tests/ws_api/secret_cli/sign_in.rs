@@ -22,14 +22,22 @@ struct RunningTool<'a>(&'a Fixture);
 
 impl Drop for RunningTool<'_> {
     fn drop(&mut self) {
-        if !read(self.0, "cli.status").is_empty() && !thread::panicking() {
+        let cli_finished = !read(self.0, "cli.status").is_empty();
+        if cli_finished && !thread::panicking() {
             return;
         }
-        if let Ok(pid) = read(self.0, "tool.pid").trim().parse::<libc::pid_t>() {
-            if pid > 1 {
-                // The tool starts its own group and writes its group leader PID.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
+        if !cli_finished {
+            kill_fixture_group(self.0, "detached.pid");
+        }
+        kill_fixture_group(self.0, "tool.pid");
+    }
+}
+
+fn kill_fixture_group(fixture: &Fixture, pid_file: &str) {
+    if let Ok(pid) = read(fixture, pid_file).trim().parse::<libc::pid_t>() {
+        if pid > 1 {
+            // Each fixture writes its own process group leader's PID.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
 }
@@ -256,11 +264,16 @@ fn sign_in_delivers_later_output_when_the_tool_has_closed_stdin() {
 }
 
 fn answer_fixture_call(stream: &mut UnixStream, method: &str, result: Value) -> Value {
+    let request = read_fixture_call(stream, method);
+    writeln!(stream, "{}", json!({"id": request["id"], "result": result})).unwrap();
+    request
+}
+
+fn read_fixture_call(stream: &mut UnixStream, method: &str) -> Value {
     let mut line = String::new();
-    BufReader::new(&mut *stream).read_line(&mut line).unwrap();
+    BufReader::new(stream).read_line(&mut line).unwrap();
     let request: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["method"], method);
-    writeln!(stream, "{}", json!({"id": request["id"], "result": result})).unwrap();
     request
 }
 
@@ -570,6 +583,33 @@ fn sign_in_stops_when_the_pane_or_server_closes() {
         assert!(read(&fixture, "cli.err")
             .ends_with(&format!("herdr: {reason}; the sign-in was stopped\n")));
     }
+}
+
+#[test]
+fn sign_in_fixture_cleans_up_the_detached_cli_before_the_tool_starts() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let guard = write_tool(&fixture, "exit 91");
+    let socket = fixture.server().base.join("pending-ping.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    send(
+        &fixture,
+        &pane,
+        &format!("export HERDR_SOCKET_PATH='{}'", socket.display()),
+    );
+    launch_detached(&fixture, &pane, "sign-in -- /bin/sh sign-in-tool");
+    let mut ping = accept_fixture_connection(&listener);
+    read_fixture_call(&mut ping, "ping");
+    assert!(!fixture.server().base.join("tool.pid").exists());
+
+    // The CLI was waiting for a pong. Require the guard to close its socket
+    // before the five-second open deadline could let the CLI exit on its own.
+    ping.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    drop(guard);
+    assert_eq!(ping.read(&mut [0]).unwrap(), 0);
+    assert!(read(&fixture, "cli.status").is_empty());
 }
 
 #[test]

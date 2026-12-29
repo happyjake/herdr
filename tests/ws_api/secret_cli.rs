@@ -983,6 +983,10 @@ fn launch_detached(fixture: &Fixture, pane: &str, args: &str) {
              </dev/null >detached.log 2>&1 &"
         ),
     );
+    wait_for(ASK_TIMEOUT, || {
+        read(fixture, "detached.pid").ends_with('\n').then_some(())
+    });
+    fs::write(fixture.server().base.join("detached.start"), b"").unwrap();
 }
 
 #[test]
@@ -992,6 +996,11 @@ fn detached_cli_child() {
 
     // Closing the terminal must leave the CLI alive to get the server's reply.
     assert!(unsafe { libc::setsid() } >= 0);
+    fs::write("detached.pid", format!("{}\n", std::process::id())).unwrap();
+    // Wait for the test to see the session leader before starting the CLI.
+    wait_for(ASK_TIMEOUT + ASK_TIMEOUT, || {
+        Path::new("detached.start").exists().then_some(())
+    });
     let args = std::env::var("SECRET_TEST_ARGS").unwrap();
     let error = std::process::Command::new("/bin/sh")
         .arg("-c")
