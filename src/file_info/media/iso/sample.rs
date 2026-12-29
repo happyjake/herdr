@@ -270,6 +270,13 @@ fn audio_config(
                     }
                     0x69 => with_word("MP3", tag, "mp4a.69"),
                     0x6b => with_word("MP3", tag, "mp4a.6B"),
+                    0xdd => {
+                        if let Some(head) = vorbis_identification(data) {
+                            let (_, parsed) = xiph::vorbis(head);
+                            merge_sound(sound, parsed);
+                        }
+                        with_word("Vorbis", tag, "mp4a.DD")
+                    }
                     _ => named(tag, tag),
                 };
             }
@@ -300,27 +307,12 @@ fn audio_config(
             }
         }
         b"dOps" => {
-            if let Some(head) = opus_head(&bytes) {
-                let (_, mut parsed) = xiph::opus(&head);
-                // Opus always plays at a 48 kHz timebase. The sample entry's rate
-                // may describe the original input instead.
-                parsed.sample_rate = Some(48_000);
-                parsed.channels = head
-                    .get(9)
-                    .copied()
-                    .filter(|&channels| channels != 0)
-                    .map(u16::from);
-                merge_sound(sound, parsed);
-            }
+            let (_, parsed) = xiph::opus_mp4(&bytes);
+            merge_sound(sound, parsed);
         }
         b"dfLa" => {
-            if let Some(streaminfo) = bytes
-                .get(8..42)
-                .filter(|_| u32_at(&bytes, 4).is_some_and(|header| header & 0x7fff_ffff == 34))
-            {
-                let (_, parsed, _) = xiph::flac(streaminfo);
-                merge_sound(sound, parsed);
-            }
+            let (_, parsed, _) = xiph::flac_mp4(&bytes);
+            merge_sound(sound, parsed);
         }
         _ => {}
     }
@@ -332,17 +324,19 @@ fn merge_sound(target: &mut Sound, parsed: Sound) {
     target.bits = parsed.bits.or(target.bits);
 }
 
-fn opus_head(bytes: &[u8]) -> Option<Vec<u8>> {
-    if *bytes.first()? != 0 || bytes.len() > 268 {
-        return None;
+fn vorbis_identification(bytes: &[u8]) -> Option<&[u8]> {
+    // The leading 2 marks three packets. The first two sizes precede all
+    // three packets, with each 255 byte extending the size to the next byte.
+    let mut bytes = bytes.strip_prefix(&[2])?;
+    let mut sizes = [0; 2];
+    for size in &mut sizes {
+        let last = bytes.iter().position(|&byte| byte != 255)?;
+        let (length, rest) = bytes.split_at_checked(last + 1)?;
+        *size = length.iter().copied().map(usize::from).sum();
+        bytes = rest;
     }
-    let mut head = b"OpusHead".to_vec();
-    head.extend([1, *bytes.get(1)?]);
-    head.extend(u16_at(bytes, 2)?.to_le_bytes());
-    head.extend(u32_at(bytes, 4)?.to_le_bytes());
-    head.extend(u16_at(bytes, 8)?.to_le_bytes());
-    head.extend(bytes.get(10..)?);
-    Some(head)
+    let [identification, _comment] = sizes;
+    bytes.get(..identification)
 }
 
 struct DecoderDescription<'a> {

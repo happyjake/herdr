@@ -1,0 +1,106 @@
+{
+  "format": "mp4",
+  "title": "MP4 sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {"label": "Length", "value": "0:00.180"},
+        {"label": "Codec", "value": "FLAC"},
+        {"label": "Codec tag", "value": "fLaC", "mono": true},
+        {"label": "Bit rate", "value": "243 kbit/s"},
+        {"label": "Channels", "value": "mono"},
+        {"label": "Sample rate", "value": "88.2 kHz"},
+        {"label": "Sample size", "value": "24 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "isom (iso2, mp41)"},
+        {"label": "Bit rate", "value": "278 kbit/s"},
+        {"label": "Structure", "value": "28 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 28, "brand": "isom", "compatible": "iso2, mp41"},
+            "moov": {
+              "at": 28,
+              "size": 752,
+              "mvhd": {"at": 36, "size": 108, "timescale": 88200, "duration": 15876},
+              "trak": {
+                "at": 144,
+                "size": 575,
+                "tkhd": {"at": 152, "size": 92},
+                "edts": {
+                  "at": 244,
+                  "size": 36,
+                  "elst": {"at": 252, "size": 28, "edits": 1, "movie ticks": 15876}
+                },
+                "mdia": {
+                  "at": 280,
+                  "size": 439,
+                  "mdhd": {"at": 288, "size": 32, "timescale": 88200, "duration": 15876},
+                  "hdlr": {"at": 320, "size": 45, "handler": "soun"},
+                  "minf": {
+                    "at": 365,
+                    "size": 354,
+                    "smhd": {"at": 373, "size": 16},
+                    "dinf": {"at": 389, "size": 36},
+                    "stbl": {
+                      "at": 425,
+                      "size": 294,
+                      "stsd": {
+                        "at": 433,
+                        "size": 122,
+                        "fLaC": {
+                          "at": 449,
+                          "size": 106,
+                          "channels": 1,
+                          "sample rate": 88200,
+                          "dfLa": {"at": 485, "size": 50},
+                          "btrt": {"at": 535, "size": 20}
+                        }
+                      },
+                      "stts": {"at": 555, "size": 32, "samples": 16, "decode ticks": 15876},
+                      "stsc": {"at": 587, "size": 28},
+                      "stsz": {"at": 615, "size": 84, "samples": 16, "sample bytes": 5467},
+                      "stco": {"at": 699, "size": 20}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "sound",
+                "codec": "fLaC",
+                "sample bytes": 5467,
+                "length ms": 180
+              },
+              "udta": {
+                "at": 719,
+                "size": 61,
+                "meta": {
+                  "at": 727,
+                  "size": 53,
+                  "hdlr": {"at": 739, "size": 33},
+                  "ilst": {"at": 772, "size": 8}
+                }
+              }
+            },
+            "free": {"at": 780, "size": 8},
+            "mdat": {"at": 788, "size": 5475}
+          }
+        }
+      ]
+    }
+  },
+  "media": {"codecs": "fLaC", "duration_ms": 180, "sound": true}
+}
