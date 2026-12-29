@@ -472,9 +472,14 @@ pub(in crate::api::named_files) fn project(
     if held.is_some_and(|seen| seen.current()) {
         return Ok(Project::default());
     }
-    eligible(root, policy)?;
     let before = Observed::observe(root, policy);
-    let project = project_roots(root, policy)?;
+    let project = match project_roots(root, policy) {
+        Ok(project) => project,
+        // A broken backlink cannot add a root. It does not supersede
+        // discovery of a checkout already covered by the server.
+        Err(_) if Repository::at(root, policy).is_ok() => return Ok(Project::default()),
+        Err(why) => return Err(why),
+    };
     if let Some(before) =
         before.filter(|seen| project.roots.is_empty() && project.bare.is_none() && seen.current())
     {

@@ -685,6 +685,11 @@ pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Op
             .then(|| repo.common_dir.parent())
             .flatten()?
     };
+    if repo.git_dir != repo.common_dir {
+        // A linked checkout can name a main folder used only for storage.
+        checkouts::main_checkout(repo, policy).ok()?;
+        return Some(root.to_owned());
+    }
     let main = checkouts::may_give(root, policy).ok()?;
     (main.common_dir == repo.common_dir).then_some(main.root)
 }

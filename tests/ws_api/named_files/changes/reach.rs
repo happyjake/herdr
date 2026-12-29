@@ -1084,3 +1084,56 @@ fn pane_authority_reserves_capacity_while_external_projects_wait() {
     );
     assert_eq!(tree["result"]["total"], 1, "{tree}");
 }
+
+#[test]
+fn pane_reach_keeps_a_copied_worktree_in_the_server_area() {
+    let _lock = test_lock();
+    let f = server();
+    let main = f.home.join("project");
+    repo(&main, "main");
+    let side = f.home.join("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let copy = f.home.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(side.join(".git"), copy.join(".git")).unwrap();
+    fs::write(copy.join("base.txt"), "changed\n").unwrap();
+    let pane = f.pane_at(&copy);
+    name_files(&f, &pane, &["base.txt".into()]);
+    let file = id(&f, &pane, "base.txt");
+    assert_eq!(
+        opened(&f, &pane, &file)["result"]["text"]["content"],
+        "changed\n"
+    );
+    for count in [true, false] {
+        let result = work(&f, &pane, count);
+        assert_eq!(
+            result["sections"][0]["checkout"]["name"], "copy",
+            "{result}"
+        );
+        assert!(result.get("blocked").is_none(), "{result}");
+    }
+}
+
+#[test]
+fn pane_reach_keeps_changes_in_a_worktree_linked_to_home() {
+    let _lock = test_lock();
+    let f = server();
+    repo(&f.home, "main");
+    let side = f.home.join("side");
+    git(
+        &f.home,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    fs::write(side.join("base.txt"), "changed\n").unwrap();
+    let pane = f.pane_at(&side);
+    let result = work(&f, &pane, false);
+    assert_eq!(
+        result["sections"][0]["files"][0]["path"], "base.txt",
+        "{result}"
+    );
+    assert!(result.get("blocked").is_none(), "{result}");
+    assert_blocked(&f, &f.home, "too_wide");
+}

@@ -525,11 +525,19 @@ pub(super) fn main_checkout(
     let root = policy
         .judge_place(main)
         .map_err(|_| DiscoveryError::Refused)?;
-    let checked = Repository::at(&root, policy).map_err(|_| DiscoveryError::Refused)?;
+    // A linked checkout in the server area may use Git storage in
+    // the home directory without exposing home as a checkout.
+    let storage_only = policy.in_area(&repo.root) && policy.is_home(&root);
+    let checked = if storage_only {
+        Repository::resolve_storage(&root, policy)
+    } else {
+        Repository::at(&root, policy)
+    }
+    .map_err(|_| DiscoveryError::Refused)?;
     if checked.common_dir != repo.common_dir || checked.git_dir != repo.common_dir {
         return Err(DiscoveryError::Refused);
     }
-    Ok(Some(checked))
+    Ok((!storage_only).then_some(checked))
 }
 
 /// The checkout at `root` when this pane may use it now: the pane's own

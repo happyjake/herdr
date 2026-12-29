@@ -144,6 +144,10 @@ impl Repository {
         if policy.is_home(root) || git_job::drive_root(root).unwrap_or(true) {
             return Err(DiscoveryError::Refused);
         }
+        Self::resolve_storage(root, policy)
+    }
+
+    pub(super) fn resolve_storage(root: &Path, policy: &Policy) -> Result<Self, DiscoveryError> {
         let marker_path = root.join(".git");
         let marker = policy.judge_place(&marker_path).map_err(place_error)?;
         let metadata = marker
