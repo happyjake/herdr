@@ -1,0 +1,163 @@
+{
+  "format": "webm",
+  "title": "WebM video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "96 × 54"
+        },
+        {
+          "label": "Shape",
+          "value": "16:9"
+        },
+        {
+          "label": "Length",
+          "value": "0:00.400"
+        },
+        {
+          "label": "Frames",
+          "value": "12"
+        },
+        {
+          "label": "Frame rate",
+          "value": "29.97 a second"
+        },
+        {
+          "label": "Codec",
+          "value": "VP9"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_VP9",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "73 kbit/s"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "83 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "13 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 4118,
+              "Size field": "unknown",
+              "SeekHead": {
+                "at": 48,
+                "size": 48
+              },
+              "Void": {
+                "at": 96,
+                "size": 113
+              },
+              "Info": {
+                "at": 209,
+                "size": 26,
+                "Timestamp scale (ns)": 1000000
+              },
+              "Tracks": {
+                "at": 235,
+                "size": 77,
+                "TrackEntry": {
+                  "at": 240,
+                  "size": 72,
+                  "Kind": "picture",
+                  "Codec": "V_VP9",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Video": {
+                    "at": 294,
+                    "size": 18,
+                    "Pixel width": 96,
+                    "Pixel height": 54,
+                    "Colour": {
+                      "at": 305,
+                      "size": 7,
+                      "Range": 1
+                    }
+                  }
+                }
+              },
+              "Tags": {
+                "at": 312,
+                "size": 53,
+                "Tags": 1
+              },
+              "Cluster": {
+                "at": 365,
+                "size": 2104,
+                "Size field": "unknown",
+                "Timestamp": 0,
+                "Blocks": 4
+              },
+              "Cluster 2": {
+                "at": 2469,
+                "size": 737,
+                "Size field": "unknown",
+                "Timestamp": 133,
+                "Blocks": 4
+              },
+              "Cluster 3": {
+                "at": 3206,
+                "size": 948,
+                "Size field": "unknown",
+                "Timestamp": 267,
+                "Blocks": 4
+              },
+              "Cues": "absent"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 400,
+    "frames": 12,
+    "frame_rate": [
+      11000,
+      367
+    ],
+    "sound": false
+  }
+}

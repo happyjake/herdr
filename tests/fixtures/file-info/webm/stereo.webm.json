@@ -1,0 +1,212 @@
+{
+  "format": "webm",
+  "title": "WebM video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "96 × 64"
+        },
+        {
+          "label": "Shape",
+          "value": "3:2"
+        },
+        {
+          "label": "Length",
+          "value": "0:00.523"
+        },
+        {
+          "label": "Frames",
+          "value": "6"
+        },
+        {
+          "label": "Frame rate",
+          "value": "12 a second"
+        },
+        {
+          "label": "Codec",
+          "value": "VP8"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_VP8",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "91 kbit/s"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Codec",
+          "value": "Vorbis"
+        },
+        {
+          "label": "Codec tag",
+          "value": "A_VORBIS",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "32 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "32 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "182 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "16 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 11842,
+              "SeekHead": {
+                "at": 48,
+                "size": 63
+              },
+              "Void": {
+                "at": 111,
+                "size": 98
+              },
+              "Info": {
+                "at": 209,
+                "size": 37,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.523"
+              },
+              "Tracks": {
+                "at": 246,
+                "size": 3480,
+                "TrackEntry": {
+                  "at": 252,
+                  "size": 87,
+                  "Kind": "picture",
+                  "Codec": "V_VP8",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 83333333,
+                  "Video": {
+                    "at": 306,
+                    "size": 18,
+                    "Pixel width": 96,
+                    "Pixel height": 64,
+                    "Colour": {
+                      "at": 317,
+                      "size": 7,
+                      "Range": 1
+                    }
+                  }
+                },
+                "TrackEntry 2": {
+                  "at": 339,
+                  "size": 3387,
+                  "Kind": "sound",
+                  "Codec": "A_VORBIS",
+                  "Number": 2,
+                  "UID": 2,
+                  "Language": "und",
+                  "Default duration (ns)": 23219954,
+                  "Audio": {
+                    "at": 403,
+                    "size": 19,
+                    "Channels": 2,
+                    "Bit depth": 32,
+                    "Sampling frequency (Hz)": "44100"
+                  }
+                }
+              },
+              "Tags": {
+                "at": 3726,
+                "size": 166,
+                "Tag": {
+                  "at": 3732,
+                  "size": 80,
+                  "Track UID": 1,
+                  "Duration": "0:00.500"
+                },
+                "Tag 2": {
+                  "at": 3812,
+                  "size": 80,
+                  "Track UID": 2,
+                  "Duration": "0:00.523"
+                },
+                "Tags": 2
+              },
+              "Cluster": {
+                "at": 3892,
+                "size": 7964,
+                "Timestamp": 0,
+                "Blocks": 29
+              },
+              "Cues": {
+                "at": 11856,
+                "size": 22
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 523,
+    "frames": 6,
+    "frame_rate": [
+      1000000000,
+      83333333
+    ],
+    "sound": true
+  }
+}

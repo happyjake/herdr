@@ -1,0 +1,145 @@
+{
+  "format": "webm",
+  "title": "WebM sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.258"
+        },
+        {
+          "label": "Codec",
+          "value": "Opus"
+        },
+        {
+          "label": "Codec tag",
+          "value": "A_OPUS",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "81 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "48 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "99 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "12 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 3147,
+              "SeekHead": {
+                "at": 48,
+                "size": 63
+              },
+              "Void": {
+                "at": 111,
+                "size": 98
+              },
+              "Info": {
+                "at": 209,
+                "size": 37,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.258"
+              },
+              "Tracks": {
+                "at": 246,
+                "size": 118,
+                "TrackEntry": {
+                  "at": 251,
+                  "size": 113,
+                  "Kind": "sound",
+                  "Codec": "A_OPUS",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 20000000,
+                  "Audio": {
+                    "at": 319,
+                    "size": 19,
+                    "Channels": 1,
+                    "Bit depth": 16,
+                    "Sampling frequency (Hz)": "24000"
+                  }
+                }
+              },
+              "Tags": {
+                "at": 364,
+                "size": 86,
+                "Tag": {
+                  "at": 369,
+                  "size": 81,
+                  "Track UID": 1,
+                  "Duration": "0:00.258"
+                },
+                "Tags": 1
+              },
+              "Cluster": {
+                "at": 450,
+                "size": 2711,
+                "Timestamp": 0,
+                "Blocks": 13
+              },
+              "Cues": {
+                "at": 3161,
+                "size": 22
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 258,
+    "sound": true
+  }
+}

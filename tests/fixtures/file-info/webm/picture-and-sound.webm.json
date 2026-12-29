@@ -1,0 +1,231 @@
+{
+  "format": "webm",
+  "title": "WebM video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "96 × 54"
+        },
+        {
+          "label": "Shape",
+          "value": "16:9"
+        },
+        {
+          "label": "Length",
+          "value": "0:00.408"
+        },
+        {
+          "label": "Frames",
+          "value": "12"
+        },
+        {
+          "label": "Frame rate",
+          "value": "30 a second"
+        },
+        {
+          "label": "Codec",
+          "value": "VP9"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_VP9",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "72 kbit/s"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Codec",
+          "value": "Opus"
+        },
+        {
+          "label": "Codec tag",
+          "value": "A_OPUS",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "82 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "48 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        },
+        {
+          "label": "Language",
+          "value": "eng"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {
+          "label": "Title",
+          "value": "Colour bars"
+        },
+        {
+          "label": "Artist",
+          "value": "Test signal"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "172 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf63.16.100"
+        },
+        {
+          "label": "Structure",
+          "value": "16 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 8729,
+              "SeekHead": {
+                "at": 48,
+                "size": 63
+              },
+              "Void": {
+                "at": 111,
+                "size": 98
+              },
+              "Info": {
+                "at": 209,
+                "size": 69,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.408"
+              },
+              "Tracks": {
+                "at": 278,
+                "size": 210,
+                "TrackEntry": {
+                  "at": 284,
+                  "size": 91,
+                  "Kind": "picture",
+                  "Codec": "V_VP9",
+                  "Number": 1,
+                  "UID": "7689389026046902154",
+                  "Language": "und",
+                  "Default duration (ns)": 33333333,
+                  "Video": {
+                    "at": 338,
+                    "size": 22,
+                    "Pixel width": 96,
+                    "Pixel height": 54,
+                    "Colour": {
+                      "at": 349,
+                      "size": 11,
+                      "Matrix coefficients": 1,
+                      "Range": 1
+                    }
+                  }
+                },
+                "TrackEntry 2": {
+                  "at": 375,
+                  "size": 113,
+                  "Kind": "sound",
+                  "Codec": "A_OPUS",
+                  "Number": 2,
+                  "UID": "801004649279530717",
+                  "Language": "eng",
+                  "Default duration (ns)": 20000000,
+                  "Audio": {
+                    "at": 443,
+                    "size": 19,
+                    "Channels": 1,
+                    "Bit depth": 16,
+                    "Sampling frequency (Hz)": "48000"
+                  }
+                }
+              },
+              "Tags": {
+                "at": 488,
+                "size": 250,
+                "Tag": {
+                  "at": 555,
+                  "size": 93,
+                  "Track UID": "7689389026046902154",
+                  "Duration": "0:00.400"
+                },
+                "Tag 2": {
+                  "at": 648,
+                  "size": 90,
+                  "Track UID": "801004649279530717",
+                  "Duration": "0:00.408"
+                },
+                "Tags": 3
+              },
+              "Cluster": {
+                "at": 738,
+                "size": 8004,
+                "Timestamp": 0,
+                "Blocks": 33
+              },
+              "Cues": {
+                "at": 8742,
+                "size": 23
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 408,
+    "frames": 12,
+    "frame_rate": [
+      1000000000,
+      33333333
+    ],
+    "sound": true
+  }
+}

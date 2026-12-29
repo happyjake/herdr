@@ -1,0 +1,180 @@
+{
+  "format": "webm",
+  "title": "WebM video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Uneven frame rate",
+          "value": "The frames come uneven, 8.33 to 25 a second, 18.18 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 18.18 out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "96 × 54"
+        },
+        {
+          "label": "Shape",
+          "value": "16:9"
+        },
+        {
+          "label": "Length",
+          "value": "0:00.480"
+        },
+        {
+          "label": "Frames",
+          "value": "9"
+        },
+        {
+          "label": "Frame rate",
+          "value": "uneven, 8.33 to 25 a second, 18.18 on average"
+        },
+        {
+          "label": "Codec",
+          "value": "VP9"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_VP9",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "55 kbit/s"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "63 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "13 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 3759,
+              "SeekHead": {
+                "at": 48,
+                "size": 63
+              },
+              "Void": {
+                "at": 111,
+                "size": 98
+              },
+              "Info": {
+                "at": 209,
+                "size": 37,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.480"
+              },
+              "Tracks": {
+                "at": 246,
+                "size": 92,
+                "TrackEntry": {
+                  "at": 251,
+                  "size": 87,
+                  "Kind": "picture",
+                  "Codec": "V_VP9",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 40000000,
+                  "Video": {
+                    "at": 305,
+                    "size": 18,
+                    "Pixel width": 96,
+                    "Pixel height": 54,
+                    "Colour": {
+                      "at": 316,
+                      "size": 7,
+                      "Range": 1
+                    }
+                  }
+                }
+              },
+              "Tags": {
+                "at": 338,
+                "size": 89,
+                "Tag": {
+                  "at": 343,
+                  "size": 84,
+                  "Track UID": 1,
+                  "Duration": "0:00.480"
+                },
+                "Tags": 1
+              },
+              "Cluster": {
+                "at": 427,
+                "size": 3346,
+                "Timestamp": 0,
+                "Blocks": 9
+              },
+              "Cues": {
+                "at": 3773,
+                "size": 22
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 480,
+    "frames": 9,
+    "frame_rate": [
+      200,
+      11
+    ],
+    "uneven": true,
+    "frame_times_us": [
+      0,
+      40000,
+      160000,
+      200000,
+      240000,
+      320000,
+      360000,
+      400000,
+      440000
+    ],
+    "sound": false
+  }
+}

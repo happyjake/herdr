@@ -1,0 +1,226 @@
+{
+  "format": "webm",
+  "title": "Matroska video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Matroska",
+          "value": "Phones do not play it.\nffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "96 × 64"
+        },
+        {
+          "label": "Shape",
+          "value": "3:2"
+        },
+        {
+          "label": "Length",
+          "value": "0:00.523"
+        },
+        {
+          "label": "Frames",
+          "value": "12"
+        },
+        {
+          "label": "Frame rate",
+          "value": "24 a second"
+        },
+        {
+          "label": "Codec",
+          "value": "H.264"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_MPEG4/ISO/AVC",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "83 kbit/s"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Codec",
+          "value": "AAC"
+        },
+        {
+          "label": "Codec tag",
+          "value": "A_AAC",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "64 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "32 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "matroska"
+        },
+        {
+          "label": "Bit rate",
+          "value": "159 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Created",
+          "value": "2024-01-02 03:04:05 UTC"
+        },
+        {
+          "label": "Structure",
+          "value": "16 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 40,
+              "DocType": "matroska"
+            },
+            "Segment": {
+              "at": 40,
+              "size": 10331,
+              "SeekHead": {
+                "at": 52,
+                "size": 69
+              },
+              "Void": {
+                "at": 121,
+                "size": 92
+              },
+              "Info": {
+                "at": 213,
+                "size": 54,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:00.523"
+              },
+              "Tracks": {
+                "at": 267,
+                "size": 249,
+                "TrackEntry": {
+                  "at": 279,
+                  "size": 145,
+                  "Kind": "picture",
+                  "Codec": "V_MPEG4/ISO/AVC",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 41666666,
+                  "Video": {
+                    "at": 343,
+                    "size": 18,
+                    "Pixel width": 96,
+                    "Pixel height": 64,
+                    "Colour": {
+                      "at": 354,
+                      "size": 7,
+                      "Range": 1
+                    }
+                  }
+                },
+                "TrackEntry 2": {
+                  "at": 424,
+                  "size": 92,
+                  "Kind": "sound",
+                  "Codec": "A_AAC",
+                  "Number": 2,
+                  "UID": 2,
+                  "Language": "und",
+                  "Default duration (ns)": 23219954,
+                  "Audio": {
+                    "at": 485,
+                    "size": 19,
+                    "Channels": 1,
+                    "Bit depth": 32,
+                    "Sampling frequency (Hz)": "44100"
+                  }
+                }
+              },
+              "Tags": {
+                "at": 516,
+                "size": 170,
+                "Tag": {
+                  "at": 528,
+                  "size": 81,
+                  "Track UID": 1,
+                  "Duration": "0:00.500"
+                },
+                "Tag 2": {
+                  "at": 609,
+                  "size": 77,
+                  "Track UID": 2,
+                  "Duration": "0:00.523"
+                },
+                "Tags": 2
+              },
+              "Cluster": {
+                "at": 686,
+                "size": 9657,
+                "Timestamp": 0,
+                "Blocks": 35
+              },
+              "Cues": {
+                "at": 10343,
+                "size": 28
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "duration_ms": 523,
+    "frames": 12,
+    "frame_rate": [
+      500000000,
+      20833333
+    ],
+    "sound": true
+  }
+}
