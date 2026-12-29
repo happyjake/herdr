@@ -1005,7 +1005,9 @@ fn pane_authority_disables_external_git_filters_including_includes() {
     let config = root.with_file_name("drivers");
     let witness = root.join(".git/converted");
     fs::write(root.join(".gitattributes"), "*.txt filter=copy.test\n").unwrap();
-    fs::write(root.join("base.txt"), "more lines\n").unwrap();
+    // A change of the same size makes Git compare contents. With another
+    // size its own status need not start a filter at all.
+    fs::write(root.join("base.txt"), "replaced\n").unwrap();
     fs::write(
         &config,
         "[filter \"copy.test\"]\n clean = echo used >> .git/converted && cat\n smudge = echo used >> .git/converted && cat\n required = true\n",
@@ -1025,7 +1027,7 @@ fn pane_authority_disables_external_git_filters_including_includes() {
     assert!(open(&f, &pane, &row["id"])["result"]["patch"].is_string());
     assert!(!witness.exists(), "filter ran during the lane read");
     fs::write(&config,"[filter \"copy.test\"]\n process = echo used >> .git/converted && false\n required = true\n").unwrap();
-    fs::write(root.join("base.txt"), "different file contents\n").unwrap();
+    fs::write(root.join("base.txt"), "modified\n").unwrap();
     let _ = git_command(&root)
         .args(["status", "--porcelain"])
         .output()
