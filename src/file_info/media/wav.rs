@@ -375,7 +375,9 @@ fn list(
             b"IART" => Some("Artist"),
             b"ICRD" => Some("Date"),
             b"ICMT" => Some("Comment"),
-            b"ITRK" => Some("Track"),
+            b"ITRK" | b"IPRT" if !media.tags.iter().any(|(label, _)| label == "Track") => {
+                Some("Track")
+            }
             _ => None,
         } {
             let bytes = source.bytes(start, len.min(MAX_TEXT))?;
@@ -521,6 +523,44 @@ mod tests {
                 tags["rows"][0],
                 serde_json::json!({"label": "Track", "value": "3/10"})
             );
+        }
+    }
+
+    #[test]
+    fn wav_info_uses_the_first_track_number_across_both_tags() {
+        for (first, second) in [
+            (b"IPRT", None),
+            (b"IPRT", Some(b"ITRK")),
+            (b"ITRK", Some(b"IPRT")),
+        ] {
+            let mut bytes =
+                b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0"
+                    .to_vec();
+            let mut info = b"INFO".to_vec();
+            for (tag, track) in [(Some(first), b"3/10"), (second, b"7/10")] {
+                if let Some(tag) = tag {
+                    info.extend(tag);
+                    info.extend(4u32.to_le_bytes());
+                    info.extend(track);
+                }
+            }
+            bytes.extend(b"LIST");
+            bytes.extend((info.len() as u32).to_le_bytes());
+            bytes.extend(info);
+            bytes.extend(b"data\0\0\0\0");
+            let size = bytes.len() as u32 - 8;
+            bytes[4..8].copy_from_slice(&size.to_le_bytes());
+            let reply = inspect(bytes);
+            let tracks: Vec<_> = reply["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|part| part["title"] == "Tags")
+                .flat_map(|part| part["rows"].as_array().unwrap())
+                .filter(|row| row["label"] == "Track")
+                .map(|row| row["value"].as_str().unwrap())
+                .collect();
+            assert_eq!(tracks, ["3/10"]);
         }
     }
 }
