@@ -277,6 +277,7 @@ impl Track {
 pub(super) struct Problem {
     label: String,
     why: String,
+    /// What follows the input in the command that mends it.
     fix: Option<String>,
 }
 
@@ -290,7 +291,7 @@ impl Problem {
             ("mp4", "")
         };
         (
-            format!("ffmpeg -i in.{extension} {COPY_TRACKS}{data} -c copy -write_tmcd 0"),
+            format!("{COPY_TRACKS}{data} -c copy -write_tmcd 0"),
             extension,
         )
     }
@@ -325,10 +326,7 @@ impl Problem {
         Self {
             label: "Uneven frame rate".into(),
             why: format!("The frame rate is {}.", rate.words()),
-            fix: Some(format!(
-                "ffmpeg -i in.mp4 -fps_mode cfr -r {} out.mp4",
-                rate.usual()
-            )),
+            fix: Some(format!("-fps_mode cfr -r {} out.mp4", rate.usual())),
         }
     }
 
@@ -338,7 +336,7 @@ impl Problem {
         Self {
             label: format!("{} pixels", pixels.words()),
             why: format!("Phones and Safari play {codec} only in 4:2:0 with {depth} bits."),
-            fix: Some("ffmpeg -i in.mp4 -pix_fmt yuv420p out.mp4".into()),
+            fix: Some("-pix_fmt yuv420p out.mp4".into()),
         }
     }
 
@@ -355,7 +353,7 @@ impl Problem {
                 _ => "Phones do not play it.",
             }
             .into(),
-            fix: Some("ffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4".into()),
+            fix: Some("-pix_fmt yuv420p -movflags +faststart out.mp4".into()),
         }
     }
 
@@ -368,9 +366,10 @@ impl Problem {
         }
     }
 
-    fn row(self) -> InfoRow {
+    /// The row of a problem in a file that is usually named `in.{extension}`.
+    fn row(self, extension: &str) -> InfoRow {
         let value = match self.fix {
-            Some(fix) => format!("{}\n{fix}", self.why),
+            Some(fix) => format!("{}\nffmpeg -i in.{extension} {fix}", self.why),
             None => self.why,
         };
         InfoRow::new(self.label, value)
@@ -429,8 +428,18 @@ impl Media {
         let facts = self.facts(length);
         let mut parts = Vec::new();
         if !self.problems.is_empty() {
+            let extension = match self.title.split(' ').next() {
+                Some("QuickTime") => "mov",
+                Some("Matroska") => "mkv",
+                Some("WebM") => "webm",
+                Some("Ogg") => "ogg",
+                _ => "mp4",
+            };
             let rows = std::mem::take(&mut self.problems);
-            parts.push(rows_part("Problems", rows.into_iter().map(Problem::row)));
+            parts.push(rows_part(
+                "Problems",
+                rows.into_iter().map(|problem| problem.row(extension)),
+            ));
         }
         let video = self.first(|kind| matches!(kind, Kind::Video(_)));
         let sound = self.first(|kind| matches!(kind, Kind::Sound(_)));
