@@ -80,7 +80,6 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         }
         let mut indexed_past_end = movie.tracks.iter().any(|track| track.past_end);
         if fragmented {
-            media.length = None;
             indexed_past_end |=
                 movie
                     .fragments
@@ -111,20 +110,6 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         }
     }
 
-    if !fragmented {
-        let playable = movie
-            .tracks
-            .iter()
-            .filter(|track| !matches!(track.track.kind, Kind::Other(_)))
-            .try_fold(0, |end, track| Some(end.max(track.playback_limit?)));
-        if let (Some(playable), Some(length)) = (playable, media.length) {
-            // The header itself can round up by a tick.
-            let tick = 1_000_000_000_u64.div_ceil(u64::from(length.per_second));
-            if timing::time_ns(length).is_some_and(|end| end > playable.saturating_add(tick)) {
-                media.length = timing::ns_time(playable);
-            }
-        }
-    }
     let last = movie
         .tracks
         .iter()
@@ -132,7 +117,17 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             let Kind::Video(picture) = &track.track.kind else {
                 return None;
             };
-            picture.shown.as_ref()?.last_ns()
+            let shown = picture.shown.as_ref()?;
+            let last = shown.last_ns()?;
+            // Without an edit, a reordered last picture can carry a gap
+            // between earlier decode times. The final decode interval is
+            // the closing frame interval when the header gives no usable end.
+            let end = track
+                .final_decode_interval
+                .and_then(timing::time_ns)
+                .and_then(|interval| last.checked_add(interval))
+                .or_else(|| shown.end_ns());
+            Some((last, end))
         })
         .max();
     let length = media.length.or_else(|| {
@@ -142,10 +137,21 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             .filter_map(|track| track.track.length)
             .max_by_key(|length| length.milliseconds())
     });
-    if let (Some(last), Some(length)) = (last, length) {
-        let last_ms = last.div_ceil(1_000_000);
-        if length.milliseconds() < last_ms {
-            media.length = Time::new(last_ms, 1000);
+    if let (Some((last, end)), Some(length)) = (last, length.and_then(timing::time_ns)) {
+        if length <= last {
+            media.length = end.and_then(timing::ns_time);
+            if media.length.is_none() {
+                for track in &mut movie.tracks {
+                    if track
+                        .track
+                        .length
+                        .and_then(timing::time_ns)
+                        .is_some_and(|end| end <= last)
+                    {
+                        track.track.length = None;
+                    }
+                }
+            }
         }
     }
 

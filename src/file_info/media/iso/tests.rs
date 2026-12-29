@@ -145,6 +145,61 @@ fn a_quicktime_file_with_only_sound_says_so() {
     assert_eq!(found.title, "QuickTime sound");
 }
 
+fn picture_with_length(
+    clock: u32,
+    declared: u32,
+    runs: &[(u32, u32)],
+    offsets: &[u8],
+    edits: &[u8],
+) -> FormatInfo {
+    let samples: u32 = runs.iter().map(|&(count, _)| count).sum();
+    let decoded = runs.iter().map(|&(count, step)| count * step).sum();
+    let video = |at| {
+        let tables = [packet_table(runs, at), offsets.to_vec()].concat();
+        track(1, b"vide", decoded, &tables, edits)
+    };
+    let offset = movie(b"isom", declared, &video(0), None).len() as u32 + 8;
+    let mut bytes = movie(b"isom", declared, &video(offset), Some(samples as usize));
+    for tag in [b"mvhd", b"mdhd"] {
+        let at = bytes.windows(4).position(|word| word == tag).unwrap();
+        bytes[at + 16..at + 20].copy_from_slice(&clock.to_be_bytes());
+    }
+    info(bytes)
+}
+
+#[test]
+fn the_declared_length_can_hold_the_last_picture() {
+    let edits = atom(b"edts", &atom(b"elst", &words(&[0, 1, 5465, 0, 1 << 16])));
+    let found = picture_with_length(600, 5465, &[(263, 20), (1, 10)], &[], &edits);
+    assert_eq!(found.media.unwrap().duration_ms, Some(9108));
+
+    let found = picture_with_length(1000, 1534, &[(42, 34), (2, 36), (1, 16)], &[], &[]);
+    let wire = found.media.unwrap();
+    assert_eq!(wire.frames, Some(45));
+    assert_eq!(wire.duration_ms, Some(1534));
+}
+
+#[test]
+fn a_short_declared_length_reaches_the_end_of_the_last_picture() {
+    let offsets = atom(
+        b"ctts",
+        &words(&[0, 6, 1, 200, 1, 600, 2, 100, 1, 700, 1, 100, 1, 200]),
+    );
+    for declared in [1000, 1100] {
+        let found = picture_with_length(
+            1000,
+            declared,
+            &[(4, 100), (1, 300), (2, 100)],
+            &offsets,
+            &[],
+        );
+        let wire = found.media.unwrap();
+        assert_eq!(wire.frame_times_us.last(), Some(&1_100_000));
+        assert_eq!(wire.duration_ms, Some(1200));
+        assert_eq!(wire.frame_rate, Some([35, 6]));
+    }
+}
+
 #[test]
 fn the_wire_includes_exactly_five_thousand_uneven_times() {
     for count in [5000, 5001] {

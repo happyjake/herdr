@@ -55,6 +55,14 @@ impl Tables {
         self.decode.as_ref().map(|decode| decode.ticks)
     }
 
+    pub(super) fn final_decode_delta(&self) -> Option<u32> {
+        let decode = self.decode.as_ref()?;
+        if decode.frames > MAX_STARTS as u64 {
+            return None;
+        }
+        decode.runs.last().map(|&(_, delta)| delta)
+    }
+
     pub(super) fn samples(&self, reader: &mut Reader<'_>) -> Option<Vec<Sample>> {
         let decode = self.decode.as_ref()?;
         if decode.frames > MAX_STARTS as u64
@@ -280,35 +288,6 @@ pub(super) fn ns_time(ns: u64) -> Option<Time> {
 
 pub(super) fn time_ns(time: Time) -> Option<u64> {
     nanos(i128::from(time.ticks), i128::from(time.per_second))
-}
-
-/// The playback clock can finish before the movie header's rounded length.
-/// An ordinary edit can cut its media or add a leading delay. More elaborate
-/// lists have their own playback clock, given by their segment durations.
-pub(super) fn playback_limit(
-    decode_ticks: u64,
-    scale: u32,
-    movie_scale: u32,
-    edits: Option<&Edits>,
-) -> Option<u64> {
-    let decoded = nanos(i128::from(decode_ticks), i128::from(scale))?;
-    let Some(edits) = edits.filter(|edits| !edits.entries.is_empty()) else {
-        return Some(decoded);
-    };
-    let length = time_ns(edits.length(movie_scale)?)?;
-    let (last, leading) = edits.entries.split_last()?;
-    if last.media_start >= 0
-        && last.speed == 65_536
-        && leading.iter().all(|edit| edit.media_start == -1)
-    {
-        let lead = nanos(
-            i128::from(edits.duration - last.duration),
-            i128::from(movie_scale),
-        )?;
-        Some(length.min(decoded.checked_add(lead)?))
-    } else {
-        Some(length)
-    }
 }
 
 fn nanos(ticks: i128, scale: i128) -> Option<u64> {
