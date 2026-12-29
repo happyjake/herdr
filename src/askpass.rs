@@ -360,6 +360,13 @@ impl ReplyReader {
         self.read_line(call, timeout)?.ok_or(Failure::Unavailable)
     }
 
+    fn clear(&mut self) {
+        wipe(&mut self.bytes[..self.end]);
+        self.next = 0;
+        self.scanned = 0;
+        self.end = 0;
+    }
+
     fn read_line(&mut self, call: &Call, timeout: Failure) -> Result<Option<&[u8]>, Failure> {
         loop {
             if !call.caller_live() {
@@ -545,7 +552,8 @@ pub(crate) fn open_password_request<'a>(
 }
 
 impl PasswordRequest<'_> {
-    /// Read a complete ending if available. Stop polling after an end or error.
+    /// Read a complete ending if available. Drop the handle after an end or
+    /// error to close the connection.
     // Reserved for commands that also drive a child process.
     #[allow(dead_code)]
     pub(crate) fn poll(&mut self) -> Result<Option<RequestEnd>, Failure> {
@@ -574,14 +582,20 @@ impl PasswordRequest<'_> {
             return Ok(None);
         };
         self.ended = true;
+        let outcome = Self::decode_end(line, self.call, &self.opened.request_id);
+        self.reader.clear();
+        outcome.map(Some)
+    }
+
+    fn decode_end(line: &[u8], call: &Call, request_id: &str) -> Result<RequestEnd, Failure> {
         let ended: Ended<'_> = serde_json::from_slice::<Reply<_>>(line)?.result()?;
         if ended.kind != "password_request_ended"
-            || ended.request_id != self.opened.request_id
-            || !self.call.caller_live()
+            || ended.request_id != request_id
+            || !call.caller_live()
         {
             return Err(Failure::Unavailable);
         }
-        if self.call.remaining()?.is_zero() {
+        if call.remaining()?.is_zero() {
             return Err(Failure::Expired);
         }
         let outcome = match (ended.outcome.as_str(), ended.password) {
@@ -594,7 +608,7 @@ impl PasswordRequest<'_> {
             ("server_ended", None) => RequestEnd::ServerEnded,
             _ => return Err(Failure::Unavailable),
         };
-        Ok(Some(outcome))
+        Ok(outcome)
     }
 }
 
@@ -619,6 +633,39 @@ mod tests {
             call.remaining_at(started + Duration::from_secs(110)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn polling_an_answer_wipes_the_reply_while_the_handle_is_open() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let call = Call::start(None).unwrap();
+        let mut request = PasswordRequest {
+            call: &call,
+            reader: ReplyReader::new(crate::ipc::LocalStream::UdSocket(stream.into())),
+            opened: Opened {
+                kind: "password_request_opened".into(),
+                request_id: "pr_fixture".into(),
+                seconds: 600,
+            },
+            limit: "10 minutes",
+            ended: false,
+        };
+        let marker = marker_password();
+        writeln!(
+            peer,
+            "{}",
+            serde_json::json!({"id": REQUEST_ID, "result": {
+                "type": "password_request_ended", "request_id": "pr_fixture",
+                "outcome": "answered", "password": marker,
+            }})
+        )
+        .unwrap();
+
+        let Some(RequestEnd::Answered(password)) = request.poll().unwrap() else {
+            panic!("missing password answer");
+        };
+        assert!(password.bytes() == marker.as_bytes());
+        assert!(request.reader.bytes.iter().all(|&byte| byte == 0));
     }
 
     #[test]
