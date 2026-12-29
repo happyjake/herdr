@@ -261,3 +261,36 @@ fn a_late_fragment_has_a_timeline_end_and_an_independent_coded_bitrate() {
         assert_eq!(wire.frames, Some(10));
     }
 }
+
+#[test]
+fn hevc_pixel_warning_distinguishes_main_10_from_high_chroma() {
+    for (chroma, depth, warned) in [(1, 0, false), (1, 2, false), (2, 0, true), (3, 2, true)] {
+        let mut config = [0; 23];
+        config[0] = 1;
+        config[1] = if chroma > 1 {
+            4
+        } else if depth > 0 {
+            2
+        } else {
+            1
+        };
+        config[12] = 30;
+        config[16] = chroma;
+        config[17] = depth;
+        config[18] = depth;
+        let entry = atom(b"hvc1", &[vec![0; 78], atom(b"hvcC", &config)].concat());
+        let table = atom(b"stsd", &[words(&[0, 1]), entry].concat());
+        let video = track(1, b"vide", 1000, &table, &[]);
+        let found = info(movie(b"isom", 1000, &video, None));
+        let warning = found.parts.iter().find_map(|part| match part {
+            InfoPart::Rows { title, rows } if title.as_deref() == Some("Problems") => {
+                rows.iter().find(|row| row.label.ends_with(" pixels"))
+            }
+            _ => None,
+        });
+        assert_eq!(warning.is_some(), warned, "chroma {chroma}, depth {depth}");
+        if let Some(warning) = warning {
+            assert!(warning.value.contains("8 or 10 bits"));
+        }
+    }
+}

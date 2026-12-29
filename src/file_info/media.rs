@@ -323,9 +323,10 @@ impl Problem {
 
     /// A pixel format of H.264 that phones have no decoder for.
     pub(super) fn refused_pixels(codec: &str, pixels: Pixels) -> Self {
+        let depth = if codec == "HEVC" { "8 or 10" } else { "8" };
         Self {
             label: format!("{} pixels", pixels.words()),
-            why: format!("Phones and Safari play {codec} only in 4:2:0 with 8 bits."),
+            why: format!("Phones and Safari play {codec} only in 4:2:0 with {depth} bits."),
             fix: Some("ffmpeg -i in.mp4 -pix_fmt yuv420p out.mp4".into()),
         }
     }

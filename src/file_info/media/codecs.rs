@@ -507,7 +507,9 @@ pub(super) fn vp(name: &str, tag: &str, config: &[u8]) -> Codec {
     if !matches!(depth, 8 | 10 | 12) || chroma > 3 {
         return codec;
     }
-    codec.rfc6381 = Some(format!("{word}.{profile:02}.{level:02}.{depth:02}.{chroma:02}.{primaries:02}.{transfer:02}.{matrix:02}.{full:02}"));
+    if level != 0 {
+        codec.rfc6381 = Some(format!("{word}.{profile:02}.{level:02}.{depth:02}.{chroma:02}.{primaries:02}.{transfer:02}.{matrix:02}.{full:02}"));
+    }
     codec.profile = Some(if level == 0 {
         format!("Profile {profile}")
     } else {
@@ -781,6 +783,14 @@ impl<'a> Bits<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unspecified_vp_level_has_no_codec_word() {
+        let codec = vp("VP9", "vp09", &[0, 0, 0x82, 1, 1, 1, 0, 0]);
+        assert_eq!(codec.rfc6381, None);
+        assert_eq!(codec.profile.as_deref(), Some("Profile 0"));
+        assert_eq!(codec.pixels, pixels(1, 8));
+    }
 
     #[test]
     fn hevc_reverses_compatibility_bits_and_keeps_significant_constraints() {

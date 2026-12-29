@@ -153,11 +153,11 @@ impl MovieTrack {
         };
         let name = track.codec.name.as_str();
         let tag = track.codec.tag.as_deref();
-        if let Some(pixels) = track
-            .codec
-            .pixels
-            .filter(|pixels| name == "H.264" && (pixels.chroma != "4:2:0" || pixels.bits != 8))
-        {
+        if let Some(pixels) = track.codec.pixels.filter(|pixels| match name {
+            "H.264" => pixels.chroma != "4:2:0" || pixels.bits != 8,
+            "HEVC" => pixels.chroma != "4:2:0" || !matches!(pixels.bits, 8 | 10),
+            _ => false,
+        }) {
             problems.push(Problem::refused_pixels(name, pixels));
         }
         if let Some(rate) = picture
