@@ -1958,7 +1958,7 @@ impl App {
             pictures: pictures.map(|pictures| pictures.entries),
         };
         if let Some(capture) = &params.named_files_capture {
-            let reach = self.capture_pane_reach(ws_idx, pane_id);
+            let reach = self.capture_pane_reach(ws_idx, pane_id, params.named_files);
             let session = (params.named_files && params.prompt_pictures)
                 .then(|| self.written_session(pane_id));
             let table = self.named_file_panes.entry(pane_id).or_default();
@@ -1993,7 +1993,7 @@ impl App {
             Ok(target) => target,
             Err(response) => return response,
         };
-        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id);
+        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id, true);
         let written = self.capture_written_family(target.pane_id, &reach.family);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
         capture.record(reach, table, written);
@@ -2014,7 +2014,7 @@ impl App {
             table
                 .and_then(|table| table.lookup_for_open(file))
                 .map(|file| {
-                    file.with_reach(self.capture_pane_reach(target.ws_idx, target.pane_id))
+                    file.with_reach(self.capture_pane_reach(target.ws_idx, target.pane_id, true))
                 }),
         )
     }
@@ -2029,7 +2029,7 @@ impl App {
             Ok(target) => target,
             Err(response) => return response,
         };
-        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id);
+        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id, true);
         let written = self.capture_written_family(target.pane_id, &reach.family);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
         capture.record(reach, table, written);
@@ -2082,6 +2082,7 @@ impl App {
         &self,
         workspace: usize,
         pane: crate::layout::PaneId,
+        include_family: bool,
     ) -> crate::api::named_files::PaneReach {
         let terminal = self.state.workspaces[workspace].terminal_id(pane);
         let cwd = terminal
@@ -2093,7 +2094,11 @@ impl App {
         crate::api::named_files::PaneReach::new(
             probe,
             cwd,
-            self.capture_work_family(workspace, pane),
+            if include_family {
+                self.capture_work_family(workspace, pane)
+            } else {
+                Vec::new()
+            },
         )
     }
 
@@ -2156,6 +2161,7 @@ impl App {
                         .get(terminal_id)
                         .map(|runtime| runtime.folder_probe()),
                     cwd: terminal.cwd.clone(),
+                    live: Default::default(),
                     order: id.raw(),
                 });
             }

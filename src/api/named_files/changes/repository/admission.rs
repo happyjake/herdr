@@ -5,7 +5,7 @@
 //! enclosing project and core.worktree must point back. Object stores and
 //! other Git pointers never grant roots. Home and drive roots never qualify.
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::super::named_commits::setting_at;
 use super::{
@@ -55,23 +55,97 @@ impl From<DiscoveryError> for Why {
     }
 }
 
-// A normal in-area checkout adds nothing. The directory stamps cover
-// ownership, the marker and the appearance of any pointer needing a walk.
+// Cache only the conclusion that the server area already covers a
+// checkout. Never cache a grant to a place outside it. Metadata changes to
+// the checkout, the administration records or the object store end a hit.
 #[derive(Debug, Default)]
 pub(in crate::api::named_files) struct Ordinary {
     generation: u64,
-    roots: HashMap<PathBuf, [named_file::Facts; 4]>,
+    roots: HashMap<PathBuf, Arc<Observed>>,
+    paths: usize,
 }
 
-fn stamps(root: &Path) -> Option<[named_file::Facts; 4]> {
-    let stamp = |path: &Path| named_file::directory_facts(path).ok();
-    let git = root.join(".git");
-    Some([
-        stamp(root)?,
-        stamp(&git)?,
-        stamp(&git.join("objects"))?,
-        stamp(&git.join("objects/info"))?,
-    ])
+#[derive(Debug, Default)]
+struct Observed {
+    directories: Vec<(PathBuf, named_file::Facts)>,
+    files: Vec<(PathBuf, named_file::Facts)>,
+}
+
+impl Observed {
+    fn directory(&mut self, path: &Path) -> Option<()> {
+        self.directories
+            .push((path.to_owned(), named_file::directory_facts(path).ok()?));
+        Some(())
+    }
+
+    fn file(&mut self, path: &Path) -> Option<()> {
+        self.files
+            .push((path.to_owned(), named_file::inspect(path).ok()?));
+        Some(())
+    }
+
+    fn current(&self) -> bool {
+        self.directories
+            .iter()
+            .all(|(path, stamp)| named_file::directory_facts(path).ok().as_ref() == Some(stamp))
+            && self
+                .files
+                .iter()
+                .all(|(path, stamp)| named_file::inspect(path).ok().as_ref() == Some(stamp))
+    }
+
+    fn observe(root: &Path, policy: &Policy) -> Option<Self> {
+        let mut seen = Self::default();
+        seen.directory(root)?;
+        let mut git = root.join(".git");
+        if git.symlink_metadata().ok()?.is_file() {
+            seen.file(&git)?;
+            let admin = pointer(&git, true).ok()?;
+            if !policy.in_area(&admin)
+                || policy.private_folder(&admin)
+                || !admin.parent()?.ends_with("worktrees")
+            {
+                return None;
+            }
+            seen.directory(&admin)?;
+            seen.file(&admin.join("commondir"))?;
+            if present(&admin.join("config.worktree")).ok()? {
+                return None;
+            }
+            git = pointer(&admin.join("commondir"), false).ok()?;
+            if !git.ends_with(".git") || !policy.in_area(&git) {
+                return None;
+            }
+            seen.directory(git.parent()?)?;
+        }
+        seen.directory(&git)?;
+        seen.directory(&git.join("objects"))?;
+        seen.directory(&git.join("objects/info"))?;
+        if present(&git.join("commondir")).ok()?
+            || present(&git.join("objects/info/alternates")).ok()?
+        {
+            return None;
+        }
+        let linked = git.join("worktrees");
+        if present(&linked).ok()? {
+            seen.directory(&linked)?;
+            for name in named_file::CheckedDirectory::open(&linked)
+                .ok()?
+                .names()
+                .ok()?
+                .take(256)
+            {
+                let record = linked.join(name).join("gitdir");
+                seen.file(&record)?;
+                // A backlink can be repaired without changing this record.
+                // Never cache a miss for a sibling outside the server area.
+                if !policy.in_area(&pointer(&record, false).ok()?) {
+                    return None;
+                }
+            }
+        }
+        Some(seen)
+    }
 }
 
 fn owner(paths: &[&Path]) -> Result<(), Why> {
@@ -161,20 +235,26 @@ fn linked(root: &Path, admin: &Path, common: &Path) -> Result<(), Why> {
 }
 
 fn module_parent(root: &Path, dir: &Path) -> Result<PathBuf, Why> {
-    let project = dir
-        .ancestors()
-        .skip(1)
-        .find(|path| path.ends_with(".git/modules"))
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .ok_or(GitElsewhere)?;
-    if root == project
-        || !root.starts_with(project)
+    let mut parents = root.ancestors().skip(1);
+    let (project, marker) = loop {
+        let parent = parents.next().ok_or(GitElsewhere)?;
+        let marker = parent.join(".git");
+        if present(&marker)? {
+            break (parent, marker);
+        }
+    };
+    let storage = if marker.symlink_metadata()?.is_file() {
+        pointer(&marker, true)?
+    } else {
+        marker
+    };
+    if !dir.starts_with(storage.join("modules"))
         || configured(dir, "config")?.as_deref() != Some(root)
         || configured(dir, "config.worktree")?.is_some_and(|path| path != root)
     {
         return Err(GitElsewhere);
     }
+    owner(&[dir])?;
     Ok(project.to_owned())
 }
 
@@ -191,7 +271,8 @@ pub(super) fn check_layout(
         check_common(root, common, policy)
     } else {
         let parent = module_parent(root, dir)?;
-        check_common(&parent, &parent.join(".git"), policy)
+        policy.judge_place(&parent).map_err(|_| GitElsewhere)?;
+        eligible(&parent, policy)
     }
 }
 
@@ -207,47 +288,70 @@ fn checked(root: &Path, policy: &Policy, roots: &[PathBuf]) -> Result<Repository
 }
 
 fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
-    let marker = root.join(".git");
-    eligible(root, policy)?;
-    owner(&[&marker])?;
-    let meta = marker.symlink_metadata()?;
-    let mut roots = Vec::new();
-    if !policy.in_area(root) {
-        roots.push(root.to_owned());
-    }
-    let mut main = root.to_owned();
-    if meta.is_file() {
+    // Modules may be nested, including in a linked worktree. Each step
+    // climbs to a strictly enclosing checkout with its own checked layout.
+    let mut modules = Vec::new();
+    let mut top = root.to_owned();
+    let main = loop {
+        eligible(&top, policy)?;
+        let marker = top.join(".git");
+        owner(&[&marker])?;
+        let meta = marker.symlink_metadata()?;
+        if meta.is_dir() {
+            if !policy.in_area(&top) && present(&marker.join("commondir"))? {
+                return Err(GitElsewhere);
+            }
+            break top.clone();
+        }
+        if !meta.is_file() {
+            return Err(GitElsewhere);
+        }
         let dir = pointer(&marker, true)?;
         if policy.private_folder(&dir) {
             return Err(GitElsewhere);
         }
-        if present(&dir.join("commondir"))? {
+        let listed = policy.in_area(&top) && policy.in_area(&dir);
+        if dir
+            .parent()
+            .is_some_and(|parent| parent.ends_with("worktrees"))
+        {
             let common = pointer(&dir.join("commondir"), false)?;
             if common.ends_with(".git") {
-                linked(root, &dir, &common)?;
-                main = common.parent().ok_or(GitElsewhere)?.to_owned();
-                check_common(&main, &common, policy)?;
-            } else if !policy.in_area(&common) || !policy.in_area(root) {
-                return Err(GitElsewhere);
+                linked(&top, &dir, &common)?;
+                let main = common.parent().ok_or(GitElsewhere)?;
+                check_common(main, &common, policy)?;
+                break main.to_owned();
             }
-        } else if !policy.in_area(&dir) || !policy.in_area(root) {
-            main = module_parent(root, &dir)?;
-            check_common(&main, &main.join(".git"), policy)?;
         }
-        if main != root && !policy.in_area(&main) {
-            roots.push(main.clone());
+        // Preserve separate storage and bare repositories already allowed
+        // by the server. Neither is evidence for adding another root.
+        if listed {
+            break top.clone();
         }
-    } else if !meta.is_dir() {
-        return Err(GitElsewhere);
-    } else if !policy.in_area(root) && present(&marker.join("commondir"))? {
-        return Err(GitElsewhere);
+        let parent = module_parent(&top, &dir)?;
+        modules.push(top);
+        top = parent;
+    };
+    let mut roots = Vec::new();
+    if !policy.in_area(&top) {
+        roots.push(top.clone());
     }
-    let repo = checked(root, policy, &roots)?;
-    let common = if main != root {
-        checked(&main, policy, &roots)?.common_dir
+    if main != top && !policy.in_area(&main) {
+        roots.push(main.clone());
+    }
+    let repo = checked(&top, policy, &roots)?;
+    let common = if main != top {
+        let main_repo = checked(&main, policy, &roots)?;
+        if repo.common_dir != main_repo.common_dir {
+            return Err(GitElsewhere);
+        }
+        main_repo.common_dir
     } else {
         repo.common_dir
     };
+    for module in modules.iter().rev() {
+        checked(module, policy, &roots)?;
+    }
     if common != main.join(".git") {
         return Ok(roots);
     }
@@ -259,7 +363,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Vec<PathBuf>, Why> {
     for name in folder.names()?.take(256) {
         let admin = entries.join(name);
         let Ok(side) = reverse(&admin) else { continue };
-        if side == root
+        if side == top
             || policy.in_area(&side)
             || eligible(&side, policy).is_err()
             || linked(&side, &admin, &common).is_err()
@@ -282,27 +386,34 @@ pub(in crate::api::named_files) fn project(
     generation: u64,
     ordinary: &Mutex<Ordinary>,
 ) -> Result<Vec<PathBuf>, Why> {
-    let before = policy.in_area(root).then(|| stamps(root)).flatten();
-    if let Some(stamps) = before {
-        let cache = ordinary.lock().unwrap_or_else(PoisonError::into_inner);
-        if generation == cache.generation && cache.roots.get(root) == Some(&stamps) {
-            return Ok(Vec::new());
-        }
+    if !policy.in_area(root) {
+        return project_roots(root, policy);
     }
+    let held = {
+        let cache = ordinary.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .roots
+            .get(root)
+            .filter(|_| cache.generation == generation)
+            .cloned()
+    };
+    if held.is_some_and(|seen| seen.current()) {
+        return Ok(Vec::new());
+    }
+    eligible(root, policy)?;
+    let before = Observed::observe(root, policy);
     let roots = project_roots(root, policy)?;
-    if let Some(before) = before {
-        if roots.is_empty()
-            && !present(&root.join(".git/worktrees"))?
-            && !present(&root.join(".git/commondir"))?
-            && !present(&root.join(".git/objects/info/alternates"))?
-            && stamps(root) == Some(before)
-        {
-            let mut cache = ordinary.lock().unwrap_or_else(PoisonError::into_inner);
-            if cache.generation != generation || cache.roots.len() >= 256 {
-                cache.roots.clear();
-                cache.generation = generation;
-            }
-            cache.roots.insert(root.to_owned(), before);
+    if let Some(before) = before.filter(|seen| roots.is_empty() && seen.current()) {
+        let paths = before.directories.len() + before.files.len();
+        let mut cache = ordinary.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != generation || cache.paths + paths > 1024 {
+            cache.roots.clear();
+            cache.paths = 0;
+            cache.generation = generation;
+        }
+        cache.paths += paths;
+        if let Some(old) = cache.roots.insert(root.to_owned(), Arc::new(before)) {
+            cache.paths -= old.directories.len() + old.files.len();
         }
     }
     Ok(roots)

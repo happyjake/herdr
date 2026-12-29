@@ -76,14 +76,22 @@ pub(crate) struct FamilyPane {
     pub(crate) pane: crate::api::schema::WorkPane,
     pub(crate) probe: Option<PaneProcessProbe>,
     pub(crate) cwd: PathBuf,
+    pub(crate) live: OnceLock<Option<PathBuf>>,
     pub(crate) order: u32,
 }
 
-fn working_folder(probe: Option<&PaneProcessProbe>, cwd: Option<&Path>) -> Option<PathBuf> {
-    probe
-        .and_then(PaneProcessProbe::working_folder)
-        .or_else(|| cwd.map(Path::to_path_buf))
-        .and_then(|folder| folder.canonicalize().ok())
+impl FamilyPane {
+    pub(super) fn live_folder(&self) -> Option<&Path> {
+        self.live
+            .get_or_init(|| self.probe.as_ref()?.working_folder()?.canonicalize().ok())
+            .as_deref()
+    }
+
+    fn working_folder(&self) -> Option<PathBuf> {
+        self.live_folder()
+            .map(Path::to_owned)
+            .or_else(|| self.cwd.canonicalize().ok())
+    }
 }
 
 pub(super) fn read_issue_base(
@@ -141,7 +149,7 @@ impl Context {
 
     /// The pane's working folder, canonical.
     fn working_folder(&self) -> Option<PathBuf> {
-        self.reach.working_folder()?.canonicalize().ok()
+        self.reach.canonical_folder().map(Path::to_owned)
     }
 
     fn is_own_checkout(&self, repo: &Repository, policy: &policy::Policy) -> bool {

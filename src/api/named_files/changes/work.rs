@@ -360,7 +360,7 @@ fn resolve_family(
             }
             let resolved = (|| {
                 let policy = &listing.policy.get()?.policy;
-                let cwd = super::working_folder(pane.probe.as_ref(), Some(&pane.cwd))?;
+                let cwd = pane.working_folder()?;
                 let repo = Repository::discover(&cwd, policy).ok()?;
                 let repo = checkouts::may_give(&repo.root, policy).ok()?;
                 Some((repo, pane))

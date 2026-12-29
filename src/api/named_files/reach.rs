@@ -3,7 +3,7 @@
 pub(super) use super::changes::repository::Ordinary;
 use super::changes::repository::{project, Why};
 use crate::api::schema::{BlockedCheckout, WorkPane};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
@@ -18,6 +18,7 @@ use super::{
 pub(crate) struct PaneReach {
     resolved: Arc<OnceLock<(u64, Weak<Listing>)>>,
     working: OnceLock<Option<PathBuf>>,
+    canonical: OnceLock<Option<PathBuf>>,
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     pub(crate) family: Vec<FamilyPane>,
@@ -37,15 +38,22 @@ impl PaneReach {
         }
     }
 
-    pub(super) fn working_folder(&self) -> Option<PathBuf> {
+    fn live_folder(&self) -> Option<&Path> {
         self.working
-            .get_or_init(|| {
-                self.probe
-                    .as_ref()
-                    .and_then(PaneProcessProbe::working_folder)
-                    .or_else(|| self.cwd.clone())
-            })
-            .clone()
+            .get_or_init(|| self.probe.as_ref()?.working_folder())
+            .as_deref()
+    }
+
+    pub(super) fn working_folder(&self) -> Option<PathBuf> {
+        self.live_folder()
+            .map(Path::to_owned)
+            .or_else(|| self.cwd.clone())
+    }
+
+    pub(super) fn canonical_folder(&self) -> Option<&Path> {
+        self.canonical
+            .get_or_init(|| self.working_folder()?.canonicalize().ok())
+            .as_deref()
     }
 
     pub(super) fn folders(&self) -> Folders {
@@ -95,13 +103,15 @@ impl PaneReach {
         let policy = &snapshot.policy;
         let mut grants = Grants::default();
         let mut seen = HashMap::new();
-        let mut add = |cwd: Option<PathBuf>, member: Option<&WorkPane>| {
-            let Some(folder) = cwd.and_then(|cwd| cwd.canonicalize().ok()) else {
+        let mut add = |folder: &Path, member: Option<&WorkPane>| {
+            let Some(root) = folder.ancestors().find(|ancestor| {
+                match ancestor.join(".git").symlink_metadata() {
+                    Ok(_) => true,
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                }
+            }) else {
                 return;
             };
-            let Some(root) = folder.ancestors().find(|path|
-                !matches!(path.join(".git").symlink_metadata(), Err(error) if error.kind()==std::io::ErrorKind::NotFound)
-            ) else {return};
             if folder.starts_with(root.join(".git")) {
                 return;
             }
@@ -113,16 +123,19 @@ impl PaneReach {
                 Err(why) => grants.block(policy, root, *why, member),
             }
         };
-        add(self.working_folder(), None);
-        for pane in &self.family {
-            let cwd = pane
-                .probe
-                .as_ref()
-                .and_then(PaneProcessProbe::working_folder)
-                .unwrap_or_else(|| pane.cwd.clone());
-            add(Some(cwd), Some(&pane.pane));
+        // The initial folder can resolve a relative name inside the server
+        // area, but cannot grant access if the live probe has failed.
+        if let Some(folder) = self.live_folder().and_then(|_| self.canonical_folder()) {
+            add(folder, None);
         }
-        grants.roots.extend(self.folder_root(policy));
+        for pane in &self.family {
+            if let Some(folder) = pane.live_folder() {
+                add(folder, Some(&pane.pane));
+            }
+        }
+        if self.live_folder().is_some() {
+            grants.roots.extend(self.folder_root(policy));
+        }
         // Disk answers and Git jobs are shared only under the same policy.
         let mut cached = table.scoped.lock().unwrap_or_else(PoisonError::into_inner);
         // Tree judgments compare generations monotonically, even when a
@@ -155,7 +168,7 @@ impl PaneReach {
 
 #[derive(Default, PartialEq, Eq)]
 struct Grants {
-    roots: HashSet<PathBuf>,
+    roots: BTreeSet<PathBuf>,
     denied: Vec<PathBuf>,
     blocked: Vec<BlockedCheckout>,
 }
@@ -165,7 +178,11 @@ impl Grants {
         if why != Why::TooWide && !self.denied.iter().any(|dir| dir == root) {
             self.denied.push(root.to_owned());
         }
-        let path = policy.display_path(root);
+        let path = if policy.is_home(root) {
+            "~".to_owned()
+        } else {
+            policy.display_path(root)
+        };
         let at = match self.blocked.iter().position(|row| row.path == path) {
             Some(at) => at,
             None if self.blocked.len() >= 8 => return,
@@ -205,5 +222,40 @@ impl std::fmt::Debug for Scoped {
         f.debug_struct("Scoped")
             .field("generation", &self.generation)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_reach_reports_system_ownership_and_filesystem_boundaries() {
+        let home = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let policy = Policy::new(Some(home.clone()), [], &[], &[], []);
+        let mut grants = Grants::default();
+        let mut folders = vec![
+            (Path::new("/"), "too_wide"),
+            (Path::new("/dev"), "too_wide"),
+        ];
+        let system = Path::new("/usr/bin");
+        if !crate::platform::git_job::owns_paths(&[system]).unwrap() {
+            folders.push((system, "other_owner"));
+        }
+        folders.push((&home, "too_wide"));
+        for (folder, code) in folders {
+            let why = project(folder, &policy, 1, &std::sync::Mutex::default()).unwrap_err();
+            grants.block(&policy, folder, why, None);
+            let row = grants.blocked.last().unwrap();
+            assert_eq!(row.why, code, "{row:?}");
+            assert_eq!(
+                row.path,
+                if folder == home {
+                    "~"
+                } else {
+                    folder.to_str().unwrap()
+                }
+            );
+        }
     }
 }

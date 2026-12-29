@@ -24,8 +24,8 @@ use super::git_lane::{Command, Git, Lane, Ready};
 use super::repository::{DiscoveryError, Repository};
 use super::search::{history, index};
 use super::{
-    checkout_id, failure, lookup_pane, remaining, reply, working_folder, Context, FamilyPane,
-    PrepareError, HOLD, RETRY_MS,
+    checkout_id, failure, lookup_pane, remaining, reply, Context, FamilyPane, PrepareError, HOLD,
+    RETRY_MS,
 };
 
 const CHECKOUT_LIMIT: usize = 40;
@@ -426,7 +426,7 @@ pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Reposit
         .family
         .iter()
         .filter_map(|pane| {
-            let cwd = working_folder(pane.probe.as_ref(), Some(&pane.cwd))?;
+            let cwd = pane.working_folder()?;
             let repo = repos.entry(cwd.clone()).or_insert_with(|| {
                 let repo = Repository::discover(&cwd, policy).ok()?;
                 may_give(&repo.root, policy).ok()

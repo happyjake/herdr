@@ -215,7 +215,13 @@ fn assert_blocked(f: &NamedFileServer, root: &Path, why: &str) {
     let home = f.home.canonicalize().unwrap();
     let display = path
         .strip_prefix(home)
-        .map(|p| Path::new("~").join(p))
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from("~")
+            } else {
+                Path::new("~").join(p)
+            }
+        })
         .unwrap_or(path.clone());
     for count in [false, true] {
         let result = work(f, &pane, count);
@@ -305,7 +311,12 @@ fn pane_reach_blocks_wide_private_and_unreadable_projects() {
     assert_blocked(&f, &hidden, "private");
     let unreadable = external(&f, "unreadable");
     let marker = unreadable.join(".git");
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged test processes may still be able to traverse the directory.
+    if marker.join("HEAD").metadata().is_ok() {
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let own = f.pane_at(&unreadable);
     let result = work(&f, &own, true);
     fs::set_permissions(marker, fs::Permissions::from_mode(0o700)).unwrap();
@@ -404,4 +415,138 @@ fn pane_reach_preserves_links_into_a_project_and_rejects_escaping_links() {
         &format!("{}\nrows ready\n", spellings.join("\n")),
     );
     assert_eq!(marks(&f, &spectator), json!([]));
+}
+
+#[test]
+fn pane_reach_checks_a_submodule_in_a_linked_checkout() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "main");
+    let source = external(&f, "library");
+    let side = main.with_file_name("linked");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    git(
+        &side,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let module = side.join("module");
+    let pane = f.pane_at(&module);
+    name_files(
+        &f,
+        &pane,
+        &[
+            "base.txt".into(),
+            main.join("base.txt").display().to_string(),
+            side.join("base.txt").display().to_string(),
+        ],
+    );
+    assert_eq!(listed(&f, &pane)["checkout"]["name"], "module");
+    git(
+        &module,
+        &["config", "core.worktree", source.to_str().unwrap()],
+    );
+    assert_blocked(&f, &module, "git_elsewhere");
+}
+
+#[test]
+fn pane_reach_checks_the_external_sibling_of_a_listed_checkout() {
+    let _lock = test_lock();
+    let f = server();
+    let main = f.home.join("main");
+    repo(&main, "main");
+    let side = f
+        .home
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("side");
+    let pane = f.pane_at(&main);
+    assert_eq!(work(&f, &pane, true)["total"], 0);
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    name_files(&f, &pane, &[side.join("base.txt").display().to_string()]);
+    let file = id(&f, &pane, "base.txt");
+    assert!(opened(&f, &pane, &file)["result"].is_object());
+    let admin = main.join(".git/worktrees/side");
+    let old = fs::read(admin.join("commondir")).unwrap();
+    fs::write(admin.join("commondir"), ".\n").unwrap();
+    assert_eq!(marks(&f, &pane), json!([]));
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+    fs::write(admin.join("commondir"), old).unwrap();
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    let forward = fs::read(side.join(".git")).unwrap();
+    fs::write(
+        side.join(".git"),
+        format!("gitdir: {}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(marks(&f, &pane), json!([]));
+    fs::write(side.join(".git"), forward).unwrap();
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn pane_reach_follows_a_worktree_move_across_the_area_boundary() {
+    let _lock = test_lock();
+    let f = server();
+    let main = f.home.join("project");
+    repo(&main, "main");
+    let side = f.home.join("sibling");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "branch", side.to_str().unwrap()],
+    );
+    let pane = f.pane_at(&main);
+    let external = f
+        .home
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("away");
+    f.print(
+        &pane,
+        &format!("{}\nrows ready\n", external.join("base.txt").display()),
+    );
+    assert_eq!(marks(&f, &pane), json!([]));
+    git(
+        &main,
+        &[
+            "worktree",
+            "move",
+            side.to_str().unwrap(),
+            external.to_str().unwrap(),
+        ],
+    );
+    let found = marks(&f, &pane);
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    git(
+        &main,
+        &[
+            "worktree",
+            "move",
+            external.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    repo(&external, "main");
+    assert_eq!(marks(&f, &pane), json!([]));
+    assert_eq!(
+        opened(&f, &pane, &found[0]["id"])["error"]["code"],
+        "file_refused"
+    );
 }

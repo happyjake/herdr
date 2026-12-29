@@ -298,7 +298,11 @@ pub(in crate::api) fn handle_ticket(
                             media_type,
                             kind,
                             credential: credential.clone(),
-                            lookup_api: Some(api_tx.clone()),
+                            lookup_api: (!matches!(
+                                listed.scope,
+                                super::super::FileScope::PromptPicture(_)
+                            ))
+                            .then(|| api_tx.clone()),
                         },
                     )
                 },
