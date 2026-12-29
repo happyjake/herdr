@@ -165,6 +165,8 @@ pub(crate) fn run(
         }
     };
     let needs_newline = process.stderr_needs_newline();
+    // Close the held socket before a diagnostic write can block.
+    drop(request);
     drop(process);
     if needs_newline {
         say("");
