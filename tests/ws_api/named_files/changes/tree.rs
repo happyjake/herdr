@@ -796,3 +796,6 @@ mod all_files;
 
 #[path = "tree/live_folder.rs"]
 mod live_folder;
+
+#[path = "tree/readers.rs"]
+mod readers;
