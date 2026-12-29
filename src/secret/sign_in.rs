@@ -195,6 +195,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sign_in_link_timeout_is_sixty_seconds_by_default() {
+        assert!(std::env::var_os("HERDR_TEST_SIGN_IN_LINK_SECS").is_none());
+        assert_eq!(link_timeout(), Duration::from_secs(60));
+    }
+
+    #[test]
     fn sign_in_settlement_waits_for_one_full_second_of_quiet() {
         let link = Instant::now();
         let last_output = link + Duration::from_millis(500);

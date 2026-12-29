@@ -1,4 +1,4 @@
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
 use super::run::Output;
 use crate::pane::AnsiStripper;
@@ -78,14 +78,7 @@ impl Transcript {
 
     fn retain(&mut self, line: Line) {
         let confirmed = self.confirmed.map(|(number, _)| number);
-        if confirmed != Some(line.number)
-            && line
-                .text
-                .chars()
-                .filter(|&ch| valid_sign_in_word_char(ch))
-                .count()
-                > SIGN_IN_WORD_CHARS
-        {
+        if confirmed != Some(line.number) && line.text.chars().count() > SIGN_IN_WORD_CHARS {
             return;
         }
         let index = self
@@ -135,23 +128,17 @@ impl Transcript {
     pub(super) fn request_text(&self) -> Option<(&str, String)> {
         let (anchor, found) = self.selected_link()?;
         let link = &anchor.text[found.bytes.clone()];
-        let mut lines: Vec<_> = self
-            .lines
-            .iter()
-            .chain(self.partial_lines())
-            .map(|line| (line.number, clean_words(&line.text)))
-            .collect();
-        lines.sort_unstable_by_key(|(number, _)| *number);
-        let first = lines.iter().position(|(_, text)| !text.is_empty())?;
-        let last = lines.iter().rposition(|(_, text)| !text.is_empty())?;
+        let mut lines: Vec<_> = self.lines.iter().chain(self.partial_lines()).collect();
+        lines.sort_unstable_by_key(|line| line.number);
+        let first = lines.iter().position(|line| !line.text.is_empty())?;
+        let last = lines.iter().rposition(|line| !line.text.is_empty())?;
         let lines = &lines[first..=last];
-        let index = lines.partition_point(|(number, _)| *number < anchor.number);
-        let link_start = clean_words(&anchor.text[..found.bytes.start]).len();
-        let anchor_text = link_line_text(&lines[index].1, link_start..link_start + link.len());
+        let index = lines.partition_point(|line| line.number < anchor.number);
+        let anchor_text = link_line_text(&anchor.text, found.bytes.clone());
         let mut remaining = SIGN_IN_WORD_CHARS - anchor_text.chars().count();
         let mut count = 1;
         let mut picked = vec![(index, anchor_text)];
-        for (offset, (_, text)) in lines
+        for (offset, line) in lines
             .iter()
             .enumerate()
             .skip(index + 1)
@@ -160,6 +147,7 @@ impl Transcript {
             if count == SIGN_IN_WORD_LINES {
                 break;
             }
+            let text = line.text.as_str();
             let length = text.chars().count() + 1;
             if length <= remaining {
                 remaining -= length;
@@ -184,7 +172,14 @@ impl Stream {
         let mut pending = 0;
         let mut chunks = self.utf8_tail.utf8_chunks().peekable();
         while let Some(chunk) = chunks.next() {
-            plain.extend(chunk.valid().chars().filter(|&ch| self.ansi.keep(ch)));
+            // The link scanner and the request use the same plain text.
+            plain.extend(chunk.valid().chars().filter_map(|ch| {
+                if !self.ansi.keep(ch) {
+                    return None;
+                }
+                let ch = if ch == '\t' { ' ' } else { ch };
+                valid_sign_in_word_char(ch).then_some(ch)
+            }));
             let invalid = chunk.invalid();
             if invalid.is_empty() {
                 continue;
@@ -236,18 +231,6 @@ fn find_link(text: &str) -> Option<Range<usize>> {
     web_url_ranges(text).find(|range| sign_in_site(&text[range.clone()]).is_some())
 }
 
-fn clean_words(text: &str) -> Cow<'_, str> {
-    if text.chars().all(valid_sign_in_word_char) {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(
-            text.chars()
-                .filter(|&ch| valid_sign_in_word_char(ch))
-                .collect(),
-        )
-    }
-}
-
 fn link_line_text(line: &str, link: Range<usize>) -> &str {
     if line.chars().count() <= SIGN_IN_WORD_CHARS {
         return line;
@@ -291,7 +274,38 @@ mod tests {
         assert_eq!(link, "https://example.com/é");
         assert_eq!(
             words,
-            "code: (ABCD-1234)\nOpen (https://example.com/é).\nclear text"
+            "code : (ABCD-1234)\nOpen (https://example.com/é).\nclear text"
+        );
+    }
+
+    #[test]
+    fn sign_in_finds_link_with_bell_or_bidi_isolate_and_separates_tabs() {
+        let mut bell = Transcript::default();
+        bell.push(Output::Stderr, b"Open https://example.com/device\x07\n");
+        assert_eq!(
+            bell.request_text().as_ref().map(|(link, _)| *link),
+            Some("https://example.com/device")
+        );
+
+        let mut bidi = Transcript::default();
+        bidi.push(
+            Output::Stdout,
+            "Open \u{2066}https://example.com/device\u{2069}\n".as_bytes(),
+        );
+        assert_eq!(
+            bidi.request_text().as_ref().map(|(link, _)| *link),
+            Some("https://example.com/device")
+        );
+
+        let mut tabbed = Transcript::default();
+        tabbed.push(Output::Stderr, b"https://example.com/device\tABCD-1234\n");
+        let (link, words) = tabbed.request_text().unwrap();
+        assert_eq!(link, "https://example.com/device");
+        assert_eq!(words, "https://example.com/device ABCD-1234");
+        tabbed.push(Output::Stderr, b"Code\tABCD-1234\n");
+        assert_eq!(
+            tabbed.request_text().unwrap().1,
+            "https://example.com/device ABCD-1234\nCode ABCD-1234"
         );
     }
 
@@ -323,7 +337,7 @@ mod tests {
         assert_eq!(link, "https://first.example/activate");
         assert_eq!(
             words,
-            "https://first.example/activateOpen it now\nhttps://second.example/"
+            "https://first.example/activate Open it now\nhttps://second.example/"
         );
     }
 
@@ -362,6 +376,19 @@ mod tests {
         transcript.push(Output::Stderr, later.as_bytes());
         let (_, words) = transcript.request_text().unwrap();
         assert_eq!(words, format!("https://example.com/\n{later}"));
+        assert_eq!(words.chars().count(), 2000);
+    }
+
+    #[test]
+    fn sign_in_words_keep_the_link_and_trim_a_long_suffix_on_its_line() {
+        let mut transcript = Transcript::default();
+        transcript.push(
+            Output::Stdout,
+            format!("Open https://example.com/ {}\n", "é".repeat(2200)).as_bytes(),
+        );
+        let (link, words) = transcript.request_text().unwrap();
+        assert_eq!(link, "https://example.com/");
+        assert_eq!(words, format!("https://example.com/ {}", "é".repeat(1979)));
         assert_eq!(words.chars().count(), 2000);
     }
 }
