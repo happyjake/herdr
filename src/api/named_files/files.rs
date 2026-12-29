@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{Arc, OnceLock, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -148,7 +150,12 @@ fn describe_files(
 
 impl PaneFiles {
     /// Use the same window as pane.files without probing the disk on every poll.
-    pub(super) fn has_named_row(&self, written: &View, policy: &Policy) -> Option<bool> {
+    pub(super) fn has_named_row(
+        &self,
+        written: &View,
+        policy: &Policy,
+        changed: Option<&HashMap<u64, Option<PathBuf>>>,
+    ) -> Option<bool> {
         let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         if table.by_id.is_empty() {
             return Some(false);
@@ -164,8 +171,13 @@ impl PaneFiles {
                 .take(MAX_FILES)
                 .filter_map(|id| table.by_id.get(id))
                 .any(|entry| {
-                    !written.record(&entry.file.canonical)
-                        && policy.allows_canonical(&entry.file.canonical)
+                    let path = match changed.and_then(|rows| rows.get(&entry.seq)) {
+                        Some(None) => return false,
+                        Some(Some(path)) => path,
+                        None => &entry.file.canonical,
+                    };
+                    !written.record(path)
+                        && policy.allows_canonical(path)
                         && policy.allows_spelling(&entry.file.spelling)
                         && (entry.file.spelling == entry.original.spelling
                             || policy.allows_spelling(&entry.original.spelling))

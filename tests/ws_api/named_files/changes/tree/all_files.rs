@@ -90,3 +90,27 @@ fn all_files_counts_hidden_names_beyond_the_cut() {
     assert_eq!(result["truncated"], true);
     assert_eq!(result["hidden"], 1);
 }
+
+#[test]
+fn all_files_restores_the_normal_level_when_a_folder_becomes_tracked() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    write(&root, "src/one.rs", "new");
+    write(&root, "src/two.rs", "other");
+    let pane = fixture.pane_at(&root);
+    let all = || level(&fixture, json!({"pane_id":pane,"all_files":true}));
+    let before = all();
+    assert_eq!(before["entries"][0]["untracked"], true);
+    git(&root, &["add", "--", "src/one.rs"]);
+    let direct = level(
+        &fixture,
+        json!({"pane_id":pane,"folder_id":before["entries"][0]["id"]}),
+    );
+    assert_eq!(rows(&direct, "entries"), ["one.rs"]);
+    let after = all();
+    let folder = &after["entries"][0];
+    assert!(folder.get("untracked").is_none(), "{after}");
+    let normal = level(&fixture, json!({"pane_id":pane,"folder_id":folder["id"]}));
+    assert_eq!(rows(&normal, "entries"), ["one.rs"]);
+}

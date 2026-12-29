@@ -187,13 +187,20 @@ enum Location {
     Flat { root: FlatRoot, folder: TreeFolder },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderSource {
+    RootOrNamed,
+    Tracked,
+    Untracked,
+}
+
 struct CheckoutTarget {
     repo: Repository,
     folder: TreeFolder,
     relative: PathBuf,
     spelling: Option<PathBuf>,
     all_files: bool,
-    tracked_id: bool,
+    source: FolderSource,
     directory: Facts,
     known: Option<ChangeCheckout>,
     submission: Option<Submission>,
@@ -235,8 +242,8 @@ fn prepare(
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     let rules = &policy.policy;
-    let mut tracked_id = false;
-    let mut all_files = params.all_files;
+    let mut source = FolderSource::RootOrNamed;
+    let all_files = params.all_files;
     let mut spelling = None;
     let mut named_witness = None;
     let (repo, relative) = if let Some(id) = &params.folder_id {
@@ -286,8 +293,11 @@ fn prepare(
                 .folder(id)
                 .ok_or(PrepareError::Error("folder_unknown"))?;
             let repo = reached(&table, &context, &path.checkout, rules)?;
-            tracked_id = !untracked;
-            all_files |= untracked;
+            source = if untracked {
+                FolderSource::Untracked
+            } else {
+                FolderSource::Tracked
+            };
             spelling = path.spelling;
             (repo, path.path)
         }
@@ -389,7 +399,7 @@ fn prepare(
             relative,
             spelling,
             all_files,
-            tracked_id,
+            source,
             directory,
             known,
             submission,
@@ -460,7 +470,7 @@ pub(in crate::api) fn handle_tree(
                 relative,
                 spelling,
                 all_files,
-                tracked_id,
+                source,
                 directory,
                 known,
                 submission,
@@ -475,7 +485,7 @@ pub(in crate::api) fn handle_tree(
                 relative,
                 spelling,
                 all_files,
-                tracked_id,
+                source,
                 directory,
                 own,
                 grant,
@@ -549,7 +559,7 @@ struct CheckoutLevel<'a> {
     relative: PathBuf,
     spelling: Option<PathBuf>,
     all_files: bool,
-    tracked_id: bool,
+    source: FolderSource,
     directory: Facts,
     own: bool,
     judged_at: Instant,
@@ -603,7 +613,8 @@ impl CheckoutLevel<'_> {
             deadline: self.deadline,
             cancelled: &|| false,
         };
-        let all_files = self.all_files;
+        let all_files = self.all_files
+            || (self.source == FolderSource::Untracked && !index.tracks_folder(&self.relative));
         let allowed = if all_files {
             None
         } else {
@@ -696,7 +707,7 @@ impl CheckoutLevel<'_> {
         if judged.directory != Some(self.directory) {
             return Ok(result);
         }
-        if !judged.has_tracked && self.tracked_id && !judged.truncated {
+        if !judged.has_tracked && self.source == FolderSource::Tracked && !judged.truncated {
             return Err("folder_unknown");
         }
         if remaining(self.deadline).is_zero() {
@@ -768,47 +779,46 @@ impl CheckoutLevel<'_> {
         let entries: Vec<_> = judged
             .entries
             .iter()
-            .filter_map(
-                |Child {
-                     name,
-                     folder,
-                     untracked,
-                 }| {
-                    let path = self.relative.join(name);
-                    let changed = if *folder {
-                        report
-                            .map(|report| descendants(&report.work_paths, &path))
-                            .filter(|count| *count > 0)
-                    } else {
-                        None
-                    };
-                    let id = ids.remember_kind(
-                        ChangedPath {
-                            checkout: self.repo.root.clone(),
-                            path,
-                            spelling: self.spelling.as_ref().map(|spelling| spelling.join(name)),
-                        },
-                        *folder,
-                        *folder && *untracked,
-                    )?;
-                    let entry = if *folder {
-                        TreeEntry::Folder {
-                            untracked: *untracked,
-                            id,
-                            name: name.to_string_lossy().into_owned(),
-                            changed,
-                        }
-                    } else {
-                        TreeEntry::File {
-                            untracked: *untracked,
-                            id,
-                            name: name.to_string_lossy().into_owned(),
-                            change: files.remove(name.as_os_str()),
-                        }
-                    };
-                    Some(entry)
-                },
-            )
+            .filter_map(|child| {
+                let Child {
+                    name,
+                    folder,
+                    untracked,
+                } = child;
+                let path = self.relative.join(name);
+                let changed = if *folder {
+                    report
+                        .map(|report| descendants(&report.work_paths, &path))
+                        .filter(|count| *count > 0)
+                } else {
+                    None
+                };
+                let id = ids.remember_kind(
+                    ChangedPath {
+                        checkout: self.repo.root.clone(),
+                        path,
+                        spelling: self.spelling.as_ref().map(|spelling| spelling.join(name)),
+                    },
+                    *folder,
+                    *folder && *untracked,
+                )?;
+                let entry = if *folder {
+                    TreeEntry::Folder {
+                        untracked: *untracked,
+                        id,
+                        name: name.to_string_lossy().into_owned(),
+                        changed,
+                    }
+                } else {
+                    TreeEntry::File {
+                        untracked: *untracked,
+                        id,
+                        name: name.to_string_lossy().into_owned(),
+                        change: files.remove(name.as_os_str()),
+                    }
+                };
+                Some(entry)
+            })
             .collect();
         ids.evict_oldest_except(
             entries

@@ -966,3 +966,26 @@ fn all_files_work_reports_named_files_except_the_session_record() {
     name_file(&fixture, &pane, &note);
     check(true);
 }
+
+#[test]
+fn all_files_work_follows_the_named_listing_when_a_file_becomes_private() {
+    use std::os::unix::fs::symlink;
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let file = fixture.home.join("note.txt");
+    fs::write(&file, "ordinary").unwrap();
+    name_file(&fixture, &pane, &file);
+    let work = || {
+        super::checkouts::complete(&fixture, WORK, json!({"pane_id":pane,"count_only":true}))
+            ["result"]
+            .clone()
+    };
+    assert_eq!(work()["named"], true);
+    let hidden = fixture.home.join(".env");
+    fs::write(&hidden, "hidden").unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&hidden, &file).unwrap();
+    assert!(rows(&ask(&fixture, &pane, NAMED)).is_empty());
+    until(|| (work()["named"] == false).then_some(()));
+}

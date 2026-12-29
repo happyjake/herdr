@@ -100,6 +100,7 @@ impl Candidate {
 }
 
 struct Prepared {
+    named: Option<bool>,
     cwd: Option<PathBuf>,
     table: Arc<PaneFiles>,
     candidates: BTreeMap<PathBuf, Candidate>,
@@ -170,7 +171,17 @@ fn candidates(
         written_repos,
         discovered.found.as_ref().map(|named| &named.candidates),
     );
+    let named = if strict_reach {
+        None
+    } else {
+        table.has_named_row(
+            &written,
+            policy,
+            discovered.found.as_ref().map(|found| &found.changed_rows),
+        )
+    };
     Ok(Prepared {
+        named,
         cwd,
         table,
         candidates,
@@ -262,8 +273,12 @@ fn collect_named(
     };
     let policy = &policy.policy;
     checkouts::add_named_reach(&mut reach, table, policy, None);
+    let mut changed_rows = HashMap::new();
     named::Found {
-        candidates: named_members(&reach, table, policy),
+        candidates: named_members(&reach, table, policy, |seq, path| {
+            changed_rows.insert(seq, path);
+        }),
+        changed_rows,
         repositories: reach.named,
         judged_at: Some(judged_at),
     }
@@ -273,6 +288,7 @@ fn named_members(
     reach: &checkouts::Reach,
     table: &PaneFiles,
     policy: &super::policy::Policy,
+    mut changed: impl FnMut(u64, Option<PathBuf>),
 ) -> named::Candidates {
     let commons: HashSet<_> = reach
         .repositories
@@ -284,11 +300,15 @@ fn named_members(
     let mut walk = Walk::new(policy);
     for entry in table.named_entries() {
         let Some(judged) = entry.judged(policy) else {
+            changed(entry.seq, None);
             continue;
         };
         let canonical = judged
             .as_ref()
             .map_or(&entry.original.canonical, |file| &file.canonical);
+        if canonical != &entry.file.canonical {
+            changed(entry.seq, Some(canonical.clone()));
+        }
         let Some(root) = canonical.parent().and_then(|folder| walk.root_of(folder)) else {
             continue;
         };
@@ -415,7 +435,7 @@ pub(super) fn marks_for_checkouts(
     listing: &Arc<Listing>,
     lane: &Lane,
 ) -> (HashSet<PathBuf>, Vec<PathBuf>) {
-    let named = named_members(reach, table, policy);
+    let named = named_members(reach, table, policy, |_, _| {});
     let candidates = section_candidates(family, reach, written.repos(), Some(&named));
     marked_roots(candidates, written, table, policy, listing, lane)
 }
@@ -570,6 +590,7 @@ struct Entry {
 }
 
 struct Queued {
+    named: Option<bool>,
     cwd: Option<PathBuf>,
     table: Arc<PaneFiles>,
     entries: Vec<Entry>,
@@ -704,6 +725,7 @@ fn queue(
         );
     }
     Queued {
+        named: prepared.named,
         cwd: prepared.cwd,
         table: prepared.table,
         entries,
@@ -940,6 +962,7 @@ fn render(
     deadline: Instant,
 ) -> Option<PaneWork> {
     let Queued {
+        named,
         cwd,
         table,
         entries,
@@ -1152,7 +1175,7 @@ fn render(
             .as_deref()
             .filter(|_| reach.own.is_none())
             .and_then(|path| super::tree::live::describe(path, policy)),
-        named: table.has_named_row(&written, policy),
+        named,
         sections: Some(sections),
         total: Some(total),
         hidden: Some(hidden),

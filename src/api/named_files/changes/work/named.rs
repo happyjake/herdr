@@ -14,6 +14,9 @@ pub(super) type Candidates = BTreeMap<PathBuf, Arc<Checkout>>;
 #[derive(Default)]
 pub(super) struct Found {
     pub(super) candidates: Candidates,
+    // Only entries that were refused or resolved elsewhere in the existing
+    // background walk differ from their confirmed names.
+    pub(super) changed_rows: HashMap<u64, Option<PathBuf>>,
     pub(super) repositories: Vec<checkouts::NamedReach>,
     pub(super) judged_at: Option<Instant>,
 }

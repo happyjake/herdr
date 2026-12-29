@@ -99,20 +99,18 @@ impl Index {
             .ok()
     }
 
-    /// Cut the raw-byte range before visiting its immediate children.
-    /// A whole child subtree occupies one consecutive interval within it.
-    pub(in crate::api::named_files::changes) fn level(
-        &self,
-        folder: &Path,
-        allowed: Option<&[bool]>,
-        alias: Option<&dyn Fn(&Path) -> bool>,
-    ) -> LevelPaths {
+    pub(in crate::api::named_files::changes) fn tracks_folder(&self, folder: &Path) -> bool {
+        let (start, end, _) = self.folder_range(folder);
+        start < end
+    }
+
+    fn folder_range(&self, folder: &Path) -> (usize, usize, usize) {
         let mut prefix = Vec::new();
         for part in folder.components() {
             prefix.extend_from_slice(part.as_os_str().as_encoded_bytes());
             prefix.push(b'/');
         }
-        let (mut at, end) = if prefix.is_empty() {
+        let (start, end) = if prefix.is_empty() {
             (0, self.entries.len())
         } else {
             let start = self
@@ -125,6 +123,18 @@ impl Index {
             prefix[last] = b'/';
             (start, end)
         };
+        (start, end, prefix.len())
+    }
+
+    /// Cut the raw-byte range before visiting its immediate children.
+    /// A whole child subtree occupies one consecutive interval within it.
+    pub(in crate::api::named_files::changes) fn level(
+        &self,
+        folder: &Path,
+        allowed: Option<&[bool]>,
+        alias: Option<&dyn Fn(&Path) -> bool>,
+    ) -> LevelPaths {
+        let (mut at, end, prefix_len) = self.folder_range(folder);
         let mut level = LevelPaths {
             folders: Vec::new(),
             files: Vec::new(),
@@ -134,9 +144,9 @@ impl Index {
         };
         while at < end {
             let entry = &self.entries[at];
-            let rest = &bytes(entry)[prefix.len()..];
+            let rest = &bytes(entry)[prefix_len..];
             if let Some(separator) = rest.iter().position(|&byte| byte == b'/') {
-                let mut upper = bytes(entry)[..prefix.len() + separator].to_vec();
+                let mut upper = bytes(entry)[..prefix_len + separator].to_vec();
                 upper.push(b'0');
                 let next = at
                     + self.entries[at..end]

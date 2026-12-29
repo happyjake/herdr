@@ -286,7 +286,7 @@ impl IdTable {
         let key = path.key(folder);
         if let Some(id) = self.paths.get(&key).cloned() {
             if let Some(entry) = self.refresh(&id) {
-                entry.untracked_folder |= untracked_folder;
+                entry.untracked_folder = untracked_folder;
                 // An independently issued file id may also use the ordinary
                 // checkout spelling. Opening an alias cannot grant that route.
                 if entry.path.spelling.is_some() {
