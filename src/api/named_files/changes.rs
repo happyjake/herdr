@@ -44,7 +44,7 @@ pub(in crate::api) use commit_files::{
 };
 pub(in crate::api::named_files) use commits::CommitTable;
 pub(in crate::api) use commits::{handle_commit_card, handle_commits};
-pub(super) use git_lane::Lane;
+pub(super) use git_lane::{Lane, PaneResolvers};
 pub(in crate::api) use named_commits::handle_named_commits;
 pub(super) use named_commits::{commit_marks, NamedCommits};
 pub(in crate::api) use past::{handle_commit_change, handle_file_history, handle_line_change};

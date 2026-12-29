@@ -209,9 +209,10 @@ pub(in crate::api) fn handle(
                 let scope = scope.clone();
                 let params = params.clone();
                 let api_tx = api_tx.clone();
+                let pane = live_pane(&scan.pane)?;
                 let checked = shared
                     .changes
-                    .resolve(move || {
+                    .resolve_disk(&pane, false, move || {
                         let source = changes::lookup_link_source(
                             &params.pane_id,
                             &params.file_id,

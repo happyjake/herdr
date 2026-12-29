@@ -950,7 +950,7 @@ impl DiskAnswers {
 
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
-    resolving: Mutex<()>,
+    resolving: changes::PaneResolvers,
     scoped: Mutex<Option<reach::Scoped>>,
     ordinary: Mutex<reach::Ordinary>,
     pub(crate) private: bool,

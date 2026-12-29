@@ -362,6 +362,11 @@ fn handle(
         Request::Related(file) | Request::Find { file, .. } => Some(file.clone()),
     };
     let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
+    let resolve = if search_request.is_some() {
+        resolve.search(super::git_lane::SearchKind::Files, deadline)
+    } else {
+        resolve
+    };
     let resolver = {
         let shared = shared.clone();
         let cancelled = search_request.as_ref().map(|guard| guard.cancelled.clone());
@@ -1085,7 +1090,7 @@ impl<'a> Publisher<'a> {
         // A stalled file judgment can use the rest of the hold without delaying the rows.
         let policy = policy.clone();
         let deadline = hold.deadline;
-        let Some(checked) = lane.resolve(move || {
+        let Some(checked) = lane.resolve_disk(pane, policy.policy.in_area(self.root), move || {
             candidates
                 .into_iter()
                 .take_while(|_| Instant::now() < deadline)

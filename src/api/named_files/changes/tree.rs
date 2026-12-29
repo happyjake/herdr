@@ -673,6 +673,7 @@ impl CheckoutLevel<'_> {
         let job = self.table.tree.lock().level_job(
             key,
             &self.shared.changes,
+            self.table,
             self.policy.policy.in_area(&self.repo.root),
             {
                 let policy = self.policy.clone();
@@ -945,6 +946,7 @@ fn render_flat(
             id,
             policy.generation,
             &shared.changes,
+            table,
             policy.policy.in_area(&root.folder.canonical),
             {
                 let policy = policy.clone();
