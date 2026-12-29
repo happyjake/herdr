@@ -1,0 +1,120 @@
+{
+  "format": "mp4",
+  "title": "MP4 video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "64 × 48"},
+        {"label": "Shape", "value": "4:3"},
+        {"label": "Length", "value": "0:00.333"},
+        {"label": "Frames", "value": "4"},
+        {"label": "Frame rate", "value": "12 a second"},
+        {"label": "Codec", "value": "AV1, Main, level 2.0, Main tier"},
+        {"label": "Codec tag", "value": "av01", "mono": true},
+        {"label": "Bit rate", "value": "32 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"},
+        {"label": "Colour", "value": "BT.709, limited range"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "isom (av01, iso2, mp41)"},
+        {"label": "Bit rate", "value": "52 kbit/s"},
+        {"label": "Structure", "value": "33 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 32, "brand": "isom", "compatible": "av01, iso2, mp41"},
+            "moov": {
+              "at": 32,
+              "size": 809,
+              "mvhd": {"at": 40, "size": 108, "timescale": 1000, "duration": 334},
+              "trak": {
+                "at": 148,
+                "size": 632,
+                "tkhd": {"at": 156, "size": 92},
+                "edts": {
+                  "at": 248,
+                  "size": 36,
+                  "elst": {"at": 256, "size": 28, "edits": 1, "movie ticks": 334}
+                },
+                "mdia": {
+                  "at": 284,
+                  "size": 496,
+                  "mdhd": {"at": 292, "size": 32, "timescale": 12288, "duration": 4096},
+                  "hdlr": {"at": 324, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 369,
+                    "size": 411,
+                    "vmhd": {"at": 377, "size": 20},
+                    "dinf": {"at": 397, "size": 36},
+                    "stbl": {
+                      "at": 433,
+                      "size": 347,
+                      "stsd": {
+                        "at": 441,
+                        "size": 195,
+                        "av01": {
+                          "at": 457,
+                          "size": 179,
+                          "width": 64,
+                          "height": 48,
+                          "av1C": {"at": 543, "size": 28},
+                          "fiel": {"at": 571, "size": 10},
+                          "colr": {"at": 581, "size": 19},
+                          "pasp": {"at": 600, "size": 16},
+                          "btrt": {"at": 616, "size": 20}
+                        }
+                      },
+                      "stts": {"at": 636, "size": 24, "samples": 4, "decode ticks": 4096},
+                      "stss": {"at": 660, "size": 20},
+                      "sdtp": {"at": 680, "size": 16},
+                      "stsc": {"at": 696, "size": 28},
+                      "stsz": {"at": 724, "size": 36, "samples": 4, "sample bytes": 1317},
+                      "stco": {"at": 760, "size": 20}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "av01",
+                "sample bytes": 1317,
+                "length ms": 334
+              },
+              "udta": {
+                "at": 780,
+                "size": 61,
+                "meta": {
+                  "at": 788,
+                  "size": 53,
+                  "hdlr": {"at": 800, "size": 33},
+                  "ilst": {"at": 833, "size": 8}
+                }
+              }
+            },
+            "free": {"at": 841, "size": 8},
+            "mdat": {"at": 849, "size": 1325}
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "sound": false,
+    "duration_ms": 333,
+    "codecs": "av01.0.00M.08",
+    "frames": 4,
+    "frame_rate": [12, 1]
+  }
+}

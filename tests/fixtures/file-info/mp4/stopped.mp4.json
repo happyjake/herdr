@@ -1,0 +1,37 @@
+{
+  "format": "mp4",
+  "title": "MP4 video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {"label": "Cut short", "value": "The index (moov) is missing. Nothing can play this file."}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "isom (iso2, avc1, mp41)"},
+        {"label": "Structure", "value": "3 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 32, "brand": "isom", "compatible": "iso2, avc1, mp41"},
+            "free": {"at": 32, "size": 8},
+            "mdat": {"at": 40, "size": 2230}
+          }
+        }
+      ]
+    }
+  },
+  "media": {"sound": false}
+}

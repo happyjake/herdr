@@ -1,0 +1,129 @@
+{
+  "format": "mp4",
+  "title": "MP4 video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Uneven frame rate",
+          "value": "The frames come uneven, 5 to 10 a second, 7.14 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 7.14 out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "48 × 32"},
+        {"label": "Shape", "value": "3:2"},
+        {"label": "Length", "value": "0:00.600"},
+        {"label": "Frames", "value": "5"},
+        {"label": "Frame rate", "value": "uneven, 5 to 10 a second, 7.14 on average"},
+        {"label": "Codec", "value": "H.264, High, level 1.0"},
+        {"label": "Codec tag", "value": "avc1", "mono": true},
+        {"label": "Bit rate", "value": "9 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "isom (iso2, avc1, mp41)"},
+        {"label": "Bit rate", "value": "21 kbit/s"},
+        {"label": "Structure", "value": "31 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 32, "brand": "isom", "compatible": "iso2, avc1, mp41"},
+            "moov": {
+              "at": 32,
+              "size": 872,
+              "mvhd": {"at": 40, "size": 108, "timescale": 1000, "duration": 600},
+              "trak": {
+                "at": 148,
+                "size": 695,
+                "tkhd": {"at": 156, "size": 92},
+                "edts": {
+                  "at": 248,
+                  "size": 36,
+                  "elst": {"at": 256, "size": 28, "edits": 1, "movie ticks": 600}
+                },
+                "mdia": {
+                  "at": 284,
+                  "size": 559,
+                  "mdhd": {"at": 292, "size": 32, "timescale": 10240, "duration": 7168},
+                  "hdlr": {"at": 324, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 369,
+                    "size": 474,
+                    "vmhd": {"at": 377, "size": 20},
+                    "dinf": {"at": 397, "size": 36},
+                    "stbl": {
+                      "at": 433,
+                      "size": 410,
+                      "stsd": {
+                        "at": 441,
+                        "size": 190,
+                        "avc1": {
+                          "at": 457,
+                          "size": 174,
+                          "width": 48,
+                          "height": 32,
+                          "avcC": {"at": 543, "size": 52},
+                          "pasp": {"at": 595, "size": 16},
+                          "btrt": {"at": 611, "size": 20}
+                        }
+                      },
+                      "stts": {"at": 631, "size": 56, "samples": 5, "decode ticks": 7168},
+                      "stss": {"at": 687, "size": 20},
+                      "ctts": {"at": 707, "size": 48},
+                      "stsc": {"at": 755, "size": 28},
+                      "stsz": {"at": 783, "size": 40, "samples": 5, "sample bytes": 668},
+                      "stco": {"at": 823, "size": 20}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "avc1",
+                "sample bytes": 668,
+                "length ms": 600
+              },
+              "udta": {
+                "at": 843,
+                "size": 61,
+                "meta": {
+                  "at": 851,
+                  "size": 53,
+                  "hdlr": {"at": 863, "size": 33},
+                  "ilst": {"at": 896, "size": 8}
+                }
+              }
+            },
+            "free": {"at": 904, "size": 8},
+            "mdat": {"at": 912, "size": 676}
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "sound": false,
+    "duration_ms": 600,
+    "codecs": "avc1.64000a",
+    "frames": 5,
+    "frame_rate": [50, 7],
+    "uneven": true,
+    "frame_times_us": [0, 100000, 300000, 400000, 500000]
+  }
+}

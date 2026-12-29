@@ -1,0 +1,120 @@
+{
+  "format": "mp4",
+  "title": "MP4 video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "85 × 48"},
+        {"label": "Shape", "value": "1.77:1"},
+        {"label": "Stored as", "value": "64 × 48"},
+        {"label": "Length", "value": "0:00.200"},
+        {"label": "Frames", "value": "3"},
+        {"label": "Frame rate", "value": "15 a second"},
+        {"label": "Codec", "value": "VP9, Profile 0, level 1.0"},
+        {"label": "Codec tag", "value": "vp09", "mono": true},
+        {"label": "Bit rate", "value": "52 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"},
+        {"label": "Colour", "value": "BT.709, limited range"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "isom (iso2, mp41)"},
+        {"label": "Bit rate", "value": "85 kbit/s"},
+        {"label": "Structure", "value": "32 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 28, "brand": "isom", "compatible": "iso2, mp41"},
+            "moov": {
+              "at": 28,
+              "size": 781,
+              "mvhd": {"at": 36, "size": 108, "timescale": 1000, "duration": 200},
+              "trak": {
+                "at": 144,
+                "size": 604,
+                "tkhd": {"at": 152, "size": 92},
+                "edts": {
+                  "at": 244,
+                  "size": 36,
+                  "elst": {"at": 252, "size": 28, "edits": 1, "movie ticks": 200}
+                },
+                "mdia": {
+                  "at": 280,
+                  "size": 468,
+                  "mdhd": {"at": 288, "size": 32, "timescale": 15360, "duration": 3072},
+                  "hdlr": {"at": 320, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 365,
+                    "size": 383,
+                    "vmhd": {"at": 373, "size": 20},
+                    "dinf": {"at": 393, "size": 36},
+                    "stbl": {
+                      "at": 429,
+                      "size": 319,
+                      "stsd": {
+                        "at": 437,
+                        "size": 187,
+                        "vp09": {
+                          "at": 453,
+                          "size": 171,
+                          "width": 64,
+                          "height": 48,
+                          "vpcC": {"at": 539, "size": 20},
+                          "fiel": {"at": 559, "size": 10},
+                          "colr": {"at": 569, "size": 19},
+                          "pasp": {"at": 588, "size": 16},
+                          "btrt": {"at": 604, "size": 20}
+                        }
+                      },
+                      "stts": {"at": 624, "size": 24, "samples": 3, "decode ticks": 3072},
+                      "stss": {"at": 648, "size": 20},
+                      "stsc": {"at": 668, "size": 28},
+                      "stsz": {"at": 696, "size": 32, "samples": 3, "sample bytes": 1295},
+                      "stco": {"at": 728, "size": 20}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "vp09",
+                "sample bytes": 1295,
+                "length ms": 200
+              },
+              "udta": {
+                "at": 748,
+                "size": 61,
+                "meta": {
+                  "at": 756,
+                  "size": 53,
+                  "hdlr": {"at": 768, "size": 33},
+                  "ilst": {"at": 801, "size": 8}
+                }
+              }
+            },
+            "free": {"at": 809, "size": 8},
+            "mdat": {"at": 817, "size": 1303}
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "sound": false,
+    "duration_ms": 200,
+    "codecs": "vp09.00.10.08.01.01.01.01.00",
+    "frames": 3,
+    "frame_rate": [15, 1]
+  }
+}

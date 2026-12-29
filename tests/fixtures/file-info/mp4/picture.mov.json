@@ -1,0 +1,199 @@
+{
+  "format": "mp4",
+  "title": "QuickTime video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "ProRes 422",
+          "value": "Phones do not play it.\nffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "48 × 32"},
+        {"label": "Shape", "value": "3:2"},
+        {"label": "Length", "value": "0:00.300"},
+        {"label": "Frames", "value": "3"},
+        {"label": "Frame rate", "value": "10 a second"},
+        {"label": "Codec", "value": "ProRes 422"},
+        {"label": "Codec tag", "value": "apcn", "mono": true},
+        {"label": "Bit rate", "value": "125 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:2, 10 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {"label": "Codec", "value": "PCM"},
+        {"label": "Codec tag", "value": "sowt", "mono": true},
+        {"label": "Bit rate", "value": "256 kbit/s"},
+        {"label": "Channels", "value": "mono"},
+        {"label": "Sample rate", "value": "16 kHz"},
+        {"label": "Sample size", "value": "16 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {"label": "Title", "value": "Sample picture"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "qt"},
+        {"label": "Bit rate", "value": "418 kbit/s"},
+        {"label": "Structure", "value": "51 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 20, "brand": "qt"},
+            "moov": {
+              "at": 20,
+              "size": 1342,
+              "mvhd": {"at": 28, "size": 108, "timescale": 16000, "duration": 4800},
+              "trak": {
+                "at": 136,
+                "size": 577,
+                "tkhd": {"at": 144, "size": 92},
+                "edts": {
+                  "at": 236,
+                  "size": 36,
+                  "elst": {"at": 244, "size": 28, "edits": 1, "movie ticks": 4800}
+                },
+                "mdia": {
+                  "at": 272,
+                  "size": 441,
+                  "mdhd": {"at": 280, "size": 32, "timescale": 10240, "duration": 3072},
+                  "hdlr": {"at": 312, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 357,
+                    "size": 356,
+                    "vmhd": {"at": 365, "size": 20},
+                    "hdlr": {"at": 385, "size": 44},
+                    "dinf": {"at": 429, "size": 36},
+                    "stbl": {
+                      "at": 465,
+                      "size": 248,
+                      "stsd": {
+                        "at": 473,
+                        "size": 128,
+                        "apcn": {
+                          "at": 489,
+                          "size": 112,
+                          "width": 48,
+                          "height": 32,
+                          "fiel": {"at": 575, "size": 10},
+                          "pasp": {"at": 585, "size": 16}
+                        }
+                      },
+                      "stts": {"at": 601, "size": 24, "samples": 3, "decode ticks": 3072},
+                      "stsc": {"at": 625, "size": 28},
+                      "stsz": {"at": 653, "size": 32, "samples": 3, "sample bytes": 4696},
+                      "stco": {"at": 685, "size": 28}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "apcn",
+                "sample bytes": 4696,
+                "length ms": 300
+              },
+              "trak 2": {
+                "at": 713,
+                "size": 521,
+                "tkhd": {"at": 721, "size": 92},
+                "edts": {
+                  "at": 813,
+                  "size": 36,
+                  "elst": {"at": 821, "size": 28, "edits": 1, "movie ticks": 4800}
+                },
+                "mdia": {
+                  "at": 849,
+                  "size": 385,
+                  "mdhd": {"at": 857, "size": 32, "timescale": 16000, "duration": 4800},
+                  "hdlr": {"at": 889, "size": 45, "handler": "soun"},
+                  "minf": {
+                    "at": 934,
+                    "size": 300,
+                    "smhd": {"at": 942, "size": 16},
+                    "hdlr": {"at": 958, "size": 44},
+                    "dinf": {"at": 1002, "size": 36},
+                    "stbl": {
+                      "at": 1038,
+                      "size": 196,
+                      "stsd": {
+                        "at": 1046,
+                        "size": 76,
+                        "sowt": {
+                          "at": 1062,
+                          "size": 60,
+                          "channels": 1,
+                          "sample rate": 16000,
+                          "chan": {"at": 1098, "size": 24}
+                        }
+                      },
+                      "stts": {"at": 1122, "size": 24, "samples": 4800, "decode ticks": 4800},
+                      "stsc": {"at": 1146, "size": 40},
+                      "stsz": {"at": 1186, "size": 20, "samples": 4800, "sample bytes": 9600},
+                      "stco": {"at": 1206, "size": 28}
+                    }
+                  }
+                },
+                "track": 2,
+                "kind": "sound",
+                "codec": "sowt",
+                "sample bytes": 9600,
+                "length ms": 300
+              },
+              "udta": {
+                "at": 1234,
+                "size": 128,
+                "meta": {
+                  "at": 1242,
+                  "size": 120,
+                  "hdlr": {"at": 1254, "size": 33},
+                  "keys": {"at": 1287, "size": 29, "keys": 1},
+                  "ilst": {
+                    "at": 1316,
+                    "size": 46,
+                    "title": {
+                      "at": 1324,
+                      "size": 38,
+                      "data": {"at": 1332, "size": 30}
+                    }
+                  }
+                }
+              }
+            },
+            "wide": {"at": 1362, "size": 8},
+            "mdat": {"at": 1370, "size": 14304}
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "sound": true,
+    "duration_ms": 300,
+    "frames": 3,
+    "frame_rate": [10, 1]
+  }
+}

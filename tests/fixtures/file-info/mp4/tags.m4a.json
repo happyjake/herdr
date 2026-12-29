@@ -1,0 +1,145 @@
+{
+  "format": "mp4",
+  "title": "M4A sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {"label": "Length", "value": "0:00.400"},
+        {"label": "Codec", "value": "AAC, LC"},
+        {"label": "Codec tag", "value": "mp4a", "mono": true},
+        {"label": "Bit rate", "value": "48 kbit/s"},
+        {"label": "Channels", "value": "mono"},
+        {"label": "Sample rate", "value": "44.1 kHz"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {"label": "Title", "value": "Sample sound"},
+        {"label": "Artist", "value": "Sample artist"},
+        {"label": "Album", "value": "Sample album"},
+        {"label": "Comment", "value": "Sample comment"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "M4A (isom, iso2)"},
+        {"label": "Bit rate", "value": "69 kbit/s"},
+        {"label": "Written by", "value": "Lavf63.16.100"},
+        {"label": "Structure", "value": "39 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 28, "brand": "M4A", "compatible": "isom, iso2"},
+            "moov": {
+              "at": 28,
+              "size": 978,
+              "mvhd": {"at": 36, "size": 108, "timescale": 44100, "duration": 17640},
+              "trak": {
+                "at": 144,
+                "size": 617,
+                "tkhd": {"at": 152, "size": 92},
+                "edts": {
+                  "at": 244,
+                  "size": 36,
+                  "elst": {"at": 252, "size": 28, "edits": 1, "movie ticks": 17640}
+                },
+                "mdia": {
+                  "at": 280,
+                  "size": 481,
+                  "mdhd": {"at": 288, "size": 32, "timescale": 44100, "duration": 19456},
+                  "hdlr": {"at": 320, "size": 45, "handler": "soun"},
+                  "minf": {
+                    "at": 365,
+                    "size": 396,
+                    "smhd": {"at": 373, "size": 16},
+                    "dinf": {"at": 389, "size": 36},
+                    "stbl": {
+                      "at": 425,
+                      "size": 336,
+                      "stsd": {
+                        "at": 433,
+                        "size": 106,
+                        "mp4a": {
+                          "at": 449,
+                          "size": 90,
+                          "channels": 1,
+                          "sample rate": 44100,
+                          "esds": {"at": 485, "size": 54}
+                        }
+                      },
+                      "stts": {"at": 539, "size": 24, "samples": 19, "decode ticks": 19456},
+                      "stsc": {"at": 563, "size": 28},
+                      "stsz": {"at": 591, "size": 96, "samples": 19, "sample bytes": 2407},
+                      "stco": {"at": 687, "size": 20},
+                      "sgpd": {"at": 707, "size": 26},
+                      "sbgp": {"at": 733, "size": 28}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "sound",
+                "codec": "mp4a",
+                "sample bytes": 2407,
+                "length ms": 400
+              },
+              "udta": {
+                "at": 761,
+                "size": 245,
+                "meta": {
+                  "at": 769,
+                  "size": 237,
+                  "hdlr": {"at": 781, "size": 33},
+                  "ilst": {
+                    "at": 814,
+                    "size": 192,
+                    "©nam": {
+                      "at": 822,
+                      "size": 36,
+                      "data": {"at": 830, "size": 28}
+                    },
+                    "©ART": {
+                      "at": 858,
+                      "size": 37,
+                      "data": {"at": 866, "size": 29}
+                    },
+                    "©alb": {
+                      "at": 895,
+                      "size": 36,
+                      "data": {"at": 903, "size": 28}
+                    },
+                    "©too": {
+                      "at": 931,
+                      "size": 37,
+                      "data": {"at": 939, "size": 29}
+                    },
+                    "©cmt": {
+                      "at": 968,
+                      "size": 38,
+                      "data": {"at": 976, "size": 30}
+                    }
+                  }
+                }
+              }
+            },
+            "free": {"at": 1006, "size": 8},
+            "mdat": {"at": 1014, "size": 2415}
+          }
+        }
+      ]
+    }
+  },
+  "media": {"sound": true, "duration_ms": 400, "codecs": "mp4a.40.2"}
+}

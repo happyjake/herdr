@@ -1,0 +1,172 @@
+{
+  "format": "mp4",
+  "title": "QuickTime video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "48 × 32"},
+        {"label": "Shape", "value": "3:2"},
+        {"label": "Length", "value": "0:00.100"},
+        {"label": "Frames", "value": "2"},
+        {"label": "Frame rate", "value": "20 a second"},
+        {"label": "Codec", "value": "H.264, High, level 1.0"},
+        {"label": "Codec tag", "value": "avc1", "mono": true},
+        {"label": "Bit rate", "value": "37 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {"label": "Codec", "value": "PCM"},
+        {"label": "Codec tag", "value": "in24", "mono": true},
+        {"label": "Bit rate", "value": "384 kbit/s"},
+        {"label": "Channels", "value": "mono"},
+        {"label": "Sample rate", "value": "16 kHz"},
+        {"label": "Sample size", "value": "24 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "qt"},
+        {"label": "Bit rate", "value": "529 kbit/s"},
+        {"label": "Structure", "value": "49 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 20, "brand": "qt"},
+            "moov": {
+              "at": 20,
+              "size": 1318,
+              "mvhd": {"at": 28, "size": 108, "timescale": 16000, "duration": 1600},
+              "trak": {
+                "at": 136,
+                "size": 631,
+                "tkhd": {"at": 144, "size": 92},
+                "edts": {
+                  "at": 236,
+                  "size": 36,
+                  "elst": {"at": 244, "size": 28, "edits": 1, "movie ticks": 1600}
+                },
+                "mdia": {
+                  "at": 272,
+                  "size": 495,
+                  "mdhd": {"at": 280, "size": 32, "timescale": 10240, "duration": 1024},
+                  "hdlr": {"at": 312, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 357,
+                    "size": 410,
+                    "vmhd": {"at": 365, "size": 20},
+                    "hdlr": {"at": 385, "size": 44},
+                    "dinf": {"at": 429, "size": 36},
+                    "stbl": {
+                      "at": 465,
+                      "size": 302,
+                      "stsd": {
+                        "at": 473,
+                        "size": 170,
+                        "avc1": {
+                          "at": 489,
+                          "size": 154,
+                          "width": 48,
+                          "height": 32,
+                          "avcC": {"at": 575, "size": 52},
+                          "pasp": {"at": 627, "size": 16}
+                        }
+                      },
+                      "stts": {"at": 643, "size": 24, "samples": 2, "decode ticks": 1024},
+                      "stss": {"at": 667, "size": 20},
+                      "stsc": {"at": 687, "size": 28},
+                      "stsz": {"at": 715, "size": 28, "samples": 2, "sample bytes": 457},
+                      "stco": {"at": 743, "size": 24}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "avc1",
+                "sample bytes": 457,
+                "length ms": 100
+              },
+              "trak 2": {
+                "at": 767,
+                "size": 571,
+                "tkhd": {"at": 775, "size": 92},
+                "edts": {
+                  "at": 867,
+                  "size": 36,
+                  "elst": {"at": 875, "size": 28, "edits": 1, "movie ticks": 1600}
+                },
+                "mdia": {
+                  "at": 903,
+                  "size": 435,
+                  "mdhd": {"at": 911, "size": 32, "timescale": 16000, "duration": 1600},
+                  "hdlr": {"at": 943, "size": 45, "handler": "soun"},
+                  "minf": {
+                    "at": 988,
+                    "size": 350,
+                    "smhd": {"at": 996, "size": 16},
+                    "hdlr": {"at": 1012, "size": 44},
+                    "dinf": {"at": 1056, "size": 36},
+                    "stbl": {
+                      "at": 1092,
+                      "size": 246,
+                      "stsd": {
+                        "at": 1100,
+                        "size": 130,
+                        "in24": {
+                          "at": 1116,
+                          "size": 114,
+                          "channels": 1,
+                          "sample rate": 16000,
+                          "wave": {
+                            "at": 1168,
+                            "size": 38,
+                            "frma": {"at": 1176, "size": 12},
+                            "enda": {"at": 1188, "size": 10},
+                            "\u0000\u0000\u0000\u0000": {"at": 1198, "size": 8}
+                          },
+                          "chan": {"at": 1206, "size": 24}
+                        }
+                      },
+                      "stts": {"at": 1230, "size": 24, "samples": 1600, "decode ticks": 1600},
+                      "stsc": {"at": 1254, "size": 40},
+                      "stsz": {"at": 1294, "size": 20, "samples": 1600, "sample bytes": 4800},
+                      "stco": {"at": 1314, "size": 24}
+                    }
+                  }
+                },
+                "track": 2,
+                "kind": "sound",
+                "codec": "in24",
+                "sample bytes": 4800,
+                "length ms": 100
+              }
+            },
+            "wide": {"at": 1338, "size": 8},
+            "mdat": {"at": 1346, "size": 5265}
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "sound": true,
+    "duration_ms": 100,
+    "codecs": "avc1.64000a",
+    "frames": 2,
+    "frame_rate": [20, 1]
+  }
+}

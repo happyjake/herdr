@@ -1,0 +1,202 @@
+{
+  "format": "mp4",
+  "title": "MP4 video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {"label": "Size", "value": "48 × 32"},
+        {"label": "Shape", "value": "3:2"},
+        {"label": "Length", "value": "0:00.532"},
+        {"label": "Frames", "value": "6"},
+        {"label": "Codec", "value": "H.264, High, level 1.0"},
+        {"label": "Codec tag", "value": "avc1", "mono": true},
+        {"label": "Bit rate", "value": "18 kbit/s"},
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {"label": "Codec", "value": "AAC, LC"},
+        {"label": "Codec tag", "value": "mp4a", "mono": true},
+        {"label": "Bit rate", "value": "24 kbit/s"},
+        {"label": "Channels", "value": "mono"},
+        {"label": "Sample rate", "value": "32 kHz"}
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {"label": "Container", "value": "iso5 (iso6, mp41)"},
+        {"label": "Bit rate", "value": "70 kbit/s"},
+        {"label": "Structure", "value": "67 parts", "to": "structure"}
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "ftyp": {"at": 0, "size": 28, "brand": "iso5", "compatible": "iso6, mp41"},
+            "moov": {
+              "at": 28,
+              "size": 1190,
+              "mvhd": {"at": 36, "size": 108, "timescale": 96000},
+              "trak": {
+                "at": 144,
+                "size": 494,
+                "tkhd": {"at": 152, "size": 92},
+                "mdia": {
+                  "at": 244,
+                  "size": 394,
+                  "mdhd": {"at": 252, "size": 32, "timescale": 12288},
+                  "hdlr": {"at": 284, "size": 45, "handler": "vide"},
+                  "minf": {
+                    "at": 329,
+                    "size": 309,
+                    "vmhd": {"at": 337, "size": 20},
+                    "dinf": {"at": 357, "size": 36},
+                    "stbl": {
+                      "at": 393,
+                      "size": 245,
+                      "stsd": {
+                        "at": 401,
+                        "size": 169,
+                        "avc1": {
+                          "at": 417,
+                          "size": 153,
+                          "width": 48,
+                          "height": 32,
+                          "avcC": {"at": 503, "size": 51},
+                          "pasp": {"at": 554, "size": 16}
+                        }
+                      },
+                      "stts": {"at": 570, "size": 16, "samples": 0, "decode ticks": 0},
+                      "stsc": {"at": 586, "size": 16},
+                      "stsz": {"at": 602, "size": 20, "samples": 0, "sample bytes": 0},
+                      "stco": {"at": 622, "size": 16}
+                    }
+                  }
+                },
+                "track": 1,
+                "kind": "picture",
+                "codec": "avc1",
+                "sample bytes": 0
+              },
+              "trak 2": {
+                "at": 638,
+                "size": 447,
+                "tkhd": {"at": 646, "size": 92},
+                "mdia": {
+                  "at": 738,
+                  "size": 347,
+                  "mdhd": {"at": 746, "size": 32, "timescale": 32000},
+                  "hdlr": {"at": 778, "size": 45, "handler": "soun"},
+                  "minf": {
+                    "at": 823,
+                    "size": 262,
+                    "smhd": {"at": 831, "size": 16},
+                    "dinf": {"at": 847, "size": 36},
+                    "stbl": {
+                      "at": 883,
+                      "size": 202,
+                      "stsd": {
+                        "at": 891,
+                        "size": 126,
+                        "mp4a": {
+                          "at": 907,
+                          "size": 110,
+                          "channels": 1,
+                          "sample rate": 32000,
+                          "esds": {"at": 943, "size": 54},
+                          "btrt": {"at": 997, "size": 20}
+                        }
+                      },
+                      "stts": {"at": 1017, "size": 16, "samples": 0, "decode ticks": 0},
+                      "stsc": {"at": 1033, "size": 16},
+                      "stsz": {"at": 1049, "size": 20, "samples": 0, "sample bytes": 0},
+                      "stco": {"at": 1069, "size": 16}
+                    }
+                  }
+                },
+                "track": 2,
+                "kind": "sound",
+                "codec": "mp4a",
+                "sample bytes": 0
+              },
+              "mvex": {
+                "at": 1085,
+                "size": 72,
+                "trex": {"at": 1093, "size": 32, "track": 1},
+                "trex 2": {"at": 1125, "size": 32, "track": 2}
+              },
+              "udta": {
+                "at": 1157,
+                "size": 61,
+                "meta": {
+                  "at": 1165,
+                  "size": 53,
+                  "hdlr": {"at": 1177, "size": 33},
+                  "ilst": {"at": 1210, "size": 8}
+                }
+              }
+            },
+            "moof": {
+              "at": 1218,
+              "size": 240,
+              "mfhd": {"at": 1226, "size": 16},
+              "traf": {
+                "at": 1242,
+                "size": 104,
+                "tfhd": {"at": 1250, "size": 28, "track": 1},
+                "tfdt": {"at": 1278, "size": 20, "decode start": 0},
+                "trun": {"at": 1298, "size": 48, "samples": 3},
+                "track": 1
+              },
+              "traf 2": {
+                "at": 1346,
+                "size": 112,
+                "tfhd": {"at": 1354, "size": 28, "track": 2},
+                "tfdt": {"at": 1382, "size": 20, "decode start": 0},
+                "trun": {"at": 1402, "size": 56, "samples": 9},
+                "track": 2
+              }
+            },
+            "mdat": {"at": 1458, "size": 1423},
+            "moof 2": {
+              "at": 2881,
+              "size": 256,
+              "mfhd": {"at": 2889, "size": 16},
+              "traf": {
+                "at": 2905,
+                "size": 92,
+                "tfhd": {"at": 2913, "size": 28, "track": 1},
+                "tfdt": {"at": 2941, "size": 20, "decode start": 3466},
+                "trun": {"at": 2961, "size": 36, "samples": 3},
+                "track": 1
+              },
+              "traf 2": {
+                "at": 2997,
+                "size": 140,
+                "tfhd": {"at": 3005, "size": 28, "track": 2},
+                "tfdt": {"at": 3033, "size": 20, "decode start": 9216},
+                "trun": {"at": 3053, "size": 84, "samples": 8},
+                "track": 2
+              }
+            },
+            "mdat 2": {"at": 3137, "size": 1389},
+            "mfra": {"at": 4526, "size": 148}
+          }
+        }
+      ]
+    }
+  },
+  "media": {"sound": true, "duration_ms": 532, "codecs": "avc1.64000a,mp4a.40.2", "frames": 6}
+}
