@@ -589,11 +589,12 @@ impl Policy {
     }
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
-        self.holds_lexical(spelling, lexical) && !self.is_secret_kind(spelling, file)
+        self.holds_lexical(spelling, lexical)
+            && !self.is_secret_shape(spelling, file, ContentRule::Ending, false)
     }
 
     fn allows_file_lexical(&self, spelling: &Path, lexical: &Path, rule: ContentRule) -> bool {
-        self.holds_lexical(spelling, lexical) && !self.is_secret_file(spelling, rule)
+        self.holds_lexical(spelling, lexical) && !self.is_secret_shape(spelling, true, rule, false)
     }
 
     /// Whether a spelling lies in the allowed area.
@@ -700,14 +701,14 @@ impl Policy {
     }
 
     pub(super) fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
-        self.is_secret_shape(path, file, ContentRule::Ending)
+        self.is_secret_shape(path, file, ContentRule::Ending, true)
     }
 
     fn is_secret_file(&self, path: &Path, rule: ContentRule) -> bool {
-        self.is_secret_shape(path, true, rule)
+        self.is_secret_shape(path, true, rule, true)
     }
 
-    fn is_secret_shape(&self, path: &Path, file: bool, rule: ContentRule) -> bool {
+    fn is_secret_shape(&self, path: &Path, file: bool, rule: ContentRule, resolved: bool) -> bool {
         let Some(globs) = &self.extra_secrets else {
             return true;
         };
@@ -748,10 +749,21 @@ impl Policy {
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
             || browser_store(parents)
-            || shapes
-                .iter()
-                .enumerate()
-                .any(|(index, part)| *part == "library" && private_library_store(&shapes[index..]))
+            || shapes.iter().enumerate().any(|(index, part)| {
+                if *part != "library" || !private_library_store(&shapes[index..]) {
+                    return false;
+                }
+                // Preserve the home store rule for every spelling. Elsewhere
+                // use disk case after resolution. A source tree such as
+                // src/Library/Sharing still counts as a copied store.
+                path.ancestors()
+                    .nth(shapes.len() - index - 1)
+                    .is_some_and(|library| {
+                        library.parent().is_some_and(|parent| self.is_home(parent))
+                            || (resolved
+                                && library.file_name().is_some_and(|name| name == "Library"))
+                    })
+            })
             || if file || globs.is_empty() {
                 extra_secret(path, globs)
             } else {
