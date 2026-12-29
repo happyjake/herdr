@@ -171,6 +171,16 @@ impl Rate {
         (u64::from(self.frames) * 100 + u64::from(self.per) / 2) / u64::from(self.per)
     }
 
+    /// The usual rate to give a file in place of an uneven one, so that no
+    /// frame is lost: the next at or above the average.
+    fn usual(self) -> String {
+        let average = self.hundredths();
+        [24, 25, 30, 60, 120]
+            .into_iter()
+            .find(|usual| average <= usual * 102)
+            .map_or_else(|| hundredths(average), |usual| usual.to_string())
+    }
+
     fn words(self) -> String {
         let average = hundredths(self.hundredths());
         match self.uneven {
@@ -293,7 +303,7 @@ impl Problem {
             why: format!("The frame rate is {}.", rate.words()),
             fix: Some(format!(
                 "ffmpeg -i in.mp4 -fps_mode cfr -r {} out.mp4",
-                hundredths(rate.hundredths())
+                rate.usual()
             )),
         }
     }
@@ -638,6 +648,9 @@ fn bit_rate(bits: u64) -> String {
     }
 }
 
+/// Shapes with a name. A picture less than a pixel away from one has it.
+const SHAPES: [(u32, u32); 7] = [(16, 9), (9, 16), (4, 3), (3, 4), (3, 2), (2, 3), (1, 1)];
+
 /// `16:9`, or `1.85:1` where whole numbers say little.
 fn shape(width: u32, height: u32) -> String {
     let (mut a, mut b) = (width, height);
@@ -647,6 +660,16 @@ fn shape(width: u32, height: u32) -> String {
     let divisor = a.max(1);
     let (wide, high) = (width / divisor, height / divisor);
     if wide.max(high) <= 21 {
+        return format!("{wide}:{high}");
+    }
+    let near = |&&(wide, high): &&(u32, u32)| {
+        let (across, down) = (
+            u64::from(width) * u64::from(high),
+            u64::from(height) * u64::from(wide),
+        );
+        across.abs_diff(down) <= u64::from(wide.max(high))
+    };
+    if let Some((wide, high)) = SHAPES.iter().find(near) {
         return format!("{wide}:{high}");
     }
     let (long, short) = (
@@ -708,8 +731,14 @@ mod tests {
             ..Rate::even(25, 2).unwrap()
         };
         assert_eq!(uneven.words(), "uneven, 12 to 60 fps, 12.5 on average");
+        assert_eq!(uneven.usual(), "24");
+        assert_eq!(Rate::even(17_580, 527).unwrap().usual(), "60");
+        assert_eq!(Rate::even(12_500, 499).unwrap().usual(), "25");
+        assert_eq!(Rate::even(240, 1).unwrap().usual(), "240");
         assert_eq!(shape(1920, 1080), "16:9");
         assert_eq!(shape(1080, 1920), "9:16");
+        assert_eq!(shape(427, 240), "16:9");
+        assert_eq!(shape(480, 854), "9:16");
         assert_eq!(shape(1998, 1080), "1.85:1");
         assert_eq!(shape(886, 1920), "1:2.17");
         assert_eq!(bit_rate(95_600), "96 kbit/s");

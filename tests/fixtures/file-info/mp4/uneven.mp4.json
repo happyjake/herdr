@@ -8,7 +8,7 @@
       "rows": [
         {
           "label": "Uneven frame rate",
-          "value": "The frame rate is uneven, 5 to 10 fps, 7.14 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 7.14 out.mp4"
+          "value": "The frame rate is uneven, 5 to 10 fps, 7.14 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 24 out.mp4"
         }
       ]
     },

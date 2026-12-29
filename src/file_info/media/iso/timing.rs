@@ -209,11 +209,9 @@ fn ratio(frames: u64, scale: u32, ticks: u64) -> Option<Rate> {
 
 fn composition(reader: &mut Reader<'_>, atom: Atom, pts: &mut [i64]) -> Option<()> {
     let head = reader.bytes(atom, 0, 8)?;
-    let signed = match head.first()? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
+    if *head.first()? > 1 {
+        return None;
+    }
     let count = u32_at(&head, 4)?;
     if count as usize > pts.len() {
         return None;
@@ -222,12 +220,9 @@ fn composition(reader: &mut Reader<'_>, atom: Atom, pts: &mut [i64]) -> Option<(
     let mut remaining = pts;
     for entry in bytes.as_chunks::<8>().0 {
         let count = u32_at(entry, 0)? as usize;
-        let offset = u32_at(entry, 4)?;
-        let offset = if signed {
-            i64::from(offset as i32)
-        } else {
-            i64::from(offset)
-        };
+        // Version 0 says unsigned, yet QuickTime writes negative offsets in it,
+        // and every player reads them so.
+        let offset = i64::from(u32_at(entry, 4)? as i32);
         let (frames, rest) = remaining.split_at_mut_checked(count)?;
         for pts in frames {
             *pts += offset;
