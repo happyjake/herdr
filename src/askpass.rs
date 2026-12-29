@@ -331,7 +331,9 @@ pub(crate) struct ReplyReader {
     stream: crate::ipc::LocalStream,
     bytes: Vec<u8>,
     next: usize,
+    scanned: usize,
     end: usize,
+    nonblocking: bool,
 }
 
 impl ReplyReader {
@@ -340,7 +342,9 @@ impl ReplyReader {
             stream,
             bytes: vec![0; MAX_REPLY_BYTES],
             next: 0,
+            scanned: 0,
             end: 0,
+            nonblocking: false,
         }
     }
 
@@ -353,7 +357,10 @@ impl ReplyReader {
     }
 
     fn line(&mut self, call: &Call, timeout: Failure) -> Result<&[u8], Failure> {
-        let mut scanned = self.next;
+        self.read_line(call, timeout)?.ok_or(Failure::Unavailable)
+    }
+
+    fn read_line(&mut self, call: &Call, timeout: Failure) -> Result<Option<&[u8]>, Failure> {
         loop {
             if !call.caller_live() {
                 return Err(Failure::Unavailable);
@@ -362,24 +369,31 @@ impl ReplyReader {
             if remaining.is_zero() {
                 return Err(timeout);
             }
-            if let Some(newline) = self.bytes[scanned..self.end]
+            if let Some(newline) = self.bytes[self.scanned..self.end]
                 .iter()
                 .position(|byte| *byte == b'\n')
             {
-                let line = &self.bytes[self.next..scanned + newline];
-                self.next = scanned + newline + 1;
-                return Ok(line);
+                let newline = self.scanned + newline;
+                let line = &self.bytes[self.next..newline];
+                self.next = newline + 1;
+                self.scanned = self.next;
+                return Ok(Some(line));
             }
-            scanned = self.end;
-            // macOS can reject this adjustment after the peer has closed,
-            // even when reply bytes remain readable. The initial timeout
-            // still bounds the read.
-            let _ = self
-                .stream
-                .set_recv_timeout(Some(remaining.min(POLL_INTERVAL)));
+            self.scanned = self.end;
+            if !self.nonblocking {
+                // macOS can reject this adjustment after the peer has closed,
+                // even when reply bytes remain readable. The initial timeout
+                // still bounds the read.
+                let _ = self
+                    .stream
+                    .set_recv_timeout(Some(remaining.min(POLL_INTERVAL)));
+            }
             match self.stream.read(&mut self.bytes[self.end..]) {
                 Ok(0) => return Err(Failure::Unavailable),
                 Ok(count) => self.end += count,
+                Err(err) if self.nonblocking && err.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(None);
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -461,6 +475,41 @@ pub(crate) fn request_password<T>(
     notice: impl FnOnce(&str) -> String,
     receive: impl FnOnce(Password) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    let mut request = open_password_request(call, path, params)?;
+    call.say_waiting(notice(request.limit));
+    match request.read_end()?.ok_or(Failure::Unavailable)? {
+        // Keep the socket open if delivery to an askpass caller blocks.
+        RequestEnd::Answered(password) => receive(password),
+        RequestEnd::Declined => Err(Failure::Declined),
+        RequestEnd::Expired => Err(Failure::Expired),
+        RequestEnd::PaneClosed => Err(Failure::PaneClosed),
+        RequestEnd::ServerEnded => Err(Failure::Unavailable),
+    }
+}
+
+pub(crate) enum RequestEnd {
+    Answered(Password),
+    Declined,
+    Expired,
+    PaneClosed,
+    ServerEnded,
+}
+
+/// Dropping this handle closes the socket and ends a pending request.
+pub(crate) struct PasswordRequest<'a> {
+    call: &'a Call,
+    reader: ReplyReader,
+    opened: Opened,
+    limit: &'static str,
+    ended: bool,
+}
+
+/// Wait for the open acknowledgement, using the call's existing open budget.
+pub(crate) fn open_password_request<'a>(
+    call: &'a Call,
+    path: &Path,
+    params: &PasswordRequestAskParams,
+) -> Result<PasswordRequest<'a>, Failure> {
     let mut reader = open_request(call, path, "password_request.ask", params)?;
     let opened: Opened = reader.reply(call, Failure::Unavailable)?;
     if opened.kind != "password_request_opened"
@@ -486,26 +535,56 @@ pub(crate) fn request_password<T>(
         _ => return Err(Failure::Unavailable),
     };
     call.opened(opened.seconds);
-    call.say_waiting(notice(limit));
-    let ended: Ended<'_> = reader.reply(call, Failure::Expired)?;
-    if ended.kind != "password_request_ended"
-        || ended.request_id != opened.request_id
-        || !call.caller_live()
-    {
-        return Err(Failure::Unavailable);
-    }
-    if call.remaining()?.is_zero() {
-        return Err(Failure::Expired);
-    }
-    match (ended.outcome.as_str(), ended.password) {
-        // Keep the socket open if delivery to an askpass caller blocks.
-        ("answered", Some(password)) => {
-            receive(Password::from_json(password).ok_or(Failure::Unavailable)?)
+    Ok(PasswordRequest {
+        call,
+        reader,
+        opened,
+        limit,
+        ended: false,
+    })
+}
+
+impl PasswordRequest<'_> {
+    /// Read a complete ending if available. Stop polling after an end or error.
+    // Reserved for commands that also drive a child process.
+    #[allow(dead_code)]
+    pub(crate) fn poll(&mut self) -> Result<Option<RequestEnd>, Failure> {
+        if !self.reader.nonblocking {
+            self.reader.stream.set_nonblocking(true)?;
+            self.reader.nonblocking = true;
         }
-        ("declined", None) => Err(Failure::Declined),
-        ("expired", None) => Err(Failure::Expired),
-        ("command_ended", None) => Err(Failure::PaneClosed),
-        _ => Err(Failure::Unavailable),
+        self.read_end()
+    }
+
+    fn read_end(&mut self) -> Result<Option<RequestEnd>, Failure> {
+        if self.ended {
+            return Err(Failure::Unavailable);
+        }
+        let Some(line) = self.reader.read_line(self.call, Failure::Expired)? else {
+            return Ok(None);
+        };
+        self.ended = true;
+        let ended: Ended<'_> = serde_json::from_slice::<Reply<_>>(line)?.result()?;
+        if ended.kind != "password_request_ended"
+            || ended.request_id != self.opened.request_id
+            || !self.call.caller_live()
+        {
+            return Err(Failure::Unavailable);
+        }
+        if self.call.remaining()?.is_zero() {
+            return Err(Failure::Expired);
+        }
+        let outcome = match (ended.outcome.as_str(), ended.password) {
+            ("answered", Some(password)) => {
+                RequestEnd::Answered(Password::from_json(password).ok_or(Failure::Unavailable)?)
+            }
+            ("declined", None) => RequestEnd::Declined,
+            ("expired", None) => RequestEnd::Expired,
+            ("command_ended", None) => RequestEnd::PaneClosed,
+            ("server_ended", None) => RequestEnd::ServerEnded,
+            _ => return Err(Failure::Unavailable),
+        };
+        Ok(Some(outcome))
     }
 }
 

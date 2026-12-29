@@ -248,6 +248,100 @@ mod tests {
     }
 
     #[test]
+    fn held_request_polls_split_replies_and_reports_each_end() {
+        use crate::askpass::{open_password_request, RequestEnd};
+
+        for outcome in [
+            "answered",
+            "declined",
+            "expired",
+            "command_ended",
+            "server_ended",
+        ] {
+            let socket = Socket::new();
+            std::thread::scope(|scope| {
+                let (advance, gate) = std::sync::mpsc::channel();
+                let (ready, ready_to_poll) = std::sync::mpsc::channel();
+                let fixture = &socket;
+                scope.spawn(move || {
+                    let (mut stream, request) = fixture.request();
+                    assert_eq!(request["method"], "password_request.ask");
+                    let id = &request["id"];
+                    writeln!(stream, "{}", json!({"id": id, "result": {
+                        "type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600,
+                    }})).unwrap();
+
+                    let mut result = json!({
+                        "type": "password_request_ended", "request_id": "pr_fixture", "outcome": outcome,
+                    });
+                    if outcome == "answered" {
+                        result["password"] = json!(marker(&fixture.path));
+                    }
+                    let line = format!("{}\n", json!({"id": id, "result": result}));
+                    let (prefix, suffix) = line.as_bytes().split_at(line.len() / 2);
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    stream.write_all(prefix).unwrap();
+                    ready.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    stream.write_all(suffix).unwrap();
+                });
+
+                let call = Call::start(None).unwrap();
+                let params = PasswordRequestAskParams {
+                    prompt: "fixture".into(),
+                    secret: None,
+                };
+                let mut request = open_password_request(&call, &socket.path, &params).unwrap();
+                assert!(request.poll().unwrap().is_none());
+                advance.send(()).unwrap();
+                ready_to_poll.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(request.poll().unwrap().is_none());
+                advance.send(()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let end = loop {
+                    if let Some(end) = request.poll().unwrap() {
+                        break end;
+                    }
+                    assert!(Instant::now() < deadline, "missing {outcome} reply");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                match (outcome, end) {
+                    ("answered", RequestEnd::Answered(value)) => {
+                        assert!(value.bytes() == marker(&socket.path).as_bytes());
+                    }
+                    ("declined", RequestEnd::Declined)
+                    | ("expired", RequestEnd::Expired)
+                    | ("command_ended", RequestEnd::PaneClosed)
+                    | ("server_ended", RequestEnd::ServerEnded) => {}
+                    _ => panic!("unexpected end for {outcome}"),
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn dropping_an_open_request_closes_the_held_connection() {
+        use crate::askpass::open_password_request;
+        let socket = Socket::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, request) = socket.request();
+                writeln!(stream, "{}", json!({"id": request["id"], "result": {
+                    "type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600,
+                }})).unwrap();
+                assert_eq!(std::io::Read::read(&mut stream, &mut [0]).unwrap(), 0);
+            });
+            let call = Call::start(None).unwrap();
+            let params = PasswordRequestAskParams {
+                prompt: "fixture".into(),
+                secret: None,
+            };
+            drop(open_password_request(&call, &socket.path, &params).unwrap());
+        });
+    }
+
+    #[test]
     fn answer_is_returned_from_the_held_connection() {
         for (mode, claim, waiting_for) in [
             (
