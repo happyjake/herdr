@@ -1443,12 +1443,13 @@ and `steps`. A malformed claim returns `invalid_params`.
 
 The item appears in `password_requests[]` with `asks: "sign-in"`,
 `checked: true`, an empty `prompt`, and the checked Herdr requester. Its
-`secret.name` and `secret.sign_in.site` both come from the link's ASCII,
-lowercase host and include an explicit port when present. The `sign_in`
-projection carries `link`, `words`, `code_back`, `path`, `cwd`, and optional
-`project`. Its paths and the enclosing `command` use the same display rules
-as a `run` request. The item has no `keep` and its `secret` stays fixed while
-it is open.
+`secret.name` and `secret.sign_in.site` both match `new URL(link).host`.
+The host uses lowercase ASCII with punycode for internationalized names and
+square brackets around IPv6 addresses. It includes a port only when the port
+differs from 443. The `sign_in` projection carries `link`, `words`, `code_back`,
+`path`, `cwd`, and optional `project`. Its paths and the enclosing `command`
+use the same display rules as a `run` request. The item has no `keep` and its
+`secret` stays fixed while it is open.
 
 Use `password_request.decline` to end the request as `declined`. If `code_back`
 is true, `password_request.answer` accepts a code in `password` with explicit

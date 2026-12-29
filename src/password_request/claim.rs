@@ -303,6 +303,7 @@ pub(super) mod local {
         // slashes or normalize away empty user information.
         if authority.is_empty()
             || authority.contains('@')
+            || authority.ends_with(':')
             || link.chars().count() > 2000
             || link
                 .chars()
@@ -319,16 +320,10 @@ pub(super) mod local {
             return None;
         }
         let host = url.host_str()?;
-        // Url elides an explicit default port. The site includes any port
-        // present in the original authority, including :443.
-        if let Some((_, port)) = authority
-            .rsplit_once(':')
-            .filter(|_| !authority.ends_with(']'))
-        {
-            Some(format!("{host}:{}", port.parse::<u16>().ok()?))
-        } else {
-            Some(host.to_owned())
-        }
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
     }
 
     fn valid_purpose(purpose: Option<&str>) -> bool {

@@ -28,6 +28,66 @@ fn sign_in_request_capability_is_advertised_on_both_transports() {
 }
 
 #[test]
+fn sign_in_request_site_matches_the_url_host() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    fixture.install_stand_in_helper();
+    let pane = fixture.pane();
+    let cwd = &fixture.server().base;
+    let mut ws = fixture.ws();
+
+    for (tag, link, host) in [
+        (
+            "default-port",
+            "https://example.com:443/activate",
+            "example.com",
+        ),
+        (
+            "other-port",
+            "https://example.com:8443/activate",
+            "example.com:8443",
+        ),
+        (
+            "capital-host",
+            "https://EXAMPLE.COM/activate",
+            "example.com",
+        ),
+        (
+            "unicode-host",
+            "https://bücher.example/activate",
+            "xn--bcher-kva.example",
+        ),
+        (
+            "ipv6-host",
+            "https://[2001:0DB8:0:0::1]/activate",
+            "[2001:db8::1]",
+        ),
+    ] {
+        let params = claim(cwd, link, "Open the link", false);
+        let (dir, opened) = launch(&fixture, &pane, tag, &params);
+        let id = opened["result"]["request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{link}: {opened}"));
+        let requests = fixture.get(&pane)["password_requests"].clone();
+        assert_eq!(requests[0]["id"], id);
+        assert_eq!(requests[0]["secret"]["name"], host, "{link}");
+        assert_eq!(requests[0]["secret"]["sign_in"]["site"], host, "{link}");
+        assert_eq!(requests[0]["secret"]["sign_in"]["link"], link);
+
+        let decline = ws.request(&call(
+            "decline",
+            "password_request.decline",
+            json!({"request_id": id}),
+        ));
+        assert_eq!(decline["result"]["type"], "ok");
+        assert_eq!(
+            helper_reply(&dir, "ended-0", ASK_TIMEOUT)["result"]["outcome"],
+            "declined"
+        );
+    }
+}
+
+#[test]
 fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -65,8 +125,8 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
             "requester": {"program": "herdr", "path": exe, "system": false},
             "command": "true authenticate", "prompt": "", "asked_at": asked_at,
             "ends_at": asked_at + 600, "secret": {
-                "name": "xn--bcher-kva.example:443", "purpose": "For the test request",
-                "sign_in": {"site": "xn--bcher-kva.example:443", "link": link, "words": words,
+                "name": "xn--bcher-kva.example", "purpose": "For the test request",
+                "sign_in": {"site": "xn--bcher-kva.example", "link": link, "words": words,
                     "code_back": true, "path": "/usr/bin/true", "cwd": "~/project", "project": "~/project"}
             }
         }])
@@ -127,8 +187,8 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
             "requester": {"program": "herdr", "path": exe, "system": false},
             "command": "true authenticate", "asked_at": asked_at, "ended_at": ended_at,
             "pane_id": pane, "outcome": "answered", "with": "typed", "by": {"tier": "managing"},
-            "secret": {"name": "xn--bcher-kva.example:443", "sign_in": {
-                "site": "xn--bcher-kva.example:443", "code_back": true,
+            "secret": {"name": "xn--bcher-kva.example", "sign_in": {
+                "site": "xn--bcher-kva.example", "code_back": true,
                 "path": "/usr/bin/true", "cwd": "~/project", "project": "~/project"
             }}
         })
@@ -257,6 +317,11 @@ fn sign_in_request_rejects_invalid_claims_and_foreign_callers() {
             "invalid-port",
             "/secret/sign_in/link",
             json!("https://example.com:65536/"),
+        ),
+        (
+            "empty-port",
+            "/secret/sign_in/link",
+            json!("https://example.com:/"),
         ),
         (
             "embedded-space",
