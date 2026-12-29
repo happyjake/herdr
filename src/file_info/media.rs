@@ -520,6 +520,7 @@ impl Media {
     }
 
     fn track_table(&self) -> InfoPart {
+        // A null in a table is a value; what a track does not state is empty.
         let text = |text: &str| Some(InfoCell::Text(clip(text)));
         let rows = self.tracks.iter().take(MAX_TRACKS).map(|track| {
             let kind = match track.kind {
@@ -530,8 +531,8 @@ impl Media {
             vec![
                 text(kind),
                 text(&track.codec.words()),
-                track.length.and_then(|length| text(&length.words())),
-                track.language.as_deref().and_then(text),
+                text(&track.length.map(Time::words).unwrap_or_default()),
+                text(track.language.as_deref().unwrap_or_default()),
             ]
         });
         let (total, cut) = match self.unread_tracks {
@@ -915,6 +916,19 @@ mod presentation_tests {
         };
         assert_eq!(rows[0][1], Some(InfoCell::Text("a�b".into())));
         assert_eq!(rows[0][3], Some(InfoCell::Text(clip(&language))));
+    }
+
+    #[test]
+    fn a_track_that_states_no_length_or_language_leaves_those_cells_empty() {
+        let media = Media {
+            tracks: vec![Track::new(Kind::Other("data"), Codec::named("mebx"))],
+            ..Media::default()
+        };
+        let InfoPart::Table { rows, .. } = media.track_table() else {
+            unreachable!()
+        };
+        let empty = Some(InfoCell::Text(String::new()));
+        assert_eq!(rows[0][2..], [empty.clone(), empty]);
     }
 
     #[test]
