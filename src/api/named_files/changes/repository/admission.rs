@@ -337,6 +337,21 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
             .is_some_and(|parent| parent.ends_with("worktrees"))
         {
             let common = pointer(&dir.join("commondir"), false)?;
+            // A worktree renamed by hand can still use the existing server
+            // area. A missing old location never proves any additional root.
+            if listed
+                && policy.in_area(&common)
+                && dir.parent() == Some(common.join("worktrees").as_path())
+            {
+                let record = read_metadata(&dir.join("gitdir"))?;
+                let old = dir.join(disk_path(trim_line_end(&record))?);
+                if old.ends_with(".git")
+                    && matches!(policy.judge_place(&old), Err(super::Refusal::Gone))
+                {
+                    checked(&top, policy, &project)?;
+                    return Ok(project);
+                }
+            }
             linked(&top, &dir, &common)?;
             if policy.private_folder(&common) {
                 return Err(GitElsewhere);

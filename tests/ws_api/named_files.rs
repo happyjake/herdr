@@ -825,7 +825,7 @@ fn named_files_capability_and_listing_follow_live_config() {
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
     );
     let limits = json!({
-        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
+        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"reach":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
         "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true,"info_tree_text":true,
         "entries":{"folder":500,"max_bytes":33554432,"depth":3}
     });
@@ -880,29 +880,28 @@ impl Drop for ExternalDir {
 #[test]
 fn named_files_extra_roots_apply_to_an_existing_pane() {
     let _lock = test_lock();
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")],
+    );
+    // Keep the target outside the live folder so only the configured
+    // root can grant it to the pane.
+    let outside = fixture
+        .home
+        .parent()
+        .unwrap()
         .canonicalize()
-        .unwrap();
-    if ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|root| {
-        Path::new(root)
-            .canonicalize()
-            .is_ok_and(|root| checkout.starts_with(root))
-    }) {
-        // This checkout already sits inside the server's fixed temporary area.
-        // The injected-roots policy test also covers this on such checkouts.
-        return;
-    }
-    let unique = unique_test_dir();
-    let outside = checkout.join(format!(
-        ".{}",
-        unique.file_name().unwrap().to_str().unwrap()
-    ));
+        .unwrap()
+        .join("outside");
     fs::create_dir(&outside).unwrap();
-    let outside = ExternalDir(outside);
-    fs::write(outside.0.join("external.md"), b"fixture").unwrap();
-
-    let fixture = NamedFileServer::start();
-    let pane = fixture.pane_at(&outside.0);
+    fs::write(outside.join("external.md"), b"fixture").unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("external.md"),
+        fixture.home.join("external.md"),
+    )
+    .unwrap();
+    let pane = fixture.pane();
     fixture.print(&pane, "Wrote external.md.\nrows ready\n");
     let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
     let read = request(
@@ -910,7 +909,7 @@ fn named_files_extra_roots_apply_to_an_existing_pane() {
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
     );
     assert_eq!(ws.request(&read)["result"]["read"]["files"], json!([]));
-    let root = serde_json::to_string(outside.0.to_str().unwrap()).unwrap();
+    let root = serde_json::to_string(&outside).unwrap();
     fixture.reload(&format!("extra_roots = [{root}]\n"));
     let marked = ws.request(&read);
     assert_eq!(

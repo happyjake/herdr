@@ -498,6 +498,9 @@ fn pane_reach_checks_the_external_sibling_of_a_listed_checkout() {
     assert_eq!(marks(&f, &pane), json!([]));
     fs::write(side.join(".git"), forward).unwrap();
     assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    let moved = side.with_file_name("moved");
+    fs::rename(&side, &moved).unwrap();
+    assert_blocked(&f, &moved, "git_elsewhere");
 }
 
 #[test]

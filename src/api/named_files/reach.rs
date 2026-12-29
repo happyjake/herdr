@@ -188,7 +188,16 @@ struct Grants {
 
 impl Grants {
     fn block(&mut self, policy: &Policy, root: &Path, why: Why, member: Option<&WorkPane>) {
-        if why != Why::TooWide && !self.denied.iter().any(|dir| dir == root) {
+        // A secret pattern may cover only a checkout name, including
+        // just the main checkout of a linked worktree. Inside the server
+        // area each file and Git record still has its own path judgment.
+        // Outside it, a blocked root must also stop a broader pane grant.
+        let withhold = match why {
+            Why::TooWide => false,
+            Why::Private => !policy.in_area(root),
+            _ => true,
+        };
+        if withhold && !self.denied.iter().any(|dir| dir == root) {
             self.denied.push(root.to_owned());
         }
         let path = if policy.is_home(root) {

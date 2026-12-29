@@ -77,7 +77,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         file_search: cfg!(unix),
         checkouts: cfg!(unix),
         work: cfg!(unix),
-        reach: false,
+        reach: cfg!(unix),
         work_search: cfg!(unix),
         named_commits: cfg!(unix),
         prompt_pictures: cfg!(unix),

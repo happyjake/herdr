@@ -488,6 +488,7 @@ fn named_file_entries_lock_what_the_secret_rules_refuse() {
         ("ssh/config", Some(b"abc")),
         ("Library/Containers/notes.txt", Some(b"abc")),
         ("app/Library/Containers/notes.txt", Some(b"abc")),
+        ("app/Library/Logs/public.txt", Some(b"abc")),
         ("plans/budget.txt", Some(b"abc")),
     ];
     let archive = Archive::new(&fixture, "bundle.zip", &zip(contents));
@@ -511,9 +512,9 @@ fn named_file_entries_lock_what_the_secret_rules_refuse() {
         (&app, "release.p12", true),
         (&app, "chain.pem", true),
         (&app, "release.txt", false),
-        // This shape is refused at the archive's top alone.
         (&archive.folder("Library"), "Containers", true),
-        (&archive.folder("app/Library"), "Containers", false),
+        (&archive.folder("app/Library"), "Containers", true),
+        (&archive.folder("app/Library"), "Logs", false),
     ] {
         assert_eq!(locked(entry(listing, name)), secret, "{name}");
     }
@@ -525,7 +526,7 @@ fn named_file_entries_lock_what_the_secret_rules_refuse() {
     let notes: Vec<_> = notes["entries"].as_array().unwrap().iter().collect();
     assert_eq!(notes.len(), 2);
     for entry in notes {
-        assert_eq!(locked(entry), entry["path"] == "Library/Containers");
+        assert!(locked(entry), "{entry}");
     }
 
     // The owner's patterns count, also against an id given out before them.
@@ -974,7 +975,8 @@ fn named_file_entries_judge_backslashes_as_separators() {
             ("dist/app\\public.json", false),
             ("\\Library\\Containers\\a.txt", true),
             ("x\\..\\Library\\Containers\\b.txt", true),
-            ("x\\Library\\Containers\\c.txt", false),
+            ("x\\Library\\Containers\\c.txt", true),
+            ("x\\Library\\Logs\\open.txt", false),
             ("y\\.ssh/d.txt", true),
             ("y\\ssh/e.txt", false),
             // More folders than any other entry may have.
