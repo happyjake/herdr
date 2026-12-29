@@ -941,6 +941,11 @@ fn all_files_work_reports_named_files_except_the_session_record() {
             assert_eq!(work["result"]["named"], Value::Bool(expected), "{work}");
         }
     };
+    let scan = fixture.request(
+        READ,
+        json!({"pane_id":pane,"source":"recent","named_files":true,"lines":24}),
+    );
+    assert_eq!(scan["result"]["read"]["files"], json!([]));
     check(false);
     let gate = hold(&fixture);
     let transcript = record(&fixture, "session");
@@ -988,4 +993,51 @@ fn all_files_work_follows_the_named_listing_when_a_file_becomes_private() {
     symlink(&hidden, &file).unwrap();
     assert!(rows(&ask(&fixture, &pane, NAMED)).is_empty());
     until(|| (work()["named"] == false).then_some(()));
+}
+
+#[test]
+fn list_refresh_waits_for_the_first_mark_scan_even_when_it_finds_no_candidates() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let work = |count_only| {
+        super::checkouts::complete(
+            &fixture,
+            WORK,
+            json!({"pane_id":pane,"count_only":count_only}),
+        )["result"]
+            .clone()
+    };
+    for count_only in [false, true] {
+        assert!(work(count_only).get("named").is_none());
+    }
+    ask(&fixture, &pane, READ);
+    ask(&fixture, &pane, NAMED);
+    assert!(work(true).get("named").is_none());
+    let read = fixture.request(
+        READ,
+        json!({"pane_id":pane,"source":"recent","named_files":true,"lines":1}),
+    );
+    assert_eq!(read["result"]["read"]["files"], json!([]));
+    assert_eq!(work(true)["named"], false);
+    assert_eq!(work(false)["named"], false);
+}
+
+#[test]
+fn list_refresh_count_requests_another_poll_while_records_are_read() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT]);
+    let pane = fixture.pane();
+    let transcript = record(&fixture, "session");
+    write_record(&transcript, "");
+    let gate = hold(&fixture);
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    name_file(&fixture, &pane, &transcript);
+    assert_eq!(state(&ask(&fixture, &pane, NAMED)), "reading");
+    expect_record_open(&fixture, 0);
+    let reply =
+        super::checkouts::complete(&fixture, WORK, json!({"pane_id":pane,"count_only":true}));
+    fs::remove_file(gate).unwrap();
+    assert!(reply["result"].get("named").is_none(), "{reply}");
+    assert_eq!(reply["result"]["retry_ms"], 500, "{reply}");
 }

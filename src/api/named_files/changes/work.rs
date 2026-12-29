@@ -1170,7 +1170,7 @@ fn render(
     partial |= pending > 0;
     let reason = reason
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
-    let status = (!count_only).then(|| written.status()).flatten();
+    let status = written.status();
     Some(PaneWork {
         blocked: listing.blocked.clone(),
         folder: cwd
@@ -1188,7 +1188,7 @@ fn render(
         took_ms: 0,
         retry_ms: (partial || status == Some(WrittenState::Reading)).then_some(RETRY_MS),
         reason,
-        written: status,
+        written: status.filter(|_| !count_only),
         outside: (!count_only).then(|| written.outside(&table)).flatten(),
     })
 }
