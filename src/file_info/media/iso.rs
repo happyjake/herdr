@@ -62,6 +62,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
     }
 
     let fragmented = movie.fragments.is_fragmented();
+    let quicktime = matches!(brand.as_ref(), Some(b"qt  ") | None);
     if moov_at.is_none() {
         if brand.is_none() || top.limited {
             return Err(Malformed);
@@ -88,7 +89,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             .zip(moov_at)
             .is_some_and(|(data, index)| data < index)
         {
-            media.problems.push(Problem::index_at_the_end());
+            media.problems.push(Problem::index_at_the_end(quicktime));
         }
         let indexed_without_data = top.complete
             && mdat_at.is_none()
@@ -158,7 +159,9 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         }
     }
     if !video_indexes.is_empty() {
-        media.problems.push(Problem::refused_tag(&video_indexes));
+        media
+            .problems
+            .push(Problem::refused_tag(&video_indexes, quicktime));
     }
     for track in movie.tracks {
         track.note_problems(&mut media.problems);

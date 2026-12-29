@@ -280,29 +280,40 @@ pub(super) struct Problem {
     fix: Option<String>,
 }
 
-const COPY_TRACKS: &str = r#"-map "0:v?" -map "0:a?" -map "0:s?" -c copy -write_tmcd 0"#;
+const COPY_TRACKS: &str = r#"-map "0:v?" -map "0:a?" -map "0:s?""#;
 
 impl Problem {
+    fn copy_repair(quicktime: bool) -> (String, &'static str) {
+        let (extension, data) = if quicktime {
+            ("mov", r#" -map "0:d?""#)
+        } else {
+            ("mp4", "")
+        };
+        (
+            format!("ffmpeg -i in.{extension} {COPY_TRACKS}{data} -c copy -write_tmcd 0"),
+            extension,
+        )
+    }
+
     /// The index stands behind the frames.
-    pub(super) fn index_at_the_end() -> Self {
+    pub(super) fn index_at_the_end(quicktime: bool) -> Self {
+        let (command, extension) = Self::copy_repair(quicktime);
         Self {
             label: "Index at the end".into(),
             why: "A player has to reach the end of the file before it can start.".into(),
-            fix: Some(format!(
-                "ffmpeg -i in.mp4 {COPY_TRACKS} -movflags +faststart out.mp4"
-            )),
+            fix: Some(format!("{command} -movflags +faststart out.{extension}")),
         }
     }
 
     /// HEVC under the tag `hev1`.
-    pub(super) fn refused_tag(video_indexes: &[usize]) -> Self {
+    pub(super) fn refused_tag(video_indexes: &[usize], quicktime: bool) -> Self {
         use std::fmt::Write as _;
 
-        let mut command = format!("ffmpeg -i in.mp4 {COPY_TRACKS}");
+        let (mut command, extension) = Self::copy_repair(quicktime);
         for index in video_indexes {
             let _ = write!(command, " -tag:v:{index} hvc1");
         }
-        command.push_str(" out.mp4");
+        let _ = write!(command, " out.{extension}");
         Self {
             label: "Tagged hev1".into(),
             why: "Safari and the iPhone play HEVC only under the tag hvc1.".into(),
@@ -925,7 +936,10 @@ mod presentation_tests {
 
     #[test]
     fn copy_repairs_map_picture_sound_and_subtitles() {
-        for problem in [Problem::index_at_the_end(), Problem::refused_tag(&[0, 2])] {
+        for problem in [
+            Problem::index_at_the_end(false),
+            Problem::refused_tag(&[0, 2], false),
+        ] {
             let command = problem.fix.unwrap();
             assert!(
                 command.contains(r#"-map "0:v?" -map "0:a?" -map "0:s?""#),

@@ -349,3 +349,45 @@ fn hevc_pixel_warning_distinguishes_main_10_from_high_chroma() {
         }
     }
 }
+
+#[test]
+fn copy_repairs_follow_the_major_brand_and_keep_mov_data_tracks() {
+    let entry = atom(b"hev1", &[vec![0; 78], atom(b"hvcC", &[])].concat());
+    let table = atom(b"stsd", &[words(&[0, 1]), entry].concat());
+    let video = track(1, b"vide", 1000, &table, &[]);
+    for (brand, extension) in [
+        (Some(b"qt  "), "mov"),
+        (None, "mov"),
+        (Some(b"isom"), "mp4"),
+    ] {
+        let bytes = movie(brand.unwrap_or(b"qt  "), 1000, &video, None);
+        let index = u32_at(&bytes, 0).unwrap() as usize;
+        let prefix = if brand.is_some() {
+            &bytes[..index]
+        } else {
+            &[]
+        };
+        let file = [prefix, &atom(b"mdat", &[0]), &bytes[index..]].concat();
+        let found = info(file);
+        let problems = found
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                InfoPart::Rows { title, rows } if title.as_deref() == Some("Problems") => {
+                    Some(rows)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for label in ["Index at the end", "Tagged hev1"] {
+            let row = problems.iter().find(|row| row.label == label).unwrap();
+            let command = row.value.lines().nth(1).unwrap();
+            assert!(
+                command.starts_with(&format!("ffmpeg -i in.{extension} ")),
+                "{command}"
+            );
+            assert!(command.ends_with(&format!(" out.{extension}")), "{command}");
+            assert_eq!(command.contains(r#"-map "0:d?""#), extension == "mov");
+        }
+    }
+}
