@@ -1386,6 +1386,66 @@ fn pane_list_and_pane_read_are_identical_over_unix_socket_and_websocket() {
 }
 
 #[test]
+fn stale_terminal_id_reports_its_historical_pane_ref_over_websocket() {
+    use serde_json::json;
+
+    let _lock = test_lock();
+    let server = start_ws_test_server();
+    let mut ws = WsClient::connect(server.ws_addr, TEST_TOKEN);
+    let created = ws.request(
+        &json!({"id":"create","method":"workspace.create","params":{"cwd":server.base}})
+            .to_string(),
+    );
+    let pane = &created["result"]["root_pane"];
+    let pane_id = pane["pane_id"].as_str().unwrap();
+    let pane_ref = pane["pane_ref"].as_str().unwrap();
+    let terminal_id = pane["terminal_id"].as_str().unwrap();
+    let reported = ws.request(
+        &json!({"id":"report","method":"pane.report_agent_session","params":{
+            "pane_id":pane_id,"source":"herdr:claude","agent":"claude","seq":1,
+            "agent_session_id":"stale-terminal-test"
+        }})
+        .to_string(),
+    );
+    assert_eq!(reported["result"]["type"], "ok", "{reported}");
+
+    let closed = ws.request(
+        &json!({"id":"close","method":"pane.close","params":{"pane_id":pane_id}}).to_string(),
+    );
+    assert_eq!(closed["result"]["type"], "ok", "{closed}");
+    let history =
+        json!({"id":"history","method":"pane.history","params":{"pane_id":pane_id}}).to_string();
+    assert!(support::wait_until(
+        PATIENCE,
+        Duration::from_millis(25),
+        || {
+            ws.request(&history)["result"]["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|event| event["type"] == "pane_closed"))
+        }
+    ));
+
+    let read = json!({"id":"read","method":"pane.read","params":{
+        "pane_id":terminal_id,"source":"visible"
+    }})
+    .to_string();
+    let response = ws.request(&read);
+    assert_eq!(response, unix_request(&server.socket_path, &read));
+    assert_eq!(response["error"]["code"], "pane_not_found", "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(terminal_id) && message.contains("not live"),
+        "{message}"
+    );
+    assert!(
+        message.contains(pane_ref) && message.contains("herdr pane list"),
+        "{message}"
+    );
+
+    cleanup_spawned_herdr(server.child, server.base);
+}
+
+#[test]
 fn offset_reads_are_identical_over_unix_socket_and_websocket() {
     let _lock = test_lock();
     let server = start_ws_test_server();

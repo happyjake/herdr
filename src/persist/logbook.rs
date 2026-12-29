@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -188,11 +189,16 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// Replayed and updated by the logbook worker so a terminal lookup never has
+// to read the history file on the app thread.
+type RecordedPanes = Arc<RwLock<HashMap<crate::terminal::TerminalId, String>>>;
+
 pub(crate) struct Writer {
     path: PathBuf,
     sessions: HashSet<(String, SessionKey)>,
     labels: HashMap<(String, SessionKey), (Option<String>, LabelSource)>,
     parents: HashSet<(SessionKey, SessionKey)>,
+    recorded_panes: RecordedPanes,
 }
 
 impl Writer {
@@ -200,6 +206,7 @@ impl Writer {
         path: &Path,
         seed: &[Event],
         live_panes: &HashSet<String>,
+        recorded_panes: RecordedPanes,
     ) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -215,8 +222,19 @@ impl Writer {
             sessions: HashSet::new(),
             labels: HashMap::new(),
             parents: HashSet::new(),
+            recorded_panes,
         };
-        for_each_event(path, |event| writer.remember(&event))?;
+        let mut replayed_panes = HashMap::new();
+        for_each_event(path, |event| {
+            writer.remember(&event);
+            if let Event::SessionReported { pane, terminal, .. } = event {
+                replayed_panes.insert(terminal, pane);
+            }
+        })?;
+        *writer
+            .recorded_panes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = replayed_panes;
         // A predecessor may still be writing a close after a handoff timeout.
         // The imported layout, not that delayed event, determines which pane
         // identities can retain deduplication entries in the new writer.
@@ -270,6 +288,12 @@ impl Writer {
         }
         file.write_all(&line)?;
         self.remember(event);
+        if let Event::SessionReported { pane, terminal, .. } = event {
+            self.recorded_panes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(terminal.clone(), pane.clone());
+        }
         Ok(())
     }
 

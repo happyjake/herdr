@@ -2958,6 +2958,31 @@ impl App {
     ) -> Result<TerminalTarget, String> {
         match self.resolve_terminal_target(target) {
             Ok(resolved) => Ok(resolved),
+            Err(TerminalTargetError::NotFound { .. }) if target.starts_with("term_") => {
+                let mut message = format!(
+                    "Terminal ID {target} is not live. The pane may have restarted with a new terminal ID."
+                );
+                if let Some(pane_id) = self
+                    .logbook_writer
+                    .as_ref()
+                    .and_then(|writer| writer.pane_for_terminal(target))
+                {
+                    let pane_ref = self
+                        .server_reach
+                        .as_ref()
+                        .and_then(|reach| reach.pane_ref(&pane_id))
+                        .unwrap_or(pane_id);
+                    message.push_str(&format!(" Pane history last recorded it in {pane_ref}."));
+                }
+                message.push_str(
+                    " Use the pane_ref (or pane_id) from `herdr pane list`, which also shows the current terminal_id.",
+                );
+                Err(encode_error(
+                    request_id.to_string(),
+                    "pane_not_found",
+                    message,
+                ))
+            }
             Err(TerminalTargetError::NotFound { .. }) => {
                 Err(pane_not_found(request_id.to_string(), target))
             }
@@ -6628,7 +6653,18 @@ mod tests {
         for response in [read_response, send_response] {
             let error: ErrorResponse = serde_json::from_str(&response).unwrap();
             assert_eq!(error.error.code, "pane_not_found");
-            assert!(error.error.message.contains(unknown_terminal_id));
+            let message = error.error.message;
+            assert!(message.contains(unknown_terminal_id), "{message}");
+            assert!(message.contains("not live"), "{message}");
+            assert!(
+                message.contains("restarted with a new terminal ID"),
+                "{message}"
+            );
+            assert!(message.contains("herdr pane list"), "{message}");
+            assert!(
+                message.contains("pane_ref") && message.contains("terminal_id"),
+                "{message}"
+            );
         }
         assert!(rx.try_recv().is_err());
     }

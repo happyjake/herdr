@@ -405,6 +405,17 @@ mod tests {
         assert_eq!(std::fs::read(root.path()).unwrap(), seeded);
         let pane_id = restarted.state.workspaces[0].tabs[0].root_pane;
         let pane = restarted.public_pane_id(0, pane_id).unwrap();
+        let stale_terminal = expected[0]["terminal"].as_str().unwrap();
+        let live_terminal = restarted.state.terminal_id_for_pane(0, pane_id).unwrap();
+        assert_ne!(stale_terminal, live_terminal.as_str());
+        let request = serde_json::from_value(json!({
+            "id":"stale","method":"pane.read","params":{"pane_id":stale_terminal,"source":"visible"}
+        }))
+        .unwrap();
+        let response: Value = serde_json::from_str(&restarted.handle_api_request(request)).unwrap();
+        assert_eq!(response["error"]["code"], "pane_not_found", "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&pane), "{message}");
         rename(
             &mut restarted,
             &pane,

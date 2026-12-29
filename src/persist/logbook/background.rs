@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use super::{Event, Writer};
+use super::{Event, RecordedPanes, Writer};
 
 pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -23,6 +24,7 @@ enum Job {
 /// filesystem cannot prevent shutdown. A timed-out worker is left detached.
 pub(crate) struct BackgroundWriter {
     sender: Sender<Job>,
+    recorded_panes: RecordedPanes,
 }
 
 impl BackgroundWriter {
@@ -32,12 +34,25 @@ impl BackgroundWriter {
         live_panes: HashSet<String>,
     ) -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::channel();
+        let recorded_panes = RecordedPanes::default();
+        let worker_panes = Arc::clone(&recorded_panes);
         let _ = std::thread::Builder::new()
             .name("herdr-logbook".into())
             .spawn(move || {
-                run(path, seed, live_panes, jobs);
+                run(path, seed, live_panes, jobs, worker_panes);
             })?;
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            recorded_panes,
+        })
+    }
+
+    pub(crate) fn pane_for_terminal(&self, terminal: &str) -> Option<String> {
+        self.recorded_panes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(terminal)
+            .cloned()
     }
 
     pub(crate) fn append(&self, events: Vec<Event>) {
@@ -88,8 +103,13 @@ impl Drop for BackgroundWriter {
     }
 }
 
-fn open(path: &std::path::Path, seed: &[Event], live_panes: &HashSet<String>) -> Option<Writer> {
-    match Writer::open(path, seed, live_panes) {
+fn open(
+    path: &std::path::Path,
+    seed: &[Event],
+    live_panes: &HashSet<String>,
+    recorded_panes: &RecordedPanes,
+) -> Option<Writer> {
+    match Writer::open(path, seed, live_panes, Arc::clone(recorded_panes)) {
         Ok(writer) => Some(writer),
         Err(err) => {
             tracing::warn!(%err, "failed to open session logbook");
@@ -98,13 +118,19 @@ fn open(path: &std::path::Path, seed: &[Event], live_panes: &HashSet<String>) ->
     }
 }
 
-fn run(path: PathBuf, seed: Vec<Event>, live_panes: HashSet<String>, jobs: Receiver<Job>) {
-    let mut writer = open(&path, &seed, &live_panes);
+fn run(
+    path: PathBuf,
+    seed: Vec<Event>,
+    live_panes: HashSet<String>,
+    jobs: Receiver<Job>,
+    recorded_panes: RecordedPanes,
+) {
+    let mut writer = open(&path, &seed, &live_panes, &recorded_panes);
     for job in jobs {
         match job {
             Job::AppendConfirmed(events, done) => {
                 if writer.is_none() {
-                    writer = open(&path, &seed, &live_panes);
+                    writer = open(&path, &seed, &live_panes, &recorded_panes);
                 }
                 let success = writer.as_mut().is_some_and(|writer| {
                     events.iter().all(|event| {
@@ -119,7 +145,7 @@ fn run(path: PathBuf, seed: Vec<Event>, live_panes: HashSet<String>, jobs: Recei
             }
             Job::Append(events) => {
                 if writer.is_none() {
-                    writer = open(&path, &seed, &live_panes);
+                    writer = open(&path, &seed, &live_panes, &recorded_panes);
                 }
                 if let Some(writer) = &mut writer {
                     for event in events {

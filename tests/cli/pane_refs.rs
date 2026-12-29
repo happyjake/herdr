@@ -114,8 +114,24 @@ fn pane_refs_work_as_ids_without_changing_names_or_payloads() {
             "3000",
         ],
     );
-    let read = run_cli(socket, &["pane", "read", child]);
-    assert!(read.status.success() && String::from_utf8_lossy(&read.stdout).contains(literal));
+    let terminal_id = split["result"]["pane"]["terminal_id"].as_str().unwrap();
+    for target in [child, terminal_id] {
+        let read = run_cli(socket, &["pane", "read", target]);
+        assert!(read.status.success() && String::from_utf8_lossy(&read.stdout).contains(literal));
+    }
+
+    let stale = "term_deadbeef";
+    let error = cli_error(socket, &["pane", "read", stale]);
+    assert_eq!(error["code"], "pane_not_found");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(stale) && message.contains("not live"),
+        "{message}"
+    );
+    assert!(
+        message.contains("herdr pane list") && message.contains("pane_ref"),
+        "{message}"
+    );
 }
 
 #[test]
