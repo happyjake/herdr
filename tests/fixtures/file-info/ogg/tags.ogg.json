@@ -1,0 +1,144 @@
+{
+  "format": "ogg",
+  "title": "Ogg sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.340"
+        },
+        {
+          "label": "Codec",
+          "value": "Vorbis"
+        },
+        {
+          "label": "Bit rate",
+          "value": "44 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {
+          "label": "Title",
+          "value": "Evening tone"
+        },
+        {
+          "label": "Artist",
+          "value": "Test ensemble"
+        },
+        {
+          "label": "Album",
+          "value": "Test album"
+        },
+        {
+          "label": "Date",
+          "value": "2026"
+        },
+        {
+          "label": "Track",
+          "value": "3"
+        },
+        {
+          "label": "Genre",
+          "value": "Synthesis"
+        },
+        {
+          "label": "Comment",
+          "value": "A short tone"
+        },
+        {
+          "label": "X_EXTRA",
+          "value": "One more"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "128 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavc vorbis"
+        },
+        {
+          "label": "Structure",
+          "value": "5 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "Page": {
+              "at": 0,
+              "size": 58,
+              "serial": 1170987636,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0,
+              "Stream": {
+                "at": 28,
+                "size": 30,
+                "codec": "Vorbis",
+                "kind": "sound",
+                "channels": 2,
+                "sample rate": 44100
+              }
+            },
+            "Page 2": {
+              "at": 58,
+              "size": 3496,
+              "serial": 1170987636,
+              "sequence": 1,
+              "flags": 0,
+              "granule": 0,
+              "Comment header": {
+                "at": 99,
+                "size": 208,
+                "writer": "Lavc vorbis",
+                "tags": 8
+              }
+            },
+            "Last page": {
+              "at": 3554,
+              "size": 1905,
+              "serial": 1170987636,
+              "sequence": 2,
+              "flags": 4,
+              "granule": 14994
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "vorbis",
+    "duration_ms": 340,
+    "sound": true
+  }
+}

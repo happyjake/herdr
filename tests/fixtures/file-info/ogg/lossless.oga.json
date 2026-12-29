@@ -1,0 +1,110 @@
+{
+  "format": "ogg",
+  "title": "Ogg sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.270"
+        },
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Bit rate",
+          "value": "96 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "32 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "101 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavc flac"
+        },
+        {
+          "label": "Structure",
+          "value": "5 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "Page": {
+              "at": 0,
+              "size": 79,
+              "serial": 1101960359,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0,
+              "Stream": {
+                "at": 28,
+                "size": 51,
+                "codec": "FLAC",
+                "kind": "sound",
+                "channels": 1,
+                "sample rate": 32000
+              }
+            },
+            "Page 2": {
+              "at": 79,
+              "size": 67,
+              "serial": 1101960359,
+              "sequence": 1,
+              "flags": 0,
+              "granule": 0,
+              "Comment header": {
+                "at": 107,
+                "size": 39,
+                "writer": "Lavc flac",
+                "tags": 0
+              }
+            },
+            "Last page": {
+              "at": 146,
+              "size": 3271,
+              "serial": 1101960359,
+              "sequence": 2,
+              "flags": 4,
+              "granule": 8640
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "duration_ms": 270,
+    "sound": true
+  }
+}

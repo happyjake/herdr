@@ -221,7 +221,7 @@ fn tag_name(key: &str) -> &str {
         ("DISCTOTAL", "Total discs"),
         ("GENRE", "Genre"),
         ("COMMENT", "Comment"),
-        ("DESCRIPTION", "Description"),
+        ("DESCRIPTION", "Comment"),
         ("COMPOSER", "Composer"),
         ("COPYRIGHT", "Copyright"),
         ("LANGUAGE", "Language"),
@@ -320,13 +320,14 @@ mod tests {
         let mut block = Vec::new();
         block.extend(6_u32.to_le_bytes());
         block.extend(b"vendor");
-        block.extend(5_u32.to_le_bytes());
+        block.extend(6_u32.to_le_bytes());
         for entry in [
             "tITLE=First",
             "METADATA_BLOCK_PICTURE=ignored",
             "ARTIST=Second",
             "ENCODER=Writer",
             "MiXeD=Third=3",
+            "DESCRIPTION=Fourth",
         ] {
             block.extend((entry.len() as u32).to_le_bytes());
             block.extend(entry.as_bytes());
@@ -338,12 +339,13 @@ mod tests {
                 vec![
                     ("Title".into(), "First".into()),
                     ("Artist".into(), "Second".into()),
-                    ("MiXeD".into(), "Third=3".into())
+                    ("MiXeD".into(), "Third=3".into()),
+                    ("Comment".into(), "Fourth".into())
                 ]
             )
         );
         block.pop();
-        assert_eq!(comments(&block).1.len(), 2);
+        assert_eq!(comments(&block).1.len(), 3);
         assert_eq!(comments(&block[..10]), (Some("vendor".into()), Vec::new()));
     }
 }

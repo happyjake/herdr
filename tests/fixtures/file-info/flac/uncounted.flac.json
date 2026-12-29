@@ -1,0 +1,74 @@
+{
+  "format": "flac",
+  "title": "FLAC sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Written by",
+          "value": "ffmpeg"
+        },
+        {
+          "label": "Structure",
+          "value": "3 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "STREAMINFO": {
+              "at": 4,
+              "size": 38,
+              "sample rate": 44100,
+              "channels": 2,
+              "sample size": 16
+            },
+            "VORBIS_COMMENT": {
+              "at": 42,
+              "size": 18
+            },
+            "PADDING": {
+              "at": 60,
+              "size": 68
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "sound": true
+  }
+}

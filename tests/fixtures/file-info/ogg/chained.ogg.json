@@ -1,0 +1,112 @@
+{
+  "format": "ogg",
+  "title": "Ogg sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.220"
+        },
+        {
+          "label": "Codec",
+          "value": "Opus"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "48 kHz"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "213 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavc libopus"
+        },
+        {
+          "label": "Structure",
+          "value": "6 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "Page": {
+              "at": 0,
+              "size": 47,
+              "serial": 2139991383,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0,
+              "Stream": {
+                "at": 28,
+                "size": 19,
+                "codec": "Opus",
+                "kind": "sound",
+                "pre-skip": 312,
+                "source sample rate": 24000,
+                "channels": 1,
+                "sample rate": 48000
+              }
+            },
+            "Page 2": {
+              "at": 47,
+              "size": 74,
+              "serial": 2139991383,
+              "sequence": 1,
+              "flags": 0,
+              "granule": 0,
+              "Comment header": {
+                "at": 75,
+                "size": 46,
+                "writer": "Lavc libopus",
+                "tags": 0
+              }
+            },
+            "Chained stream": {
+              "at": 2487,
+              "size": 47,
+              "serial": 2532440569,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0
+            },
+            "Last page": {
+              "at": 2624,
+              "size": 3224,
+              "serial": 2532440569,
+              "sequence": 2,
+              "flags": 4,
+              "granule": 15192
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "opus",
+    "duration_ms": 220,
+    "sound": true
+  }
+}

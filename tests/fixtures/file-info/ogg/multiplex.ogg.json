@@ -1,0 +1,158 @@
+{
+  "format": "ogg",
+  "title": "Ogg sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.510"
+        },
+        {
+          "label": "Codec",
+          "value": "Opus"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "48 kHz"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Tracks",
+      "columns": [
+        "Kind",
+        "Codec",
+        "Length",
+        "Language"
+      ],
+      "rows": [
+        [
+          "sound",
+          "Opus",
+          "0:00.370",
+          null
+        ],
+        [
+          "sound",
+          "Vorbis",
+          "0:00.510",
+          null
+        ]
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "148 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavc libopus"
+        },
+        {
+          "label": "Structure",
+          "value": "9 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "Page": {
+              "at": 0,
+              "size": 47,
+              "serial": 32,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0,
+              "Stream": {
+                "at": 28,
+                "size": 19,
+                "codec": "Opus",
+                "kind": "sound",
+                "pre-skip": 312,
+                "source sample rate": 16000,
+                "channels": 1,
+                "sample rate": 48000
+              }
+            },
+            "Page 2": {
+              "at": 47,
+              "size": 58,
+              "serial": 33,
+              "sequence": 0,
+              "flags": 2,
+              "granule": 0,
+              "Stream": {
+                "at": 75,
+                "size": 30,
+                "codec": "Vorbis",
+                "kind": "sound",
+                "channels": 2,
+                "sample rate": 44100
+              }
+            },
+            "Page 3": {
+              "at": 105,
+              "size": 74,
+              "serial": 32,
+              "sequence": 1,
+              "flags": 0,
+              "granule": 0,
+              "Comment header": {
+                "at": 133,
+                "size": 46,
+                "writer": "Lavc libopus",
+                "tags": 0
+              }
+            },
+            "Page 4": {
+              "at": 179,
+              "size": 3333,
+              "serial": 33,
+              "sequence": 1,
+              "flags": 0,
+              "granule": 0,
+              "Comment header": {
+                "at": 220,
+                "size": 45,
+                "writer": "Lavc vorbis",
+                "tags": 0
+              }
+            },
+            "Last page": {
+              "at": 6953,
+              "size": 2452,
+              "serial": 33,
+              "sequence": 2,
+              "flags": 4,
+              "granule": 22491
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "opus,vorbis",
+    "duration_ms": 510,
+    "sound": true
+  }
+}

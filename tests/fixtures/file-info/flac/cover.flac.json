@@ -1,0 +1,111 @@
+{
+  "format": "flac",
+  "title": "FLAC sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.240"
+        },
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Bit rate",
+          "value": "140 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "48 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Tags",
+      "rows": [
+        {
+          "label": "Album",
+          "value": "Short tones"
+        },
+        {
+          "label": "Title",
+          "value": "Rising tone"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "160 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf63.16.100"
+        },
+        {
+          "label": "Structure",
+          "value": "4 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "STREAMINFO": {
+              "at": 4,
+              "size": 38,
+              "sample rate": 48000,
+              "channels": 1,
+              "sample size": 16,
+              "samples": 11520
+            },
+            "PICTURE": {
+              "at": 42,
+              "size": 389,
+              "kind": "Front cover",
+              "type": "image/png",
+              "width": 16,
+              "height": 16,
+              "bits per pixel": 24
+            },
+            "VORBIS_COMMENT": {
+              "at": 431,
+              "size": 92
+            },
+            "PADDING": {
+              "at": 523,
+              "size": 68
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "duration_ms": 240,
+    "sound": true
+  }
+}

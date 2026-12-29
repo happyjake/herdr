@@ -1,0 +1,88 @@
+{
+  "format": "flac",
+  "title": "FLAC sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.180"
+        },
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Bit rate",
+          "value": "266 kbit/s"
+        },
+        {
+          "label": "Channels",
+          "value": "mono"
+        },
+        {
+          "label": "Sample rate",
+          "value": "96 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "24 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "272 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "ffmpeg"
+        },
+        {
+          "label": "Structure",
+          "value": "3 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "STREAMINFO": {
+              "at": 4,
+              "size": 38,
+              "sample rate": 96000,
+              "channels": 1,
+              "sample size": 24,
+              "samples": 17280
+            },
+            "VORBIS_COMMENT": {
+              "at": 42,
+              "size": 18
+            },
+            "PADDING": {
+              "at": 60,
+              "size": 68
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "duration_ms": 180,
+    "sound": true
+  }
+}

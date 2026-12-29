@@ -1,0 +1,86 @@
+{
+  "format": "flac",
+  "title": "FLAC sound",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Cut short",
+          "value": "A FLAC metadata block runs past the end of the file."
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "Sound",
+      "rows": [
+        {
+          "label": "Length",
+          "value": "0:00.320"
+        },
+        {
+          "label": "Codec",
+          "value": "FLAC"
+        },
+        {
+          "label": "Channels",
+          "value": "stereo"
+        },
+        {
+          "label": "Sample rate",
+          "value": "44.1 kHz"
+        },
+        {
+          "label": "Sample size",
+          "value": "16 bits"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Bit rate",
+          "value": "1 kbit/s"
+        },
+        {
+          "label": "Structure",
+          "value": "2 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "STREAMINFO": {
+              "at": 4,
+              "size": 38,
+              "sample rate": 44100,
+              "channels": 2,
+              "sample size": 16,
+              "samples": 14112
+            },
+            "VORBIS_COMMENT": {
+              "at": 42,
+              "size": 18
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "flac",
+    "duration_ms": 320,
+    "sound": true
+  }
+}
