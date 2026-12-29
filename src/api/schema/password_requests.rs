@@ -28,7 +28,30 @@ pub type PasswordRequestAskInput = PasswordRequestAskParams<PasswordRequestSecre
 #[serde(untagged)]
 pub enum PasswordRequestSecretInput {
     SignIn(PasswordRequestSignInClaim),
+    #[serde(deserialize_with = "password_claim_without_sign_in")]
     Password(PasswordRequestSecretParams),
+}
+
+fn password_claim_without_sign_in<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<PasswordRequestSecretParams, D::Error> {
+    use serde_ignored::Path;
+
+    // A failed sign-in claim must not fall through to a password claim.
+    let mut has_sign_in = false;
+    let claim = serde_ignored::deserialize(deserializer, |path| {
+        if let Path::Map {
+            parent: Path::Root,
+            key,
+        } = path
+        {
+            has_sign_in |= key == "sign_in";
+        }
+    })?;
+    if has_sign_in {
+        return Err(serde::de::Error::custom("sign_in requires a sign-in claim"));
+    }
+    Ok(claim)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -80,7 +103,10 @@ pub enum SecretKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(extend("oneOf" = serde_json::json!([{"required": ["run"]}, {"required": ["save"]}])))]
+#[schemars(extend(
+    "oneOf" = serde_json::json!([{"required": ["run"]}, {"required": ["save"]}]),
+    "not" = serde_json::json!({"required": ["sign_in"]})
+))]
 pub struct PasswordRequestSecretParams {
     pub kind: SecretKind,
     #[schemars(regex(pattern = r"^[A-Za-z_][A-Za-z0-9_]{0,63}$"))]

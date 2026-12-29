@@ -1439,7 +1439,8 @@ Send plain `words` with at most 2,000 characters and at most 20 lines joined
 by LF. Other line separators, terminal escape sequences, control characters,
 and bidirectional formatting controls are refused. The caller omits `name`,
 `site`, `project`, `run`, `save`, `step`,
-and `steps`. A malformed claim returns `invalid_params`.
+and `steps`. The `sign_in` target requires `kind: "sign-in"`. A malformed
+claim returns `invalid_params`.
 
 The item appears in `password_requests[]` with `asks: "sign-in"`,
 `checked: true`, an empty `prompt`, and the checked Herdr requester. Its

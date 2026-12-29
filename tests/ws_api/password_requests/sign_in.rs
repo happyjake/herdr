@@ -1,6 +1,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt as _;
 
+const SIGN_IN_TOOL_CODE: &str = "ABCD-1234";
+
 fn claim(cwd: &Path, link: &str, words: &str, code_back: bool) -> Value {
     json!({"prompt": "", "secret": {
         "kind": "sign-in", "purpose": "For the test request",
@@ -15,6 +17,54 @@ fn launch(fixture: &Fixture, pane: &str, tag: &str, params: &Value) -> (PathBuf,
     let dir = fixture.launch_with_prompt(pane, "raw", 1, tag, &params.to_string());
     let opened = helper_reply(&dir, "opened-0", ASK_TIMEOUT);
     (dir, opened)
+}
+
+fn assert_sign_in_end_record(
+    raw: &str,
+    params: &Value,
+    id: &str,
+    pane: &str,
+    outcome: &str,
+    pane_label: Option<&str>,
+) {
+    let (raw_line, line) = raw
+        .lines()
+        .map(|raw_line| (raw_line, serde_json::from_str::<Value>(raw_line).unwrap()))
+        .find(|(_, line)| line["id"] == id)
+        .unwrap_or_else(|| panic!("missing record for {id}"));
+    let input = &params["secret"]["sign_in"];
+    let asked_at = line["asked_at"].as_u64().unwrap();
+    let ended_at = line["ended_at"].as_u64().unwrap();
+    assert!(ended_at >= asked_at);
+    let mut expected = json!({
+        "id": id, "asks": "sign-in", "checked": true,
+        "requester": {"program": "herdr", "path": std::env::current_exe().unwrap(), "system": false},
+        "command": "true authenticate", "asked_at": asked_at, "ended_at": ended_at,
+        "pane_id": pane, "outcome": outcome,
+        "secret": {"name": "example.com", "sign_in": {
+            "site": "example.com", "code_back": input["code_back"],
+            "path": "/usr/bin/true", "cwd": "~", "project": "~"
+        }}
+    });
+    if let Some(label) = pane_label {
+        expected["pane_label"] = json!(label);
+    }
+    if outcome == "declined" {
+        expected["by"] = json!({"tier": "managing"});
+    }
+    assert_eq!(line, expected);
+
+    let marker = secret_marker(id);
+    for text in [
+        input["link"].as_str().unwrap(),
+        input["words"].as_str().unwrap(),
+        params["secret"]["purpose"].as_str().unwrap(),
+        SIGN_IN_TOOL_CODE,
+        &marker,
+    ] {
+        let encoded = serde_json::to_string(text).unwrap();
+        assert!(!raw_line.contains(&encoded[1..encoded.len() - 1]));
+    }
 }
 
 #[test]
@@ -199,6 +249,12 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
 #[test]
 fn plugin_events_omit_sign_in_requests_and_server_stop_ends_them() {
     let _lock = test_lock();
+    for code_back in [false, true] {
+        assert_sign_in_shutdown(code_back);
+    }
+}
+
+fn assert_sign_in_shutdown(code_back: bool) {
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
     fixture.install_stand_in_helper();
@@ -229,8 +285,8 @@ command = ["/bin/sh", "-c", {}]
     let linked = fixture.local("plugin.link", json!({"path": plugin, "enabled": true}));
     assert_eq!(linked["result"]["type"], "plugin_linked");
     let link = "https://example.com/activate?fixture=one";
-    let words = "Copy the one-time code ABCD-1234";
-    let params = claim(&fixture.server().base, link, words, false);
+    let words = format!("Copy the one-time code {SIGN_IN_TOOL_CODE}");
+    let params = claim(&fixture.server().base.join("home"), link, &words, code_back);
     let (dir, opened) = launch(&fixture, &pane, "sign-in-shutdown", &params);
     let id = opened["result"]["request_id"].as_str().unwrap();
     assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], id);
@@ -243,7 +299,7 @@ command = ["/bin/sh", "-c", {}]
             .ok()
             .filter(|text| text.contains(label))
     });
-    for private in ["password_requests", id, link, words] {
+    for private in ["password_requests", id, link, &words] {
         assert!(!hook.contains(private));
     }
 
@@ -257,12 +313,103 @@ command = ["/bin/sh", "-c", {}]
     wait_for(ASK_TIMEOUT, || {
         (!fixture.server().socket_path.exists()).then_some(())
     });
-    let record: Value =
-        serde_json::from_str(&fs::read_to_string(fixture.record_path()).unwrap()).unwrap();
+    let raw = fs::read_to_string(fixture.record_path()).unwrap();
+    let record: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(record["id"], id);
     assert_eq!(record["outcome"], "server_ended");
     assert!(record.get("by").is_none());
     assert!(record.get("with").is_none());
+    assert_sign_in_end_record(&raw, &params, id, &pane, "server_ended", Some(label));
+}
+
+#[test]
+fn sign_in_claim_refuses_mixed_targets_and_kinds() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    fixture.install_stand_in_helper();
+    let pane = fixture.pane();
+    let cwd = &fixture.server().base;
+    let sign_in = claim(cwd, "https://example.com/", "Open the link", false);
+    let run = json!({"path": "/usr/bin/true", "argv": ["true"], "cwd": cwd});
+    let save =
+        json!({"file": cwd.join(".env"), "project": cwd, "replaces": false, "creates": true});
+    let refuse = |tag: &str, params: &Value| {
+        let (_, reply) = launch(&fixture, &pane, tag, params);
+        assert_eq!(
+            reply["error"],
+            json!({
+                "code": "invalid_params", "message": "invalid password request parameters"
+            }),
+            "{tag}: {reply}"
+        );
+        assert!(fixture.get(&pane).get("password_requests").is_none());
+    };
+
+    for kind in ["key", "password", "code"] {
+        let mut params = sign_in.clone();
+        params["secret"]["kind"] = json!(kind);
+        params["secret"]["name"] = json!("APP_KEY");
+        params["secret"]["run"] = run.clone();
+        refuse(kind, &params);
+    }
+    for (field, value) in [
+        ("run", run.clone()),
+        ("save", save.clone()),
+        ("name", json!("APP_KEY")),
+        ("step", json!(1)),
+        ("steps", json!(2)),
+    ] {
+        let mut params = sign_in.clone();
+        params["secret"][field] = value;
+        refuse(field, &params);
+    }
+    let mut saved_key = sign_in.clone();
+    saved_key["secret"]["kind"] = json!("key");
+    saved_key["secret"]["name"] = json!("APP_KEY");
+    saved_key["secret"]["save"] = save;
+    refuse("key-with-save", &saved_key);
+
+    let null_target = json!({"prompt": "", "secret": {
+        "name": "APP_KEY", "kind": "key", "run": run, "sign_in": null
+    }});
+    refuse("null-target", &null_target);
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+    assert!(!fixture.record_path().exists());
+}
+
+#[test]
+fn sign_in_record_reads_unknown_outcomes_and_answer_sources() {
+    use std::io::Write as _;
+
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(fixture.record_path())
+        .unwrap();
+    let unknown_outcome = json!({
+        "id": "pr_unknown-outcome1", "asks": "sign-in", "checked": true,
+        "requester": {"program": "herdr", "path": "/usr/bin/herdr", "system": false},
+        "command": "true authenticate", "asked_at": 1, "ended_at": 2,
+        "pane_id": "w1:p1", "outcome": "future_outcome",
+        "secret": {"name": "example.com", "sign_in": {
+            "site": "example.com", "code_back": false, "path": "/usr/bin/true", "cwd": "/project"
+        }}
+    });
+    writeln!(log, "{unknown_outcome}").unwrap();
+    let mut unknown_source = unknown_outcome.clone();
+    unknown_source["id"] = json!("pr_unknown-source11");
+    unknown_source["outcome"] = json!("answered");
+    unknown_source["secret"]["sign_in"]["code_back"] = json!(true);
+    unknown_source["with"] = json!("future_source");
+    writeln!(log, "{unknown_source}").unwrap();
+    drop(log);
+
+    assert_eq!(
+        record_entries(&mut fixture.ws()),
+        vec![unknown_source, unknown_outcome]
+    );
 }
 
 #[test]
@@ -452,13 +599,16 @@ fn sign_in_refused_answers_leave_the_request_unchanged_until_decline() {
     for code_back in [false, true] {
         let prefix = "https://example.com/";
         let link = format!("{prefix}{}", "é".repeat(2000 - prefix.len()));
-        let mut words = vec!["line"; 19].join("\n");
+        let mut lines = ["line"; 19];
+        lines[0] = SIGN_IN_TOOL_CODE;
+        let mut words = lines.join("\n");
         let remaining = 2000 - words.len() - 1;
         words.push('\n');
         words.push_str(&"é".repeat(remaining));
         let params = claim(&cwd, &link, &words, code_back);
         let (dir, opened) = launch(&fixture, &pane, &format!("code-back-{code_back}"), &params);
         let id = opened["result"]["request_id"].as_str().unwrap();
+        let marker = secret_marker(id);
         let before = fixture.get(&pane)["password_requests"].clone();
         assert_eq!(before[0]["secret"]["sign_in"]["site"], "example.com");
         assert_eq!(before[0]["secret"]["sign_in"]["words"], words);
@@ -491,21 +641,21 @@ fn sign_in_refused_answers_leave_the_request_unchanged_until_decline() {
         if code_back {
             refused.extend([
                 (
-                    json!({"request_id": id, "password": "code", "with": "kept"}),
+                    json!({"request_id": id, "password": marker, "with": "kept"}),
                     invalid_source,
                 ),
                 (
-                    json!({"request_id": id, "password": "code"}),
+                    json!({"request_id": id, "password": marker}),
                     invalid_source,
                 ),
                 (
-                    json!({"request_id": id, "password": "code", "with": "typed", "grace": true}),
+                    json!({"request_id": id, "password": marker, "with": "typed", "grace": true}),
                     "this request does not support a password grace",
                 ),
             ]);
         } else {
             refused.push((
-                json!({"request_id": id, "password": "code", "with": "typed"}),
+                json!({"request_id": id, "password": marker, "with": "typed"}),
                 "this sign-in request does not accept a code",
             ));
         }
@@ -536,20 +686,28 @@ fn sign_in_refused_answers_leave_the_request_unchanged_until_decline() {
         assert_eq!(entries[0]["outcome"], "declined");
         assert_eq!(entries[0]["by"], json!({"tier": "managing"}));
         assert!(entries[0].get("with").is_none());
+        let raw = fs::read_to_string(fixture.record_path()).unwrap();
+        assert_sign_in_end_record(&raw, &params, id, &pane, "declined", None);
     }
 }
 
 #[test]
 fn sign_in_request_ends_when_the_caller_closes_its_socket() {
     let _lock = test_lock();
+    for code_back in [false, true] {
+        assert_sign_in_disconnected(code_back);
+    }
+}
+
+fn assert_sign_in_disconnected(code_back: bool) {
     let fixture = Fixture::start(&[]);
     fixture.install_stand_in_helper();
     let pane = fixture.pane();
     let params = claim(
-        &fixture.server().base,
+        &fixture.server().base.join("home"),
         "https://example.com/",
-        "Open the link",
-        false,
+        &format!("Copy {SIGN_IN_TOOL_CODE}, then open the link"),
+        code_back,
     );
     let dir = fixture.launch_with_prompt(
         &pane,
@@ -579,19 +737,27 @@ fn sign_in_request_ends_when_the_caller_closes_its_socket() {
     assert_eq!(record[0]["outcome"], "command_ended");
     assert!(record[0].get("with").is_none());
     assert!(record[0].get("by").is_none());
+    let raw = fs::read_to_string(fixture.record_path()).unwrap();
+    assert_sign_in_end_record(&raw, &params, id, &pane, "command_ended", None);
 }
 
 #[test]
 fn sign_in_request_expires_and_closes_the_held_reply() {
     let _lock = test_lock();
+    for code_back in [false, true] {
+        assert_sign_in_expired(code_back);
+    }
+}
+
+fn assert_sign_in_expired(code_back: bool) {
     let fixture = Fixture::start(&[("HERDR_TEST_PASSWORD_REQUEST_SECS", "2")]);
     fixture.install_stand_in_helper();
     let pane = fixture.pane();
     let params = claim(
-        &fixture.server().base,
+        &fixture.server().base.join("home"),
         "https://example.com/",
-        "Open the link",
-        false,
+        &format!("Copy {SIGN_IN_TOOL_CODE}, then open the link"),
+        code_back,
     );
     let (dir, opened) = launch(&fixture, &pane, "sign-in-expiry", &params);
     assert_eq!(opened["result"]["seconds"], 2);
@@ -607,6 +773,8 @@ fn sign_in_request_expires_and_closes_the_held_reply() {
     assert_eq!(record[0]["id"], id);
     assert_eq!(record[0]["outcome"], "expired");
     assert!(fixture.get(&pane).get("password_requests").is_none());
+    let raw = fs::read_to_string(fixture.record_path()).unwrap();
+    assert_sign_in_end_record(&raw, &params, id, &pane, "expired", None);
 }
 
 #[test]

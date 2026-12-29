@@ -52,9 +52,9 @@ pub struct SignInRecordEntry {
     pane_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<String>,
-    outcome: Outcome,
+    outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    with: Option<PasswordAnswerSource>,
+    with: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     by: Option<RecordActor>,
 }
@@ -148,6 +148,13 @@ impl RecordEntry {
             .filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined))
             .map(RecordActor::from);
         let ended_at = crate::pane::unix_now_secs();
+        let outcome_name = match outcome {
+            Outcome::Answered => "answered",
+            Outcome::Declined => "declined",
+            Outcome::Expired => "expired",
+            Outcome::CommandEnded => "command_ended",
+            Outcome::ServerEnded => "server_ended",
+        };
         if let Some((secret, sign_in)) = info
             .facts
             .secret
@@ -180,8 +187,8 @@ impl RecordEntry {
                 pane_id: pane.pane_id,
                 pane_label: pane.pane_label,
                 agent: pane.agent,
-                outcome,
-                with: (outcome == Outcome::Answered).then_some(PasswordAnswerSource::Typed),
+                outcome: outcome_name.into(),
+                with: (outcome == Outcome::Answered).then(|| "typed".into()),
                 by,
             }));
         }
@@ -208,14 +215,7 @@ impl RecordEntry {
             again: info.again,
             ended_at,
             pane,
-            outcome: match outcome {
-                Outcome::Answered => "answered",
-                Outcome::Declined => "declined",
-                Outcome::Expired => "expired",
-                Outcome::CommandEnded => "command_ended",
-                Outcome::ServerEnded => "server_ended",
-            }
-            .into(),
+            outcome: outcome_name.into(),
             with,
             opened_grace,
             grace_of,

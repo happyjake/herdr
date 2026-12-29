@@ -5640,6 +5640,11 @@
           ]
         },
         "PasswordRequestSecretParams": {
+          "not": {
+            "required": [
+              "sign_in"
+            ]
+          },
           "oneOf": [
             {
               "required": [
@@ -17115,13 +17120,6 @@
           ],
           "type": "object"
         },
-        "PasswordAnswerSource": {
-          "enum": [
-            "typed",
-            "kept"
-          ],
-          "type": "string"
-        },
         "PasswordGraceInfo": {
           "properties": {
             "asks": {
@@ -21828,7 +21826,7 @@
               "type": "string"
             },
             "outcome": {
-              "$ref": "#/schemas/success_response/$defs/Outcome"
+              "type": "string"
             },
             "pane_id": {
               "type": "string"
@@ -21846,13 +21844,9 @@
               "$ref": "#/schemas/success_response/$defs/SignInRecordSecret"
             },
             "with": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/PasswordAnswerSource"
-                },
-                {
-                  "type": "null"
-                }
+              "type": [
+                "string",
+                "null"
               ]
             }
           },
