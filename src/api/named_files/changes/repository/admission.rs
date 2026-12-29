@@ -100,7 +100,7 @@ impl Observed {
         let mut git = root.join(".git");
         if git.symlink_metadata().ok()?.is_file() {
             seen.file(&git)?;
-            let admin = pointer(&git, true).ok()?;
+            let admin = pointer(policy, &git, true).ok()?;
             if !policy.in_area(&admin)
                 || policy.private_folder(&admin)
                 || !admin.parent()?.ends_with("worktrees")
@@ -112,7 +112,7 @@ impl Observed {
             if present(&admin.join("config.worktree")).ok()? {
                 return None;
             }
-            git = pointer(&admin.join("commondir"), false).ok()?;
+            git = pointer(policy, &admin.join("commondir"), false).ok()?;
             if !git.ends_with(".git") || !policy.in_area(&git) {
                 return None;
             }
@@ -139,7 +139,7 @@ impl Observed {
                 seen.file(&record)?;
                 // A backlink can be repaired without changing this record.
                 // Never cache a miss for a sibling outside the server area.
-                if !policy.in_area(&pointer(&record, false).ok()?) {
+                if !policy.in_area(&pointer(policy, &record, false).ok()?) {
                     return None;
                 }
             }
@@ -156,7 +156,7 @@ fn eligible(root: &Path, policy: &Policy) -> Result<(), Why> {
     if policy.is_home(root) || git_job::drive_root(root)? {
         return Err(TooWide);
     }
-    if policy.private_folder(root) {
+    if crate::platform::named_file::system_volume(root) || policy.private_folder(root) {
         return Err(Private);
     }
     owner(&[root])
@@ -170,7 +170,7 @@ fn present(path: &Path) -> Result<bool, Why> {
     }
 }
 
-fn pointer(path: &Path, marker: bool) -> Result<PathBuf, Why> {
+fn pointer(policy: &Policy, path: &Path, marker: bool) -> Result<PathBuf, Why> {
     let text = read_metadata(path)?;
     let value = trim_line_end(&text);
     let target = if marker {
@@ -178,28 +178,35 @@ fn pointer(path: &Path, marker: bool) -> Result<PathBuf, Why> {
     } else {
         value
     };
-    Ok(path
-        .parent()
-        .ok_or(GitElsewhere)?
-        .join(disk_path(target)?)
-        .canonicalize()?)
+    Ok(policy.first_name(
+        &path
+            .parent()
+            .ok_or(GitElsewhere)?
+            .join(disk_path(target)?)
+            .canonicalize()?,
+    ))
 }
 
-fn reverse(admin: &Path) -> Result<PathBuf, Why> {
-    let file = pointer(&admin.join("gitdir"), false)?;
+fn reverse(policy: &Policy, admin: &Path) -> Result<PathBuf, Why> {
+    let file = pointer(policy, &admin.join("gitdir"), false)?;
     if !file.ends_with(".git")
         || !file.symlink_metadata()?.is_file()
-        || pointer(&file, true)? != admin
+        || pointer(policy, &file, true)? != admin
     {
         return Err(GitElsewhere);
     }
     Ok(file.parent().ok_or(GitElsewhere)?.to_owned())
 }
 
-fn configured(dir: &Path, file: &str) -> Result<Option<PathBuf>, Why> {
+fn configured(policy: &Policy, dir: &Path, file: &str) -> Result<Option<PathBuf>, Why> {
     let value = setting_at(&dir.join(file), "core", "worktree")?;
     value
-        .map(|path| dir.join(path).canonicalize().map_err(Why::from))
+        .map(|path| {
+            dir.join(path)
+                .canonicalize()
+                .map(|path| policy.first_name(&path))
+                .map_err(Why::from)
+        })
         .transpose()
 }
 
@@ -215,9 +222,16 @@ fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> 
     if !policy.in_area(root) {
         let (bare, worktree) = core_layout(common)?;
         if bare
-            || worktree
-                .is_some_and(|path| common.join(path).canonicalize().as_deref().ok() != Some(root))
-            || configured(common, "config.worktree")?.is_some_and(|path| path != root)
+            || worktree.is_some_and(|path| {
+                common
+                    .join(path)
+                    .canonicalize()
+                    .map(|path| policy.first_name(&path))
+                    .as_deref()
+                    .ok()
+                    != Some(root)
+            })
+            || configured(policy, common, "config.worktree")?.is_some_and(|path| path != root)
         {
             return Err(GitElsewhere);
         }
@@ -225,20 +239,20 @@ fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> 
     Ok(())
 }
 
-fn linked(root: &Path, admin: &Path, common: &Path) -> Result<(), Why> {
+fn linked(policy: &Policy, root: &Path, admin: &Path, common: &Path) -> Result<(), Why> {
     if admin
         .parent()
         .is_none_or(|parent| parent != common.join("worktrees"))
-        || pointer(&admin.join("commondir"), false)? != common
-        || reverse(admin)? != root
-        || configured(admin, "config.worktree")?.is_some_and(|path| path != root)
+        || pointer(policy, &admin.join("commondir"), false)? != common
+        || reverse(policy, admin)? != root
+        || configured(policy, admin, "config.worktree")?.is_some_and(|path| path != root)
     {
         return Err(GitElsewhere);
     }
     owner(&[admin, &root.join(".git")])
 }
 
-fn module_parent(root: &Path, dir: &Path) -> Result<PathBuf, Why> {
+fn module_parent(policy: &Policy, root: &Path, dir: &Path) -> Result<PathBuf, Why> {
     let mut parents = root.ancestors().skip(1);
     let (project, marker) = loop {
         let parent = parents.next().ok_or(GitElsewhere)?;
@@ -248,13 +262,13 @@ fn module_parent(root: &Path, dir: &Path) -> Result<PathBuf, Why> {
         }
     };
     let storage = if marker.symlink_metadata()?.is_file() {
-        pointer(&marker, true)?
+        pointer(policy, &marker, true)?
     } else {
         marker
     };
     if !dir.starts_with(storage.join("modules"))
-        || configured(dir, "config")?.as_deref() != Some(root)
-        || configured(dir, "config.worktree")?.is_some_and(|path| path != root)
+        || configured(policy, dir, "config")?.as_deref() != Some(root)
+        || configured(policy, dir, "config.worktree")?.is_some_and(|path| path != root)
     {
         return Err(GitElsewhere);
     }
@@ -269,7 +283,7 @@ pub(super) fn check_layout(
     policy: &Policy,
 ) -> Result<(), Why> {
     if dir != common {
-        linked(root, dir, common)?;
+        linked(policy, root, dir, common)?;
         let (bare, worktree) = core_layout(common)?;
         if bare {
             eligible(common, policy)?;
@@ -283,7 +297,7 @@ pub(super) fn check_layout(
     } else if dir == root.join(".git") {
         check_common(root, common, policy)
     } else {
-        let parent = module_parent(root, dir)?;
+        let parent = module_parent(policy, root, dir)?;
         policy.judge_place(&parent).map_err(|_| GitElsewhere)?;
         eligible(&parent, policy)
     }
@@ -327,7 +341,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
         if !meta.is_file() {
             return Err(GitElsewhere);
         }
-        let dir = pointer(&marker, true)?;
+        let dir = pointer(policy, &marker, true)?;
         if policy.private_folder(&dir) {
             return Err(GitElsewhere);
         }
@@ -336,7 +350,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
             .parent()
             .is_some_and(|parent| parent.ends_with("worktrees"))
         {
-            let common = pointer(&dir.join("commondir"), false)?;
+            let common = pointer(policy, &dir.join("commondir"), false)?;
             // A worktree renamed by hand can still use the existing server
             // area. A missing old location never proves any additional root.
             if listed
@@ -352,7 +366,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
                     return Ok(project);
                 }
             }
-            linked(&top, &dir, &common)?;
+            linked(policy, &top, &dir, &common)?;
             if policy.private_folder(&common) {
                 return Err(GitElsewhere);
             }
@@ -372,7 +386,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
         if listed {
             break top.clone();
         }
-        let parent = module_parent(&top, &dir)?;
+        let parent = module_parent(policy, &top, &dir)?;
         modules.push(top);
         top = parent;
     };
@@ -405,11 +419,13 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
     let folder = named_file::CheckedDirectory::open(&entries)?;
     for name in folder.names()?.take(256) {
         let admin = entries.join(name);
-        let Ok(side) = reverse(&admin) else { continue };
+        let Ok(side) = reverse(policy, &admin) else {
+            continue;
+        };
         if side == top
             || policy.in_area(&side)
             || eligible(&side, policy).is_err()
-            || linked(&side, &admin, &common).is_err()
+            || linked(policy, &side, &admin, &common).is_err()
         {
             continue;
         }

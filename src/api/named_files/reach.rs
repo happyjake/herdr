@@ -56,7 +56,7 @@ impl PaneReach {
             .as_deref()
     }
 
-    pub(super) fn folders(&self) -> Folders {
+    pub(super) fn folders(&self, policy: &Policy) -> Folders {
         let (foreground, pane) = self
             .probe
             .as_ref()
@@ -64,7 +64,9 @@ impl PaneReach {
             .unwrap_or_default();
         Folders {
             foreground,
-            pane: pane.or_else(|| self.cwd.clone()),
+            pane: pane
+                .filter(|reported| policy.in_area(reported))
+                .or_else(|| self.working_folder()),
         }
     }
 
@@ -103,6 +105,8 @@ impl PaneReach {
     ) -> Arc<Listing> {
         let policy = &snapshot.policy;
         let mut grants = Grants::default();
+        self.canonical
+            .get_or_init(|| Some(policy.first_name(&self.working_folder()?.canonicalize().ok()?)));
         let mut seen = HashMap::new();
         let mut add = |folder: &Path, member: Option<&WorkPane>| {
             let Some(root) = folder.ancestors().find(|ancestor| {
@@ -113,7 +117,23 @@ impl PaneReach {
             }) else {
                 return false;
             };
-            if folder.starts_with(root.join(".git")) {
+            if folder
+                .strip_prefix(root)
+                .ok()
+                .and_then(|relative| relative.iter().next())
+                .is_some_and(|first| {
+                    if !first.eq_ignore_ascii_case(".git") {
+                        return false;
+                    }
+                    let actual = crate::platform::named_file::directory_identity(&root.join(first));
+                    first == ".git"
+                        || (actual.is_some()
+                            && actual
+                                == crate::platform::named_file::directory_identity(
+                                    &root.join(".git"),
+                                ))
+                })
+            {
                 return true;
             }
             let answer = seen
@@ -133,6 +153,11 @@ impl PaneReach {
         let own = self.live_folder().and_then(|_| self.canonical_folder());
         let inside = own.is_some_and(|folder| add(folder, None));
         for pane in &self.family {
+            pane.live.get_or_init(|| {
+                Some(
+                    policy.first_name(&pane.probe.as_ref()?.working_folder()?.canonicalize().ok()?),
+                )
+            });
             if let Some(folder) = pane.live_folder() {
                 add(folder, Some(&pane.pane));
             }
@@ -192,11 +217,7 @@ impl Grants {
         // just the main checkout of a linked worktree. Inside the server
         // area each file and Git record still has its own path judgment.
         // Outside it, a blocked root must also stop a broader pane grant.
-        let withhold = match why {
-            Why::TooWide => false,
-            Why::Private => !policy.in_area(root),
-            _ => true,
-        };
+        let withhold = !policy.in_area(root) && why != Why::TooWide;
         if withhold && !self.denied.iter().any(|dir| dir == root) {
             self.denied.push(root.to_owned());
         }

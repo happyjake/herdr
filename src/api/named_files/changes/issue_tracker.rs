@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::platform::named_file::Facts;
 
-use super::super::{policy_cache::PolicySnapshot, Listing};
+use super::super::{policy::Policy, policy_cache::PolicySnapshot, Listing};
 use super::{
     git_lane,
     repository::{DiscoveryError, Repository},
@@ -31,7 +31,7 @@ struct State {
 
 #[derive(Clone)]
 struct Kept {
-    generation: u64,
+    policy: Arc<Policy>,
     checkout: Option<CheckoutStamp>,
     value: Option<String>,
     resolved: Instant,
@@ -59,7 +59,7 @@ impl CheckoutStamp {
 }
 
 struct Flight {
-    generation: u64,
+    policy: Arc<Policy>,
     value: Mutex<Option<Option<String>>>,
     ready: Condvar,
 }
@@ -108,7 +108,7 @@ impl Trackers {
         let kept = state
             .kept
             .get(folder)
-            .filter(|kept| kept.generation == policy.generation);
+            .filter(|kept| *kept.policy == policy.policy);
         let previous = kept.filter(|kept| kept.resolved.elapsed() < KEPT_FOR);
         let mut lookup = Lookup {
             generation: policy.generation,
@@ -121,7 +121,7 @@ impl Trackers {
             }
         }
         if let Some(flight) = state.running.get(folder) {
-            if flight.generation == policy.generation {
+            if *flight.policy == policy.policy {
                 lookup.flight = Some(flight.clone());
             }
             return lookup;
@@ -131,7 +131,7 @@ impl Trackers {
         }
         let previous = previous.cloned();
         let flight = Arc::new(Flight {
-            generation: policy.generation,
+            policy: Arc::new(policy.policy.clone()),
             value: Mutex::default(),
             ready: Condvar::new(),
         });
@@ -189,7 +189,7 @@ impl Trackers {
         };
         let now = Instant::now();
         Some(Kept {
-            generation: policy.generation,
+            policy: Arc::new(policy.policy.clone()),
             checkout,
             value,
             resolved: now,

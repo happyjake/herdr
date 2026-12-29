@@ -1650,21 +1650,42 @@ impl std::fmt::Debug for PaneProcessProbe {
 
 impl PaneProcessProbe {
     pub(crate) fn working_folder(&self) -> Option<std::path::PathBuf> {
-        resolve_pane_cwd(&self.reported_cwd, self.pid, || {
-            crate::platform::foreground_process_group_id(self.pid)
-        })
+        if self.pid == 0 {
+            return None;
+        }
+        let foreground = self.folder_group();
+        let shell = crate::platform::pane_shell_cwd(self.pid, foreground);
+        // A terminal report can select a live foreground directory. It
+        // cannot supply one, or override the driven shell after a move.
+        let reported = self.reported_cwd.lock().ok().and_then(|cwd| cwd.clone());
+        if shell.is_some() && (reported.is_none() || reported == shell) {
+            return shell;
+        }
+        let job = process_foreground_cwd(self.pid, foreground);
+        if job.is_some() && job == reported {
+            job
+        } else {
+            shell.or(job)
+        }
+    }
+
+    fn folder_group(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            self.folder_actor
+                .as_ref()
+                .and_then(PtyIoActorHandle::foreground_process_group_id)
+                .or_else(|| crate::platform::foreground_process_group_id(self.pid))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Probe the pane and foreground folders from a worker or connection thread.
     pub(crate) fn read_folders(&self) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
-        #[cfg(unix)]
-        let foreground = self
-            .folder_actor
-            .as_ref()
-            .and_then(PtyIoActorHandle::foreground_process_group_id)
-            .or_else(|| crate::platform::foreground_process_group_id(self.pid));
-        #[cfg(not(unix))]
-        let foreground = None;
+        let foreground = self.folder_group();
         let foreground_cwd = (self.pid != 0)
             .then(|| process_foreground_cwd(self.pid, foreground))
             .flatten();

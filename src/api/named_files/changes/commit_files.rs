@@ -732,7 +732,10 @@ fn handle(
             if !listing.current_under(&shared.current()) {
                 return Err(PrepareError::Pending);
             }
-            Ok((result, tracker_folder.map(|folder| (folder, table))))
+            Ok((
+                result,
+                tracker_folder.map(|folder| (folder, table, listing)),
+            ))
         }
     };
     match shared
@@ -740,7 +743,7 @@ fn handle(
         .resolve(job)
         .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
     {
-        Some(Ok((result, Some((folder, table))))) => {
+        Some(Ok((result, Some((folder, table, listing))))) => {
             let issue_base = super::wait_for_issue_base(shared, &listing, &table, &folder);
             if table.is_retired() {
                 return failure(id, "pane_not_found");

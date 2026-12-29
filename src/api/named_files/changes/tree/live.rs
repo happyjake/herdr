@@ -25,7 +25,7 @@ pub(in crate::api::named_files::changes) fn describe(
 }
 
 pub(super) fn check(path: &Path, policy: &Policy) -> Result<(), &'static str> {
-    if path.parent().is_none() {
+    if crate::platform::named_file::volume_top(path) {
         return Err("drive");
     }
     match policy.area_root(path) {

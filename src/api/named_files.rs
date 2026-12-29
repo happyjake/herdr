@@ -287,15 +287,11 @@ pub(super) fn handle_read(
     if !listing.config.enabled {
         return serde_json::to_string(&reply).unwrap_or(response);
     }
-    let scoped = if named_files {
-        context
-            .table
-            .upgrade()
-            .map(|table| context.reach.listing(&listing, &table))
-            .unwrap_or_else(|| listing.clone())
-    } else {
-        listing.clone()
-    };
+    let scoped = context
+        .table
+        .upgrade()
+        .map(|table| context.reach.listing(&listing, &table))
+        .unwrap_or_else(|| listing.clone());
     if cfg!(unix) {
         read.issue_base = changes::read_issue_base(shared, &scoped, context);
     }
@@ -415,7 +411,7 @@ impl Listing {
         let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
                 let started = now();
-                let folders = Arc::new(context.reach.folders());
+                let folders = Arc::new(context.reach.folders(&policy.policy));
                 let mut read = ReadAnswers::new(cache, folders);
                 read.budget.spent = now().saturating_duration_since(started);
                 read.include_folders = named_folders;

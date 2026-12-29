@@ -779,3 +779,146 @@ fn pane_reach_flat_marks_stop_at_repository_boundaries_in_both_directions() {
     assert!(denied["result"].get("kind").is_none());
     assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
 }
+
+#[test]
+fn pane_authority_uses_the_kernel_folder_despite_terminal_reports() {
+    let _lock = test_lock();
+    let f = server();
+    let first = external(&f, "first");
+    let other = external(&f, "second");
+    let pane = f.pane_at(&first);
+    let file = first.join("base.txt");
+    name_files(&f, &pane, &[file.display().to_string()]);
+    let old = id(&f, &pane, "base.txt");
+    let show = |path: &Path, tag: &str| {
+        let message = format!(
+            "\x1b]7;file://{}\x07\n{}\n{tag}\n",
+            path.display(),
+            other.join("base.txt").display()
+        );
+        fs::write(f.home.join("report"), message).unwrap();
+        f.request(
+            "pane.send_text",
+            json!({"pane_id":pane,"text":"clear; cat \"$HOME/report\""}),
+        );
+        f.request("pane.send_keys", json!({"pane_id":pane,"keys":["Enter"]}));
+        let seen=f.request("pane.wait_for_output",json!({"pane_id":pane,"source":"recent","lines":24,"match":{"type":"substring","value":tag},"timeout_ms":4000}));
+        assert_eq!(seen["result"]["type"], "output_matched", "{seen}");
+    };
+    show(&other, "other-reported");
+    let first_work = work(&f, &pane, true);
+    assert_eq!(
+        first_work["sections"][0]["checkout"]["name"], "first",
+        "{first_work}"
+    );
+    assert_eq!(marks(&f, &pane), json!([]));
+    show(&first, "current-reported");
+    move_pane(&f, &pane, &other);
+    assert_eq!(opened(&f, &pane, &old)["error"]["code"], "file_refused");
+    assert_eq!(
+        work(&f, &pane, true)["sections"][0]["checkout"]["name"],
+        "second"
+    );
+    let flat = first.with_file_name("notes");
+    fs::create_dir(&flat).unwrap();
+    show(&flat, "flat-reported");
+    assert!(work(&f, &pane, true).get("folder").is_none());
+}
+
+#[test]
+fn pane_authority_keeps_configured_files_and_independent_inner_roots() {
+    let _lock = test_lock();
+    let f = server();
+    let bad = f.home.join("broken");
+    fs::create_dir(&bad).unwrap();
+    fs::write(bad.join(".git"), "gitdir: ../missing").unwrap();
+    fs::write(bad.join("note.txt"), "kept").unwrap();
+    let pane = f.pane_at(&bad);
+    name_files(&f, &pane, &["note.txt".into()]);
+    assert_eq!(work(&f, &pane, true)["blocked"][0]["why"], "git_elsewhere");
+    let outer = external(&f, "outer");
+    let inner = outer.join("blocked");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join(".git"), "gitdir: ../missing").unwrap();
+    fs::write(inner.join("note.txt"), "blocked").unwrap();
+    let sub = inner.join("project");
+    repo(&sub, "main");
+    let parent = f.pane_at(&outer);
+    let by = agent(&f, &parent);
+    started(&by, &parent, &inner);
+    started(&by, &parent, &sub);
+    by.stop();
+    name_files(&f, &parent, &[sub.join("base.txt").display().to_string()]);
+    f.print(
+        &parent,
+        &format!("{}\nrows ready\n", inner.join("note.txt").display()),
+    );
+    assert!(!marks(&f, &parent).to_string().contains("note.txt"));
+}
+
+#[test]
+fn pane_authority_locks_browser_store_folders() {
+    let _lock = test_lock();
+    let f = server();
+    for name in [
+        "copy/Library/Safari",
+        "copy/Library/Application Support/Google/Chrome",
+        "copy/Library/Application Support/Signal",
+    ] {
+        let folder = f.home.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        let pane = f.pane_at(&folder);
+        assert_eq!(
+            work(&f, &pane, true)["folder"]["closed"],
+            "private",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pane_authority_case_folded_git_folder_does_not_grant_its_project() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "mixed");
+    fs::rename(root.join(".git"), root.join(".GiT")).unwrap();
+    if !root.join(".git").is_dir() {
+        return;
+    }
+    let pane = f.pane_at(&root.join(".GiT/objects"));
+    let answer = work(&f, &pane, true);
+    assert!(answer.get("blocked").is_none(), "{answer}");
+    f.print(
+        &pane,
+        &format!("{}\nrows ready\n", root.join("base.txt").display()),
+    );
+    assert_eq!(marks(&f, &pane), json!([]));
+}
+
+#[test]
+fn pane_authority_resolves_storage_aliases_before_checking_the_home_root() {
+    let _lock = test_lock();
+    let f = server();
+    let home = f.home.canonicalize().unwrap();
+    let alias = Path::new("/System/Volumes/Data").join(home.strip_prefix("/").unwrap());
+    if !alias.is_dir() {
+        return;
+    }
+    repo(&home, "main");
+    let side = home.with_file_name("linked");
+    git(
+        &home,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    fs::write(
+        side.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            alias.join(".git/worktrees/linked").display()
+        ),
+    )
+    .unwrap();
+    let pane = f.pane_at(&side);
+    let result = work(&f, &pane, true);
+    assert_eq!(result["blocked"][0]["why"], "too_wide", "{result}");
+}

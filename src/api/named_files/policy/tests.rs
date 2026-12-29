@@ -34,6 +34,24 @@ fn plant(root: &Path, name: &str) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
+#[test]
+fn pane_authority_uses_directory_identity_for_area_aliases() {
+    let temp = TestDir::new();
+    let home = temp.path().join("home");
+    let alias = temp.path().join("alternate");
+    std::fs::create_dir(&home).unwrap();
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let rules = Policy::new(Some(home.clone()), [], &[], &[], []);
+    assert!(rules.is_home(&alias));
+    let checkout = home.join("project");
+    std::fs::create_dir(&checkout).unwrap();
+    assert_eq!(
+        rules.judge_place(&alias.join("project")).ok(),
+        Some(checkout)
+    );
+}
+
 #[test]
 fn named_file_open_policy_fails_closed_with_an_invalid_secret_glob() {
     let temp = TestDir::new();
