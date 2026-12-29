@@ -96,7 +96,7 @@ fn secret_command() -> Command {
             .arg(
                 option("for", "TEXT")
                     .action(action)
-                    .help("Describe the preceding name"),
+                    .help("Describe the preceding request"),
             )
     };
     Command::new("secret")
@@ -114,6 +114,11 @@ fn secret_command() -> Command {
                 option("code", "NAME")
                     .action(ArgAction::Append)
                     .help("Request a one-time code"),
+            )
+            .arg(
+                option("also", "NAME")
+                    .action(ArgAction::Append)
+                    .help("Set another environment variable to the preceding request's value"),
             )
             .arg(
                 Arg::new("program")

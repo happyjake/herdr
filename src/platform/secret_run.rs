@@ -52,7 +52,7 @@ unsafe impl Send for Exec {}
 unsafe impl Sync for Exec {}
 
 impl Exec {
-    fn new(path: &Path, argv: &[OsString], values: &[(String, Password)]) -> io::Result<Self> {
+    fn new(path: &Path, argv: &[OsString], values: &[(Vec<String>, Password)]) -> io::Result<Self> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let args = argv
             .iter()
@@ -63,8 +63,10 @@ impl Exec {
         }
 
         let mut environment = inherited_environment(values)?;
-        for (name, value) in values {
-            environment.push(env_entry(name.as_bytes(), value.bytes())?);
+        for (names, value) in values {
+            for name in names {
+                environment.push(env_entry(name.as_bytes(), value.bytes())?);
+            }
         }
         let argv: Vec<_> = args
             .iter()
@@ -114,7 +116,7 @@ impl Exec {
     }
 }
 
-fn inherited_environment(values: &[(String, Password)]) -> io::Result<Vec<SecretBytes>> {
+fn inherited_environment(values: &[(Vec<String>, Password)]) -> io::Result<Vec<SecretBytes>> {
     let mut entries = Vec::new();
     // SAFETY: The standalone command reads the C environment before spawning
     // its program. It has no concurrent environment writers. Each entry and
@@ -126,7 +128,7 @@ fn inherited_environment(values: &[(String, Password)]) -> io::Result<Vec<Secret
         let mut cursor = environ;
         while !cursor.is_null() && !(*cursor).is_null() {
             let entry = CStr::from_ptr(*cursor);
-            let overridden = values.iter().any(|(name, _)| {
+            let overridden = values.iter().flat_map(|(names, _)| names).any(|name| {
                 entry
                     .to_bytes()
                     .strip_prefix(name.as_bytes())
@@ -167,7 +169,7 @@ impl Session {
         path: &Path,
         argv: &[OsString],
         cwd: &Path,
-        values: &[(String, Password)],
+        values: &[(Vec<String>, Password)],
     ) -> io::Result<(Self, [File; 2])> {
         let exec = Exec::new(path, argv, values)?;
         let signals = Signals::install()?;

@@ -795,6 +795,32 @@ fn runs_with_one_value_and_distinguishes_the_program_exit_code() {
     );
 }
 
+#[test]
+fn one_answer_reaches_the_program_under_every_name() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    // The program must not see the inherited value of an --also name.
+    let run = command(
+        r#"run --password APP_PASSWORD --also OTHER_NAME --also PGPASSWORD -- /bin/sh -c '[ "$OTHER_NAME" = "$APP_PASSWORD" ] && [ "$PGPASSWORD" = "$APP_PASSWORD" ] && echo matched && echo "$OTHER_NAME"'"#,
+    );
+    send(&fixture, &pane, &format!("PGPASSWORD=previous {run}"));
+    let request = request(&fixture, &pane, "APP_PASSWORD");
+    assert_eq!(request["asks"], "password");
+    assert!(request["secret"].get("step").is_none());
+    let marker = secret_marker(request["id"].as_str().unwrap());
+    answer(&mut fixture.ws(), &request, &marker);
+    finished(
+        &fixture,
+        0,
+        "matched\n••••\n",
+        concat!(
+            "herdr: waiting for a person to enter APP_PASSWORD (up to 10 minutes)\n",
+            "herdr: APP_PASSWORD was received\n",
+        ),
+    );
+}
+
 fn stop(fixture: &mut Fixture) {
     assert_eq!(
         fixture.local("server.stop", json!({}))["result"]["type"],
@@ -1278,14 +1304,16 @@ fn help_explains_both_forms_and_shell_completion_lists_their_options() {
         && line.contains("--password")
         && line.contains("--code")
         && line.contains("--for")
+        && line.contains("--also")
         && !line.contains("--file")));
     assert!(completion.lines().any(|line| line.contains("--key")
         && line.contains("--password")
         && line.contains("--for")
         && line.contains("--file")
-        && !line.contains("--code")));
+        && !line.contains("--code")
+        && !line.contains("--also")));
     let zsh = cli(&["completion", "zsh"]);
-    for flag in ["key", "password", "code", "for"] {
+    for flag in ["key", "password", "code", "for", "also"] {
         assert!(
             zsh.contains(&format!("*--{flag}[")),
             "--{flag} should be repeatable"

@@ -11,7 +11,7 @@ use crate::secret::{
 use super::CommandOutcome;
 
 pub(super) const RUN_USAGE: &str =
-    "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME …] … -- PROGRAM [ARG…]";
+    "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME]… … -- PROGRAM [ARG…]";
 pub(super) const SAVE_USAGE: &str =
     "herdr secret save (--key|--password) NAME [--for TEXT] --file FILE";
 
@@ -28,12 +28,13 @@ UTF-8 bytes on a single line, with no NUL character.
 
 NAME starts with an ASCII letter or underscore and contains up to 64 ASCII
 letters, digits or underscores. --for is optional, takes 1 to 200 characters
-and describes the preceding name. Programs, arguments and paths must be UTF-8.
+and describes the preceding request. Programs, arguments and paths must be UTF-8.
 
 Run requests 1 to 5 distinct names in order and starts PROGRAM only after
 every answer. Each --also NAME gives the preceding request's value to the
 program under another name without asking again. It can be repeated, before or
-after --for. All names must differ, with at most 16 in all.
+after --for. All names must differ, with at most 16 in all. The person sees
+only the requested name.
 The program gets the values as environment variables and runs without a
 terminal. Standard input from a terminal is replaced by empty input.
 Herdr never prints the value and masks exact copies of it in both output
@@ -145,10 +146,10 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
             }
             "--for" => {
                 let Some(request) = requests.last_mut() else {
-                    return Err("--for must follow a name");
+                    return Err("--for must follow a request");
                 };
                 if request.purpose.is_some() {
-                    return Err("give --for only once per name");
+                    return Err("give --for only once per request");
                 }
                 let purpose = attached
                     .or_else(|| args.next().map(String::as_str))
@@ -162,7 +163,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
             "--also" if saving => return Err("--also can only be used with run"),
             "--also" => {
                 if requests.is_empty() {
-                    return Err("--also must follow a name");
+                    return Err("--also must follow a request");
                 }
                 let name = attached
                     .or_else(|| args.next().map(String::as_str))
@@ -605,7 +606,7 @@ mod tests {
             &["run", "--also", "B", "--key", "A", "--", "program"][..],
             &["run", "--also=B", "--", "program"],
         ] {
-            assert_eq!(refusal(args), "--also must follow a name");
+            assert_eq!(refusal(args), "--also must follow a request");
         }
         for args in [
             &["save", "--key", "A", "--also", "B", "--file", ".env"][..],
