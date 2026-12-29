@@ -6,7 +6,7 @@
       "type": "rows",
       "title": "Picture",
       "rows": [
-        {"label": "Size", "value": "85 × 48 · 1.77:1"},
+        {"label": "Size", "value": "85 × 48 · 16:9"},
         {"label": "Stored as", "value": "64 × 48"},
         {"label": "Length", "value": "0:00.200 · 3 frames"},
         {"label": "Frame rate", "value": "15 fps, steady"},
