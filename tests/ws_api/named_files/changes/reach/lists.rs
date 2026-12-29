@@ -277,7 +277,10 @@ fn scoped_git_links_in_external_bare_storage_block_local_and_external_worktrees(
     let source = external(&f, "source");
     let parent = source.parent().unwrap();
     let storage = parent.join("store.git");
-    git(&source, &["clone", "--bare", ".", storage.to_str().unwrap()]);
+    git(
+        &source,
+        &["clone", "--bare", ".", storage.to_str().unwrap()],
+    );
     let mut readers = Vec::new();
     for side in [parent.join("outside"), f.home.join("inside")] {
         git(&storage, &["worktree", "add", "-q", side.to_str().unwrap()]);
@@ -309,4 +312,89 @@ fn scoped_git_links_in_external_bare_storage_block_local_and_external_worktrees(
         let change = open(&f, &pane, &changed);
         assert_eq!(change["error"]["code"], "change_unknown", "{change}");
     }
+}
+
+#[test]
+fn pane_reach_external_reads_stay_busy_until_a_started_folder_is_judged() {
+    let _lock = test_lock();
+    let log = checkouts::stand_in(&[
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+    ]);
+    let f = &log.fixture;
+    let root = external(f, "project");
+    let pane = f.pane();
+    let by = agent(f, &pane);
+    let child = started(&by, &pane, &root);
+    by.stop();
+    fs::write(f.home.join("local.txt"), "local").unwrap();
+    fs::write(f.home.join("target.txt"), "inside").unwrap();
+    symlink(f.home.join("target.txt"), root.join("target.txt")).unwrap();
+    fs::write(root.join("source.txt"), "outside").unwrap();
+    symlink(root.join("source.txt"), f.home.join("source.txt")).unwrap();
+    name_files(
+        f,
+        &pane,
+        &[
+            root.join("base.txt").display().to_string(),
+            f.home.join("local.txt").display().to_string(),
+            root.join("target.txt").display().to_string(),
+            f.home.join("source.txt").display().to_string(),
+        ],
+    );
+    let local = id(f, &pane, "local.txt");
+    let aliases = ["target.txt", "source.txt"].map(|name| id(f, &pane, name));
+    for alias in &aliases {
+        assert!(opened(f, &pane, alias)["result"].is_object());
+    }
+    let file = id(f, &pane, "base.txt");
+    let first = opened(f, &pane, &file);
+    let version = &first["result"]["file"]["version"];
+    assert!(version.is_string(), "{first}");
+    let checkout = work(f, &pane, false)["sections"][0]["checkout"]["id"].clone();
+    let commits = complete(
+        f,
+        "pane.commits",
+        json!({"pane_id":pane,"checkout_id":checkout}),
+    );
+    let commit = &commits["result"]["landed"][0]["id"];
+    assert!(commit.is_string(), "{commits}");
+    let files = complete(f, "pane.commit.files", json!({"pane_id":pane,"id":commit}));
+    let blob = &files["result"]["files"][0]["id"];
+    assert!(blob.is_string(), "{files}");
+    let preview = json!({"pane_id":pane,"file_id":blob,"preview":2});
+    let shown = complete(f, "pane.file.open", preview.clone());
+    assert_eq!(shown["result"]["text"]["content"], "original\n", "{shown}");
+
+    // Force a fresh layout check, then hold it across the file requests.
+    let stall = root.join(".git/stall");
+    fs::write(&stall, "").unwrap();
+    git(&root, &["config", "test.layout", "changed"]);
+    let before = Instant::now();
+    let busy = opened(f, &pane, &file);
+    let waited = before.elapsed();
+    let here = opened(f, &pane, &local);
+    let stat = f.request("pane.file.stat", json!({"pane_id":pane,"file_id":file}));
+    let chunk = f.request(
+        "pane.file.chunk",
+        json!({"pane_id":pane,"file_id":file,"version":version,"offset":0}),
+    );
+    let links = f.request(
+        "pane.file.links",
+        json!({"pane_id":pane,"file_id":file,"version":version,"start_byte":0,"end_byte":9}),
+    );
+    let held = f.request("pane.file.open", preview);
+    let via_links = aliases.map(|alias| opened(f, &pane, &alias));
+    fs::remove_file(stall).unwrap();
+    assert_eq!(here["result"]["text"]["content"], "local", "{here}");
+    for response in [busy, stat, chunk, links, held]
+        .into_iter()
+        .chain(via_links)
+    {
+        assert_eq!(response["error"]["code"], "file_busy", "{response}");
+    }
+    assert!(waited >= Duration::from_secs(1), "{waited:?}");
+    move_pane(f, &child, &f.home);
+    let gone = opened(f, &pane, &file);
+    assert_eq!(gone["error"]["code"], "file_refused", "{gone}");
 }

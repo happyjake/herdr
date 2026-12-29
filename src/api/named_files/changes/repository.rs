@@ -32,6 +32,10 @@ pub(in crate::api::named_files) struct Repository {
 }
 
 impl Repository {
+    pub(super) fn in_area(&self, policy: &Policy) -> bool {
+        admission::layout_in_area(policy, &self.root, &self.git_dir, &self.common_dir)
+    }
+
     // Work counts and lists judge only paths under this checkout. A
     // sibling's extra grants must not evict an in-area checkout's answers.
     pub(super) fn work_listing<'a>(

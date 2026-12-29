@@ -226,6 +226,21 @@ impl Policy {
             .any(|root| path.starts_with(root))
     }
 
+    pub(super) fn file_in_area(&self, file: &ListedFile) -> bool {
+        if !self.in_area(&file.canonical) {
+            return false;
+        }
+        if file.spelling == file.canonical {
+            return true;
+        }
+        // The server's own root may itself have a different spelling.
+        let path = PathSpelling::new(&file.spelling);
+        self.roots
+            .iter()
+            .flat_map(Root::forms)
+            .any(|root| path.lexical.starts_with(root))
+    }
+
     pub(super) fn expand_path(&self, path: &str) -> Option<PathBuf> {
         expand(path, self.home.as_deref())
     }

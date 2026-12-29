@@ -59,7 +59,7 @@ use crate::platform::named_file::{self, Facts};
 
 use super::policy::{content_allows, JudgedFile, Policy, Refusal};
 use super::policy_cache::PolicySnapshot;
-use super::{FileLookup, SharedNamedFiles};
+use super::{FileLookup, Listing, SharedNamedFiles};
 use content::{Body, OnDisk, OpenedFile, Revision};
 pub(crate) use trace::LookupAudit;
 use trace::{OpenFacts, Trace};
@@ -385,6 +385,24 @@ pub(in crate::api) fn handle_stat(
     }
 }
 
+impl FileLookup {
+    pub(super) fn listing(&self, base: &Arc<Listing>) -> Result<(Arc<Listing>, bool), Failure> {
+        if matches!(self.scope, super::FileScope::PromptPicture(_)) {
+            return Ok((base.clone(), false));
+        }
+        let snapshot = base.policy.get().ok_or(Failure::Busy)?;
+        let external = !snapshot.policy.file_in_area(&self.file);
+        let listing = match &self.context {
+            Some(context) if external => {
+                context.external_file_listing(base).ok_or(Failure::Busy)?
+            }
+            Some(context) => context.listing(base),
+            None => base.clone(),
+        };
+        Ok((listing, external))
+    }
+}
+
 impl OpenState {
     pub(super) fn read_links_window(
         &self,
@@ -459,12 +477,7 @@ impl OpenState {
             None,
             trace,
             |path, policy, opened, trace, listed| {
-                let base = shared.current();
-                let listing = listed
-                    .context
-                    .as_ref()
-                    .map(|context| context.listing(&base))
-                    .unwrap_or(base);
+                let (listing, _) = listed.listing(&shared.current())?;
                 let mut file = self.file_info(path, policy, &opened)?;
                 if let Some(picture) = &opened.disk.picture {
                     file.path.clear();
@@ -622,18 +635,10 @@ impl OpenState {
         if !current.config.enabled {
             return Err(Failure::Off);
         }
-        let current = listed
-            .context
-            .as_ref()
-            .map(|context| context.listing(&current))
-            .unwrap_or(current);
+        let (current, external) = listed.listing(&current)?;
         let snapshot = current.policy.get();
         // Resolve the pane before spending a file slot on a sleeping mount.
-        let external = self.external_slot(snapshot.as_ref().is_some_and(|snapshot| {
-            !matches!(listed.scope, super::FileScope::PromptPicture(_))
-                && (!snapshot.policy.in_area(&listed.file.canonical)
-                    || !snapshot.policy.in_area(&listed.file.spelling))
-        }))?;
+        let external = self.external_slot(external)?;
         let permit = admit()?;
         let latest = shared.current();
         if !latest.config.enabled {

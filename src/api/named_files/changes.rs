@@ -150,6 +150,11 @@ impl Context {
             .map_or_else(|| base.clone(), |table| self.reach.listing(base, &table))
     }
 
+    pub(super) fn external_file_listing(&self, base: &Arc<Listing>) -> Option<Arc<Listing>> {
+        self.reach
+            .external_file_listing(base, self.table.upgrade()?.as_ref())
+    }
+
     /// The pane's working folder, canonical.
     fn working_folder(&self) -> Option<PathBuf> {
         self.reach.canonical_folder().map(Path::to_owned)

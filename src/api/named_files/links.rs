@@ -50,17 +50,22 @@ struct Job {
 
 impl Job {
     fn held(&self, listing: &Arc<Listing>, params: &PaneFileLinksParams) -> bool {
-        self.listing.ptr_eq(&Arc::downgrade(listing))
-            && match self
-                .answer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                Some(Ok(scan)) => scan.source_is_held(&self.params.file_id),
-                Some(Err(_)) => self.params == *params,
-                None => true,
+        self.listing.upgrade().is_some_and(|held| {
+            if self.params == *params {
+                Arc::ptr_eq(&held, listing)
+            } else {
+                held.current_under(listing.base.as_ref().unwrap_or(listing))
             }
+        }) && match self
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            Some(Ok(scan)) => scan.source_is_held(&self.params.file_id),
+            Some(Err(_)) => self.params == *params,
+            None => true,
+        }
     }
 
     fn wait(&self, deadline: Instant) -> Option<Result<Scan, Failure>> {
@@ -160,7 +165,6 @@ pub(super) struct Window {
 }
 
 struct Scan {
-    scoped: Option<Weak<Listing>>,
     pane: Weak<PaneFiles>,
     source: ListedFile,
     generation: u64,
@@ -174,7 +178,7 @@ pub(in crate::api) fn handle(
     api_tx: &ApiRequestSender,
     shared: &SharedNamedFiles,
 ) -> String {
-    let deadline = Instant::now() + REPLY_HOLD;
+    let start = Instant::now();
     let listing = shared.current();
     if !listing.config.enabled {
         return Failure::Off.response(id);
@@ -190,8 +194,25 @@ pub(in crate::api) fn handle(
     if is_commit_file(&params.file_id) {
         return changes::handle_commit_links(id, params, api_tx, shared);
     }
+    // Resolve before taking the scan slot, including on a retry of a held scan.
+    let source = match changes::lookup_link_source(
+        &params.pane_id,
+        &params.file_id,
+        api_tx,
+        &mut None,
+        None,
+    ) {
+        Ok(Some(source)) => source,
+        Ok(None) => return Failure::Unknown.response(id),
+        Err(failure) => return failure.response(id),
+    };
+    let (scoped, external) = match source.listing(&listing) {
+        Ok(scope) => scope,
+        Err(failure) => return failure.response(id),
+    };
+    let deadline = if external { Instant::now() } else { start } + REPLY_HOLD;
     let queue = &shared.link_reads.0;
-    let Some((job, reused)) = queue.submit(&params, len, api_tx, shared, &listing) else {
+    let Some(job) = queue.submit(&params, len, source, shared, &scoped) else {
         return pending(&id, params.version);
     };
     let Some(answer) = job.wait(deadline) else {
@@ -202,39 +223,7 @@ pub(in crate::api) fn handle(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|held| !Arc::ptr_eq(held, &job));
-    let reply = answer.and_then(|scan| {
-        // An earlier call may have timed out while this window was on disk.
-        if reused {
-            if let Some(scope) = &scan.scoped {
-                let pane = live_pane(&scan.pane)?;
-                let params = params.clone();
-                let api_tx = api_tx.clone();
-                let checked = shared
-                    .changes
-                    .resolve_disk(&pane, false, move || {
-                        let source = changes::lookup_link_source(
-                            &params.pane_id,
-                            &params.file_id,
-                            &api_tx,
-                            &mut None,
-                            None,
-                        )?
-                        .ok_or(Failure::Unknown)?;
-                        source.context.ok_or(Failure::Unknown)
-                    })
-                    .ok_or(Failure::Busy)?;
-                let context = checked
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| Failure::Busy)??;
-                let now = context.listing(&listing);
-                scope
-                    .ptr_eq(&Arc::downgrade(&now))
-                    .then_some(())
-                    .ok_or(Failure::Busy)?;
-            }
-        }
-        scan.publish(&id, &params, shared)
-    });
+    let reply = answer.and_then(|scan| scan.publish(&id, &params, shared));
     match reply {
         Ok(reply) => reply,
         Err(Failure::Busy) => pending(&id, params.version),
@@ -247,14 +236,14 @@ impl ReadQueue {
         &self,
         params: &PaneFileLinksParams,
         len: usize,
-        api_tx: &ApiRequestSender,
+        source: super::FileLookup,
         shared: &SharedNamedFiles,
         listing: &Arc<Listing>,
-    ) -> Option<(Arc<Job>, bool)> {
+    ) -> Option<Arc<Job>> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         jobs.retain(|job| job.held(listing, params));
         if let Some(job) = jobs.iter().find(|job| job.params == *params) {
-            return Some((job.clone(), true));
+            return Some(job.clone());
         }
         if jobs.len() == HELD_SCANS {
             return None;
@@ -269,10 +258,9 @@ impl ReadQueue {
         let worker = {
             let job = job.clone();
             let shared = shared.clone();
-            let api_tx = api_tx.clone();
             let listing = listing.clone();
             move || {
-                let answer = prepare(&job.params, len, &api_tx, &shared, &listing);
+                let answer = prepare(&job.params, len, source, &shared, &listing);
                 *job.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
                 drop(permit);
                 job.ready.notify_all();
@@ -280,24 +268,20 @@ impl ReadQueue {
         };
         crate::thread_spawn::spawn_named("herdr-file-links", worker).ok()?;
         jobs.push(job.clone());
-        Some((job, false))
+        Some(job)
     }
 }
 
 fn prepare(
     params: &PaneFileLinksParams,
     len: usize,
-    api_tx: &ApiRequestSender,
+    source: super::FileLookup,
     shared: &SharedNamedFiles,
     listing: &Arc<Listing>,
 ) -> Result<Scan, Failure> {
-    let source =
-        changes::lookup_link_source(&params.pane_id, &params.file_id, api_tx, &mut None, None)?
-            .ok_or(Failure::Unknown)?;
     let pane = live_pane(&source.pane)?;
     let context = source.context.clone().ok_or(Failure::Busy)?;
-    let scoped = context.listing(listing);
-    let snapshot = scoped.policy.get().ok_or(Failure::Busy)?;
+    let snapshot = listing.policy.get().ok_or(Failure::Busy)?;
     let file = source.file.clone();
     let window = shared
         .access
@@ -305,10 +289,9 @@ fn prepare(
     let mut reach = changes::LinkReach::new(&context, &pane, &snapshot.policy);
     let (found, partial) = scan(&window, &snapshot.policy, &mut reach, || pane.is_retired());
     Ok(Scan {
-        scoped: scoped.server_generation.map(|_| Arc::downgrade(&scoped)),
         pane: Arc::downgrade(&pane),
         source: file,
-        generation: scoped.server_generation.unwrap_or(snapshot.generation),
+        generation: listing.server_generation.unwrap_or(snapshot.generation),
         found,
         partial,
     })

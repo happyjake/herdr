@@ -4,7 +4,7 @@ mod diff;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -295,6 +295,9 @@ pub(in crate::api) fn handle_commit_files(
                 .ok_or(PrepareError::Error("commit_unknown"))?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let policy = &policy.policy;
+            if context.reach.partial() && !commit.checked_repo.in_area(policy) {
+                return Err(PrepareError::Pending);
+            }
             let repo = named_commits::reached_commit(&table, &context, &commit, policy)
                 .filter(|repo| repo.shares_checked_objects(&commit.checked_repo))
                 .ok_or(PrepareError::Error("commit_unknown"))?;
@@ -558,18 +561,47 @@ fn handle(
         return failure(id, "invalid_params");
     }
     let resolve = shared.changes.pane_request(&id, &pane, api_tx, &listing);
-    let job = {
-        let response_id = id.clone();
-        let request = request.clone();
-        let shared = shared.clone();
-        move |context: super::Context, listing: Arc<Listing>| {
-            let table = pane_table(&context)?;
+    // Only an external preview can spend extra time on reach. Keep the
+    // ordinary Git hold for local previews and patch requests.
+    let extended = Arc::new(OnceLock::new());
+    let scope = {
+        let extended = extended.clone();
+        let file = request.id().to_owned();
+        let preview = !matches!(request, Request::Diff { .. });
+        move |context: &super::Context, base: &Arc<Listing>| {
+            let table = pane_table(context)?;
             let entry = table
                 .commit_files
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .lookup(request.id())
+                .lookup(&file)
                 .ok_or(PrepareError::Error("change_unknown"))?;
+            let snapshot = base.policy.get().ok_or(PrepareError::Pending)?;
+            let external = !entry.checked_repo.in_area(&snapshot.policy);
+            let (listing, deadline) = if preview && external {
+                let _ = extended.set(Instant::now() + super::super::reach::FILE_HOLD + WAIT);
+                let listing = context
+                    .external_file_listing(base)
+                    .ok_or(PrepareError::Error("file_busy"))?;
+                (listing, Instant::now() + WAIT)
+            } else {
+                let listing = context.listing(base);
+                if external && context.reach.partial() {
+                    return Err(PrepareError::Pending);
+                }
+                (listing, deadline)
+            };
+            Ok((listing, (entry, deadline)))
+        }
+    };
+    let job = {
+        let response_id = id.clone();
+        let request = request.clone();
+        let shared = shared.clone();
+        move |context: super::Context,
+              listing: Arc<Listing>,
+              (entry, deadline): (Entry, Instant)| {
+            let table = pane_table(&context)?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let policy = &policy.policy;
             let repo = named_commits::reached(&table, &context, &entry.root, policy)
@@ -739,10 +771,12 @@ fn handle(
             ))
         }
     };
-    match resolve
-        .resolve(job)
-        .and_then(|result| result.recv_timeout(remaining(deadline)).ok())
-    {
+    match resolve.resolve_with(scope, job).and_then(|result| {
+        result
+            .recv_timeout(remaining(deadline))
+            .ok()
+            .or_else(|| result.recv_timeout(remaining(*extended.get()?)).ok())
+    }) {
         Some(Ok((result, Some((folder, table, listing))))) => {
             let issue_base = super::wait_for_issue_base(shared, &listing, &table, &folder);
             if table.is_retired() {

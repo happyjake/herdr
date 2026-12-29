@@ -489,6 +489,21 @@ impl PaneRequest {
             + Send
             + 'static,
     ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
+        self.resolve_with(
+            |context, base| Ok((context.listing(base), ())),
+            move |context, listing, ()| prepare(context, listing),
+        )
+    }
+
+    pub(super) fn resolve_with<T: Send + 'static, S>(
+        self,
+        scope: impl FnOnce(&super::Context, &Arc<Listing>) -> Result<(Arc<Listing>, S), super::PrepareError>
+            + Send
+            + 'static,
+        prepare: impl FnOnce(super::Context, Arc<Listing>, S) -> Result<T, super::PrepareError>
+            + Send
+            + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<Result<T, super::PrepareError>>> {
         use super::PrepareError;
         let (send, receive) = std::sync::mpsc::channel();
         let pending = {
@@ -532,7 +547,7 @@ impl PaneRequest {
                     .table
                     .upgrade()
                     .ok_or(PrepareError::Error("pane_not_found"))?;
-                let scoped = context.listing(&self.listing);
+                let (scoped, selected) = scope(&context, &self.listing)?;
                 if context.reach.partial() && context.working_folder().is_none() {
                     return Err(PrepareError::Pending);
                 }
@@ -550,7 +565,7 @@ impl PaneRequest {
                         false,
                     )
                     .ok_or(PrepareError::Pending)?;
-                prepare(context, scoped)
+                prepare(context, scoped, selected)
             })();
             drop(pending);
             let _ = send.send(result);

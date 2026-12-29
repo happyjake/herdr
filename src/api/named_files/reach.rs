@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 
 mod folders;
 
+pub(super) const FILE_HOLD: Duration = Duration::from_secs(2);
+
+enum Request {
+    Poll { confirm: bool },
+    ExternalFile,
+}
+
 use crate::pane::PaneProcessProbe;
 
 use super::{
@@ -116,6 +123,24 @@ impl PaneReach {
         table: &PaneFiles,
         confirm: bool,
     ) -> Arc<Listing> {
+        self.listing_for(base, table, Request::Poll { confirm })
+    }
+
+    pub(super) fn external_file_listing(
+        &self,
+        base: &Arc<Listing>,
+        table: &PaneFiles,
+    ) -> Option<Arc<Listing>> {
+        let listing = self.listing_for(base, table, Request::ExternalFile);
+        (!self.partial()).then_some(listing)
+    }
+
+    fn listing_for(
+        &self,
+        base: &Arc<Listing>,
+        table: &PaneFiles,
+        request: Request,
+    ) -> Arc<Listing> {
         let Some(snapshot) = base.policy.get() else {
             return base.clone();
         };
@@ -124,7 +149,7 @@ impl PaneReach {
         }
         let resolved = self
             .resolved
-            .get_or_init(|| self.resolve(base, table, &snapshot, confirm));
+            .get_or_init(|| self.resolve(base, table, &snapshot, request));
         if resolved.generation == snapshot.generation {
             resolved.listing.0.clone()
         } else {
@@ -138,7 +163,7 @@ impl PaneReach {
         base: &Arc<Listing>,
         table: &PaneFiles,
         snapshot: &Arc<super::policy_cache::PolicySnapshot>,
-        confirm: bool,
+        request: Request,
     ) -> Resolved {
         let policy = &snapshot.policy;
         let mut main = None;
@@ -147,7 +172,13 @@ impl PaneReach {
         let mut partial = false;
         let mut seen = HashMap::new();
         let since = Instant::now();
-        let deadline = since + super::changes::HOLD - Duration::from_millis(30);
+        let (deadline, confirm) = match request {
+            Request::Poll { confirm } => (
+                since + super::changes::HOLD - Duration::from_millis(30),
+                confirm,
+            ),
+            Request::ExternalFile => (since + FILE_HOLD, true),
+        };
         let family_deadline = OnceLock::new();
         let mut visit = |path: &Path, member: Option<&WorkPane>| {
             let checked = seen.entry(path.to_owned()).or_insert_with(|| {
@@ -157,7 +188,7 @@ impl PaneReach {
                     path,
                     since,
                     confirm,
-                    if member.is_none() {
+                    if member.is_none() || matches!(request, Request::ExternalFile) {
                         deadline
                     } else {
                         *family_deadline.get_or_init(|| {
