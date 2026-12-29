@@ -211,7 +211,7 @@
     "codecs": "avc1.64000a,mp4a.40.2",
     "duration_ms": 532,
     "frames": 6,
-    "frame_rate": [3000000000, 266031901],
+    "frame_rate": [36864, 3269],
     "uneven": true,
     "frame_times_us": [0, 115397, 198730, 282064, 365397, 448730],
     "sound": true

@@ -1,6 +1,9 @@
 //! Frame navigation derived from one presentation timeline.
 
+mod fraction;
+
 use super::Rate;
+use fraction::{choose, measured_rate, Fraction};
 
 pub(super) const MAX_STARTS: usize = 1_000_000;
 const MAX_FRAME_TIMES: usize = 5000;
@@ -82,7 +85,7 @@ impl Shown {
             )
         } else {
             shown.end_ns.and_then(|end| {
-                let mut rate = rate(frames, end - first)?;
+                let mut rate = measured_rate(frames, end - first)?;
                 rate.uneven = Some((gap_rate(longest)?, gap_rate(shortest)?));
                 Some(rate)
             })
@@ -149,83 +152,26 @@ fn gap_rate(ns: u64) -> Option<u32> {
 
 fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Option<Rate> {
     if gaps == 0 {
-        return rate(1, duration?);
+        return measured_rate(1, duration?);
     }
+    let frequency = |run: i128, rise: i128| {
+        let rise = u128::try_from(rise).ok().filter(|&rise| rise != 0)?;
+        Some(Fraction(
+            u128::try_from(run).ok()? * u128::from(NS_PER_SECOND),
+            rise,
+        ))
+    };
+    // The bounds describe periods; inverting them reverses their order.
     let lower = clock.lower.limit?;
     let upper = clock.upper.limit?;
-    let upper = Slope {
-        rise: -upper.rise,
-        run: upper.run,
-    };
-    let fits = |frames: u32, per: u32| {
-        let period = Slope {
-            rise: i128::from(per) * i128::from(NS_PER_SECOND),
-            run: i128::from(frames),
-        };
-        lower.at_most(period) && period.at_most(upper)
-    };
-    let elapsed = u128::from(gaps) * u128::from(NS_PER_SECOND);
-    // Conversion from an exact container clock to ns can introduce a
-    // fractional ns of rounding. Preserve common fractional rates when the
-    // observed elapsed time establishes them to that precision.
-    for frames in [24_000, 30_000, 48_000, 60_000, 120_000] {
-        let observed = u128::from(width) * u128::from(frames);
-        let exact = u128::from(gaps) * 1001 * u128::from(NS_PER_SECOND);
-        if observed.abs_diff(exact) <= u128::from(frames) && fits(frames, 1001) {
-            return Rate::even(frames, 1001);
-        }
-    }
-    // Prefer an integral clock when it satisfies every rounded timestamp,
-    // even when rounding the endpoints perturbs their measured slope.
-    if let Ok(frames) = u32::try_from((elapsed + u128::from(width / 2)) / u128::from(width)) {
-        if frames > 0 && fits(frames, 1) {
-            return Rate::even(frames, 1);
-        }
-    }
-    let measured = Slope {
-        rise: i128::from(width),
-        run: i128::from(gaps),
-    };
-    let clock = if !lower.at_most(measured) {
-        lower
-    } else if !measured.at_most(upper) {
-        upper
-    } else {
-        measured
-    };
-    rate(
-        u64::try_from(clock.run).ok()?,
-        u64::try_from(clock.rise).ok()?,
+    choose(
+        frequency(upper.run, -upper.rise)?,
+        frequency(lower.run, lower.rise).unwrap_or(Fraction(u128::from(u32::MAX), 1)),
+        Fraction(
+            u128::from(gaps) * u128::from(NS_PER_SECOND),
+            u128::from(width),
+        ),
     )
-    .filter(|rate| fits(rate.frames, rate.per))
-}
-
-fn rate(frames: u64, ns: u64) -> Option<Rate> {
-    let numerator = u128::from(frames) * u128::from(NS_PER_SECOND);
-    let denominator = u128::from(ns);
-    if numerator == 0 || denominator == 0 {
-        return None;
-    }
-    let (mut a, mut b) = (numerator, denominator);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    if let (Ok(frames), Ok(per)) = (u32::try_from(numerator / a), u32::try_from(denominator / a)) {
-        return Rate::even(frames, per);
-    }
-    // Preserve more precision than the rendered hundredths when the
-    // wire's 32-bit numerator and denominator cannot hold the exact ratio.
-    for per in [1_000_000, 10_000, 100] {
-        let rounded = (numerator * u128::from(per) + denominator / 2) / denominator;
-        if let Ok(frames) = u32::try_from(rounded) {
-            let (mut a, mut b) = (frames, per);
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            return Rate::even(frames / a, per / a);
-        }
-    }
-    None
 }
 
 #[derive(Default)]
@@ -404,6 +350,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown.rate(), Rate::even(30_000, 1001));
+    }
+
+    #[test]
+    fn a_single_frame_duration_keeps_a_simple_rate() {
+        for (end, frames, per) in [
+            (33_333_333, 30, 1),
+            (16_666_667, 60, 1),
+            (33_366_667, 30_000, 1001),
+        ] {
+            let shown = Shown::from_starts([0], Some(end), 33_334).unwrap();
+            assert_eq!(shown.rate(), Rate::even(frames, per));
+        }
+    }
+
+    #[test]
+    fn uneven_rates_use_the_simplest_fraction_for_the_measured_span() {
+        let starts = (0..45).map(|index| (index + u64::from(index >= 12)) * 1_000_000_000 / 30);
+        let shown = Shown::from_starts(starts, Some(1_533_333_333), 33_334).unwrap();
+        assert!(shown.uneven());
+        let rate = shown.rate().unwrap();
+        assert_eq!((rate.frames, rate.per), (675, 23));
+
+        let shown =
+            Shown::from_starts([0, 20_000_000, 80_000_000], Some(133_333_333), 33_334).unwrap();
+        assert!(shown.uneven());
+        let rate = shown.rate().unwrap();
+        assert_eq!((rate.frames, rate.per), (45, 2));
     }
 
     #[test]
