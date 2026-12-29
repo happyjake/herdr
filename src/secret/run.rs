@@ -140,6 +140,15 @@ impl Process {
         self.exited
     }
 
+    /// Mask this value in both streams from their next unread byte.
+    // Reserved for callers that receive a value while the program is running.
+    #[allow(dead_code)]
+    pub(crate) fn add_mask(&mut self, value: &Password) {
+        for stream in &mut self.streams {
+            stream.mask.add(value.bytes());
+        }
+    }
+
     /// Forward signals and make one pass over the output streams. The watcher
     /// sees raw bytes before masking, in read order within each stream.
     /// The exit status is returned after output has been drained.

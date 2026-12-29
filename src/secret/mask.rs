@@ -7,9 +7,15 @@ use crate::password_request::{wipe, SecretBytes};
 const REPLACEMENT: &[u8] = "••••".as_bytes();
 
 pub(crate) struct Mask {
-    values: Vec<Vec<u8>>,
+    values: Vec<Value>,
     pending: Box<[u8]>,
     pending_len: usize,
+    seen: u64,
+}
+
+struct Value {
+    bytes: Vec<u8>,
+    starts_at: u64,
 }
 
 impl Mask {
@@ -17,18 +23,53 @@ impl Mask {
         let mut values: Vec<_> = values
             .iter()
             .filter(|value| !value.is_empty())
-            .map(|value| value.to_vec())
+            .map(|value| Value {
+                bytes: value.to_vec(),
+                starts_at: 0,
+            })
             .collect();
-        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
-        let pending_capacity = values.first().map_or(0, |value| value.len() - 1);
+        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.bytes.len()));
+        let pending_capacity = values.first().map_or(0, |value| value.bytes.len() - 1);
         Self {
             values,
             pending: vec![0; pending_capacity].into_boxed_slice(),
             pending_len: 0,
+            seen: 0,
         }
     }
 
+    /// Add a value at the next byte of this stream. Any earlier pending bytes
+    /// can still complete a match for an older value.
+    pub fn add(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.values.iter().any(|value| value.bytes == bytes) {
+            return;
+        }
+        let capacity = bytes.len() - 1;
+        if capacity > self.pending.len() {
+            let mut pending = vec![0; capacity].into_boxed_slice();
+            pending[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+            wipe(&mut self.pending);
+            self.pending = pending;
+        }
+        let index = self
+            .values
+            .partition_point(|value| value.bytes.len() >= bytes.len());
+        self.values.insert(
+            index,
+            Value {
+                bytes: bytes.to_vec(),
+                starts_at: self.seen,
+            },
+        );
+    }
+
     pub fn push(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        let start = self.seen - self.pending_len as u64;
+        self.seen += input.len() as u64;
+        if self.values.is_empty() {
+            out.extend_from_slice(input);
+            return;
+        }
         let mut combined;
         let input = if self.pending_len == 0 {
             input
@@ -40,38 +81,51 @@ impl Mask {
             wipe(&mut self.pending[..self.pending_len]);
             combined.bytes()
         };
-        let remaining = filter(&self.values, input, false, out);
+        let remaining = filter(&self.values, input, start, false, out);
         self.pending_len = remaining.len();
         self.pending[..self.pending_len].copy_from_slice(remaining);
     }
 
     pub fn finish(&mut self, out: &mut Vec<u8>) {
-        filter(&self.values, &self.pending[..self.pending_len], true, out);
+        let start = self.seen - self.pending_len as u64;
+        filter(
+            &self.values,
+            &self.pending[..self.pending_len],
+            start,
+            true,
+            out,
+        );
         wipe(&mut self.pending[..self.pending_len]);
         self.pending_len = 0;
     }
 }
 
 fn filter<'a>(
-    values: &[Vec<u8>],
+    values: &[Value],
     mut input: &'a [u8],
+    mut position: u64,
     at_eof: bool,
     out: &mut Vec<u8>,
 ) -> &'a [u8] {
     'scan: while let Some((&first, rest)) = input.split_first() {
         for value in values {
-            if input.starts_with(value) {
+            if position < value.starts_at {
+                continue;
+            }
+            if input.starts_with(&value.bytes) {
                 out.extend_from_slice(REPLACEMENT);
-                input = &input[value.len()..];
+                input = &input[value.bytes.len()..];
+                position += value.bytes.len() as u64;
                 continue 'scan;
             }
             // A longer match may still take precedence at this position.
-            if !at_eof && value.starts_with(input) {
+            if !at_eof && value.bytes.starts_with(input) {
                 return input;
             }
         }
         out.push(first);
         input = rest;
+        position += 1;
     }
     input
 }
@@ -79,7 +133,7 @@ fn filter<'a>(
 impl Drop for Mask {
     fn drop(&mut self) {
         for value in &mut self.values {
-            wipe(value);
+            wipe(&mut value.bytes);
         }
         wipe(&mut self.pending);
     }
@@ -114,6 +168,22 @@ mod tests {
         assert_eq!(output, "••••!••••safe:".as_bytes());
         mask.finish(&mut output);
         assert_eq!(output, "••••!••••safe:a".as_bytes());
+    }
+
+    #[test]
+    fn masks_new_values_from_registration_and_keeps_earlier_matches() {
+        let mut mask = Mask::new(&[b"prefix-unrelated", b"old-value"]);
+        let mut output = Vec::new();
+        mask.push(b"prefix", &mut output);
+        assert!(output.is_empty());
+
+        mask.add(b"prefix");
+        mask.add(b"new-secret-longer-than-old");
+        mask.push(b"|prefix|old-", &mut output);
+        mask.push(b"value|new-secret-", &mut output);
+        mask.push(b"longer-than-old", &mut output);
+        mask.finish(&mut output);
+        assert_eq!(output, "prefix|••••|••••|••••".as_bytes());
     }
 
     #[test]
