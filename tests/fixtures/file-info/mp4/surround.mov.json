@@ -158,7 +158,6 @@
   "media": {
     "sound": true,
     "duration_ms": 100,
-    "codecs": "avc1.64000a",
     "frames": 2,
     "frame_rate": [20, 1]
   }

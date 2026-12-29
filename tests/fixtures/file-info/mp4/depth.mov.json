@@ -136,7 +136,7 @@
                             "size": 38,
                             "frma": {"at": 1176, "size": 12},
                             "enda": {"at": 1188, "size": 10},
-                            "\u0000\u0000\u0000\u0000": {"at": 1198, "size": 8}
+                            "����": {"at": 1198, "size": 8}
                           },
                           "chan": {"at": 1206, "size": 24}
                         }
@@ -165,7 +165,6 @@
   "media": {
     "sound": true,
     "duration_ms": 100,
-    "codecs": "avc1.64000a",
     "frames": 2,
     "frame_rate": [20, 1]
   }
