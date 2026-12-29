@@ -885,6 +885,12 @@ fn pane_authority_case_folded_git_folder_does_not_grant_its_project() {
     if !root.join(".git").is_dir() {
         return;
     }
+    let own = f.pane_at(&root);
+    let project = work(&f, &own, true);
+    assert_eq!(
+        project["sections"][0]["checkout"]["name"], "mixed",
+        "{project}"
+    );
     let pane = f.pane_at(&root.join(".GiT/objects"));
     let answer = work(&f, &pane, true);
     assert!(answer.get("blocked").is_none(), "{answer}");

@@ -1,7 +1,6 @@
 //! Disk probes run before a request claims a file permit or checkout slot.
 //! A stalled folder occupies a single worker until the filesystem returns.
 use super::*;
-use crate::platform::named_file::directory_identity;
 use std::sync::{Condvar, LazyLock, Mutex};
 
 pub(super) struct Folder {
@@ -127,20 +126,8 @@ fn inspect(
         answer.flat = super::super::changes::admits_folder(&answer.path, policy);
         return answer;
     };
-    if let Some(first) = answer
-        .path
-        .strip_prefix(root)
-        .ok()
-        .and_then(|relative| relative.iter().next())
-    {
-        if first.eq_ignore_ascii_case(".git") {
-            let actual = directory_identity(&root.join(first));
-            if first == ".git"
-                || actual.is_some() && actual == directory_identity(&root.join(".git"))
-            {
-                return answer;
-            }
-        }
+    if answer.path.starts_with(root.join(".git")) {
+        return answer;
     }
     // A nested working folder still has to find its nearest marker.
     // The common records have already been checked at the checkout root.

@@ -124,6 +124,33 @@ impl Root {
     }
 }
 
+// Treat .git as the same marker only when the filesystem resolves
+// both names to the same entry. A case-sensitive sibling stays distinct.
+fn git_marker_case(path: PathBuf) -> PathBuf {
+    use crate::platform::named_file::{directory_identity, inspect};
+    for marker in path.ancestors() {
+        let Some(name) = marker.file_name() else {
+            continue;
+        };
+        if name == ".git" || !name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let usual = marker.with_file_name(".git");
+        let identity = |path: &Path| {
+            directory_identity(path).or_else(|| inspect(path).ok().map(|facts| facts.identity))
+        };
+        if identity(marker).is_some_and(|id| Some(id) == identity(&usual)) {
+            if marker == path {
+                return usual;
+            }
+            if let Ok(suffix) = path.strip_prefix(marker) {
+                return usual.join(suffix);
+            }
+        }
+    }
+    path
+}
+
 impl Policy {
     pub(super) fn with_roots(&self, roots: &[PathBuf]) -> Self {
         let mut policy = self.clone();
@@ -146,7 +173,7 @@ impl Policy {
     /// Bind mounts and volume aliases can survive canonicalization.
     /// Rebase at the nearest directory with an established server name.
     pub(super) fn first_name(&self, path: &Path) -> PathBuf {
-        let path = crate::platform::named_file::volume_path(path);
+        let path = git_marker_case(crate::platform::named_file::volume_path(path));
         for ancestor in path.ancestors() {
             if self
                 .roots
@@ -165,6 +192,9 @@ impl Policy {
             {
                 if let (Some(original), Ok(suffix)) = (&root.canonical, path.strip_prefix(ancestor))
                 {
+                    if crate::platform::named_file::directory_identity(original) != Some(identity) {
+                        continue;
+                    }
                     if suffix.as_os_str().is_empty() {
                         return original.clone();
                     }
@@ -608,14 +638,14 @@ impl Policy {
                     || relative == Path::new("objects/info/alternates"))
                     || self.is_secret_kind(spelling, true)
                     || self.is_secret_kind(&path.lexical, true)
-                    || path.canonical().map_err(refusal_for_io)? != path.lexical
+                    || git_marker_case(path.canonical().map_err(refusal_for_io)?) != path.lexical
                 {
                     return Err(Refusal::Refused);
                 }
                 return Ok(path.lexical);
             }
         }
-        self.judge_place(spelling)
+        self.judge_normalized(spelling)
     }
 
     fn git_spelling(&self, path: &Path) -> Result<PathBuf, Refusal> {
@@ -634,15 +664,17 @@ impl Policy {
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
-        let normalized = self.git_spelling(spelling)?;
-        let spelling = normalized.as_path();
+        self.judge_normalized(&self.git_spelling(spelling)?)
+    }
+
+    fn judge_normalized(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
         let place = self
             .resolve_absolute(spelling, ContentRule::Ending)
             .map_err(|rejected| rejected.reason)?;
         if self.flat_only(&place.canonical) {
             return Err(Refusal::Refused);
         }
-        Ok(place.canonical)
+        Ok(git_marker_case(place.canonical))
     }
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
