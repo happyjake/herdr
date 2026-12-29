@@ -1,5 +1,7 @@
 //! Ogg page headers and the packets that identify their logical streams.
 
+use std::ops::Range;
+
 use super::super::{display, Malformed, Source};
 use super::shown::Shown;
 use super::{
@@ -17,6 +19,7 @@ const MAX_PAGE: u64 = PAGE_HEAD as u64 + 255 + 255 * 255;
 const HEAD_PAGES: usize = 128;
 const PACKET_LIMIT: usize = 512 * 1024;
 const HEAD_BUDGET: usize = 4 * 1024 * 1024;
+const COMMENT_TEXT_LIMIT: u64 = 4096;
 const TAIL_STEP: u64 = 128 * 1024;
 const TAIL_STEPS: usize = 16;
 const LINK_PAGES: usize = 16_000;
@@ -106,11 +109,22 @@ enum Header {
     Done,
 }
 
+impl Header {
+    fn comment_prefix(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Opus => Some(b"OpusTags"),
+            Self::Vorbis => Some(b"\x03vorbis"),
+            _ => None,
+        }
+    }
+}
+
 struct Stream {
     serial: u32,
     ended: bool,
     stage: Header,
     packet: Vec<u8>,
+    comment: Vec<Range<u64>>,
     track: Option<Track>,
     data_at: Option<u64>,
     has_data: bool,
@@ -126,6 +140,7 @@ impl Stream {
             ended: false,
             stage: Header::Identify,
             packet: Vec::new(),
+            comment: Vec::new(),
             track: None,
             data_at: None,
             has_data: false,
@@ -152,7 +167,8 @@ impl Stream {
         let media_laces = matches!(self.stage, Header::Data).then_some(laces);
         if page.head.flags & CONTINUED == 0 {
             self.packet.clear();
-        } else if self.packet.is_empty() {
+            self.comment.clear();
+        } else if self.packet.is_empty() && self.comment.is_empty() {
             // The beginning of this packet was on a missing page.
             let n = remaining
                 .iter()
@@ -166,19 +182,32 @@ impl Stream {
             let end = remaining.iter().position(|&lace| lace < 255);
             let (piece, rest) = remaining.split_at(end.map_or(remaining.len(), |i| i + 1));
             let len: usize = piece.iter().map(|&lace| usize::from(lace)).sum();
-            if len > *budget || len > PACKET_LIMIT - self.packet.len() {
-                self.packet.clear();
-                self.stage = Header::Done;
-                break;
+            if self.stage.comment_prefix().is_some() {
+                if !source.holds(at, len as u64) {
+                    break;
+                }
+                // Keep the ranges, not the body of a packet that can carry
+                // megabytes of cover art.
+                self.comment.push(at..at + len as u64);
+            } else {
+                if len > *budget || len > PACKET_LIMIT - self.packet.len() {
+                    self.packet.clear();
+                    self.stage = Header::Done;
+                    break;
+                }
+                let Ok(bytes) = source.bytes(at, len as u64) else {
+                    break;
+                };
+                *budget -= len;
+                self.packet.extend_from_slice(&bytes);
             }
-            let Ok(bytes) = source.bytes(at, len as u64) else {
-                break;
-            };
-            *budget -= len;
-            self.packet.extend_from_slice(&bytes);
             if end.is_some() {
-                let packet = std::mem::take(&mut self.packet);
-                self.read_packet(&packet, at, len as u64, media);
+                if self.stage.comment_prefix().is_some() {
+                    self.read_comments(source, budget, media, Some((at, len as u64)));
+                } else {
+                    let packet = std::mem::take(&mut self.packet);
+                    self.read_packet(&packet, at, len as u64, media);
+                }
                 if matches!(self.stage, Header::Data) {
                     self.data_at = Some(at + len as u64);
                 }
@@ -194,14 +223,39 @@ impl Stream {
                 .any(|&lace| lace > 0);
     }
 
+    fn read_comments(
+        &mut self,
+        source: &mut Source,
+        budget: &mut usize,
+        media: &mut Media,
+        location: Option<(u64, u64)>,
+    ) {
+        let Some(prefix) = self.stage.comment_prefix() else {
+            return;
+        };
+        let mut packet = CommentPacket::new(&mut self.comment);
+        let identified = packet
+            .read(source, budget, prefix.len() as u64)
+            .is_some_and(|bytes| bytes == prefix);
+        if identified {
+            note_comments(media, packet.tags(source, budget).finish(), location);
+        }
+        if location.is_some() {
+            self.stage = match (identified, self.stage) {
+                (true, Header::Opus) => Header::Data,
+                (true, Header::Vorbis) => Header::VorbisSetup,
+                _ => Header::Done,
+            };
+        }
+        self.comment.clear();
+    }
+
     fn read_packet(&mut self, packet: &[u8], at: u64, size: u64, media: &mut Media) {
         let (comments, next) = match self.stage {
             Header::Identify => {
                 self.identify(packet, at, size, media);
                 return;
             }
-            Header::Opus => (packet.strip_prefix(b"OpusTags"), Header::Data),
-            Header::Vorbis => (packet.strip_prefix(b"\x03vorbis"), Header::VorbisSetup),
             Header::Theora => (packet.strip_prefix(b"\x81theora"), Header::TheoraSetup),
             Header::VorbisSetup | Header::TheoraSetup => {
                 let signature = if matches!(self.stage, Header::VorbisSetup) {
@@ -239,7 +293,7 @@ impl Stream {
                 let comments = (flags & 0x7f == 4).then_some(block);
                 (comments, next)
             }
-            Header::Data | Header::Done => return,
+            Header::Opus | Header::Vorbis | Header::Data | Header::Done => return,
         };
         self.stage = if comments.is_some() || matches!(self.stage, Header::Flac(_)) {
             next
@@ -247,19 +301,7 @@ impl Stream {
             Header::Done
         };
         if let Some(block) = comments {
-            let (writer, tags) = xiph::comments(block);
-            media.structure.enter("Comment header", at, size);
-            if let Some(writer) = &writer {
-                media.structure.fact("writer", writer.as_str());
-            }
-            media.structure.fact("tags", tags.len() as u64);
-            media.structure.leave();
-            if media.writer.is_none() {
-                media.writer = writer;
-            }
-            media
-                .tags
-                .extend(tags.into_iter().take(MAX_TAGS - media.tags.len()));
+            note_comments(media, xiph::comments(block), Some((at, size)));
         }
     }
 
@@ -342,6 +384,138 @@ impl Stream {
             }
             Kind::Other(_) => {}
         }
+    }
+}
+
+fn note_comments(
+    media: &mut Media,
+    (writer, tags): (Option<String>, Vec<(String, String)>),
+    location: Option<(u64, u64)>,
+) {
+    if let Some((at, size)) = location {
+        media.structure.enter("Comment header", at, size);
+        if let Some(writer) = &writer {
+            media.structure.fact("writer", writer.as_str());
+        }
+        media.structure.fact("tags", tags.len() as u64);
+        media.structure.leave();
+    }
+    if media.writer.is_none() {
+        media.writer = writer;
+    }
+    media
+        .tags
+        .extend(tags.into_iter().take(MAX_TAGS - media.tags.len()));
+}
+
+/// A comment packet whose bytes can span nonadjacent ranges of Ogg pages.
+struct CommentPacket<'a> {
+    ranges: &'a mut [Range<u64>],
+    next: usize,
+    left: u64,
+}
+
+impl<'a> CommentPacket<'a> {
+    fn new(ranges: &'a mut [Range<u64>]) -> Self {
+        let left = ranges.iter().map(|range| range.end - range.start).sum();
+        Self {
+            ranges,
+            next: 0,
+            left,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        mut count: u64,
+        mut visit: impl FnMut(u64, u64) -> Option<()>,
+    ) -> Option<()> {
+        self.left = self.left.checked_sub(count)?;
+        while count > 0 {
+            let range = self.ranges.get_mut(self.next)?;
+            let len = count.min(range.end - range.start);
+            if len != 0 {
+                visit(range.start, len)?;
+                range.start += len;
+                count -= len;
+            }
+            if range.is_empty() {
+                self.next += 1;
+            }
+        }
+        Some(())
+    }
+
+    fn read(&mut self, source: &mut Source, budget: &mut usize, len: u64) -> Option<Vec<u8>> {
+        if len > self.left {
+            return None;
+        }
+        let size = usize::try_from(len).ok()?;
+        *budget = budget.checked_sub(size)?;
+        let mut bytes = Vec::with_capacity(size);
+        self.advance(len, |at, len| {
+            bytes.extend(source.bytes(at, len).ok()?);
+            Some(())
+        })?;
+        Some(bytes)
+    }
+
+    fn number(&mut self, source: &mut Source, budget: &mut usize) -> Option<u64> {
+        le32(&self.read(source, budget, 4)?, 0).map(u64::from)
+    }
+
+    fn text(
+        &mut self,
+        source: &mut Source,
+        budget: &mut usize,
+        len: u64,
+        mut prefix: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        let kept = len.min(COMMENT_TEXT_LIMIT);
+        prefix.extend(self.read(source, budget, kept.checked_sub(prefix.len() as u64)?)?);
+        self.advance(len - kept, |_, _| Some(()))?;
+        if kept < len {
+            if let Err(error) = std::str::from_utf8(&prefix) {
+                if error.error_len().is_none() {
+                    prefix.truncate(error.valid_up_to());
+                }
+            }
+        }
+        Some(prefix)
+    }
+
+    fn entry(&mut self, source: &mut Source, budget: &mut usize) -> Option<Option<Vec<u8>>> {
+        const PICTURE: &[u8] = b"METADATA_BLOCK_PICTURE=";
+        let len = self.number(source, budget)?;
+        if len > self.left {
+            return None;
+        }
+        let prefix = self.read(source, budget, len.min(PICTURE.len() as u64))?;
+        if prefix.eq_ignore_ascii_case(PICTURE) {
+            self.advance(len - prefix.len() as u64, |_, _| Some(()))?;
+            Some(None)
+        } else {
+            Some(Some(self.text(source, budget, len, prefix)?))
+        }
+    }
+
+    fn tags(&mut self, source: &mut Source, budget: &mut usize) -> xiph::CommentTags {
+        let Some(vendor) = self
+            .number(source, budget)
+            .and_then(|len| self.text(source, budget, len, Vec::new()))
+        else {
+            return xiph::CommentTags::default();
+        };
+        let mut tags = xiph::CommentTags::new(&vendor);
+        let count = self.number(source, budget).unwrap_or_default();
+        for _ in 0..count.min(xiph::MAX_COMMENTS as u64) {
+            match self.entry(source, budget) {
+                Some(Some(text)) => tags.push(&text),
+                Some(None) => {}
+                None => break,
+            }
+        }
+        tags
     }
 }
 
@@ -554,6 +728,11 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
 
     if streams.iter().all(|stream| stream.track.is_none()) {
         return Err(Malformed);
+    }
+    for stream in &mut streams {
+        if !stream.comment.is_empty() {
+            stream.read_comments(source, &mut budget, &mut media, None);
+        }
     }
     let tail = Tail::read(source, at, &streams, !beginning)?;
     let links = match chain.or(tail.chain) {
@@ -936,5 +1115,100 @@ mod tests {
                 .all(|row| row["label"] != "Bit rate")
         }));
         assert!(reply["pages"]["structure"]["parts"][0]["value"]["Chained stream"].is_object());
+    }
+    fn page_for_test(
+        flags: u8,
+        granule: u64,
+        serial: u32,
+        sequence: u32,
+        laces: &[u8],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut raw = b"OggS\0".to_vec();
+        raw.push(flags);
+        raw.extend(granule.to_le_bytes());
+        raw.extend(serial.to_le_bytes());
+        raw.extend(sequence.to_le_bytes());
+        raw.extend([0; 4]);
+        raw.push(u8::try_from(laces.len()).unwrap());
+        raw.extend(laces);
+        raw.extend(data);
+        let crc = raw.iter().fold(0u32, |crc, &byte| {
+            (crc << 8) ^ CRC_TABLE[usize::from((crc >> 24) as u8 ^ byte)]
+        });
+        raw[22..26].copy_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn a_long_ogg_cover_field_is_skipped_without_losing_tags_or_sound_bitrate() {
+        let bytes = include_bytes!("../../../tests/fixtures/file-info/ogg/voice.opus");
+        let mut original = Source::new(std::io::Cursor::new(bytes)).unwrap();
+        let (head, _) = Page::read(&mut original, 0).unwrap();
+        let (comments, _) = Page::read(&mut original, head.end).unwrap();
+        let (audio, audio_laces) = Page::read(&mut original, comments.end).unwrap();
+        let mut altered = bytes[..head.end as usize].to_vec();
+        let mut packet = b"OpusTags\x06\0\0\0vendor\x04\0\0\0".to_vec();
+        let mut cover = b"METADATA_BLOCK_PICTURE=".to_vec();
+        cover.resize(620_000, b'A');
+        for entry in [
+            &b"TITLE=Signal"[..],
+            &b"ARTIST=Test tone"[..],
+            &cover,
+            &b"ENCODER=Test encoder"[..],
+        ] {
+            packet.extend((entry.len() as u32).to_le_bytes());
+            packet.extend(entry);
+        }
+        let mut sequence = 1;
+        for chunk in packet.chunks(255 * 255) {
+            let mut laces = vec![255; chunk.len() / 255];
+            if chunk.len() < 255 * 255 {
+                laces.push((chunk.len() % 255) as u8);
+            }
+            let flags = if sequence == 1 { 0 } else { CONTINUED };
+            let granule = if chunk.len() == 255 * 255 {
+                u64::MAX
+            } else {
+                0
+            };
+            altered.extend(page_for_test(
+                flags,
+                granule,
+                head.head.serial,
+                sequence,
+                &laces,
+                chunk,
+            ));
+            sequence += 1;
+        }
+        altered.extend(page_for_test(
+            audio.head.flags,
+            audio.head.granule.unwrap(),
+            head.head.serial,
+            sequence,
+            &audio_laces,
+            &bytes[audio.body as usize..audio.end as usize],
+        ));
+        let mut source = Source::new(std::io::Cursor::new(altered)).unwrap();
+        let budget = source.left;
+        let reply = serde_json::to_value(read(&mut source).unwrap()).unwrap();
+        let parts = reply["parts"].as_array().unwrap();
+        let row = |part, label| {
+            parts.iter().find(|p| p["title"] == part)?["rows"]
+                .as_array()?
+                .iter()
+                .find(|r| r["label"] == label)?["value"]
+                .as_str()
+        };
+        assert_eq!(row("Tags", "Title"), Some("Signal"));
+        assert_eq!(row("Tags", "Artist"), Some("Test tone"));
+        assert_eq!(row("File", "Written by"), Some("Test encoder"));
+        assert_eq!(row("Sound", "Bit rate"), Some("85 kbit/s"));
+        assert!(
+            budget - source.left < 64 * 1024,
+            "read {} bytes",
+            budget - source.left
+        );
     }
 }

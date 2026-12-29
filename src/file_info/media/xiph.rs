@@ -4,7 +4,7 @@ use super::{Codec, Sound, MAX_TAGS, MAX_TEXT_CHARS};
 
 const OPUS_RATE: u32 = 48_000;
 const STREAMINFO_BYTES: usize = 34;
-const MAX_COMMENTS: usize = 4096;
+pub(super) const MAX_COMMENTS: usize = 4096;
 
 pub(super) struct OpusHead {
     channels: u8,
@@ -156,8 +156,7 @@ pub(super) fn comments(mut block: &[u8]) -> (Option<String>, Vec<(String, String
     let Some(vendor) = take_string(&mut block) else {
         return (None, Vec::new());
     };
-    let mut writer = None;
-    let mut tags = Vec::new();
+    let mut tags = CommentTags::new(vendor);
     if let Some(count) = take_u32(&mut block) {
         // A length word has to fit for each entry, including an empty one.
         let count = (count as usize).min(block.len() / 4).min(MAX_COMMENTS);
@@ -165,31 +164,52 @@ pub(super) fn comments(mut block: &[u8]) -> (Option<String>, Vec<(String, String
             let Some(entry) = take_string(&mut block) else {
                 break;
             };
-            let Some((key, value)) = std::str::from_utf8(entry)
-                .ok()
-                .and_then(|s| s.split_once('='))
-            else {
-                continue;
-            };
-            if key.is_empty() || key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
-                continue;
-            }
-            if key.eq_ignore_ascii_case("ENCODER") {
-                if writer.is_none() && !value.is_empty() {
-                    writer = Some(clip(value));
-                }
-            } else if tags.len() < MAX_TAGS {
-                tags.push((clip(tag_name(key)), clip(value)));
-            }
+            tags.push(entry);
         }
     }
-    writer = writer.or_else(|| {
-        std::str::from_utf8(vendor)
+    tags.finish()
+}
+
+#[derive(Default)]
+pub(super) struct CommentTags {
+    vendor: Option<String>,
+    writer: Option<String>,
+    tags: Vec<(String, String)>,
+}
+
+impl CommentTags {
+    pub(super) fn new(vendor: &[u8]) -> Self {
+        Self {
+            vendor: std::str::from_utf8(vendor)
+                .ok()
+                .filter(|text| !text.is_empty())
+                .map(clip),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn push(&mut self, entry: &[u8]) {
+        let Some((key, value)) = std::str::from_utf8(entry)
             .ok()
-            .filter(|text| !text.is_empty())
-            .map(clip)
-    });
-    (writer, tags)
+            .and_then(|s| s.split_once('='))
+        else {
+            return;
+        };
+        if key.is_empty() || key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
+            return;
+        }
+        if key.eq_ignore_ascii_case("ENCODER") {
+            if self.writer.is_none() && !value.is_empty() {
+                self.writer = Some(clip(value));
+            }
+        } else if self.tags.len() < MAX_TAGS {
+            self.tags.push((clip(tag_name(key)), clip(value)));
+        }
+    }
+
+    pub(super) fn finish(self) -> (Option<String>, Vec<(String, String)>) {
+        (self.writer.or(self.vendor), self.tags)
+    }
 }
 
 fn take_string<'a>(block: &mut &'a [u8]) -> Option<&'a [u8]> {
