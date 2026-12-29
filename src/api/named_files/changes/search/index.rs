@@ -56,19 +56,59 @@ pub(super) struct Entry {
     pub(super) folded: Box<str>,
 }
 
-/// The name verdicts of one policy generation. One pass at a time works
-/// them out for a list and a generation, apart from any request.
+const POLICY_LIMIT: usize = 4;
+
+// Generations identify policies. Two panes can keep using different
+// generations for the same index as long as both configurations are live.
 #[derive(Default)]
-struct Verdicts {
+struct Verdicts(Mutex<std::collections::VecDeque<Arc<Judgments>>>);
+
+#[derive(Default)]
+struct Judgments {
+    generation: u64,
     state: Mutex<VerdictState>,
     finished: Condvar,
 }
 
 #[derive(Default)]
 struct VerdictState {
-    generation: Option<u64>,
     entries: Option<Arc<[bool]>>,
     running: bool,
+}
+
+impl Verdicts {
+    fn get(&self, generation: u64) -> io::Result<Arc<Judgments>> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = slots.iter().position(|slot| slot.generation == generation) {
+            if let Some(slot) = slots.remove(at) {
+                slots.push_back(slot.clone());
+                return Ok(slot);
+            }
+        }
+        if slots.len() == POLICY_LIMIT {
+            // A running pass and each of its waiters hold a reference.
+            let idle = slots
+                .iter()
+                .position(|slot| Arc::strong_count(slot) == 1)
+                .ok_or(io::ErrorKind::TimedOut)?;
+            slots.remove(idle);
+        }
+        let slot = Arc::new(Judgments {
+            generation,
+            ..Judgments::default()
+        });
+        slots.push_back(slot.clone());
+        Ok(slot)
+    }
+}
+
+impl Judgments {
+    fn finish(&self, entries: Option<Arc<[bool]>>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.entries = entries;
+        state.running = false;
+        self.finished.notify_all();
+    }
 }
 
 impl Index {
@@ -214,7 +254,10 @@ impl Index {
                 .iter()
                 .map(|entry| entry.path.as_os_str().len() + entry.folded.len())
                 .sum::<usize>()
-            + self.entries.len() * std::mem::size_of::<bool>()
+            + POLICY_LIMIT
+                * (std::mem::size_of::<Judgments>()
+                    + std::mem::size_of::<Arc<Judgments>>()
+                    + self.entries.len() * std::mem::size_of::<bool>())
     }
 }
 
@@ -238,27 +281,19 @@ pub(in crate::api::named_files::changes) fn verdicts(
     let Answer::Indexed(index) = answer.as_ref() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    let generation = policy.generation;
-    let verdicts = &index.verdicts;
+    let verdicts = index.verdicts.get(policy.generation)?;
     let mut state = verdicts
         .state
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if state.generation > Some(generation) {
-        // The caller's policy was replaced: the newer one's pass goes on.
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    if state.generation != Some(generation) || (state.entries.is_none() && !state.running) {
-        *state = VerdictState {
-            generation: Some(generation),
-            entries: None,
-            running: true,
-        };
+    if state.entries.is_none() && !state.running {
         let pass = Pass {
             answer: Arc::downgrade(answer),
             root: root.to_path_buf(),
             policy: policy.clone(),
+            verdicts: verdicts.clone(),
         };
+        state.running = true;
         if crate::thread_spawn::spawn_named("herdr-search-names", move || pass.run(current))
             .is_err()
         {
@@ -266,15 +301,7 @@ pub(in crate::api::named_files::changes) fn verdicts(
             return Err(io::ErrorKind::Other.into());
         }
     }
-    loop {
-        if state.generation == Some(generation) {
-            if let Some(entries) = &state.entries {
-                return Ok(entries.clone());
-            }
-            if !state.running {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-        }
+    while state.running {
         let step = hold.step().ok_or(io::ErrorKind::TimedOut)?;
         state = verdicts
             .finished
@@ -282,73 +309,45 @@ pub(in crate::api::named_files::changes) fn verdicts(
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
+    state
+        .entries
+        .clone()
+        .ok_or_else(|| io::ErrorKind::Interrupted.into())
 }
 
 struct Pass {
     answer: Weak<Answer>,
     root: PathBuf,
     policy: Arc<PolicySnapshot>,
+    verdicts: Arc<Judgments>,
 }
 
 impl Pass {
     fn run(self, current: impl Fn() -> bool) {
-        let generation = self.policy.generation;
         let mut judged = Vec::new();
         loop {
-            // The pass holds its list only while it judges one chunk.
+            // Keep the index alive only for the current chunk.
             let Some(answer) = self.answer.upgrade() else {
                 return;
             };
             let Answer::Indexed(index) = answer.as_ref() else {
                 return;
             };
-            let verdicts = &index.verdicts;
-            let mine = || {
-                verdicts
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .generation
-                    == Some(generation)
-            };
-            if !mine() {
-                return;
-            }
             if !current() {
-                let mut state = verdicts
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.generation == Some(generation) {
-                    state.running = false;
-                    verdicts.finished.notify_all();
-                }
+                self.verdicts.finish(None);
                 return;
             }
             let start = judged.len();
-            let Some(chunk) = index
-                .entries
-                .get(start..(start + CHUNK).min(index.entries.len()))
-            else {
-                return;
-            };
-            if chunk.is_empty() {
-                let mut state = verdicts
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.generation == Some(generation) {
-                    super::test_log(&format!("names {}", judged.len()));
-                    state.entries = Some(std::mem::take(&mut judged).into());
-                    state.running = false;
-                    verdicts.finished.notify_all();
-                }
+            if start == index.entries.len() {
+                super::test_log(&format!("names {}", judged.len()));
+                self.verdicts.finish(Some(judged.into()));
                 return;
             }
             test_delay();
             judged.extend(
-                chunk
+                index.entries[start..]
                     .iter()
+                    .take(CHUNK)
                     .map(|entry| allowed_path(&self.policy.policy, &self.root, &entry.path)),
             );
         }
@@ -367,24 +366,30 @@ pub(super) fn judge_in_job(
     policy: &PolicySnapshot,
     git: &Git<'_>,
 ) -> io::Result<Arc<[bool]>> {
-    let lock = || {
-        index
-            .verdicts
-            .state
-            .lock()
+    let verdicts = index.verdicts.get(policy.generation)?;
+    let mut state = verdicts
+        .state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    while state.running {
+        git.check()?;
+        state = verdicts
+            .finished
+            .wait_timeout(state, super::POLL)
             .unwrap_or_else(PoisonError::into_inner)
-    };
-    {
-        let state = lock();
-        if state.generation == Some(policy.generation) {
-            if let Some(entries) = &state.entries {
-                return Ok(entries.clone());
-            }
-        }
+            .0;
     }
+    if let Some(entries) = &state.entries {
+        return Ok(entries.clone());
+    }
+    state.running = true;
+    drop(state);
     let mut entries = Vec::with_capacity(index.entries.len());
     for chunk in index.entries.chunks(CHUNK) {
-        git.check()?;
+        if let Err(error) = git.check() {
+            verdicts.finish(None);
+            return Err(error);
+        }
         entries.extend(
             chunk
                 .iter()
@@ -392,15 +397,7 @@ pub(super) fn judge_in_job(
         );
     }
     let entries: Arc<[bool]> = entries.into();
-    let mut state = lock();
-    if state.generation <= Some(policy.generation) {
-        *state = VerdictState {
-            generation: Some(policy.generation),
-            running: false,
-            entries: Some(entries.clone()),
-        };
-        index.verdicts.finished.notify_all();
-    }
+    verdicts.finish(Some(entries.clone()));
     Ok(entries)
 }
 
@@ -582,11 +579,8 @@ mod verdict_tests {
     #[test]
     fn a_request_with_an_older_policy_leaves_the_pass_of_the_newer_one_running() {
         let index = Index::for_test(&[], false);
-        *index.verdicts.state.lock().unwrap() = VerdictState {
-            generation: Some(2),
-            entries: None,
-            running: true,
-        };
+        let newer = index.verdicts.get(2).unwrap();
+        newer.state.lock().unwrap().running = true;
         let answer = Arc::new(Answer::Indexed(Box::new(index)));
         let older = Arc::new(PolicySnapshot {
             policy: Policy::for_server(&crate::config::NamedFilesConfig::default()),
@@ -595,14 +589,62 @@ mod verdict_tests {
         });
         let hold = Hold {
             deadline: Instant::now() + Duration::from_millis(20),
-            cancelled: &|| false,
+            cancelled: &|| true,
         };
         assert!(verdicts(&answer, Path::new("/"), &older, || true, hold).is_err());
         let Answer::Indexed(index) = answer.as_ref() else {
             unreachable!()
         };
-        let state = index.verdicts.state.lock().unwrap();
-        assert_eq!(state.generation, Some(2));
-        assert!(state.running);
+        let slot = index.verdicts.get(2).unwrap();
+        assert_eq!(slot.generation, 2);
+        assert!(Arc::ptr_eq(&newer, &slot));
+        assert!(slot.state.lock().unwrap().running);
+        let hold = Hold {
+            deadline: Instant::now() + Duration::from_millis(20),
+            cancelled: &|| false,
+        };
+        assert!(verdicts(&answer, Path::new("/"), &older, || true, hold).is_ok());
+        assert!(slot.state.lock().unwrap().running);
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn scoped_index_retains_four_policies_in_order_of_use() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let index = Index::for_test(&[Path::new("note.txt")], false);
+        let answer = Arc::new(Answer::Indexed(Box::new(index)));
+        let read = |generation| {
+            let policy = Arc::new(PolicySnapshot {
+                generation,
+                policy: Policy::new(None, [root.clone()], &[], &[], []),
+                answers: Mutex::default(),
+            });
+            verdicts(
+                &answer,
+                &root,
+                &policy,
+                || true,
+                Hold {
+                    deadline: Instant::now() + Duration::from_secs(2),
+                    cancelled: &|| false,
+                },
+            )
+            .unwrap()
+        };
+        let first = read(1);
+        let second = read(2);
+        let third = read(3);
+        let fourth = read(4);
+        assert!(Arc::ptr_eq(&read(1), &first));
+        let fifth = read(5);
+        for (generation, previous) in [(1, first), (3, third), (4, fourth), (5, fifth)] {
+            assert!(Arc::ptr_eq(&read(generation), &previous));
+        }
+        assert!(!Arc::ptr_eq(&read(2), &second));
     }
 }

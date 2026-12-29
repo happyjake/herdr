@@ -779,3 +779,6 @@ fn pane_reach_flat_marks_stop_at_repository_boundaries_in_both_directions() {
     assert!(denied["result"].get("kind").is_none());
     assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
 }
+
+#[path = "reach/lists.rs"]
+mod lists;
