@@ -1,16 +1,19 @@
-//! Starts the approved command with the values in its environment.
+//! Drives a child process and masks credentials in its output.
 
 use super::mask::Mask;
-use crate::password_request::{wipe, Password};
+use crate::password_request::{wipe, Password, SecretBytes};
 use crate::platform::secret_run::{self, Ready, Session};
+use crate::platform::ChildPipe;
 use std::{
     env,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Read as _},
+    io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
+
+pub(crate) use secret_run::Input;
 
 pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
     let candidate = |path: PathBuf| {
@@ -69,7 +72,7 @@ pub(crate) fn run(
     cwd: &Path,
     values: Vec<(Vec<String>, Password)>,
 ) -> io::Result<i32> {
-    let mut process = Process::start(path, argv, cwd, values)?;
+    let mut process = Process::start(path, argv, cwd, values, Input::Caller)?;
     loop {
         if let Some(status) = process.poll(POLL_INTERVAL, |_, _| {})? {
             return Ok(status);
@@ -86,13 +89,21 @@ pub(crate) enum Output {
     Stderr,
 }
 
+/// Owns one command and the CLI's process-wide signal handlers until dropped.
 pub(crate) struct Process {
     session: Session,
     streams: [Stream; 2],
+    input: Option<ChildPipe>,
+    line: Option<PendingLine>,
     exited: bool,
     drain_until: Option<Instant>,
     status: Option<i32>,
     stop: Stop,
+}
+
+struct PendingLine {
+    bytes: SecretBytes,
+    written: usize,
 }
 
 enum Stop {
@@ -107,16 +118,19 @@ impl Process {
         argv: &[OsString],
         cwd: &Path,
         values: Vec<(Vec<String>, Password)>,
+        input: Input,
     ) -> io::Result<Self> {
         let passwords: Vec<_> = values.iter().map(|(_, value)| value.bytes()).collect();
         let [stdout_mask, stderr_mask] = [Mask::new(&passwords), Mask::new(&passwords)];
-        let (session, [stdout, stderr]) = Session::spawn(path, argv, cwd, &values)?;
+        let (session, [stdout, stderr], input) = Session::spawn(path, argv, cwd, &values, input)?;
         Ok(Self {
             session,
             streams: [
                 Stream::new(stdout, stdout_mask),
                 Stream::new(stderr, stderr_mask),
             ],
+            input,
+            line: None,
             exited: false,
             drain_until: None,
             status: None,
@@ -132,6 +146,7 @@ impl Process {
         if self.status.is_none() && matches!(self.stop, Stop::Running) {
             self.session.terminate_group();
             self.stop = Stop::Terminating(Instant::now() + STOP_GRACE);
+            self.close_input();
         }
     }
 
@@ -141,17 +156,70 @@ impl Process {
     }
 
     /// Mask this value in both streams from their next unread byte.
-    // Reserved for callers that receive a value while the program is running.
-    #[allow(dead_code)]
     pub(crate) fn add_mask(&mut self, value: &Password) {
         for stream in &mut self.streams {
             stream.mask.add(value.bytes());
         }
     }
 
-    /// Forward signals and make one pass over the output streams. The watcher
-    /// sees raw bytes before masking, in read order within each stream.
-    /// The exit status is returned after output has been drained.
+    /// Queue one masked line for piped stdin. Polling writes the line and
+    /// closes stdin once all of it has been sent.
+    // Reserved for callers sending an answer to a running command.
+    #[allow(dead_code)]
+    pub(crate) fn write_line(&mut self, value: &Password) -> io::Result<()> {
+        if self.input.is_none() || self.line.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the program cannot take another line",
+            ));
+        }
+        self.add_mask(value);
+        let mut bytes = SecretBytes::with_capacity(value.bytes().len() + 1);
+        bytes.write_all(value.bytes())?;
+        bytes.write_all(b"\n")?;
+        self.line = Some(PendingLine { bytes, written: 0 });
+        Ok(())
+    }
+
+    fn flush_input(&mut self) -> io::Result<()> {
+        let (Some(input), Some(line)) = (&mut self.input, &mut self.line) else {
+            return Ok(());
+        };
+        match input.write(&line.bytes.bytes()[line.written..]) {
+            Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => {
+                line.written += count;
+                if line.written == line.bytes.bytes().len() {
+                    self.close_input();
+                }
+                Ok(())
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => {
+                self.close_input();
+                if error.kind() == io::ErrorKind::BrokenPipe && self.session.exited()? {
+                    return Ok(());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn close_input(&mut self) {
+        self.input = None;
+        self.line = None;
+    }
+
+    /// Drive signals, queued input and output for one poll interval. The watcher
+    /// sees raw bytes before masking, in read order within each stream. The exit
+    /// status is returned after output has been drained.
     pub(crate) fn poll(
         &mut self,
         timeout: Duration,
@@ -174,6 +242,7 @@ impl Process {
         if !self.has_exited() && self.session.exited()? {
             self.exited = true;
             self.drain_until = Some(Instant::now() + Duration::from_secs(2));
+            self.close_input();
         }
         // A descendant may survive TERM with both output pipes closed. Keep
         // the leader unreaped until KILL so the group ID stays reserved.
@@ -184,6 +253,7 @@ impl Process {
             self.status = Some(self.session.wait()?);
             return Ok(self.status);
         }
+        self.flush_input()?;
         if let Some(deadline) = self.drain_until {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -336,10 +406,12 @@ impl Stream {
 
 #[cfg(test)]
 mod tests {
+    mod input;
+
     use super::*;
     use std::{
         env, fs,
-        io::{BufRead as _, BufReader, Write as _},
+        io::{BufRead as _, BufReader},
         os::{
             fd::AsRawFd,
             unix::{
@@ -482,8 +554,14 @@ mod tests {
             "#
             .into(),
         ];
-        let mut process =
-            Process::start(Path::new("/bin/sh"), &argv, Path::new("/"), values).unwrap();
+        let mut process = Process::start(
+            Path::new("/bin/sh"),
+            &argv,
+            Path::new("/"),
+            values,
+            Input::Null,
+        )
+        .unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -528,8 +606,14 @@ mod tests {
                 socket.into_os_string(),
                 leader_exits.into(),
             ];
-            let mut process =
-                Process::start(Path::new("/bin/sh"), &argv, Path::new("/"), Vec::new()).unwrap();
+            let mut process = Process::start(
+                Path::new("/bin/sh"),
+                &argv,
+                Path::new("/"),
+                Vec::new(),
+                Input::Null,
+            )
+            .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut descendant = loop {
                 match listener.accept() {

@@ -1,5 +1,6 @@
 //! Process and descriptor operations for a command that receives password values.
 
+use super::ChildPipe;
 use crate::password_request::{Password, SecretBytes};
 use std::{
     ffi::{CStr, CString, OsString},
@@ -164,13 +165,25 @@ pub(crate) struct Session {
     reaped: bool,
 }
 
+pub(crate) enum Input {
+    /// Inherit redirected stdin and give a program started at a terminal EOF.
+    Caller,
+    // Available to callers starting a tool with no input from the terminal.
+    #[allow(dead_code)]
+    Null,
+    // Available to callers sending a line while the tool runs.
+    #[allow(dead_code)]
+    Pipe,
+}
+
 impl Session {
     pub(crate) fn spawn(
         path: &Path,
         argv: &[OsString],
         cwd: &Path,
         values: &[(Vec<String>, Password)],
-    ) -> io::Result<(Self, [File; 2])> {
+        input: Input,
+    ) -> io::Result<(Self, [File; 2], Option<ChildPipe>)> {
         let exec = Exec::new(path, argv, values)?;
         let signals = Signals::install()?;
         // Keep credentials out of Command, which keeps its own unwiped
@@ -181,8 +194,14 @@ impl Session {
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if io::stdin().is_terminal() {
-            command.stdin(Stdio::null());
+        match input {
+            Input::Caller if !io::stdin().is_terminal() => {}
+            Input::Caller | Input::Null => {
+                command.stdin(Stdio::null());
+            }
+            Input::Pipe => {
+                command.stdin(Stdio::piped());
+            }
         }
         // SAFETY: Exec::start only executes async-signal-safe calls in the child.
         unsafe { command.pre_exec(move || exec.start()) };
@@ -203,12 +222,19 @@ impl Session {
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("missing child stderr"))?;
+        let input = session
+            .child
+            .stdin
+            .take()
+            .map(ChildPipe::new_writer)
+            .transpose()?;
         Ok((
             session,
             [
                 File::from(OwnedFd::from(stdout)),
                 File::from(OwnedFd::from(stderr)),
             ],
+            input,
         ))
     }
 
