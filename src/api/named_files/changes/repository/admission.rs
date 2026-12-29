@@ -268,6 +268,7 @@ pub(super) fn check_layout(
     common: &Path,
     policy: &Policy,
 ) -> Result<(), Why> {
+    super::inner_links::check(root, dir, common, policy)?;
     if dir != common {
         linked(root, dir, common)?;
         let (bare, worktree) = core_layout(common)?;

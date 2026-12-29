@@ -52,3 +52,123 @@ fn scoped_index_alternating_readers_keep_each_panes_name_pass() {
         "{log}"
     );
 }
+
+#[test]
+fn scoped_git_links_are_checked_at_each_metadata_level() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "project");
+    let pane = f.pane_at(&root);
+    let elsewhere = external(&f, "other");
+    let metadata = root.join(".git");
+    let check = || work(&f, &pane, true);
+    let before = check();
+    assert_eq!(
+        before["sections"][0]["checkout"]["name"], "project",
+        "{before}"
+    );
+    for level in ["", "objects", "objects/info", "objects/pack", "refs"] {
+        let link = metadata.join(level).join("link");
+        symlink(elsewhere.join(".git/HEAD"), &link).unwrap();
+        let blocked = check();
+        fs::remove_file(&link).unwrap();
+        assert_eq!(
+            blocked["blocked"][0]["why"], "git_elsewhere",
+            "{level} {blocked}"
+        );
+        symlink(metadata.join("HEAD"), &link).unwrap();
+        let allowed = check();
+        assert_eq!(
+            allowed["sections"][0]["checkout"]["name"], "project",
+            "{level} {allowed}"
+        );
+        fs::remove_file(&link).unwrap();
+    }
+    let home = f.home.join("local");
+    repo(&home, "main");
+    symlink(elsewhere.join(".git/HEAD"), home.join(".git/link")).unwrap();
+    let local = work(&f, &f.pane_at(&home), true);
+    assert_eq!(local["sections"][0]["checkout"]["name"], "local", "{local}");
+}
+
+#[test]
+fn scoped_git_links_check_worktree_records_and_allow_ordinary_clones() {
+    let _lock = test_lock();
+    let f = server();
+    let source = f.home.join("source");
+    repo(&source, "main");
+    let parent = f.home.parent().unwrap().canonicalize().unwrap();
+    git(
+        &parent,
+        &["clone", "-q", source.to_str().unwrap(), "ordinary"],
+    );
+    let ordinary = work(&f, &f.pane_at(&parent.join("ordinary")), true);
+    assert_eq!(
+        ordinary["sections"][0]["checkout"]["name"], "ordinary",
+        "{ordinary}"
+    );
+    let root = parent.join("project");
+    git(
+        &parent,
+        &[
+            "clone",
+            "-q",
+            "--reference",
+            source.to_str().unwrap(),
+            source.to_str().unwrap(),
+            "project",
+        ],
+    );
+    let side = parent.join("side");
+    git(
+        &root,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let pane = f.pane_at(&side);
+    let before = work(&f, &pane, true);
+    assert_eq!(
+        before["sections"][0]["checkout"]["name"], "side",
+        "{before}"
+    );
+    let admin = PathBuf::from(git(&side, &["rev-parse", "--absolute-git-dir"]).trim());
+    symlink(root.join(".git/HEAD"), admin.join("own")).unwrap();
+    assert_eq!(
+        work(&f, &pane, true)["sections"][0]["checkout"]["name"],
+        "side"
+    );
+    symlink(source.join(".git/HEAD"), admin.join("link")).unwrap();
+    let after = work(&f, &pane, true);
+    assert_eq!(after["blocked"][0]["why"], "git_elsewhere", "{after}");
+}
+
+#[test]
+fn scoped_library_marks_and_lists_source_files_beside_a_copied_store() {
+    let _lock = test_lock();
+    let f = server();
+    let root = f.home.join("project");
+    repo(&root, "main");
+    let source = [
+        "library/accounts/login.rb",
+        "library/calendars/month.js",
+        "library/containers/list.php",
+    ];
+    let copied = "src/Library/Sharing/Share.swift";
+    for name in source.into_iter().chain([copied]) {
+        let file = root.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "initial\n").unwrap();
+    }
+    commit(&root);
+    for name in source.into_iter().chain([copied]) {
+        fs::write(root.join(name), "changed\n").unwrap();
+    }
+    let pane = f.pane_at(&root);
+    name_files(&f, &pane, &source.map(str::to_owned));
+    let result = work(&f, &pane, false);
+    assert_eq!(result["total"], 3, "{result}");
+    assert_eq!(result["hidden"], 1, "{result}");
+    let tree = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    let entries = tree["result"]["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|row| row["name"] == "library"), "{tree}");
+    assert!(!entries.iter().any(|row| row["name"] == "src"), "{tree}");
+}
