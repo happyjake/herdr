@@ -17,7 +17,6 @@ pub(crate) mod helper;
 mod links;
 pub(crate) mod listing;
 mod macho;
-#[allow(dead_code)] // Until every reader below it is written.
 mod media;
 mod mobileprovision;
 pub(crate) mod package;

@@ -30,7 +30,7 @@
         },
         {
           "label": "Codec",
-          "value": "H.264"
+          "value": "H.264, High, level 1.0"
         },
         {
           "label": "Codec tag",
@@ -40,6 +40,10 @@
         {
           "label": "Bit rate",
           "value": "83 kbit/s"
+        },
+        {
+          "label": "Pixel format",
+          "value": "4:2:0, 8 bits"
         }
       ]
     },
@@ -49,7 +53,7 @@
       "rows": [
         {
           "label": "Codec",
-          "value": "AAC"
+          "value": "AAC, LC"
         },
         {
           "label": "Codec tag",
@@ -207,6 +211,7 @@
     }
   },
   "media": {
+    "codecs": "avc1.64000a,mp4a.40.2",
     "duration_ms": 523,
     "frames": 12,
     "frame_rate": [

@@ -20,7 +20,7 @@
         },
         {
           "label": "Codec",
-          "value": "AV1"
+          "value": "AV1, Main, level 2.0, Main tier"
         },
         {
           "label": "Codec tag",
@@ -30,6 +30,10 @@
         {
           "label": "Bit rate",
           "value": "108 kbit/s"
+        },
+        {
+          "label": "Pixel format",
+          "value": "4:2:0, 8 bits"
         },
         {
           "label": "Sound",
@@ -143,6 +147,7 @@
     }
   },
   "media": {
+    "codecs": "av01.0.00M.08",
     "duration_ms": 400,
     "frames": 6,
     "frame_rate": [
