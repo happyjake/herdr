@@ -242,10 +242,12 @@ fn checked(root: &Path, policy: &Policy, project: &mut Project) -> Result<Reposi
         &scoped
     };
     let repo = Repository::at(root, rules).map_err(Why::from)?;
+    // A local worktree's admin levels are not covered by the project
+    // stamps. Recheck them whenever its Git storage is external.
     project.dynamic |= repo
         .external
         .as_ref()
-        .is_some_and(|config| config.includes || config.worktree.is_some());
+        .is_some_and(|config| policy.in_area(root) || config.includes || config.worktree.is_some());
     Ok(repo)
 }
 

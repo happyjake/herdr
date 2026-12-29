@@ -445,3 +445,27 @@ fn pane_reach_overlapping_requests_keep_warm_checkout_answers() {
         });
     }
 }
+
+#[test]
+fn scoped_git_links_recheck_external_admin_levels_for_a_local_worktree() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "project");
+    let other = external(&f, "other");
+    let side = f.home.canonicalize().unwrap().join("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let refs = main.join(".git/worktrees/side/refs");
+    fs::create_dir_all(&refs).unwrap();
+    let pane = f.pane_at(&side);
+    name_files(&f, &pane, &[main.join("base.txt").display().to_string()]);
+    let file = id(&f, &pane, "base.txt");
+    assert!(opened(&f, &pane, &file)["result"].is_object());
+    symlink(other.join(".git/HEAD"), refs.join("alias")).unwrap();
+    let after = opened(&f, &pane, &file);
+    assert_eq!(after["error"]["code"], "file_refused", "{after}");
+    let blocked = work(&f, &pane, true);
+    assert_eq!(blocked["blocked"][0]["why"], "git_elsewhere", "{blocked}");
+}
