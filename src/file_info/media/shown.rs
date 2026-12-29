@@ -8,7 +8,7 @@ const NS_PER_SECOND: u64 = 1_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Shown {
-    frames: u64,
+    frames: Option<u64>,
     rate: Option<Rate>,
     uneven: bool,
     times_us: Vec<u64>,
@@ -28,6 +28,7 @@ impl Shown {
         let mut starts = starts_ns.into_iter();
         let first = starts.next()?;
         let mut shown = Self::counted(1);
+        let mut frames = 1;
         shown.first_ns = Some(first);
         let mut clock = Clock::default();
         clock.observe(0, 0, tick_ns);
@@ -38,39 +39,40 @@ impl Shown {
         shown.times_us.push(micros(first));
         for start in starts {
             let gap = start.checked_sub(previous).filter(|&gap| gap != 0)?;
-            if shown.frames == MAX_STARTS as u64 {
+            if frames == MAX_STARTS as u64 {
                 return None;
             }
             shortest = shortest.min(gap);
             longest = longest.max(gap);
             if even {
-                clock.observe(shown.frames, start - first, tick_ns);
+                clock.observe(frames, start - first, tick_ns);
                 even = clock.even();
             }
-            shown.frames += 1;
-            if shown.frames <= MAX_FRAME_TIMES as u64 {
+            frames += 1;
+            if frames <= MAX_FRAME_TIMES as u64 {
                 shown.times_us.push(micros(start));
             }
             previous = start;
         }
+        shown.frames = Some(frames);
         shown.last_ns = Some(previous);
         shown.end_ns = end_ns.filter(|&end| end > previous);
         shown.uneven = !even;
         shown.rate = if even {
             clock_rate(
                 &clock,
-                shown.frames - 1,
+                frames - 1,
                 previous - first,
                 shown.end_ns.map(|end| end - first),
             )
         } else {
             shown.end_ns.and_then(|end| {
-                let mut rate = rate(shown.frames, end - first)?;
+                let mut rate = rate(frames, end - first)?;
                 rate.uneven = Some((gap_rate(longest)?, gap_rate(shortest)?));
                 Some(rate)
             })
         };
-        if even || shown.frames > MAX_FRAME_TIMES as u64 {
+        if even || frames > MAX_FRAME_TIMES as u64 {
             shown.times_us.clear();
         }
         Some(shown)
@@ -78,7 +80,7 @@ impl Shown {
 
     pub(super) fn counted(frames: u64) -> Self {
         Self {
-            frames,
+            frames: Some(frames),
             rate: None,
             uneven: false,
             times_us: Vec::new(),
@@ -88,7 +90,16 @@ impl Shown {
         }
     }
 
-    pub(super) fn frames(&self) -> u64 {
+    /// Theora's identification header declares the playback clock itself.
+    pub(super) fn theora(rate: Rate, frames: Option<u64>) -> Self {
+        Self {
+            rate: Some(rate),
+            frames,
+            ..Self::counted(0)
+        }
+    }
+
+    pub(super) fn frames(&self) -> Option<u64> {
         self.frames
     }
     pub(super) fn rate(&self) -> Option<Rate> {
@@ -131,21 +142,29 @@ fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Op
         rise: -upper.rise,
         run: upper.run,
     };
+    let fits = |frames: u32, per: u32| {
+        let period = Slope {
+            rise: i128::from(per) * i128::from(NS_PER_SECOND),
+            run: i128::from(frames),
+        };
+        lower.at_most(period) && period.at_most(upper)
+    };
+    let elapsed = u128::from(gaps) * u128::from(NS_PER_SECOND);
     // Conversion from an exact container clock to ns can introduce a
     // fractional ns of rounding. Preserve common fractional rates when the
     // observed elapsed time establishes them to that precision.
     for frames in [24_000, 30_000, 48_000, 60_000, 120_000] {
         let observed = u128::from(width) * u128::from(frames);
         let exact = u128::from(gaps) * 1001 * u128::from(NS_PER_SECOND);
-        let candidate = Slope {
-            rise: 1001 * i128::from(NS_PER_SECOND),
-            run: i128::from(frames),
-        };
-        if observed.abs_diff(exact) <= u128::from(frames)
-            && lower.at_most(candidate)
-            && candidate.at_most(upper)
-        {
+        if observed.abs_diff(exact) <= u128::from(frames) && fits(frames, 1001) {
             return Rate::even(frames, 1001);
+        }
+    }
+    // Prefer an integral clock when it satisfies every rounded timestamp,
+    // even when rounding the endpoints perturbs their measured slope.
+    if let Ok(frames) = u32::try_from((elapsed + u128::from(width / 2)) / u128::from(width)) {
+        if frames > 0 && fits(frames, 1) {
+            return Rate::even(frames, 1);
         }
     }
     let measured = Slope {
@@ -163,6 +182,7 @@ fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Op
         u64::try_from(clock.run).ok()?,
         u64::try_from(clock.rise).ok()?,
     )
+    .filter(|rate| fits(rate.frames, rate.per))
 }
 
 fn rate(frames: u64, ns: u64) -> Option<Rate> {
@@ -183,26 +203,30 @@ fn rate(frames: u64, ns: u64) -> Option<Rate> {
     for per in [1_000_000, 10_000, 100] {
         let rounded = (numerator * u128::from(per) + denominator / 2) / denominator;
         if let Ok(frames) = u32::try_from(rounded) {
-            return Rate::even(frames, per);
+            let (mut a, mut b) = (frames, per);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            return Rate::even(frames / a, per / a);
         }
     }
     None
 }
 
 #[derive(Default)]
-struct Clock {
+pub(super) struct Clock {
     lower: Bounds,
     upper: Bounds,
 }
 
 impl Clock {
-    fn observe(&mut self, frame: u64, ns: u64, scale: u64) {
+    pub(super) fn observe(&mut self, frame: u64, ns: u64, scale: u64) {
         let (frame, ns, scale) = (i128::from(frame), i128::from(ns), i128::from(scale));
         self.lower.include(Point { frame, ns }, scale);
         self.upper.include(Point { frame, ns: -ns }, scale);
     }
 
-    fn even(&self) -> bool {
+    pub(super) fn even(&self) -> bool {
         // The second bound is on the negated clock slope.
         self.lower
             .limit
@@ -348,7 +372,7 @@ mod tests {
             1_000_000,
         )
         .unwrap();
-        assert_eq!(shown.frames(), 10);
+        assert_eq!(shown.frames(), Some(10));
         assert_eq!(shown.rate(), Rate::even(10, 1));
         assert_eq!(shown.first_frame_us(), Some(400_000));
         assert_eq!(shown.last_ns(), Some(1_300_000_000));
@@ -365,6 +389,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown.rate(), Rate::even(30_000, 1001));
+    }
+
+    #[test]
+    fn an_integral_rate_can_fit_a_clock_with_rounded_endpoints() {
+        let shown = Shown::from_starts(
+            (0..12).map(|index| (index * 1000 + 12) / 24 * 1_000_000),
+            None,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(shown.rate(), Rate::even(24, 1));
     }
 
     #[test]
@@ -413,7 +448,7 @@ mod tests {
                 .map(|i| (i * 20 + 100 + if i >= 2500 { i - 2499 } else { 0 }) * 1_000_000);
             let shown = Shown::from_starts(starts, None, 1_000_000).unwrap();
             assert!(shown.uneven());
-            assert_eq!(shown.frames(), count);
+            assert_eq!(shown.frames(), Some(count));
             assert_eq!(shown.times_us().len(), if count == 5000 { 5000 } else { 0 });
             assert_eq!(
                 shown.first_frame_us(),
@@ -425,7 +460,7 @@ mod tests {
     #[test]
     fn a_known_count_can_stand_alone() {
         let shown = Shown::counted(42);
-        assert_eq!(shown.frames(), 42);
+        assert_eq!(shown.frames(), Some(42));
         assert_eq!(shown.rate(), None);
         assert_eq!(shown.last_ns(), None);
     }

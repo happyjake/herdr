@@ -215,8 +215,8 @@
     "duration_ms": 523,
     "frames": 12,
     "frame_rate": [
-      500000000,
-      20833333
+      24,
+      1
     ],
     "sound": true
   }

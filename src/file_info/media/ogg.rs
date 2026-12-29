@@ -1,6 +1,7 @@
 //! Ogg page headers and the packets that identify their logical streams.
 
 use super::super::{display, Malformed, Source};
+use super::shown::Shown;
 use super::{
     xiph, Codec, Kind, Media, Outline, Picture, Pixels, Problem, Rate, Sound, Time, Track,
     UnreadTracks, MAX_TAGS, MAX_TRACKS,
@@ -326,11 +327,14 @@ impl Stream {
                     .and_then(|(samples, rate)| Time::new(samples, rate));
             }
             Kind::Video(picture) => {
-                if let Some(((shift, first), rate)) = self.theora_granule.zip(picture.rate) {
+                if let Some(((shift, first), rate)) = self
+                    .theora_granule
+                    .zip(picture.shown.as_ref().and_then(Shown::rate))
+                {
                     let keyframe = granule >> shift;
                     let delta = granule & ((1 << shift) - 1);
                     let frames = keyframe + delta + first;
-                    picture.frames = Some(frames);
+                    picture.shown = Some(Shown::theora(rate, Some(frames)));
                     track.length = frames
                         .checked_mul(u64::from(rate.per))
                         .and_then(|ticks| Time::new(ticks, rate.frames));
@@ -447,9 +451,10 @@ fn theora(packet: &[u8]) -> (Codec, Picture) {
         picture.stored =
             stored.filter(|&(w, h)| w >= width && h >= height && (w, h) != (width, height));
     }
-    picture.rate = be32(head, 22)
+    picture.shown = be32(head, 22)
         .zip(be32(head, 26))
-        .and_then(|(frames, per)| Rate::even(frames, per));
+        .and_then(|(frames, per)| Rate::even(frames, per))
+        .map(|rate| Shown::theora(rate, None));
     codec.pixels = match be16(head, 40).map(|bits| (bits >> 3) & 3) {
         Some(0) => Some(Pixels {
             chroma: "4:2:0",
@@ -877,8 +882,11 @@ mod tests {
         };
         assert_eq!(picture.size, Some((62, 46)));
         assert_eq!(picture.stored, Some((64, 48)));
-        assert_eq!(picture.rate, Rate::even(30_000, 1001));
-        assert_eq!(picture.frames, Some(29));
+        assert_eq!(
+            picture.shown.as_ref().and_then(Shown::rate),
+            Rate::even(30_000, 1001)
+        );
+        assert_eq!(picture.shown.as_ref().and_then(Shown::frames), Some(29));
         assert_eq!(track.length.map(Time::milliseconds), Some(968));
         assert_eq!(
             track.codec.pixels,

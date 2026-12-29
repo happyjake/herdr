@@ -8,6 +8,7 @@ pub(super) mod iso;
 pub(super) mod mpeg;
 pub(super) mod ogg;
 mod outline;
+mod shown;
 pub(super) mod wav;
 pub(super) mod webm;
 mod xiph;
@@ -20,8 +21,6 @@ pub(super) use outline::Outline;
 
 /// The most tracks a table shows.
 const MAX_TRACKS: usize = 64;
-/// The most frames whose times are told.
-pub(super) const MAX_FRAME_TIMES: usize = 5000;
 /// The most of a file's own tags shown.
 const MAX_TAGS: usize = 32;
 /// The longest text of a tag or a writer shown.
@@ -214,11 +213,7 @@ pub(super) struct Picture {
     pub(super) stored: Option<(u32, u32)>,
     /// How far a player turns it clockwise: 0, 90, 180 or 270.
     pub(super) turned: u16,
-    pub(super) frames: Option<u64>,
-    pub(super) rate: Option<Rate>,
-    /// For frames that come unevenly: when each starts, in microseconds and in
-    /// the order they are shown. Empty beyond [`MAX_FRAME_TIMES`].
-    pub(super) times: Vec<u64>,
+    shown: Option<shown::Shown>,
     /// What the container says. The codec's own is used where this is none.
     pub(super) colour: Option<Colour>,
 }
@@ -480,21 +475,19 @@ impl Media {
             .filter(|track| !matches!(track.kind, Kind::Other(_)))
             .map(|track| track.codec.rfc6381.as_deref())
             .collect();
-        let rate = picture.and_then(|picture| picture.rate);
+        let shown = picture.and_then(|picture| picture.shown.as_ref());
+        let rate = shown.and_then(shown::Shown::rate);
         MediaFacts {
             codecs: codecs
                 .filter(|_| self.unread_tracks.is_none())
                 .filter(|codecs| !codecs.is_empty())
                 .map(|codecs| codecs.join(",")),
             duration_ms: length.map(Time::milliseconds),
-            frames: picture.and_then(|picture| picture.frames),
+            frames: shown.and_then(shown::Shown::frames),
             frame_rate: rate.map(|rate| [rate.frames, rate.per]),
-            uneven: rate.is_some_and(|rate| rate.uneven.is_some()),
-            frame_times_us: picture
-                .map(|picture| &picture.times)
-                .filter(|times| times.len() <= MAX_FRAME_TIMES)
-                .cloned()
-                .unwrap_or_default(),
+            uneven: shown.is_some_and(shown::Shown::uneven),
+            frame_times_us: shown.map_or_else(Vec::new, |shown| shown.times_us().to_vec()),
+            first_frame_us: shown.and_then(shown::Shown::first_frame_us),
             turned: picture
                 .map(|picture| picture.turned)
                 .filter(|&turned| turned != 0),
@@ -591,15 +584,19 @@ fn picture_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
         ));
     }
     let length = length.map(Time::words);
-    let frames = picture.frames.map(|frames| match frames {
-        1 => "1 frame".into(),
-        _ => format!("{} frames", thousands(frames)),
-    });
+    let frames = picture
+        .shown
+        .as_ref()
+        .and_then(shown::Shown::frames)
+        .map(|frames| match frames {
+            1 => "1 frame".into(),
+            _ => format!("{} frames", thousands(frames)),
+        });
     let lasts: Vec<_> = [length, frames].into_iter().flatten().collect();
     if !lasts.is_empty() {
         rows.push(InfoRow::new("Length", lasts.join(" · ")));
     }
-    if let Some(rate) = picture.rate {
+    if let Some(rate) = picture.shown.as_ref().and_then(shown::Shown::rate) {
         rows.push(InfoRow::new("Frame rate", rate.words()));
     }
     codec_rows(&mut rows, track);

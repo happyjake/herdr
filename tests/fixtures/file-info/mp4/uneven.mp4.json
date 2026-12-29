@@ -8,7 +8,7 @@
       "rows": [
         {
           "label": "Uneven frame rate",
-          "value": "The frame rate is uneven, 5 to 10 fps, 7.14 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 24 out.mp4"
+          "value": "The frame rate is uneven, 5 to 10 fps, 8.33 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 24 out.mp4"
         }
       ]
     },
@@ -18,10 +18,10 @@
       "rows": [
         {"label": "Size", "value": "48 × 32 · 3:2"},
         {"label": "Length", "value": "0:00.600 · 5 frames"},
-        {"label": "Frame rate", "value": "uneven, 5 to 10 fps, 7.14 on average"},
+        {"label": "Frame rate", "value": "uneven, 5 to 10 fps, 8.33 on average"},
         {"label": "Codec", "value": "H.264, High, level 1.0"},
         {"label": "Codec tag", "value": "avc1", "mono": true},
-        {"label": "Bit rate", "value": "9 kbit/s"},
+        {"label": "Bit rate", "value": "8 kbit/s"},
         {"label": "Pixel format", "value": "4:2:0, 8 bits"},
         {"label": "Sound", "value": "none"}
       ]
@@ -117,12 +117,12 @@
     }
   },
   "media": {
-    "sound": false,
-    "duration_ms": 600,
     "codecs": "avc1.64000a",
+    "duration_ms": 600,
     "frames": 5,
-    "frame_rate": [50, 7],
+    "frame_rate": [25, 3],
     "uneven": true,
-    "frame_times_us": [0, 100000, 300000, 400000, 500000]
+    "frame_times_us": [0, 100000, 300000, 400000, 500000],
+    "sound": false
   }
 }

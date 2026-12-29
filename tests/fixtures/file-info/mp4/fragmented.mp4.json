@@ -4,10 +4,21 @@
   "parts": [
     {
       "type": "rows",
+      "title": "Problems",
+      "rows": [
+        {
+          "label": "Uneven frame rate",
+          "value": "The frame rate is uneven, 8.67 to 12 fps, 11.28 on average.\nffmpeg -i in.mp4 -fps_mode cfr -r 24 out.mp4"
+        }
+      ]
+    },
+    {
+      "type": "rows",
       "title": "Picture",
       "rows": [
         {"label": "Size", "value": "48 × 32 · 3:2"},
         {"label": "Length", "value": "0:00.532 · 6 frames"},
+        {"label": "Frame rate", "value": "uneven, 8.67 to 12 fps, 11.28 on average"},
         {"label": "Codec", "value": "H.264, High, level 1.0"},
         {"label": "Codec tag", "value": "avc1", "mono": true},
         {"label": "Bit rate", "value": "18 kbit/s"},
@@ -196,5 +207,13 @@
       ]
     }
   },
-  "media": {"sound": true, "duration_ms": 532, "codecs": "avc1.64000a,mp4a.40.2", "frames": 6}
+  "media": {
+    "codecs": "avc1.64000a,mp4a.40.2",
+    "duration_ms": 532,
+    "frames": 6,
+    "frame_rate": [3000000000, 266031901],
+    "uneven": true,
+    "frame_times_us": [0, 115397, 198730, 282064, 365397, 448730],
+    "sound": true
+  }
 }

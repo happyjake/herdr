@@ -2,10 +2,14 @@
 
 mod atom;
 mod fragments;
+mod index;
 mod metadata;
 mod sample;
 mod timing;
 mod track;
+
+#[cfg(test)]
+mod tests;
 
 use super::super::{Malformed, Source};
 use super::{Kind, Media, Outline, Problem, Time, UnreadTracks};
@@ -26,6 +30,7 @@ struct Movie {
 pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     let mut reader = Reader::new(source);
     let top = reader.boxes(0, reader.source.size, MAX_TOP_BOXES);
+    let has_fragments = top.atoms.iter().any(|atom| &atom.tag == b"moof");
     let mut media = Media::default();
     let mut movie = Movie::default();
     let mut brand = None;
@@ -45,7 +50,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             }
             b"moov" if moov_at.is_none() => {
                 moov_at = Some(atom.start);
-                movie.read(&mut reader, atom, &mut media);
+                movie.read(&mut reader, atom, &mut media, has_fragments);
             }
             b"moof" => movie.fragments.read(&mut reader, atom),
             b"udta" | b"meta" => metadata::read(&mut reader, atom, &mut media),
@@ -54,6 +59,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         reader.leave();
     }
 
+    let fragmented = movie.fragments.is_fragmented();
     if moov_at.is_none() {
         if brand.is_none() || top.limited {
             return Err(Malformed);
@@ -70,14 +76,74 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
                 tag_word(&tag)
             )));
         }
-        if movie.fragments.is_fragmented() {
+        let mut indexed_past_end = movie.tracks.iter().any(|track| track.past_end);
+        if fragmented {
             media.length = None;
-            movie.fragments.apply(&mut movie.tracks, top.complete);
+            indexed_past_end |=
+                movie
+                    .fragments
+                    .apply(&mut reader, &mut movie.tracks, top.complete, movie.scale);
         } else if mdat_at
             .zip(moov_at)
             .is_some_and(|(data, index)| data < index)
         {
             media.problems.push(Problem::index_at_the_end());
+        }
+        let indexed_without_data = top.complete
+            && mdat_at.is_none()
+            && movie
+                .tracks
+                .iter()
+                .any(|track| track.sample_bytes.is_some_and(|bytes| bytes > 0));
+        if indexed_without_data {
+            for track in &mut movie.tracks {
+                if let Kind::Video(picture) = &mut track.track.kind {
+                    picture.shown = None;
+                }
+            }
+        }
+        if short.is_none() && (indexed_past_end || indexed_without_data) {
+            media.problems.push(Problem::cut_short(
+                "The index names samples past the end of the file.",
+            ));
+        }
+    }
+
+    if !fragmented {
+        let playable = movie
+            .tracks
+            .iter()
+            .filter(|track| !matches!(track.track.kind, Kind::Other(_)))
+            .try_fold(0, |end, track| Some(end.max(track.playback_limit?)));
+        if let (Some(playable), Some(length)) = (playable, media.length) {
+            // The header itself can round up by a tick.
+            let tick = 1_000_000_000_u64.div_ceil(u64::from(length.per_second));
+            if timing::time_ns(length).is_some_and(|end| end > playable.saturating_add(tick)) {
+                media.length = timing::ns_time(playable);
+            }
+        }
+    }
+    let last = movie
+        .tracks
+        .iter()
+        .filter_map(|track| {
+            let Kind::Video(picture) = &track.track.kind else {
+                return None;
+            };
+            picture.shown.as_ref()?.last_ns()
+        })
+        .max();
+    let length = media.length.or_else(|| {
+        movie
+            .tracks
+            .iter()
+            .filter_map(|track| track.track.length)
+            .max_by_key(|length| length.milliseconds())
+    });
+    if let (Some(last), Some(length)) = (last, length) {
+        let last_ms = last.div_ceil(1_000_000);
+        if length.milliseconds() < last_ms {
+            media.length = Time::new(last_ms, 1000);
         }
     }
 
@@ -143,7 +209,13 @@ fn file_type(reader: &mut Reader<'_>, atom: Atom, media: &mut Media) -> Option<T
 }
 
 impl Movie {
-    fn read(&mut self, reader: &mut Reader<'_>, atom: Atom, media: &mut Media) {
+    fn read(
+        &mut self,
+        reader: &mut Reader<'_>,
+        atom: Atom,
+        media: &mut Media,
+        has_fragments: bool,
+    ) {
         let children = reader.children(atom, 0);
         let count = children
             .atoms
@@ -151,6 +223,7 @@ impl Movie {
             .filter(|child| &child.tag == b"trak")
             .count();
         let complete = children.complete;
+        let fragmented = has_fragments || children.atoms.iter().any(|child| &child.tag == b"mvex");
         // An edit's duration uses the movie timescale even if mvhd follows trak.
         let head = children
             .atoms
@@ -168,7 +241,7 @@ impl Movie {
             match &child.tag {
                 b"mvhd" => note_clock(reader, head),
                 b"trak" => {
-                    if let Some(track) = track::read(reader, child, self.scale) {
+                    if let Some(track) = track::read(reader, child, self.scale, fragmented) {
                         self.tracks.push(track);
                     }
                 }

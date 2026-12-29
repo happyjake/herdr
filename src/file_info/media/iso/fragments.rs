@@ -1,10 +1,12 @@
-//! Fragment runs can use a value per sample or a default for the whole run.
+//! Fragment runs may supply values per sample or by default for the whole run.
 
 use std::collections::HashMap;
 
+use super::super::shown::MAX_STARTS;
 use super::super::{Kind, Time};
 use super::atom::{u32_at, u64_at};
-use super::track::MovieTrack;
+use super::timing::{self, Sample};
+use super::track::{sample_bit_rate, MovieTrack};
 use super::{Atom, Reader};
 
 #[derive(Default)]
@@ -21,41 +23,34 @@ struct Defaults {
     size: Option<u32>,
 }
 
-struct Fragment {
-    track: u32,
-    start: Option<u64>,
-    defaults: Defaults,
-    runs: Run,
-}
-
-#[derive(Default)]
-struct Run {
-    samples: u64,
-    duration: Quantity,
-    bytes: Quantity,
-}
-
-#[derive(Default)]
-struct Quantity {
-    explicit: u64,
-    /// Samples that use tfhd or trex instead of a per-sample value.
-    defaults: u64,
-}
-
-impl Quantity {
-    fn total(&self, default: Option<u32>) -> Option<u64> {
-        if self.defaults == 0 {
-            return Some(self.explicit);
+impl Defaults {
+    fn or(self, defaults: Self) -> Self {
+        Self {
+            duration: self.duration.or(defaults.duration),
+            size: self.size.or(defaults.size),
         }
-        self.explicit
-            .checked_add(self.defaults.checked_mul(u64::from(default?))?)
     }
+}
 
-    fn add(&mut self, other: Self) -> Option<()> {
-        self.explicit = self.explicit.checked_add(other.explicit)?;
-        self.defaults = self.defaults.checked_add(other.defaults)?;
-        Some(())
-    }
+struct Fragment {
+    header: Header,
+    start: Option<u64>,
+    runs: Vec<Run>,
+}
+
+struct Header {
+    track: u32,
+    defaults: Defaults,
+    base: Option<u64>,
+}
+
+struct Run {
+    atom: Atom,
+    flags: u32,
+    count: u32,
+    at: u64,
+    width: u64,
+    data_offset: Option<i32>,
 }
 
 impl Fragments {
@@ -81,71 +76,223 @@ impl Fragments {
         self.fragmented = true;
         let children = reader.children(atom, 0);
         self.stopped |= !children.complete;
+        let mut first = true;
         for child in children.atoms {
             reader.enter(child);
             if &child.tag == b"traf" {
-                if let Some(fragment) = fragment(reader, child) {
+                if let Some(fragment) = fragment(reader, child, atom.start, first) {
                     self.tracks.push(fragment);
                 } else {
                     self.stopped = true;
                 }
+                first = false;
             }
             reader.leave();
         }
     }
 
-    pub(super) fn apply(self, tracks: &mut [MovieTrack], complete: bool) {
+    /// Returns whether an indexed run ends outside the file.
+    pub(super) fn apply(
+        self,
+        reader: &mut Reader<'_>,
+        tracks: &mut [MovieTrack],
+        complete: bool,
+        movie_scale: u32,
+    ) -> bool {
+        let mut past_end = false;
         for track in tracks {
-            let mut samples = track.samples;
-            let mut bytes = track.track.bytes;
-            let mut end = Some(track.media_duration.unwrap_or(0));
-            let mut next = end;
-            for fragment in self
-                .tracks
-                .iter()
-                .filter(|fragment| Some(fragment.track) == track.id)
-            {
-                let defaults = self
-                    .defaults
-                    .get(&fragment.track)
-                    .copied()
-                    .unwrap_or_default();
-                samples = samples.and_then(|samples| samples.checked_add(fragment.runs.samples));
-                bytes = bytes
-                    .zip(
-                        fragment
-                            .runs
-                            .bytes
-                            .total(fragment.defaults.size.or(defaults.size)),
-                    )
-                    .and_then(|(before, added)| before.checked_add(added));
-                let duration = fragment
-                    .runs
-                    .duration
-                    .total(fragment.defaults.duration.or(defaults.duration));
-                next = fragment
-                    .start
-                    .or(next)
-                    .zip(duration)
-                    .and_then(|(start, length)| start.checked_add(length));
-                end = end.zip(next).map(|(end, next)| end.max(next));
+            let decode_ticks = track
+                .decode_ticks
+                .or_else(|| (track.samples == Some(0)).then_some(0));
+            let mut assembled = Assembled {
+                samples: track.initial.take(),
+                bytes: track
+                    .sample_bytes
+                    .or_else(|| (track.samples == Some(0)).then_some(0)),
+                coded_ticks: decode_ticks,
+                next: decode_ticks,
+                decode_end: decode_ticks,
+                past_end: false,
+            };
+            let mut exhausted = self.stopped || !complete || track.id.is_none();
+            if !exhausted {
+                for fragment in self
+                    .tracks
+                    .iter()
+                    .filter(|fragment| Some(fragment.header.track) == track.id)
+                {
+                    let trex = self
+                        .defaults
+                        .get(&fragment.header.track)
+                        .copied()
+                        .unwrap_or_default();
+                    if assembled.append(reader, fragment, trex).is_none() {
+                        exhausted = true;
+                        break;
+                    }
+                }
             }
-            let exhausted = self.stopped || !complete || track.id.is_none();
-            track.track.bytes = if exhausted { None } else { bytes };
+            past_end |= assembled.past_end;
+            exhausted |= assembled.past_end;
+            track.track.bit_rate = if exhausted {
+                None
+            } else {
+                sample_bit_rate(assembled.bytes, assembled.coded_ticks, track.scale)
+            };
+            let edit_length = track
+                .edits
+                .as_ref()
+                .and_then(|edits| edits.length(movie_scale));
+            track.track.length = if exhausted {
+                None
+            } else {
+                edit_length.or_else(|| Time::new(assembled.decode_end?, track.scale))
+            };
             if let Kind::Video(picture) = &mut track.track.kind {
-                picture.frames = if exhausted { None } else { samples };
-                picture.rate = None;
-                picture.times.clear();
-            }
-            if !track.edited {
-                track.track.length = if exhausted {
-                    None
-                } else {
-                    end.and_then(|end| Time::new(end, track.scale))
-                };
+                if !exhausted && (!track.edit_list_seen || track.edits.is_some()) {
+                    picture.shown = assembled.samples.and_then(|samples| {
+                        timing::shown(
+                            samples,
+                            track.scale,
+                            movie_scale,
+                            track.edits.as_ref(),
+                            true,
+                        )
+                    });
+                    if let Some(end) = picture
+                        .shown
+                        .as_ref()
+                        .and_then(super::super::shown::Shown::end_ns)
+                    {
+                        // Composition offsets can outlast the decode clock.
+                        track.track.length = edit_length.or_else(|| timing::ns_time(end));
+                    }
+                }
             }
         }
+        past_end
     }
+}
+
+struct Assembled {
+    samples: Option<Vec<Sample>>,
+    bytes: Option<u64>,
+    coded_ticks: Option<u64>,
+    next: Option<u64>,
+    decode_end: Option<u64>,
+    past_end: bool,
+}
+
+impl Assembled {
+    fn append(
+        &mut self,
+        reader: &mut Reader<'_>,
+        fragment: &Fragment,
+        defaults: Defaults,
+    ) -> Option<()> {
+        self.next = fragment.start.or(self.next);
+        let defaults = fragment.header.defaults.or(defaults);
+        let mut data_end = fragment.header.base;
+        for run in &fragment.runs {
+            let start = match run.data_offset {
+                Some(offset) => fragment
+                    .header
+                    .base
+                    .and_then(|base| base.checked_add_signed(i64::from(offset))),
+                None => data_end,
+            };
+            let bytes = self.append_run(reader, run, defaults)?;
+            data_end = start
+                .zip(bytes)
+                .and_then(|(start, bytes)| start.checked_add(bytes));
+            self.past_end |= start.is_some_and(|start| start > reader.source.size)
+                || data_end.is_some_and(|end| end > reader.source.size);
+            self.bytes = add(self.bytes, bytes);
+        }
+        self.decode_end = self
+            .decode_end
+            .zip(self.next)
+            .map(|(end, next)| end.max(next));
+        Some(())
+    }
+
+    fn append_run(
+        &mut self,
+        reader: &mut Reader<'_>,
+        run: &Run,
+        defaults: Defaults,
+    ) -> Option<Option<u64>> {
+        if self
+            .samples
+            .as_ref()
+            .is_some_and(|samples| run.count as usize > MAX_STARTS - samples.len())
+        {
+            self.samples = None;
+        }
+        if run.width == 0 && self.samples.is_none() {
+            let count = u64::from(run.count);
+            let ticks = defaults
+                .duration
+                .map(|duration| count * u64::from(duration));
+            self.next = add(self.next, ticks);
+            self.coded_ticks = add(self.coded_ticks, ticks);
+            return Some(defaults.size.map(|size| count * u64::from(size)));
+        }
+        let data = reader.entries(run.atom, run.at, run.count, run.width)?;
+        let mut bytes = Some(0u64);
+        for i in 0..run.count as usize {
+            let at = i * run.width as usize;
+            let mut entry = data.get(at..at + run.width as usize)?;
+            let duration = if run.flags & 0x100 != 0 {
+                Some(take_word(&mut entry)?)
+            } else {
+                defaults.duration
+            };
+            let size = if run.flags & 0x200 != 0 {
+                Some(take_word(&mut entry)?)
+            } else {
+                defaults.size
+            };
+            if run.flags & 0x400 != 0 {
+                take_word(&mut entry)?;
+            }
+            let offset = if run.flags & 0x800 == 0 {
+                0
+            } else {
+                let offset = take_word(&mut entry)?;
+                if run.flags >> 24 == 0 {
+                    i64::from(offset)
+                } else {
+                    i64::from(offset as i32)
+                }
+            };
+            let sample = self
+                .next
+                .and_then(|next| i64::try_from(next).ok()?.checked_add(offset))
+                .zip(duration)
+                .map(|(start, duration)| Sample { start, duration });
+            match (sample, &mut self.samples) {
+                (Some(sample), Some(samples)) => samples.push(sample),
+                (None, _) => self.samples = None,
+                _ => {}
+            }
+            let ticks = duration.map(u64::from);
+            self.next = add(self.next, ticks);
+            self.coded_ticks = add(self.coded_ticks, ticks);
+            bytes = add(bytes, size.map(u64::from));
+        }
+        Some(bytes)
+    }
+}
+
+fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a?.checked_add(b?)
+}
+
+fn take_word(entry: &mut &[u8]) -> Option<u32> {
+    let (word, rest) = entry.split_first_chunk::<4>()?;
+    *entry = rest;
+    Some(u32::from_be_bytes(*word))
 }
 
 fn trex(reader: &mut Reader<'_>, atom: Atom) -> Option<(u32, Defaults)> {
@@ -159,52 +306,50 @@ fn trex(reader: &mut Reader<'_>, atom: Atom) -> Option<(u32, Defaults)> {
     ))
 }
 
-fn fragment(reader: &mut Reader<'_>, atom: Atom) -> Option<Fragment> {
+fn fragment(reader: &mut Reader<'_>, atom: Atom, moof: u64, first: bool) -> Option<Fragment> {
     let children = reader.children(atom, 0);
     let mut header = None;
     let mut start = None;
-    let mut runs = Some(Run::default());
+    let mut runs = Vec::new();
+    let mut damaged = !children.complete;
     for child in children.atoms {
         reader.enter(child);
         match &child.tag {
             b"tfhd" => {
-                header = tfhd(reader, child);
-                if let Some((track, _)) = header {
-                    reader.outline.fact("track", track);
+                header = tfhd(reader, child, moof, first);
+                if let Some(header) = &header {
+                    reader.outline.fact("track", header.track);
                 }
             }
             b"tfdt" => {
                 start = tfdt(reader, child);
                 if let Some(start) = start {
                     reader.outline.fact("decode start", start);
+                } else {
+                    damaged = true;
                 }
             }
             b"trun" => {
-                let run = trun(reader, child);
-                if let Some(run) = &run {
-                    reader.outline.fact("samples", run.samples);
+                if let Some(run) = trun(reader, child) {
+                    reader.outline.fact("samples", run.count);
+                    runs.push(run);
+                } else {
+                    damaged = true;
                 }
-                runs = runs.zip(run).and_then(|(mut total, run)| {
-                    total.samples = total.samples.checked_add(run.samples)?;
-                    total.duration.add(run.duration)?;
-                    total.bytes.add(run.bytes)?;
-                    Some(total)
-                });
             }
             _ => {}
         }
         reader.leave();
     }
-    let (track, defaults) = header?;
-    if !children.complete {
+    let header = header?;
+    if damaged {
         return None;
     }
-    reader.outline.fact("track", track);
+    reader.outline.fact("track", header.track);
     Some(Fragment {
-        track,
+        header,
         start,
-        defaults,
-        runs: runs?,
+        runs,
     })
 }
 
@@ -217,10 +362,15 @@ fn tfdt(reader: &mut Reader<'_>, atom: Atom) -> Option<u64> {
     }
 }
 
-fn tfhd(reader: &mut Reader<'_>, atom: Atom) -> Option<(u32, Defaults)> {
+fn tfhd(reader: &mut Reader<'_>, atom: Atom, moof: u64, first: bool) -> Option<Header> {
     let bytes = reader.prefix(atom, 32)?;
     let flags = u32_at(&bytes, 0)?;
     let track = u32_at(&bytes, 4)?;
+    let base = if flags & 1 != 0 {
+        Some(u64_at(&bytes, 8)?)
+    } else {
+        (first || flags & 0x020000 != 0).then_some(moof)
+    };
     let mut at = 8 + if flags & 1 != 0 { 8 } else { 0 } + if flags & 2 != 0 { 4 } else { 0 };
     let mut defaults = Defaults::default();
     if flags & 8 != 0 {
@@ -234,43 +384,33 @@ fn tfhd(reader: &mut Reader<'_>, atom: Atom) -> Option<(u32, Defaults)> {
     if flags & 32 != 0 {
         at += 4;
     }
-    (at <= bytes.len()).then_some((track, defaults))
+    (at <= bytes.len()).then_some(Header {
+        track,
+        defaults,
+        base,
+    })
 }
 
 fn trun(reader: &mut Reader<'_>, atom: Atom) -> Option<Run> {
-    let head = reader.bytes(atom, 0, 8)?;
+    let head = reader.prefix(atom, 12)?;
     let flags = u32_at(&head, 0)?;
+    if flags >> 24 > 1 {
+        return None;
+    }
     let count = u32_at(&head, 4)?;
     let at = 8 + u64::from((flags & 5).count_ones()) * 4;
     let width = u64::from((flags & 0xf00).count_ones()) * 4;
-    let mut run = Run {
-        samples: count.into(),
-        ..Run::default()
+    let data_offset = if flags & 1 != 0 {
+        Some(u32_at(&head, 8)? as i32)
+    } else {
+        None
     };
-    if flags & 0x100 == 0 {
-        run.duration.defaults = count.into();
-    }
-    if flags & 0x200 == 0 {
-        run.bytes.defaults = count.into();
-    }
-    if at.checked_add(u64::from(count) * width)? > atom.len() {
-        return None;
-    }
-    if count == 0 || flags & 0x300 == 0 {
-        return Some(run);
-    }
-    for entry in reader
-        .entries(atom, at, count, width)?
-        .chunks_exact(width as usize)
-    {
-        let mut at = 0;
-        if flags & 0x100 != 0 {
-            run.duration.explicit += u64::from(u32_at(entry, 0)?);
-            at += 4;
-        }
-        if flags & 0x200 != 0 {
-            run.bytes.explicit += u64::from(u32_at(entry, at)?);
-        }
-    }
-    Some(run)
+    (at.checked_add(u64::from(count) * width)? <= atom.len()).then_some(Run {
+        atom,
+        flags,
+        count,
+        at,
+        width,
+        data_offset,
+    })
 }

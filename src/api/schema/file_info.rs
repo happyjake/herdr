@@ -66,6 +66,9 @@ pub struct MediaFacts {
     /// order they are shown. Absent for one with more than 5,000 frames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frame_times_us: Vec<u64>,
+    /// When the first frame is shown, in microseconds. Absent when it is 0 and when frame_times_us says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_frame_us: Option<u64>,
     /// How far a player turns the picture clockwise: 90, 180 or 270.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turned: Option<u16>,

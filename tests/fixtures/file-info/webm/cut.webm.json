@@ -25,10 +25,6 @@
           "value": "0:00.408"
         },
         {
-          "label": "Frame rate",
-          "value": "30 fps, steady"
-        },
-        {
           "label": "Codec",
           "value": "VP9"
         },
@@ -211,10 +207,6 @@
   "media": {
     "codecs": "vp9,opus",
     "duration_ms": 408,
-    "frame_rate": [
-      1000000000,
-      33333333
-    ],
     "sound": true
   }
 }

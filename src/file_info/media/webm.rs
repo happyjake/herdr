@@ -1,13 +1,13 @@
 //! WebM and Matroska metadata, read from their EBML container.
 
 mod blocks;
-mod clock;
 mod ebml;
 mod metadata;
 mod track;
 
 use super::super::{Malformed, Source};
-use super::{Kind, Media, Problem, Rate, UnreadTracks, MAX_FRAME_TIMES, MAX_TRACKS};
+use super::shown::Shown;
+use super::{Kind, Media, Problem, UnreadTracks, MAX_TRACKS};
 use crate::api::schema::{FormatInfo, InfoPart};
 
 use ebml::{
@@ -237,8 +237,7 @@ impl Segment {
             entry.track.bytes = stats.bytes;
             entry.track.bit_rate = stats.bit_rate;
             if let Kind::Video(picture) = &mut entry.track.kind {
-                picture.frames = stats.frames;
-                picture.rate = entry.default_ns.and_then(|ns| blocks::rate(1, ns));
+                picture.shown = stats.frames.map(Shown::counted);
                 if webm
                     && !matches!(
                         entry.track.codec.tag.as_deref(),
@@ -270,10 +269,13 @@ impl Segment {
                 entry.track.length = entry.track.length.or_else(|| ns_time(timing.length_ns?));
                 end = end.zip(timing.end_ns).map(|(end, next)| end.max(next));
                 if let Kind::Video(picture) = &mut entry.track.kind {
-                    picture.frames = Some(frames);
-                    picture.rate = timing.rate.or(picture.rate);
-                    picture.times = timing.times_us;
-                    if let Some(rate) = picture.rate.filter(|rate| rate.uneven.is_some()) {
+                    picture.shown = timing.shown;
+                    if let Some(rate) = picture
+                        .shown
+                        .as_ref()
+                        .and_then(Shown::rate)
+                        .filter(|rate| rate.uneven.is_some())
+                    {
                         media.problems.push(Problem::uneven_frames(rate));
                     }
                 }

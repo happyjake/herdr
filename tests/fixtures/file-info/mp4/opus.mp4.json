@@ -9,7 +9,7 @@
         {"label": "Length", "value": "0:00.240"},
         {"label": "Codec", "value": "Opus"},
         {"label": "Codec tag", "value": "Opus", "mono": true},
-        {"label": "Bit rate", "value": "23 kbit/s"},
+        {"label": "Bit rate", "value": "21 kbit/s"},
         {"label": "Channels", "value": "mono"},
         {"label": "Sample rate", "value": "48 kHz"}
       ]

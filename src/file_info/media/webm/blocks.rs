@@ -2,10 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::clock::Clock;
+use super::super::shown::{Clock, Shown};
 use super::ebml::{max_vint, Element, Reader, CRC, VOID};
-use super::metadata::NS_PER_SECOND;
-use super::{Malformed, Rate, MAX_FRAME_TIMES};
+use super::Malformed;
 
 const MAX_BLOCKS: usize = 20_000;
 const MAX_LACE_HEADER: u64 = 4096;
@@ -248,8 +247,7 @@ fn lace_sizes(
 pub(super) struct Timing {
     pub(super) length_ns: Option<i128>,
     pub(super) end_ns: Option<i128>,
-    pub(super) rate: Option<Rate>,
-    pub(super) times_us: Vec<u64>,
+    pub(super) shown: Option<Shown>,
 }
 
 struct Span {
@@ -318,32 +316,16 @@ pub(super) fn timing(
     let last = spans.last()?.last()?;
     let width = distance(last, first)?;
     let gaps = frames.checked_sub(1)?;
-    let mut min = u64::MAX;
-    let mut max = 0;
     let mut clock = Clock::default();
     let mut index = 0u64;
-    let mut previous = None;
-    let mut observe_gap = |step| {
-        if step > 0 {
-            min = min.min(step);
-        }
-        max = max.max(step);
-    };
     for span in &spans {
         let last = span.last()?;
-        if let Some(previous) = previous {
-            observe_gap(distance(span.start, previous)?);
-        }
-        if span.frames > 1 {
-            observe_gap(span.step);
-        }
         clock.observe(index, distance(span.start, first)?, scale);
         if span.frames > 1 {
             index += u64::from(span.frames - 1);
             clock.observe(index, distance(last, first)?, scale);
         }
         index += 1;
-        previous = Some(last);
     }
 
     let even = clock.even();
@@ -358,63 +340,29 @@ pub(super) fn timing(
     });
     let length_ns = end_ns.and_then(|end| end.checked_sub(first));
 
-    let mut timing = Timing {
+    let shown = if picture {
+        let starts = spans.iter().flat_map(|span| {
+            (0..span.frames).filter_map(|index| {
+                u64::try_from(span.start + i128::from(span.step) * i128::from(index)).ok()
+            })
+        });
+        Shown::from_starts(
+            starts,
+            end_ns.and_then(|end| u64::try_from(end).ok()),
+            scale,
+        )
+    } else {
+        None
+    };
+    Some(Timing {
         length_ns,
         end_ns,
-        ..Timing::default()
-    };
-    if picture {
-        timing.rate = if even {
-            default_ns
-                .and_then(|ns| rate(1, ns))
-                .or_else(|| rate(gaps, width))
-        } else if max > 0 {
-            let mut rate = rate(gaps, width)?;
-            rate.uneven = Some((hundredths(max), hundredths(min)));
-            if frames <= MAX_FRAME_TIMES as u64 {
-                timing.times_us = spans
-                    .iter()
-                    .flat_map(|span| {
-                        (0..span.frames)
-                            .map(|index| span.start + i128::from(span.step) * i128::from(index))
-                    })
-                    .map(|ns| u64::try_from(ns).ok().map(|ns| ns / 1000))
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default();
-            }
-            Some(rate)
-        } else {
-            default_ns.and_then(|ns| rate(1, ns))
-        };
-    }
-    Some(timing)
+        shown,
+    })
 }
 
 fn distance(after: i128, before: i128) -> Option<u64> {
     u64::try_from(after.checked_sub(before)?).ok()
-}
-
-pub(super) fn rate(frames: u64, ns: u64) -> Option<Rate> {
-    let count = frames.checked_mul(u64::from(NS_PER_SECOND))?;
-    if count == 0 || ns == 0 {
-        return None;
-    }
-    let (mut first, mut second) = (count, ns);
-    while second != 0 {
-        (first, second) = (second, first % second);
-    }
-    if let (Ok(frames), Ok(per)) = (u32::try_from(count / first), u32::try_from(ns / first)) {
-        Rate::even(frames, per)
-    } else {
-        let rounded = (u128::from(count) * 100 + u128::from(ns) / 2) / u128::from(ns);
-        Rate::even(u32::try_from(rounded).ok()?, 100)
-    }
-}
-
-fn hundredths(frame_ns: u64) -> u32 {
-    let scaled = u64::from(NS_PER_SECOND) * 100;
-    let rounded = (u128::from(scaled) + u128::from(frame_ns) / 2) / u128::from(frame_ns);
-    u32::try_from(rounded).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -458,8 +406,9 @@ mod tests {
             padding_ns: 0,
         });
         let timing = timing(samples.into(), 7, 1_000_000, None, 0, true).unwrap();
-        assert_eq!(timing.rate, Rate::even(30, 1));
+        let shown = timing.shown.unwrap();
+        assert_eq!(shown.rate(), super::super::super::Rate::even(30, 1));
         assert_eq!(timing.end_ns, Some(233_333_333));
-        assert!(timing.times_us.is_empty());
+        assert!(shown.times_us().is_empty());
     }
 }

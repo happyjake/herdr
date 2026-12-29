@@ -9,7 +9,7 @@
         {"label": "Length", "value": "0:00.240"},
         {"label": "Codec", "value": "Vorbis"},
         {"label": "Codec tag", "value": "mp4a", "mono": true},
-        {"label": "Bit rate", "value": "43 kbit/s"},
+        {"label": "Bit rate", "value": "37 kbit/s"},
         {"label": "Channels", "value": "stereo"},
         {"label": "Sample rate", "value": "44.1 kHz"}
       ]

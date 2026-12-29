@@ -1,6 +1,7 @@
-use super::super::{Codec, Kind, Picture, Problem, Sound, Time, Track};
+use super::super::shown::Shown;
+use super::super::{rate_of, Codec, Kind, Picture, Problem, Sound, Time, Track};
 use super::atom::{tag_word, u16_at, u32_at, u64_at, word, Tag};
-use super::timing::{Edits, Tables};
+use super::timing::{self, Edits, Sample, Tables};
 use super::{clock, note_clock, sample, Atom, Reader};
 
 #[derive(Default)]
@@ -16,14 +17,25 @@ pub(super) struct MovieTrack {
     pub(super) id: Option<u32>,
     pub(super) scale: u32,
     pub(super) samples: Option<u64>,
-    pub(super) media_duration: Option<u64>,
-    pub(super) edited: bool,
+    pub(super) sample_bytes: Option<u64>,
+    pub(super) decode_ticks: Option<u64>,
+    pub(super) initial: Option<Vec<Sample>>,
+    pub(super) edits: Option<Edits>,
+    pub(super) edit_list_seen: bool,
+    pub(super) past_end: bool,
+    pub(super) playback_limit: Option<u64>,
 }
 
-pub(super) fn read(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Option<MovieTrack> {
+pub(super) fn read(
+    reader: &mut Reader<'_>,
+    atom: Atom,
+    movie_scale: u32,
+    fragmented: bool,
+) -> Option<MovieTrack> {
     let mut header = Header::default();
     let mut media = None;
     let mut edits = None;
+    let mut edit_list_seen = false;
     for child in reader.children(atom, 0).atoms {
         reader.enter(child);
         match &child.tag {
@@ -33,6 +45,7 @@ pub(super) fn read(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Opt
                 for edit in reader.children(child, 0).atoms {
                     reader.enter(edit);
                     if &edit.tag == b"elst" {
+                        edit_list_seen = true;
                         edits = Edits::read(reader, edit);
                     }
                     reader.leave();
@@ -46,26 +59,35 @@ pub(super) fn read(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Opt
         mut track,
         tables,
         scale,
-        media_duration,
         aspect,
     } = media?;
     let edit_length = edits.as_ref().and_then(|edits| edits.length(movie_scale));
     track.length = edit_length.or(track.length).or(header.duration);
     let samples = tables.sizes.map(|sizes| sizes.frames);
-    track.bytes = tables.sizes.and_then(|sizes| sizes.bytes);
+    let sample_bytes = tables.sizes.and_then(|sizes| sizes.bytes);
+    let decode_ticks = tables.decode_ticks();
+    let past_end = tables.index.past_end(reader);
+    track.bit_rate = sample_bit_rate(sample_bytes, decode_ticks, scale);
+    let mut initial = None;
     if let Kind::Video(picture) = &mut track.kind {
         picture.turned = header.turned;
-        picture.frames = samples;
         let stored = picture.size;
         picture.size = display_size(stored, header.size, aspect);
         picture.stored = stored.filter(|&(width, height)| {
             picture.size != stored || (matches!(header.turned, 90 | 270) && width != height)
         });
-        picture.rate = tables.rate(scale);
-        if picture.rate.is_some_and(|rate| rate.uneven.is_some()) {
-            picture.times = tables
-                .times(reader, scale, movie_scale, edits.as_ref())
-                .unwrap_or_default();
+        if !past_end && (!edit_list_seen || edits.is_some()) {
+            match tables.samples(reader) {
+                decoded if fragmented => initial = decoded,
+                Some(decoded) => {
+                    picture.shown =
+                        timing::shown(decoded, scale, movie_scale, edits.as_ref(), false)
+                }
+                None if !edit_list_seen => {
+                    picture.shown = tables.count_without_composition().map(Shown::counted)
+                }
+                None => {}
+            }
         }
     }
     if let Some(id) = header.id {
@@ -76,7 +98,7 @@ pub(super) fn read(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Opt
         "codec",
         track.codec.tag.as_deref().unwrap_or(&track.codec.name),
     );
-    if let Some(bytes) = track.bytes {
+    if let Some(bytes) = sample_bytes {
         reader.outline.fact("sample bytes", bytes);
     }
     if let Some(language) = &track.language {
@@ -90,8 +112,14 @@ pub(super) fn read(reader: &mut Reader<'_>, atom: Atom, movie_scale: u32) -> Opt
         id: header.id,
         scale,
         samples,
-        media_duration,
-        edited: edit_length.is_some(),
+        sample_bytes,
+        decode_ticks,
+        initial,
+        playback_limit: decode_ticks
+            .and_then(|ticks| timing::playback_limit(ticks, scale, movie_scale, edits.as_ref())),
+        edits,
+        edit_list_seen,
+        past_end,
     })
 }
 
@@ -110,7 +138,12 @@ impl MovieTrack {
         {
             problems.push(Problem::refused_pixels(name, pixels));
         }
-        if let Some(rate) = picture.rate.filter(|rate| rate.uneven.is_some()) {
+        if let Some(rate) = picture
+            .shown
+            .as_ref()
+            .and_then(Shown::rate)
+            .filter(|rate| rate.uneven.is_some())
+        {
             problems.push(Problem::uneven_frames(rate));
         }
         if matches!(name, "MPEG-4 Visual" | "H.263" | "MPEG-1" | "MPEG-2")
@@ -140,11 +173,14 @@ impl MovieTrack {
     }
 }
 
+pub(super) fn sample_bit_rate(bytes: Option<u64>, ticks: Option<u64>, scale: u32) -> Option<u64> {
+    rate_of(bytes?, Time::new(ticks?, scale)?)
+}
+
 struct MediaTrack {
     track: Track,
     tables: Tables,
     scale: u32,
-    media_duration: Option<u64>,
     aspect: Option<(u32, u32)>,
 }
 
@@ -223,7 +259,6 @@ fn media_header(reader: &mut Reader<'_>, atom: Atom) -> Option<MediaTrack> {
         track,
         tables,
         scale,
-        media_duration: length.map(|length| length.ticks),
         aspect,
     })
 }
@@ -359,4 +394,18 @@ fn language(code: u16) -> Option<String> {
         .map(|letter| char::from(letter as u8 + b'a' - 1))
         .collect();
     (word != "und").then_some(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_bitrate_does_not_take_playback_duration() {
+        assert_eq!(
+            sample_bit_rate(Some(56_000), Some(48_000), 48_000),
+            Some(448_000)
+        );
+        assert_eq!(sample_bit_rate(Some(56_000), None, 48_000), None);
+    }
 }

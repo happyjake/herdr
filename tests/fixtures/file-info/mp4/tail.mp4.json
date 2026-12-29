@@ -32,7 +32,7 @@
       "rows": [
         {"label": "Codec", "value": "AAC, LC"},
         {"label": "Codec tag", "value": "mp4a", "mono": true},
-        {"label": "Bit rate", "value": "25 kbit/s"},
+        {"label": "Bit rate", "value": "23 kbit/s"},
         {"label": "Channels", "value": "mono"},
         {"label": "Sample rate", "value": "32 kHz"},
         {"label": "Language", "value": "eng"}

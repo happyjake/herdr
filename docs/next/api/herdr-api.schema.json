@@ -13594,6 +13594,15 @@
                 "null"
               ]
             },
+            "first_frame_us": {
+              "description": "When the first frame is shown, in microseconds. Absent when it is 0 and when frame_times_us says it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "frame_rate": {
               "description": "Its frames a second, as a numerator and a denominator. The average when `uneven`.",
               "items": {
