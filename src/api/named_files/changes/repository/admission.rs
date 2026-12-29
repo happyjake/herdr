@@ -102,9 +102,13 @@ fn pointer(policy: &Policy, path: &Path, marker: bool) -> Result<PathBuf, Why> {
 
 fn reverse(policy: &Policy, admin: &Path) -> Result<PathBuf, Why> {
     let file = pointer(policy, &admin.join("gitdir"), false)?;
+    verify_backlink(policy, admin, &file)
+}
+
+fn verify_backlink(policy: &Policy, admin: &Path, file: &Path) -> Result<PathBuf, Why> {
     if !file.ends_with(".git")
         || !file.symlink_metadata()?.is_file()
-        || pointer(policy, &file, true)? != admin
+        || pointer(policy, file, true)? != admin
     {
         return Err(GitElsewhere);
     }
@@ -225,6 +229,7 @@ pub(in crate::api::named_files) struct Project {
     seen: Option<cache::Observed>,
     pub(in crate::api::named_files) main: Option<Repository>,
     dynamic: bool,
+    external_sibling: bool,
     pub(in crate::api::named_files) roots: Vec<PathBuf>,
     pub(in crate::api::named_files) bare: Option<PathBuf>,
 }
@@ -246,7 +251,11 @@ fn checked(root: &Path, policy: &Policy, project: &mut Project) -> Result<Reposi
     Ok(repo)
 }
 
-fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
+fn project_roots(
+    root: &Path,
+    policy: &Policy,
+    members: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<Project, Why> {
     // Modules may be nested, including in a linked worktree. Each step
     // climbs to a strictly enclosing checkout with its own checked layout.
     let mut project = Project::default();
@@ -325,6 +334,9 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
         if repo.common_dir != main_repo.common_dir {
             return Err(GitElsewhere);
         }
+        if policy.in_area(&main) {
+            members.insert(main_repo.git_dir.clone(), main.clone());
+        }
         main_repo.common_dir
     } else {
         repo.common_dir
@@ -342,14 +354,32 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
     let folder = named_file::CheckedDirectory::open(&entries)?;
     for name in folder.names()?.take(256) {
         let admin = entries.join(name);
-        let Ok(side) = reverse(policy, &admin) else {
+        if members.contains_key(&admin) {
+            continue;
+        }
+        if policy.in_area(&common) {
+            if let Some(side) = cache::local_member(&admin, policy) {
+                if side != top {
+                    members.insert(admin, side);
+                }
+                continue;
+            }
+        }
+        let Ok(marker) = pointer(policy, &admin.join("gitdir"), false) else {
             continue;
         };
-        if side == top
-            || policy.in_area(&side)
-            || eligible(&side, policy).is_err()
-            || linked(policy, &side, &admin, &common).is_err()
-        {
+        project.external_sibling |= !policy.in_area(&marker);
+        let Ok(side) = verify_backlink(policy, &admin, &marker) else {
+            continue;
+        };
+        if side == top {
+            continue;
+        }
+        if policy.in_area(&side) {
+            members.insert(admin, side);
+            continue;
+        }
+        if eligible(&side, policy).is_err() || linked(policy, &side, &admin, &common).is_err() {
             continue;
         }
         project.roots.push(side.clone());
@@ -367,13 +397,30 @@ pub(in crate::api::named_files) fn project(
     policy: &Policy,
     generation: u64,
     projects: &Mutex<Projects>,
-) -> Result<Arc<Project>, Why> {
-    let before = cache::Observed::observe(root, policy);
-    let mut project = match project_roots(root, policy) {
+) -> Result<Option<Arc<Project>>, Why> {
+    let Some(check) = cache::Checking::begin(projects, root, policy) else {
+        return Ok(None);
+    };
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HERDR_TEST_PROJECT_WALKS") {
+        use std::io::Write as _;
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(log, "walk");
+        }
+    }
+    let mut members = HashMap::new();
+    let mut before = cache::Observed::observe(root, policy, &check.common, &mut members);
+    let mut project = match project_roots(root, policy, &mut members) {
         Ok(project) => project,
         // Broken backlinks cannot add roots or override configured discovery.
         Err(_) if policy.in_area(root) && Repository::at(root, policy).is_ok() => {
-            return Ok(Arc::default())
+            members.clear();
+            before = None;
+            Project::default()
         }
         Err(why) => return Err(why),
     };
@@ -382,6 +429,19 @@ pub(in crate::api::named_files) fn project(
         project.seen = Some(seen);
     } else {
         project.main = None;
+        if policy.in_area(root)
+            && project.roots.is_empty()
+            && project
+                .bare
+                .as_deref()
+                .is_none_or(|storage| policy.in_area(storage))
+        {
+            // Store only the absence of any additional permission.
+            project.bare = None;
+            let mut aliases = vec![root.to_owned()];
+            aliases.extend(members.into_values().filter(|member| member != root));
+            project.seen = Some(cache::Observed::local(aliases));
+        }
     }
     let project = Arc::new(project);
     if project.seen.is_some() {
@@ -390,5 +450,5 @@ pub(in crate::api::named_files) fn project(
             .unwrap_or_else(PoisonError::into_inner)
             .insert(generation, &project);
     }
-    Ok(project)
+    Ok(Some(project))
 }

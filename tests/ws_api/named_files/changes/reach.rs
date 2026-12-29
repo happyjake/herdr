@@ -1055,18 +1055,30 @@ fn pane_authority_reserves_capacity_while_external_projects_wait() {
     let here = f.pane_at(&local);
     let mut held = Vec::new();
     for n in 0..4 {
-        let root = external(f, &format!("external-{n}"));
+        let root = external(f, &format!("mount-{}/external-{n}", n / 3));
         let pane = f.pane_at(&root);
         let lock = root.join(".git/stall");
         fs::write(&lock, "").unwrap();
         held.push((pane, lock));
     }
     let count = |pane: &str| f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
-    let reports: Vec<_> = held.iter().map(|(pane, _)| count(pane)).collect();
+    let mut reports: Vec<_> = held.iter().map(|(pane, _)| count(pane)).collect();
     let retry = count(&held[0].0);
     let calls = checkouts::lane_calls(&probe);
     let busy = calls
         .iter()
+        .filter(|line| line.contains("/external-"))
+        .count();
+    for n in 0..4 {
+        let root = external(f, &format!("extra-{n}/external-other"));
+        let lock = root.join(".git/stall");
+        fs::write(&lock, "").unwrap();
+        let id = f.pane_at(&root);
+        reports.push(count(&id));
+        held.push((id, lock));
+    }
+    let all = checkouts::lane_calls(&probe)
+        .into_iter()
         .filter(|line| line.contains("/external-"))
         .count();
     let ready = if busy == 3 {
@@ -1081,6 +1093,7 @@ fn pane_authority_reserves_capacity_while_external_projects_wait() {
         fs::remove_file(lock).unwrap();
     }
     assert_eq!(busy, 3, "unexpected number of blocked reads");
+    assert_eq!(all, 6, "external workers must leave room for home");
     for report in reports.iter().chain([&retry]) {
         assert_eq!(report["result"]["partial"], true, "{report}");
         assert_eq!(report["result"]["retry_ms"], 500, "{report}");
@@ -1336,3 +1349,167 @@ fn pane_reach_shared_project_preserves_the_active_worktree() {
 
 #[path = "reach/lists.rs"]
 mod lists;
+
+#[test]
+fn pane_reach_a_stalled_drive_leaves_another_drives_files_available() {
+    let _lock = test_lock();
+    let log = checkouts::stand_in(&[
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+    ]);
+    let f = &log.fixture;
+    let root = external(f, "ready/project");
+    let pane = f.pane_at(&root);
+    let mut held = Vec::new();
+    for n in 0..3 {
+        let root = external(f, &format!("sleeping/project-{n}"));
+        let lock = root.join(".git/stall");
+        fs::write(&lock, "").unwrap();
+        held.push((f.pane_at(&root), lock));
+    }
+    name_files(f, &pane, &["base.txt".into()]);
+    let file = id(f, &pane, "base.txt");
+    complete(f, "pane.tree", json!({"pane_id":pane}));
+    let count = |id: &str| f.request("pane.work", json!({"pane_id":id, "count_only":true}));
+    work(f, &pane, true);
+    let replies: Vec<_> = held.iter().map(|(id, _)| count(id)).collect();
+    let marks = marks(f, &pane);
+    let open = opened(f, &pane, &file);
+    let list = count(&pane);
+    let tree = f.request("pane.tree", json!({"pane_id":pane}));
+    let started = checkouts::lane_calls(&log)
+        .into_iter()
+        .filter(|line| line.contains("/sleeping/"))
+        .count();
+    for (_, lock) in held {
+        fs::remove_file(lock).unwrap();
+    }
+    assert_eq!(marks[0]["id"], file, "{marks}");
+    assert!(open["result"]["text"]["content"].is_string(), "{open}");
+    assert_eq!(list["result"]["partial"], false, "{list}");
+    assert_eq!(list["result"]["sections"][0]["checkout"]["name"], "project");
+    assert_eq!(tree["result"]["partial"], false, "{tree}");
+    assert_eq!(tree["result"]["total"], 1, "{tree}");
+    assert_eq!(started, 2);
+    for reply in replies {
+        assert_eq!(reply["result"]["partial"], true, "{reply}");
+    }
+}
+
+#[test]
+fn pane_reach_a_stalled_linked_checkout_leaves_local_work_whole() {
+    let _lock = test_lock();
+    let log = checkouts::stand_in(&[
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+        ("HERDR_TEST_REACH_CHECKS", ""),
+    ]);
+    let f = &log.fixture;
+    let root = f.home.join("project");
+    repo(&root, "main");
+    let side = checkouts::base(&log).join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let lock = side.join(".stall");
+    fs::write(&lock, "").unwrap();
+    let mut panes = Vec::new();
+    for n in 0..4 {
+        let dir = root.join(format!("src{n}"));
+        fs::create_dir(&dir).unwrap();
+        panes.push(f.pane_at(&dir));
+    }
+    let local = f.home.join("local");
+    repo(&local, "main");
+    fs::write(local.join("base.txt"), "changed\n").unwrap();
+    let other = f.pane_at(&local);
+    assert_eq!(work(f, &other, true)["total"], 1);
+    let count = |id: &str| f.request("pane.work", json!({"pane_id":id, "count_only":true}));
+    for pane in &panes {
+        count(pane);
+    }
+    let reply = count(&other);
+    let calls = checkouts::lane_calls(&log)
+        .into_iter()
+        .filter(|line| line.contains("/linked"))
+        .count();
+    fs::remove_file(lock).unwrap();
+    assert_eq!(reply["result"]["partial"], false, "{reply}");
+    assert_eq!(reply["result"]["total"], 1, "{reply}");
+    assert_eq!(calls, 1);
+}
+
+#[cfg(debug_assertions)]
+fn server_counting_project_walks() -> (NamedFileServer, PathBuf) {
+    let base = unique_test_dir();
+    let log = base.join("walks");
+    let f = NamedFileServer::start_with(
+        base.clone(),
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_PROJECT_WALKS", log.to_str().unwrap()),
+        ],
+    );
+    (f, log)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pane_reach_keeps_a_local_project_with_a_leftover_worktree() {
+    let _lock = test_lock();
+    let (f, log) = server_counting_project_walks();
+    let main = f.home.join("main");
+    repo(&main, "main");
+    let mut sides = Vec::new();
+    for name in ["left", "right", "leftover"] {
+        let side = f.home.join(name);
+        git(
+            &main,
+            &["worktree", "add", "-qb", name, side.to_str().unwrap()],
+        );
+        sides.push(side);
+    }
+    fs::remove_file(sides[2].join(".git")).unwrap();
+    let first = f.pane_at(&sides[0]);
+    let second = f.pane_at(&main);
+    let third = f.pane_at(&sides[1]);
+    for pane in [&first, &second, &third] {
+        name_files(&f, pane, &["base.txt".into()]);
+        assert_eq!(marks(&f, pane).as_array().unwrap().len(), 1);
+        name_files(&f, pane, &[main.join("base.txt").display().to_string()]);
+        assert_eq!(marks(&f, pane).as_array().unwrap().len(), 1);
+    }
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    let copy = f.home.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(sides[0].join(".git"), copy.join(".git")).unwrap();
+    fs::write(copy.join("base.txt"), "edited\n").unwrap();
+    let copied = f.pane_at(&copy);
+    name_files(&f, &copied, &["base.txt".into()]);
+    assert_eq!(marks(&f, &copied).as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pane_reach_a_local_checkout_rechecks_its_external_admin_directory() {
+    let _lock = test_lock();
+    let (f, log) = server_counting_project_walks();
+    let main = external(&f, "project");
+    let side = f.home.canonicalize().unwrap().join("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let refs = main.join(".git/worktrees/side/refs");
+    fs::create_dir_all(&refs).unwrap();
+    let pane = f.pane_at(&side);
+    name_files(&f, &pane, &[main.join("base.txt").display().to_string()]);
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    fs::create_dir(refs.join("heads")).unwrap();
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
+}

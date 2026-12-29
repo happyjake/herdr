@@ -215,7 +215,13 @@ impl NamedFileServer {
         let socket_path = runtime_dir.join("herdr.sock");
         let port = pick_free_port();
         let ws_addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut env = vec![("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin")];
+        // Siblings of the fixture's home simulate independent mounts.
+        let mounts = base.canonicalize().unwrap();
+        let mut env = vec![
+            ("HOME", home.to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+            ("HERDR_TEST_FILE_MOUNTS", mounts.to_str().unwrap()),
+        ];
         env.extend_from_slice(extra_env);
         let child = spawn_herdr_with_launch(
             program,

@@ -1,5 +1,5 @@
-//! Only conventional layouts have a bounded set of witnesses. Unusual
-//! pointers, alternates, config includes and modules take normal admission.
+//! External grants need a complete set of witnesses at every use.
+//! A local answer that adds no authority may be reused by time alone.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,9 @@ const PATH_LIMIT: usize = 4096;
 pub(in crate::api::named_files) struct Projects {
     generation: u64,
     roots: HashMap<PathBuf, Arc<Project>>,
+    below: HashMap<PathBuf, (PathBuf, Instant)>,
     paths: usize,
+    checking: std::collections::HashSet<PathBuf>,
 }
 
 impl Projects {
@@ -24,18 +26,129 @@ impl Projects {
         self.roots.get(root).cloned()
     }
 
+    // A previous marker walk may only stand in for a local miss. A
+    // positive answer always needs a new walk for nested repositories.
+    pub(in crate::api::named_files) fn below(
+        &self,
+        folder: &Path,
+        generation: u64,
+    ) -> Option<(Arc<Project>, Instant)> {
+        let (root, at) = self.below.get(folder)?;
+        let project = self.get(root, generation)?;
+        project.local_root()?;
+        Some((project, *at))
+    }
+
+    pub(in crate::api::named_files) fn remember_folder(&mut self, folder: &Path, root: &Path) {
+        if self.below.len() >= PATH_LIMIT {
+            self.below.clear();
+        }
+        self.below
+            .insert(folder.to_owned(), (root.to_owned(), Instant::now()));
+    }
+
+    pub(in crate::api::named_files) fn forget(&mut self, old: &Arc<Project>) {
+        if let Some(seen) = &old.seen {
+            for root in &seen.members {
+                if self.roots.get(root).is_some_and(|p| Arc::ptr_eq(p, old)) {
+                    self.roots.remove(root);
+                }
+            }
+        }
+    }
+
     pub(super) fn insert(&mut self, generation: u64, project: &Arc<Project>) {
         let Some(seen) = &project.seen else { return };
-        if self.generation != generation || self.paths + seen.paths.len() > PATH_LIMIT {
+        let size = seen.paths.len().max(seen.members.len());
+        if self.generation != generation || self.paths + size > PATH_LIMIT {
             self.roots.clear();
+            self.below.clear();
             self.paths = 0;
             self.generation = generation;
         }
-        self.paths += seen.paths.len();
+        self.paths += size;
         for root in &seen.members {
             self.roots.insert(root.clone(), project.clone());
         }
     }
+}
+
+// Distinct live folders can resolve to one project. Reserve the common
+// directory only for the full check, without holding the lock over I/O.
+pub(super) struct Checking<'a> {
+    projects: &'a Mutex<Projects>,
+    pub(super) common: PathBuf,
+}
+
+impl<'a> Checking<'a> {
+    pub(super) fn begin(
+        projects: &'a Mutex<Projects>,
+        root: &Path,
+        policy: &Policy,
+    ) -> Option<Self> {
+        let marker = root.join(".git");
+        let common = if marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            pointer(policy, &marker, true)
+                .ok()
+                .and_then(|admin| {
+                    let parent = admin.parent()?;
+                    if parent.ends_with("worktrees") {
+                        parent.parent().map(Path::to_owned)
+                    } else {
+                        Some(admin)
+                    }
+                })
+                .unwrap_or(marker)
+        } else {
+            marker
+        };
+        if !projects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checking
+            .insert(common.clone())
+        {
+            return None;
+        }
+        Some(Self { projects, common })
+    }
+}
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.projects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checking
+            .remove(&self.common);
+    }
+}
+
+// These pointers can only exclude a local sibling from the grant walk.
+// Use one no-follow open per record. Unusual spellings and anything
+// outside the server area still go through full admission.
+pub(super) fn local_member(admin: &Path, policy: &Policy) -> Option<PathBuf> {
+    fn record(path: &Path) -> Option<Vec<u8>> {
+        let stamp = named_file::record_facts(path).ok()?;
+        if stamp.size > super::super::METADATA_LIMIT {
+            return None;
+        }
+        let file = named_file::open_read(path).ok()?;
+        if named_file::descriptor_facts(&file).ok()? != stamp {
+            return None;
+        }
+        let mut bytes = vec![0; stamp.size as usize];
+        named_file::read_exact_at(&file, &mut bytes, 0).ok()?;
+        (named_file::record_facts(path).ok()? == stamp).then_some(bytes)
+    }
+    let marker = disk_path(trim_line_end(&record(&admin.join("gitdir"))?)).ok()?;
+    let side = marker.parent()?;
+    if !marker.ends_with(".git") || !policy.in_area(side) || side.canonicalize().ok()? != side {
+        return None;
+    }
+    let forward = record(&marker)?;
+    let target = disk_path(trim_line_end(&forward).strip_prefix(b"gitdir: ")?).ok()?;
+    (target == admin).then(|| side.to_owned())
 }
 
 #[derive(Debug)]
@@ -68,6 +181,14 @@ pub(super) struct Observed {
 }
 
 impl Observed {
+    pub(super) fn local(members: Vec<PathBuf>) -> Self {
+        Self {
+            members,
+            paths: Vec::new(),
+            confirmed: Mutex::new(Instant::now()),
+        }
+    }
+
     fn note(&mut self, path: &Path, directory: bool) -> Option<bool> {
         let facts = Stamp::read(path, directory).ok()?;
         self.paths.push(Stamp {
@@ -102,31 +223,29 @@ impl Observed {
 
     // Record both ends before judging the project. Be conservative about
     // spelling so a cached layout cannot depend on an unstamped alias.
-    pub(super) fn observe(root: &Path, policy: &Policy) -> Option<Self> {
-        let mut seen = Self {
-            paths: Vec::new(),
-            members: Vec::new(),
-            confirmed: Mutex::new(Instant::now()),
-        };
-        let marker = root.join(".git");
-        let common = if marker.symlink_metadata().ok()?.is_file() {
-            let admin = pointer(policy, &marker, true).ok()?;
-            if !admin.parent()?.ends_with("worktrees") {
-                return None;
-            }
-            admin.parent()?.parent()?.to_owned()
-        } else {
-            marker
-        };
+    pub(super) fn observe(
+        root: &Path,
+        policy: &Policy,
+        common: &Path,
+        local: &mut HashMap<PathBuf, PathBuf>,
+    ) -> Option<Self> {
+        let mut seen = Self::local(Vec::new());
         let main = common.parent()?;
         if !common.ends_with(".git") {
             return None;
         }
         seen.dir(main)?;
-        seen.dir(&common)?;
+        seen.dir(common)?;
         seen.members.push(main.to_owned());
         seen.file(&common.join("HEAD"))?;
         seen.file(&common.join("config"))?;
+        // Skip the worktree inventory for known unstampable layouts.
+        // A successful inventory checks absence again under its stamps.
+        if present(&common.join("config.worktree")).ok()?
+            || present(&common.join("objects/info/alternates")).ok()?
+        {
+            return None;
+        }
         let entries = common.join("worktrees");
         if seen.note(&entries, true)? {
             let dir = named_file::CheckedDirectory::open(&entries).ok()?;
@@ -161,7 +280,11 @@ impl Observed {
                 {
                     return None;
                 }
-                if !policy.in_area(side) {
+                if policy.in_area(side) && policy.in_area(&admin) && policy.in_area(common) {
+                    // Keep checked local backlinks even if a later record
+                    // makes the layout unsuitable for a stamped answer.
+                    local.insert(admin, side.to_owned());
+                } else {
                     seen.metadata(&admin)?;
                 }
                 seen.members.push(side.to_owned());
@@ -170,8 +293,8 @@ impl Observed {
         if !seen.members.iter().any(|member| member == root) {
             return None;
         }
-        if seen.members.iter().any(|path| !policy.in_area(path)) {
-            seen.metadata(&common)?;
+        if !policy.in_area(common) || seen.members.iter().any(|path| !policy.in_area(path)) {
+            seen.metadata(common)?;
         } else {
             seen.dir(&common.join("objects"))?;
             seen.note(&common.join("objects/info"), true)?;
@@ -223,6 +346,13 @@ impl Observed {
 }
 
 impl Project {
+    pub(in crate::api::named_files) fn local_root(&self) -> Option<&Path> {
+        if !self.roots.is_empty() || self.bare.is_some() {
+            return None;
+        }
+        self.seen.as_ref()?.members.first().map(PathBuf::as_path)
+    }
+
     // Every caller can reuse a confirmation begun during its own
     // request. Only a proof that adds no authority may live longer.
     pub(in crate::api::named_files) fn fresh(&self, since: Instant, confirm: bool) -> bool {
@@ -234,17 +364,28 @@ impl Project {
         if checked >= since {
             return true;
         }
-        #[cfg(debug_assertions)]
-        if std::env::var_os("HERDR_TEST_REACH_CHECKS").is_some() {
+        if self.local_root().is_none() {
             return false;
         }
-        self.roots.is_empty() && !confirm && checked.elapsed() < Duration::from_secs(2)
+        // An explicit name can pick up a repaired external sibling.
+        // Purely local, unstamped layouts have no cheap early check.
+        let ttl = if seen.paths.is_empty() {
+            if confirm && self.external_sibling {
+                return false;
+            }
+            10
+        } else if confirm {
+            return false;
+        } else {
+            2
+        };
+        since.duration_since(checked) < Duration::from_secs(ttl)
     }
 
     pub(in crate::api::named_files) fn current(&self) -> bool {
         self.seen.as_ref().is_some_and(|seen| {
             let since = Instant::now();
-            if !seen.current() {
+            if seen.paths.is_empty() || !seen.current() {
                 return false;
             }
             *seen
