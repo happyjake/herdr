@@ -21,12 +21,26 @@ impl Folder {
 
 struct Flight {
     deadline: Instant,
-    result: Mutex<Option<Arc<Folder>>>,
+    result: OnceLock<Arc<Folder>>,
     done: Condvar,
 }
 
 type Jobs = HashMap<PathBuf, (u64, Arc<Flight>)>;
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(Mutex::default);
+
+struct PendingFolder {
+    key: PathBuf,
+    flight: Arc<Flight>,
+}
+
+impl Drop for PendingFolder {
+    fn drop(&mut self) {
+        JOBS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+        self.flight.done.notify_all();
+    }
+}
 
 pub(super) fn lookup(
     base: &Arc<Listing>,
@@ -47,54 +61,71 @@ pub(super) fn lookup(
     {
         return Some(Arc::new(Folder::checked(path, project.clone())));
     }
+    let base = base.clone();
+    let snapshot = snapshot.clone();
+    let generation = snapshot.generation;
+    probe(
+        path,
+        generation,
+        snapshot.policy.in_area(path),
+        deadline,
+        move |key| match cached {
+            Some(project) if project.current() => Folder::checked(key, project),
+            _ => inspect(&base, &snapshot.policy, generation, key, since, confirm),
+        },
+    )
+}
+
+fn probe(
+    path: &Path,
+    generation: u64,
+    local: bool,
+    deadline: Instant,
+    work: impl FnOnce(&Path) -> Folder + Send + 'static,
+) -> Option<Arc<Folder>> {
     let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    let flight = if let Some((generation, job)) = jobs.get(path) {
-        if *generation != snapshot.generation || Instant::now() >= job.deadline {
+    let flight = if let Some((held_generation, job)) = jobs.get(path) {
+        if *held_generation != generation || Instant::now() >= job.deadline {
             return None;
         }
         job.clone()
     } else {
         // Leave capacity for a configured checkout even when all external
         // drives are sleeping. Do not queue another lookup on each poll.
-        let limit = if snapshot.policy.in_area(path) { 4 } else { 3 };
+        let limit = if local { 4 } else { 3 };
         if jobs.len() >= limit {
             return None;
         }
         let flight = Arc::new(Flight {
             deadline,
-            result: Mutex::default(),
+            result: OnceLock::new(),
             done: Condvar::new(),
         });
         let job = flight.clone();
-        let base = base.clone();
-        let generation = snapshot.generation;
-        let snapshot = snapshot.clone();
         let key = path.to_owned();
         crate::thread_spawn::spawn_named("herdr-file-folder", move || {
-            let folder = match cached {
-                Some(project) if project.current() => Folder::checked(&key, project),
-                _ => inspect(&base, &snapshot.policy, generation, &key, since, confirm),
-            };
-            let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-            jobs.remove(&key);
-            *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(folder));
-            job.done.notify_all();
+            let pending = PendingFolder { key, flight: job };
+            let folder = work(&pending.key);
+            let _ = pending.flight.result.set(Arc::new(folder));
         })
         .ok()?;
         jobs.insert(path.to_owned(), (generation, flight.clone()));
         flight
     };
-    drop(jobs);
-    let result = flight.result.lock().unwrap_or_else(PoisonError::into_inner);
-    let (answer, _) = flight
+    // Removal completes this flight even on unwind. A later job for
+    // the same path must not keep its predecessor's waiters asleep.
+    let (_jobs, _) = flight
         .done
         .wait_timeout_while(
-            result,
+            jobs,
             deadline.saturating_duration_since(Instant::now()),
-            |result| result.is_none(),
+            |jobs| {
+                jobs.get(path)
+                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &flight))
+            },
         )
         .unwrap_or_else(PoisonError::into_inner);
-    answer.clone()
+    flight.result.get().cloned()
 }
 
 fn inspect(
@@ -145,4 +176,32 @@ fn inspect(
     };
     answer.checkout = Some((root.to_owned(), result));
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwinding_folder_probe_releases_its_waiter_and_allows_the_next_lookup() {
+        let path = std::env::temp_dir().canonicalize().unwrap();
+        let base = Arc::new(Listing::default());
+        base.policy
+            .publish(Policy::new(Some(path.clone()), [], &[], &[], []));
+        let snapshot = base.policy.get().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (started, observed) = std::sync::mpsc::channel();
+        let failed = probe(&path, snapshot.generation, true, deadline, move |_| {
+            started.send(()).unwrap();
+            panic!("folder inspection failed");
+        });
+        observed.try_recv().unwrap();
+        assert!(failed.is_none());
+        assert!(!JOBS.lock().unwrap().contains_key(&path));
+        let now = Instant::now();
+        assert!(now < deadline, "waiter stayed asleep until the deadline");
+        let answer = lookup(&base, &snapshot, &path, now, false, deadline).unwrap();
+        assert_eq!(answer.path, path);
+        assert!(!JOBS.lock().unwrap().contains_key(&path));
+    }
 }
