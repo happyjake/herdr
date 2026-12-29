@@ -172,6 +172,99 @@ fn sign_in_sends_a_code_once_and_masks_later_output() {
 }
 
 #[test]
+fn sign_in_delivers_later_output_when_the_tool_has_closed_stdin() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    let socket = fixture.server().base.join("answer.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _tool = write_tool(
+        &fixture,
+        r#"
+            wait_for_file() {
+                limit=0
+                while [ ! -e "$1" ]; do
+                    [ "$limit" -lt 300 ] || exit 91
+                    limit=$((limit+1))
+                    sleep .05
+                done
+            }
+            exec 0<&-
+            printf 'https://example.com/\n'
+            wait_for_file answered
+            printf 'important result\n'
+            wait_for_file release
+            exit 0
+        "#,
+    );
+    send(
+        &fixture,
+        &pane,
+        &format!(
+            "HERDR_SOCKET_PATH='{}' {}",
+            socket.display(),
+            command("sign-in --code-back -- /bin/sh sign-in-tool")
+        ),
+    );
+    let mut ping = accept_fixture_connection(&listener);
+    answer_fixture_call(
+        &mut ping,
+        "ping",
+        json!({"type": "pong", "capabilities": {"sign_in_requests": true}}),
+    );
+    drop(ping);
+
+    let mut held = accept_fixture_connection(&listener);
+    let ask = answer_fixture_call(
+        &mut held,
+        "password_request.ask",
+        json!({"type": "password_request_opened", "request_id": "pr_fixture", "seconds": 600}),
+    );
+    assert_eq!(ask["params"]["secret"]["sign_in"]["code_back"], true);
+    writeln!(
+        held,
+        "{}",
+        json!({"id": ask["id"], "result": {
+            "type": "password_request_ended", "request_id": "pr_fixture",
+            "outcome": "answered", "password": "fixture-code"
+        }})
+    )
+    .unwrap();
+    // The CLI drops the held connection after parsing the answer. Keep the
+    // tool alive until the resulting write to its closed stdin has been tried
+    // and the later output has made it through the same process driver.
+    assert_eq!(held.read(&mut [0]).unwrap(), 0);
+    write_fixture(&fixture, "answered", "");
+    wait_for(ASK_TIMEOUT, || {
+        assert!(
+            read(&fixture, "cli.status").is_empty(),
+            "{}",
+            read(&fixture, "cli.err")
+        );
+        read(&fixture, "cli.out")
+            .ends_with("important result\n")
+            .then_some(())
+    });
+    write_fixture(&fixture, "release", "");
+    finished(
+        &fixture,
+        0,
+        "https://example.com/\nimportant result\n",
+        "herdr: the sign-in program exited with status 0\n",
+    );
+}
+
+fn answer_fixture_call(stream: &mut UnixStream, method: &str, result: Value) -> Value {
+    let mut line = String::new();
+    BufReader::new(&mut *stream).read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], method);
+    writeln!(stream, "{}", json!({"id": request["id"], "result": result})).unwrap();
+    request
+}
+
+#[test]
 fn sign_in_too_old_does_not_start_the_tool() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -189,26 +282,12 @@ fn sign_in_too_old_does_not_start_the_tool() {
             command("sign-in -- /bin/sh sign-in-tool")
         ),
     );
-    let mut stream = wait_for(ASK_TIMEOUT, || match listener.accept() {
-        Ok((stream, _)) => Some(stream),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
-        Err(err) => panic!("{err}"),
-    });
-    stream.set_nonblocking(false).unwrap();
-    stream.set_read_timeout(Some(ASK_TIMEOUT)).unwrap();
-    stream.set_write_timeout(Some(ASK_TIMEOUT)).unwrap();
-    let mut line = String::new();
-    BufReader::new(&mut stream).read_line(&mut line).unwrap();
-    let ping: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(ping["method"], "ping");
-    writeln!(
-        stream,
-        "{}",
-        json!({"id": ping["id"], "result": {
-            "type": "pong", "capabilities": {"secret_requests": true}
-        }})
-    )
-    .unwrap();
+    let mut stream = accept_fixture_connection(&listener);
+    answer_fixture_call(
+        &mut stream,
+        "ping",
+        json!({"type": "pong", "capabilities": {"secret_requests": true}}),
+    );
     finished(
         &fixture,
         2,
@@ -316,7 +395,7 @@ fn sign_in_decline_stops_even_a_child_that_ignores_term() {
             "#
         ),
     );
-    let mut descendant = accept_descendant(&listener);
+    let mut descendant = accept_fixture_connection(&listener);
     let opened = request(&fixture, &pane, "example.com");
     let mut ws = fixture.ws();
     let reply = ws.request(&call(
@@ -348,7 +427,7 @@ fn stubborn_descendant(fixture: &Fixture) -> (UnixListener, String) {
     (listener, command)
 }
 
-fn accept_descendant(listener: &UnixListener) -> UnixStream {
+fn accept_fixture_connection(listener: &UnixListener) -> UnixStream {
     let stream = wait_for(ASK_TIMEOUT, || match listener.accept() {
         Ok((stream, _)) => Some(stream),
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
@@ -356,6 +435,7 @@ fn accept_descendant(listener: &UnixListener) -> UnixStream {
     });
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(ASK_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(ASK_TIMEOUT)).unwrap();
     stream
 }
 
@@ -389,7 +469,7 @@ fn sign_in_stops_a_leader_and_its_descendant_and_ends_the_request() {
             "#
         ),
     );
-    let mut descendant = accept_descendant(&listener);
+    let mut descendant = accept_fixture_connection(&listener);
     let opened = request(&fixture, &pane, "example.com");
     signal_cli(&fixture, libc::SIGHUP);
     finished(
