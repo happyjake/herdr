@@ -46,15 +46,18 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         let id = &id;
         // A chunk header fits, so the addition below is within the file.
         let start = at + 8;
+        let finalized = declared_end == Some(source.size);
         let size = match (id, size) {
-            (b"data", SIZE_SENTINEL) => sizes.as_mut().and_then(|s| s.data.take()),
+            (b"data", SIZE_SENTINEL) => sizes
+                .as_mut()
+                .and_then(|s| s.data.take())
+                .or(finalized.then_some(SIZE_SENTINEL)),
             (_, SIZE_SENTINEL) => sizes
                 .as_mut()
                 .and_then(|s| s.chunks.get_mut(id)?.pop_front()),
-            (b"data", 0) => None,
             (_, size) => Some(size),
         };
-        let unfinished = id == b"data" && size.is_none_or(|size| size == 0);
+        let unfinished = id == b"data" && !finalized && size.is_none_or(|size| size == 0);
         let named = if unfinished {
             source.size - start
         } else if let Some(size) = size {
@@ -261,6 +264,8 @@ impl WaveFormat {
             Some(6) => (Some("A-law"), None),
             Some(7) => (Some("mu-law"), None),
             Some(0x11) => (Some("ADPCM (IMA)"), None),
+            Some(0x0055) => (Some("MP3"), None),
+            Some(0x00ff) => (Some("AAC"), None),
             _ => (None, None),
         };
         let word = self.word();
@@ -370,6 +375,7 @@ fn list(
             b"IART" => Some("Artist"),
             b"ICRD" => Some("Date"),
             b"ICMT" => Some("Comment"),
+            b"ITRK" => Some("Track"),
             _ => None,
         } {
             let bytes = source.bytes(start, len.min(MAX_TEXT))?;
@@ -485,5 +491,36 @@ mod tests {
         assert_eq!(outline["cue"]["points"], 0);
         assert_eq!(outline["smpl"]["loops"], 0);
         assert_eq!(outline["id3"]["size"], 18);
+    }
+    #[test]
+    fn a_finalized_empty_wav_has_no_playback_warning() {
+        let bytes = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0";
+        let reply = inspect(bytes.to_vec());
+        assert_eq!(reply["parts"][0]["title"], "Sound");
+        assert_eq!(
+            reply["pages"]["structure"]["parts"][0]["value"]["data"]["bytes"],
+            0
+        );
+    }
+
+    #[test]
+    fn wav_info_track_number_and_compressed_codec_names_are_visible() {
+        for (code, name) in [(0x0055u16, "MP3"), (0x00ff, "AAC")] {
+            let mut bytes = b"RIFF\x3c\0\0\0WAVEfmt \x10\0\0\0\0\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0LIST\x10\0\0\0INFOITRK\x04\0\0\x003/10data\0\0\0\0".to_vec();
+            bytes[20..22].copy_from_slice(&code.to_le_bytes());
+            let reply = inspect(bytes);
+            let parts = reply["parts"].as_array().unwrap();
+            let sound = parts.iter().find(|part| part["title"] == "Sound").unwrap();
+            assert!(sound["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["label"] == "Codec" && row["value"] == name }));
+            let tags = parts.iter().find(|part| part["title"] == "Tags").unwrap();
+            assert_eq!(
+                tags["rows"][0],
+                serde_json::json!({"label": "Track", "value": "3/10"})
+            );
+        }
     }
 }
