@@ -274,6 +274,11 @@ fn sign_in_request_rejects_invalid_claims_and_foreign_callers() {
             json!(r"https://example.com\activate"),
         ),
         (
+            "invalid-percent-escape",
+            "/secret/sign_in/link",
+            json!("https://example.com/activate?code=%zz"),
+        ),
+        (
             "long-link",
             "/secret/sign_in/link",
             json!(format!("https://e.test/{}", "é".repeat(1986))),
@@ -304,6 +309,16 @@ fn sign_in_request_rejects_invalid_claims_and_foreign_callers() {
             "c1-escape",
             "/secret/sign_in/words",
             json!("\u{009b}32mline"),
+        ),
+        (
+            "unicode-line-separator",
+            "/secret/sign_in/words",
+            json!("line\u{2028}line"),
+        ),
+        (
+            "bidirectional-override",
+            "/secret/sign_in/words",
+            json!("code \u{202e}ABCD-1234"),
         ),
         ("relative-program", "/secret/sign_in/path", json!("tool")),
         (

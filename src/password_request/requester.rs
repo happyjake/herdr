@@ -316,7 +316,7 @@ fn abbreviate_key(path: &str, helper: Option<&HelperUser>) -> String {
     }
 }
 
-fn needs_escape(ch: char) -> bool {
+pub(super) fn needs_escape(ch: char) -> bool {
     ch.is_control()
         || matches!(ch,
             '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'

@@ -1433,11 +1433,12 @@ as the other checked requests.
 ```
 
 `path`, `argv`, and `cwd` use the rules for `run`. `purpose` is optional and
-has 1 to 200 characters. `code_back` is a required boolean. Send an absolute
+has 1 to 200 characters. `code_back` is a required boolean. Send a valid absolute
 `https://` link with a host, no user information, and at most 2,000 characters.
 Send plain `words` with at most 2,000 characters and at most 20 lines joined
-by LF. Control characters other than LF, including terminal escape sequences,
-are refused. The caller omits `name`, `site`, `project`, `run`, `save`, `step`,
+by LF. Other line separators, terminal escape sequences, control characters,
+and bidirectional formatting controls are refused. The caller omits `name`,
+`site`, `project`, `run`, `save`, `step`,
 and `steps`. A malformed claim returns `invalid_params`.
 
 The item appears in `password_requests[]` with `asks: "sign-in"`,

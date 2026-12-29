@@ -618,7 +618,7 @@ fn start_ws_test_server_at_with_config(
         &runtime_dir,
         Some(&socket_path),
         None,
-        &format!("{}\n{config_tail}", websocket_section(ws_port)),
+        &format!("{}{config_tail}", websocket_section(ws_port)),
         extra_env,
     );
     wait_for_socket(&socket_path, PATIENCE);

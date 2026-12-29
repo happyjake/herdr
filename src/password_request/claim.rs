@@ -54,9 +54,12 @@ pub(super) mod local {
     };
     use crate::app::actions::safe_web_url;
     use crate::password_request::{
-        keep, requester::escape_text, Judgment, RequestFacts, Requester,
+        keep,
+        requester::{escape_text, needs_escape},
+        Judgment, RequestFacts, Requester,
     };
     use crate::platform::password_request::ProcessIdentity;
+    use std::cell::Cell;
     use std::path::{Component, Path};
 
     pub(crate) struct Claim {
@@ -165,7 +168,7 @@ pub(super) mod local {
                 || !valid_run(&run)
                 || words.chars().count() > 2000
                 || words.split('\n').count() > 20
-                || words.chars().any(|ch| ch != '\n' && ch.is_control())
+                || words.chars().any(|ch| ch != '\n' && needs_escape(ch))
             {
                 return None;
             }
@@ -296,18 +299,25 @@ pub(super) mod local {
             .strip_prefix("https://")?
             .split(['/', '?', '#'])
             .next()?;
-        // The URL parser can normalize extra slashes, backslashes, whitespace,
-        // and empty user information. Refuse those forms before parsing.
+        // Require an authority even if the URL parser would accept extra
+        // slashes or normalize away empty user information.
         if authority.is_empty()
             || authority.contains('@')
             || link.chars().count() > 2000
             || link
                 .chars()
-                .any(|ch| ch == '\\' || ch.is_control() || ch.is_whitespace())
+                .any(|ch| needs_escape(ch) || ch.is_whitespace())
         {
             return None;
         }
-        let url = url::Url::parse(link).ok()?;
+        let invalid = Cell::new(false);
+        let url = url::Url::options()
+            .syntax_violation_callback(Some(&|_| invalid.set(true)))
+            .parse(link)
+            .ok()?;
+        if invalid.get() {
+            return None;
+        }
         let host = url.host_str()?;
         // Url elides an explicit default port. The site includes any port
         // present in the original authority, including :443.
