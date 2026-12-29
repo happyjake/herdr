@@ -1,11 +1,13 @@
 //! MPEG sound frames, with ID3 tags and optional seek headers.
 
 use super::super::{Malformed, Source};
-use super::{Codec, Kind, Media, Problem, Sound, Time, Track};
-use crate::api::schema::FormatInfo;
+use super::{rate_of, Codec, Kind, Media, Problem, Sound, Time, Track, MAX_TAGS};
+use crate::api::schema::{FormatInfo, InfoPart, InfoRow};
 
 const MAX_FRAMES: u64 = 50_000;
-const MAX_TAG_FRAMES: usize = 2_048;
+const MAX_FINAL_FRAMES: u64 = 16;
+const MAX_TAG_FRAMES: usize = 256;
+const MAX_TAG_PICTURES: usize = 8;
 const MAX_TEXT: u64 = 4_096;
 const MAX_PICTURE_HEADER: u64 = 1_024;
 const MAX_OLD_UNSYNC_BYTES: u64 = 512 * 1024;
@@ -91,42 +93,47 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             ..Codec::default()
         },
     );
-    track.bytes = Some(audio_bytes);
-
     let declared_frames = index.as_ref().and_then(|index| index.frames);
     let mut walk = Walk::default();
     if declared_frames.is_none() && start < audio_end {
         walk = Walk::read(source, start, audio_end, frame);
     }
     let frames = declared_frames.or_else(|| walk.complete.then_some(walk.frames));
-    track.length = if let Some(frames) = frames {
-        let trim = index
-            .as_ref()
-            .map_or(0, |index| index.delay + index.padding);
-        frames
-            .checked_mul(u64::from(frame.samples))
-            .and_then(|samples| samples.checked_sub(u64::from(trim)))
-            .and_then(|samples| Time::new(samples, frame.sample_rate))
-    } else if walk.limit && !walk.variable {
-        // The full byte span is known. An unindexed constant-rate stream can
-        // use it even when it takes more frames than the walk can inspect.
-        audio_bytes
-            .checked_mul(8)
-            .and_then(|bits| Time::new(bits, walk.first_rate?))
+    let samples = frames.and_then(|frames| frames.checked_mul(u64::from(frame.samples)));
+    let trim = index
+        .as_ref()
+        .map_or(0, |index| index.delay + index.padding);
+    track.length = samples
+        .and_then(|samples| samples.checked_sub(u64::from(trim)))
+        .and_then(|samples| Time::new(samples, frame.sample_rate));
+    let constant_rate = if index.as_ref().is_some_and(|index| index.name == "Info") {
+        frame_at(source, start, audio_end)
+            .filter(|audio| frame.same_timing(*audio))
+            .and_then(|audio| audio.bit_rate)
+    } else if walk.complete && !walk.variable {
+        walk.first_rate
     } else {
         None
     };
-    if track.length.is_none() && (walk.complete || walk.limit) && !walk.variable {
-        track.bit_rate = walk.first_rate.map(u64::from);
-    }
+    let coded_bytes = if declared_frames.is_some() {
+        index_bytes.map(|bytes| bytes - (start - tag_end))
+    } else {
+        walk.complete.then_some(walk.bytes)
+    };
+    let coded_length = samples.and_then(|samples| Time::new(samples, frame.sample_rate));
+    track.bit_rate = constant_rate
+        .map(u64::from)
+        .or_else(|| rate_of(coded_bytes?, coded_length?));
+    let estimate = if walk.limit && track.length.is_none() {
+        walk.estimate(audio_bytes, frame)
+    } else {
+        None
+    };
 
     if index_bytes.is_some_and(|bytes| bytes > available) {
         media.problems.push(Problem::cut_short(
             "The MPEG seek header names more bytes than are present.",
         ));
-        // Both the length and the byte count in the rate refer to the stream
-        // described by the seek header. The outline gives the bytes present.
-        track.bytes = index_bytes.map(|bytes| bytes - (start - tag_end));
     } else if walk.cut || frame.size.is_some_and(|size| size > available) {
         media.problems.push(Problem::cut_short(
             "An MPEG frame extends past the end of the sound data.",
@@ -148,7 +155,25 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
 
     tail.outline(&mut media, !has_id3);
     media.tracks.push(track);
-    media.into_info(source)
+    let mut info = media.into_info(source)?;
+    if let Some(estimate) = estimate {
+        for part in &mut info.parts {
+            if let InfoPart::Rows {
+                title: Some(title),
+                rows,
+            } = part
+            {
+                if title == "Sound" {
+                    rows.insert(
+                        0,
+                        InfoRow::new("Length", format!("about {}", estimate.words())),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(info)
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +297,8 @@ fn frame_at(source: &mut Source, at: u64, end: u64) -> Option<Frame> {
 #[derive(Default)]
 struct Walk {
     frames: u64,
+    bytes: u64,
+    uniform_size: Option<u64>,
     first_rate: Option<u32>,
     variable: bool,
     complete: bool,
@@ -296,18 +323,52 @@ impl Walk {
             }
             if walk.frames == 0 {
                 walk.first_rate = frame.bit_rate;
+                walk.uniform_size = Some(size);
             } else {
                 walk.variable |= walk.first_rate != frame.bit_rate;
+                if walk.uniform_size != Some(size) {
+                    walk.uniform_size = None;
+                }
             }
             walk.frames += 1;
+            walk.bytes += size;
             at += size;
             if at == end {
                 walk.complete = true;
                 return walk;
             }
         }
+        // An aligned small tail can still be verified header by header. A
+        // change of rate can fit the same slots, so alignment alone is not
+        // a frame count.
+        if let Some(size) = walk.uniform_size.filter(|_| !walk.variable) {
+            let remaining = end - at;
+            let frames = remaining / size;
+            if remaining.is_multiple_of(size)
+                && frames <= MAX_FINAL_FRAMES
+                && (0..frames).all(|i| {
+                    frame_at(source, at + i * size, end).is_some_and(|tail| {
+                        first.same_timing(tail)
+                            && tail.size == Some(size)
+                            && tail.bit_rate == walk.first_rate
+                    })
+                })
+            {
+                walk.frames += frames;
+                walk.bytes += remaining;
+                walk.complete = true;
+                return walk;
+            }
+        }
         walk.limit = true;
         walk
+    }
+
+    fn estimate(&self, bytes: u64, frame: Frame) -> Option<Time> {
+        let measured = u128::from(self.bytes);
+        let samples = u128::from(self.frames) * u128::from(frame.samples);
+        let estimated = (u128::from(bytes) * samples + measured / 2).checked_div(measured)?;
+        Time::new(u64::try_from(estimated).ok()?, frame.sample_rate)
     }
 }
 
@@ -691,6 +752,7 @@ fn id3_frames(
         cursor.skip(source, skip)?;
     }
 
+    let mut pictures_left = MAX_TAG_PICTURES;
     for _ in 0..MAX_TAG_FRAMES {
         let at = cursor.at;
         if cursor.unsync && at > MAX_OLD_UNSYNC_BYTES {
@@ -743,7 +805,8 @@ fn id3_frames(
         let content = size.checked_sub(prefix);
         let can_decode = !compressed_or_encrypted && content.is_some();
         if picture {
-            if can_decode {
+            if can_decode && pictures_left > 0 {
+                pictures_left -= 1;
                 if let Some(fact) = body
                     .take(source, prefix)
                     .and_then(|_| picture_header(source, &mut body, version, content?))
@@ -759,7 +822,10 @@ fn id3_frames(
                     media.structure.fact("picture bytes", payload_size);
                 }
             }
-        } else if let Some(label) = tag_label(id).filter(|_| can_decode) {
+        } else if let Some(label) = tag_label(id).filter(|&label| {
+            can_decode
+                && (media.tags.len() < MAX_TAGS || (label == "Writer" && media.writer.is_none()))
+        }) {
             let text = if cursor.unsync {
                 body.take(source, size.min(MAX_TEXT))
             } else {
@@ -900,6 +966,8 @@ fn tag_label(id: &str) -> Option<&'static str> {
         "TAL" | "TALB" => "Album",
         "TYE" | "TYER" | "TDRC" => "Year",
         "TRK" | "TRCK" => "Track",
+        "TPA" | "TPOS" => "Disc",
+        "TCM" | "TCOM" => "Composer",
         "TCO" | "TCON" => "Genre",
         "COM" | "COMM" => "Comment",
         "TSS" | "TSSE" | "TEN" | "TENC" => "Writer",
@@ -992,7 +1060,7 @@ fn utf16(mut bytes: &[u8], encoding: u8, little: &mut bool) -> String {
 
 fn add_tag(media: &mut Media, name: &str, value: String) {
     let value = value.trim();
-    if media.tags.len() < 32 && !value.is_empty() {
+    if media.tags.len() < MAX_TAGS && !value.is_empty() {
         media.tags.push((name.into(), value.into()));
     }
 }
@@ -1107,5 +1175,111 @@ mod tests {
         assert_eq!(reply["media"].get("duration_ms"), None);
         let outline = &reply["pages"]["structure"]["parts"][0]["value"];
         assert_eq!(outline["Sound data"]["rate mode"], "variable");
+    }
+    fn sound_row<'a>(reply: &'a Value, label: &str) -> Option<&'a str> {
+        reply["parts"]
+            .as_array()?
+            .iter()
+            .find(|part| part["title"] == "Sound")?["rows"]
+            .as_array()?
+            .iter()
+            .find(|row| row["label"] == label)?["value"]
+            .as_str()
+    }
+
+    #[test]
+    fn mp3_disc_number_and_composer_are_visible() {
+        let reply = inspect(tagged(
+            3,
+            0,
+            b"TPOS\0\0\0\x04\0\0\x031/2TCOM\0\0\0\x04\0\0\x03Foo",
+        ));
+        let tags = reply["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["title"] == "Tags")
+            .unwrap();
+        assert_eq!(
+            tags["rows"],
+            serde_json::json!([
+                {"label": "Disc", "value": "1/2"},
+                {"label": "Composer", "value": "Foo"},
+            ])
+        );
+    }
+
+    #[test]
+    fn mp3_length_after_a_bounded_walk_is_an_estimate() {
+        // A 48 kHz stream with 96-byte frames at 32 kbit/s and a final
+        // 576-byte frame at 192 kbit/s. The tail also fits six 96-byte slots.
+        let mut first = [0; 96];
+        first[..4].copy_from_slice(&[0xff, 0xfb, 0x14, 0xc4]);
+        let mut bytes = first.repeat(MAX_FRAMES as usize);
+        let mut last = [0; 576];
+        last[..4].copy_from_slice(&[0xff, 0xfb, 0xb4, 0xc4]);
+        bytes.extend(last);
+        let reply = inspect(bytes);
+        assert_eq!(reply["media"].get("duration_ms"), None);
+        assert!(sound_row(&reply, "Length").unwrap().starts_with("about "));
+        assert_eq!(sound_row(&reply, "Bit rate"), None);
+    }
+
+    #[test]
+    fn mp3_bitrate_uses_the_encoded_duration_before_gapless_trim() {
+        let constant =
+            inspect(include_bytes!("../../../tests/fixtures/file-info/mp3/constant.mp3").to_vec());
+        assert_eq!(sound_row(&constant, "Bit rate"), Some("96 kbit/s"));
+        let variable =
+            inspect(include_bytes!("../../../tests/fixtures/file-info/mp3/variable.mp3").to_vec());
+        // 1406 coded bytes in seven 1152-sample frames at 44.1 kHz.
+        assert_eq!(sound_row(&variable, "Bit rate"), Some("62 kbit/s"));
+    }
+
+    #[test]
+    fn mp3_does_not_read_discarded_tag_bodies() {
+        let mut tag = Vec::new();
+        for _ in 0..128 {
+            tag.extend(b"TCON");
+            tag.extend(sync_bytes(4096));
+            tag.extend([0, 0, 3]);
+            tag.extend(b"147\0".repeat(1023));
+            tag.extend([0; 3]);
+        }
+        let mut source = Source::new(Cursor::new(tagged(4, 0, &tag))).unwrap();
+        let before = source.left;
+        let reply = read(&mut source).unwrap();
+        assert_eq!(
+            reply.parts.iter().find_map(|part| match part {
+                crate::api::schema::InfoPart::Rows {
+                    title: Some(title),
+                    rows,
+                } if title == "Tags" => Some(rows.len()),
+                _ => None,
+            }),
+            Some(32)
+        );
+        assert!(
+            before - source.left < 150_000,
+            "read {} bytes",
+            before - source.left
+        );
+    }
+
+    #[test]
+    fn mp3_bounds_picture_and_frame_header_work() {
+        let picture = b"APIC\0\0\0\x0f\0\0\0image/png\0\x03A\0!";
+        let empty = b"PRIV\0\0\0\0\0\0";
+        let mut tag = picture.repeat(20);
+        tag.extend(empty.repeat(1024));
+        let reply = inspect(tagged(4, 0, &tag));
+        let id3 = reply["pages"]["structure"]["parts"][0]["value"]["ID3v2"]
+            .as_object()
+            .unwrap();
+        assert_eq!(id3["APIC"]["type"], "image/png");
+        assert!(id3
+            .get("APIC 9")
+            .is_none_or(|pic| pic.get("type").is_none()));
+        assert!(id3.len() <= 259);
     }
 }
