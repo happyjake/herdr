@@ -19,6 +19,8 @@ use super::search::index;
 use super::search::Searches;
 use crate::api::schema::{ChangeCheckout, WorkCheckout};
 
+mod config;
+pub(super) use config::{external_config, ExternalConfig};
 const JOBS: usize = 4;
 const CHECKOUTS: usize = 64;
 const INDEX_CHECKOUTS: usize = 16;
@@ -2180,33 +2182,16 @@ impl PinnedGit<'_> {
         (self.check)()?;
         let repo = self.repo;
         repo.recheck(self.policy)?;
-        let mut command = crate::noninteractive_process::command("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                command.env_remove(key);
-            }
+        let mut command = git_command();
+        // A search leaves files out by pathspec magic.
+        command.arg(if matches!(operation, Command::Grep) {
+            "--noglob-pathspecs"
+        } else {
+            "--literal-pathspecs"
+        });
+        if let Some(config) = &repo.external {
+            config.pin(&mut command);
         }
-        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        command
-            .args([
-                "--no-optional-locks",
-                "--no-pager",
-                // A search leaves files out by pathspec magic; every pathspec
-                // stays free of wildcards.
-                if matches!(operation, Command::Grep) {
-                    "--noglob-pathspecs"
-                } else {
-                    "--literal-pathspecs"
-                },
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "diff.autoRefreshIndex=false",
-                "-c",
-            ])
-            .arg(format!("core.hooksPath={null}"));
         if matches!(
             operation,
             Command::ContentIds
@@ -2230,20 +2215,18 @@ impl PinnedGit<'_> {
             .arg(&repo.root)
             .arg(git_dir)
             .arg(work_tree)
-            .args(operation.args());
+            .args(operation.args().iter().map(|&arg| {
+                if repo.external.is_some() && arg == "--ignore-submodules=none" {
+                    "--ignore-submodules=dirty"
+                } else {
+                    arg
+                }
+            }));
         if matches!(operation, Command::CheckedPatch) {
             command.arg("--full-index");
         }
         command
             .args(args)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("LC_ALL", "C")
             .stdin(
                 if matches!(operation, Command::NamedObjects | Command::CommitBlob) {
                     Stdio::piped()
@@ -2275,86 +2258,129 @@ impl PinnedGit<'_> {
         if matches!(operation, Command::Excludes) {
             if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
                 command.env("GIT_CONFIG_GLOBAL", global);
+            } else {
+                command.env_remove("GIT_CONFIG_GLOBAL");
             }
-        } else {
-            command.env("GIT_CONFIG_GLOBAL", null);
         }
-        crate::platform::git_job::configure(&mut command);
-        let process = GitChild {
-            child: command.spawn()?,
-            reaped: false,
-        };
-        std::thread::scope(|scope| {
-            // Drop the guard in the scope body, before scope waits for the pipe reader.
-            let mut process = process;
-            let stdout = process
-                .child
-                .stdout
-                .take()
-                .ok_or(io::ErrorKind::BrokenPipe)?;
-            let stdin = process.child.stdin.take();
-            let reader = std::thread::Builder::new()
-                .name("herdr-git-output".into())
-                .spawn_scoped(scope, move || read(stdin, stdout))?;
-            let mut reader = Some(reader);
-            let mut joined = None;
-            let status = loop {
-                (self.check)()?;
-                // A descendant holding stdout open must remain in the killable group.
-                if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
-                    if let Some(reader) = reader.take() {
-                        joined = Some(reader.join().map_err(|_| io::ErrorKind::Other)??);
-                    }
-                    if matches!(joined, Some((_, true))) {
-                        // Stopped early: dropping the process kills and reaps it.
-                        drop(process);
-                        let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
-                        return Ok(Some(output));
-                    }
-                    if let Some(status) = process.child.try_wait()? {
-                        process.reaped = true;
-                        break status;
-                    }
-                }
-                std::thread::sleep(POLL);
-            };
-            let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
-            if status.success() {
-                return Ok(Some(output));
-            }
-            if status.code() == Some(128) {
-                match operation {
-                    Command::Blame
-                    | Command::CommitPatch
-                    | Command::CommitPatchAlone
-                    | Command::Message
-                    | Command::IsAncestor
-                    | Command::CommitFiles
-                    | Command::CommitFilePatch { .. } => {
-                        let kind = io::ErrorKind::NotFound;
-                        return Err(io::Error::new(kind, GitFailure { kind }));
-                    }
-                    _ => {}
-                }
-            }
-            if status.code() == Some(1)
-                && matches!(
-                    operation,
-                    Command::OriginHead
-                        | Command::Default
-                        | Command::Excludes
-                        | Command::MergeBase
-                        | Command::IsAncestor
-                        | Command::OriginUrl
-                        | Command::IssueTracker
-                        | Command::Grep
-                )
-            {
-                return Ok(None);
-            }
-            Err(io::ErrorKind::InvalidData.into())
-        })
+        run_child(command, operation, self.check, read)
     }
+}
+
+fn git_command() -> std::process::Command {
+    let mut command = crate::noninteractive_process::command("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    command
+        .args([
+            "--no-optional-locks",
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "-c",
+        ])
+        .arg(format!("core.hooksPath={null}"));
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_GLOBAL", null);
+    command
+}
+
+fn run_child<T: Send>(
+    mut command: std::process::Command,
+    operation: Command,
+    check: &dyn Fn() -> io::Result<()>,
+    read: impl FnOnce(Option<ChildStdin>, ChildStdout) -> io::Result<(T, bool)> + Send,
+) -> io::Result<Option<T>> {
+    crate::platform::git_job::configure(&mut command);
+    let process = GitChild {
+        child: command.spawn()?,
+        reaped: false,
+    };
+    std::thread::scope(|scope| {
+        // Drop the guard in the scope body, before scope waits for the pipe reader.
+        let mut process = process;
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or(io::ErrorKind::BrokenPipe)?;
+        let stdin = process.child.stdin.take();
+        let reader = std::thread::Builder::new()
+            .name("herdr-git-output".into())
+            .spawn_scoped(scope, move || read(stdin, stdout))?;
+        let mut reader = Some(reader);
+        let mut joined = None;
+        let status = loop {
+            check()?;
+            // A descendant holding stdout open must remain in the killable group.
+            if reader.as_ref().is_none_or(|reader| reader.is_finished()) {
+                if let Some(reader) = reader.take() {
+                    joined = Some(reader.join().map_err(|_| io::ErrorKind::Other)??);
+                }
+                if matches!(joined, Some((_, true))) {
+                    // Stopped early: dropping the process kills and reaps it.
+                    drop(process);
+                    let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
+                    return Ok(Some(output));
+                }
+                if let Some(status) = process.child.try_wait()? {
+                    process.reaped = true;
+                    break status;
+                }
+            }
+            std::thread::sleep(POLL);
+        };
+        let (output, _) = joined.ok_or(io::ErrorKind::Other)?;
+        if status.success() {
+            return Ok(Some(output));
+        }
+        if status.code() == Some(128) {
+            match operation {
+                Command::Blame
+                | Command::CommitPatch
+                | Command::CommitPatchAlone
+                | Command::Message
+                | Command::IsAncestor
+                | Command::CommitFiles
+                | Command::CommitFilePatch { .. } => {
+                    let kind = io::ErrorKind::NotFound;
+                    return Err(io::Error::new(kind, GitFailure { kind }));
+                }
+                _ => {}
+            }
+        }
+        if status.code() == Some(1)
+            && matches!(
+                operation,
+                Command::OriginHead
+                    | Command::Default
+                    | Command::Excludes
+                    | Command::MergeBase
+                    | Command::IsAncestor
+                    | Command::OriginUrl
+                    | Command::IssueTracker
+                    | Command::Grep
+            )
+        {
+            return Ok(None);
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    })
 }
 
 /// Whether a tree entry, `<mode> <type> <id>\t<path>`, is a file's.

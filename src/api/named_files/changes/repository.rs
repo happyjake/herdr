@@ -25,6 +25,7 @@ pub(in crate::api::named_files) struct Repository {
     pub(super) git_dir: PathBuf,
     pub(in crate::api::named_files) common_dir: PathBuf,
     pub(super) objects: PathBuf,
+    pub(super) external: Option<std::sync::Arc<super::git_lane::ExternalConfig>>,
     common_record: Option<Vec<u8>>,
     object_stores: BTreeSet<PathBuf>,
 }
@@ -65,6 +66,7 @@ impl Repository {
             common_dir: git_dir.clone(),
             objects: git_dir.join("objects"),
             git_dir,
+            external: None,
             common_record: None,
             object_stores: BTreeSet::new(),
         }
@@ -200,11 +202,17 @@ impl Repository {
                 }
             }
         }
-        if !policy.in_area(root) || !policy.in_area(&common_dir) {
-            admission::check_layout(root, &git_dir, &common_dir, policy)
+        let external = if !policy.in_area(root) || !policy.in_area(&common_dir) {
+            let config = super::git_lane::external_config(root, &git_dir, &common_dir)
                 .map_err(|_| DiscoveryError::Refused)?;
-        }
+            admission::check_layout(root, &git_dir, &common_dir, policy, &config)
+                .map_err(|_| DiscoveryError::Refused)?;
+            Some(config)
+        } else {
+            None
+        };
         Ok(Self {
+            external,
             root: root.to_path_buf(),
             git_dir,
             common_dir,
@@ -269,7 +277,7 @@ fn trim_line_end(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn disk_path(bytes: &[u8]) -> Result<PathBuf, DiscoveryError> {
+pub(super) fn disk_path(bytes: &[u8]) -> Result<PathBuf, DiscoveryError> {
     if bytes.is_empty() || bytes.contains(&0) {
         return Err(DiscoveryError::Invalid);
     }

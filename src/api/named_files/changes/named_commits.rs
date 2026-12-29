@@ -690,7 +690,10 @@ pub(super) fn main_root(repo: &Repository, policy: &super::policy::Policy) -> Op
 }
 
 pub(super) fn bare(repo: &Repository) -> io::Result<bool> {
-    bare_storage(&repo.common_dir)
+    match &repo.external {
+        Some(config) => Ok(config.bare),
+        None => bare_storage(&repo.common_dir),
+    }
 }
 
 pub(super) fn bare_storage(dir: &Path) -> io::Result<bool> {
@@ -703,11 +706,6 @@ fn is_bare(value: Option<String>) -> bool {
             .iter()
             .any(|bare| value.eq_ignore_ascii_case(bare))
     })
-}
-
-pub(super) fn core_layout(dir: &Path) -> io::Result<(bool, Option<String>)> {
-    let [bare, worktree] = batch::settings_at(&dir.join("config"), "core", ["bare", "worktree"])?;
-    Ok((is_bare(bare), worktree))
 }
 
 pub(super) fn reached(

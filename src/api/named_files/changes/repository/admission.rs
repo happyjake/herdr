@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::super::named_commits::{bare_storage, core_layout, setting_at};
+use super::super::{
+    git_lane::{external_config, ExternalConfig},
+    named_commits::{bare_storage, setting_at},
+};
 use super::{
     disk_path, git_job, io, named_file, read_metadata, trim_line_end, DiscoveryError, Path,
     PathBuf, Policy, Repository,
@@ -198,9 +201,10 @@ fn reverse(policy: &Policy, admin: &Path) -> Result<PathBuf, Why> {
     Ok(file.parent().ok_or(GitElsewhere)?.to_owned())
 }
 
-fn configured(policy: &Policy, dir: &Path, file: &str) -> Result<Option<PathBuf>, Why> {
-    let value = setting_at(&dir.join(file), "core", "worktree")?;
-    value
+fn worktree(policy: &Policy, config: &ExternalConfig, dir: &Path) -> Result<Option<PathBuf>, Why> {
+    config
+        .worktree
+        .as_ref()
         .map(|path| {
             dir.join(path)
                 .canonicalize()
@@ -219,23 +223,6 @@ fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> 
         return Err(GitElsewhere);
     }
     owner(&[common])?;
-    if !policy.in_area(root) {
-        let (bare, worktree) = core_layout(common)?;
-        if bare
-            || worktree.is_some_and(|path| {
-                common
-                    .join(path)
-                    .canonicalize()
-                    .map(|path| policy.first_name(&path))
-                    .as_deref()
-                    .ok()
-                    != Some(root)
-            })
-            || configured(policy, common, "config.worktree")?.is_some_and(|path| path != root)
-        {
-            return Err(GitElsewhere);
-        }
-    }
     Ok(())
 }
 
@@ -245,7 +232,19 @@ fn linked(policy: &Policy, root: &Path, admin: &Path, common: &Path) -> Result<(
         .is_none_or(|parent| parent != common.join("worktrees"))
         || pointer(policy, &admin.join("commondir"), false)? != common
         || reverse(policy, admin)? != root
-        || configured(policy, admin, "config.worktree")?.is_some_and(|path| path != root)
+        || (policy.in_area(root)
+            && policy.in_area(common)
+            && setting_at(&admin.join("config.worktree"), "core", "worktree")?.is_some_and(
+                |path| {
+                    admin
+                        .join(path)
+                        .canonicalize()
+                        .map(|path| policy.first_name(&path))
+                        .as_deref()
+                        .ok()
+                        != Some(root)
+                },
+            ))
     {
         return Err(GitElsewhere);
     }
@@ -266,13 +265,14 @@ fn module_parent(policy: &Policy, root: &Path, dir: &Path) -> Result<PathBuf, Wh
     } else {
         marker
     };
-    if !dir.starts_with(storage.join("modules"))
-        || configured(policy, dir, "config")?.as_deref() != Some(root)
-        || configured(policy, dir, "config.worktree")?.is_some_and(|path| path != root)
-    {
+    if !dir.starts_with(storage.join("modules")) {
         return Err(GitElsewhere);
     }
     owner(&[dir])?;
+    let config = external_config(root, dir, dir).map_err(|_| GitElsewhere)?;
+    if config.bare || worktree(policy, &config, dir)?.as_deref() != Some(root) {
+        return Err(GitElsewhere);
+    }
     Ok(project.to_owned())
 }
 
@@ -281,13 +281,16 @@ pub(super) fn check_layout(
     dir: &Path,
     common: &Path,
     policy: &Policy,
+    config: &ExternalConfig,
 ) -> Result<(), Why> {
+    if worktree(policy, config, dir)?.is_some_and(|path| path != root) {
+        return Err(GitElsewhere);
+    }
     if dir != common {
         linked(policy, root, dir, common)?;
-        let (bare, worktree) = core_layout(common)?;
-        if bare {
+        if config.bare {
             eligible(common, policy)?;
-            if worktree.is_some() {
+            if config.worktree.is_some() {
                 return Err(GitElsewhere);
             }
             Ok(())
@@ -295,6 +298,9 @@ pub(super) fn check_layout(
             check_common(common.parent().ok_or(GitElsewhere)?, common, policy)
         }
     } else if dir == root.join(".git") {
+        if config.bare {
+            return Err(GitElsewhere);
+        }
         check_common(root, common, policy)
     } else {
         let parent = module_parent(policy, root, dir)?;
@@ -370,7 +376,14 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
             if policy.private_folder(&common) {
                 return Err(GitElsewhere);
             }
-            if bare_storage(&common)? {
+            let bare = if listed && policy.in_area(&common) {
+                bare_storage(&common)?
+            } else {
+                external_config(&top, &dir, &common)
+                    .map_err(|_| GitElsewhere)?
+                    .bare
+            };
+            if bare {
                 eligible(&common, policy)?;
                 project.bare = Some(common);
                 break top.clone();

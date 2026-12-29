@@ -922,3 +922,114 @@ fn pane_authority_resolves_storage_aliases_before_checking_the_home_root() {
     let result = work(&f, &pane, true);
     assert_eq!(result["blocked"][0]["why"], "too_wide", "{result}");
 }
+#[test]
+fn pane_authority_uses_git_for_bare_and_included_layout_settings() {
+    let _lock = test_lock();
+    let f = server();
+    for (i, config) in [
+        "[core] bare = true\n",
+        "[include]\npath = layout\n",
+        "[includeIf \"gitdir:**/worktrees/*\"]\npath = layout\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let source = external(&f, &format!("src{i}"));
+        let outer = source.with_file_name(format!("parent{i}"));
+        fs::create_dir(&outer).unwrap();
+        let storage = outer.join(".git");
+        git(
+            &source,
+            &["clone", "--bare", ".", storage.to_str().unwrap()],
+        );
+        let active = outer.join("active");
+        git(
+            &storage,
+            &["worktree", "add", "-qb", "topic", active.to_str().unwrap()],
+        );
+        fs::write(storage.join("layout"), "[core]\n bare = true\n").unwrap();
+        fs::write(storage.join("config"), config).unwrap();
+        assert_eq!(
+            git(&active, &["config", "--includes", "--get", "core.bare"]).trim(),
+            "true"
+        );
+        fs::write(outer.join("sibling.txt"), "sibling").unwrap();
+        let pane = f.pane_at(&active);
+        f.print(&pane, "../sibling.txt\nbase.txt\nrows ready\n");
+        let found = marks(&f, &pane);
+        assert_eq!(found.as_array().unwrap().len(), 1, "{i} {found}");
+        assert_eq!(found[0]["parts"][0]["text"], "base.txt");
+    }
+}
+
+#[test]
+fn pane_authority_rechecks_included_worktree_settings() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "work");
+    let other = external(&f, "other");
+    let include = other.join("layout");
+    fs::write(&include, format!("[core] worktree = {}\n", root.display())).unwrap();
+    git(
+        &root,
+        &["config", "include.path", include.to_str().unwrap()],
+    );
+    let pane = f.pane_at(&root);
+    name_files(&f, &pane, &["base.txt".to_owned()]);
+    let file = id(&f, &pane, "base.txt");
+    assert!(opened(&f, &pane, &file)["result"].is_object());
+    fs::write(&include, format!("[core] worktree = {}\n", other.display())).unwrap();
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+    assert_blocked(&f, &root, "git_elsewhere");
+    fs::remove_file(&include).unwrap();
+    git(&root, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(
+        root.join(".git/config.worktree"),
+        format!("[core] worktree = {}\n", other.display()),
+    )
+    .unwrap();
+    assert_blocked(&f, &root, "git_elsewhere");
+}
+
+#[test]
+fn pane_authority_disables_external_git_filters_including_includes() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "filtered");
+    let config = root.with_file_name("drivers");
+    let witness = root.join(".git/converted");
+    fs::write(root.join(".gitattributes"), "*.txt filter=copy.test\n").unwrap();
+    fs::write(root.join("base.txt"), "more lines\n").unwrap();
+    fs::write(
+        &config,
+        "[filter \"copy.test\"]\n clean = echo used >> .git/converted && cat\n smudge = echo used >> .git/converted && cat\n required = true\n",
+    )
+    .unwrap();
+    git(&root, &["config", "include.path", config.to_str().unwrap()]);
+    git(&root, &["cat-file", "--filters", "HEAD:base.txt"]);
+    assert!(witness.exists());
+    fs::remove_file(&witness).unwrap();
+    git(&root, &["status", "--porcelain"]);
+    assert!(witness.exists());
+    fs::remove_file(&witness).unwrap();
+    let pane = f.pane_at(&root);
+    let report = listed(&f, &pane);
+    let row = file(&report, "base.txt");
+    assert!(row["hash"].is_string(), "{report}");
+    assert!(open(&f, &pane, &row["id"])["result"]["patch"].is_string());
+    assert!(!witness.exists(), "filter ran during the lane read");
+    fs::write(&config,"[filter \"copy.test\"]\n process = echo used >> .git/converted && false\n required = true\n").unwrap();
+    fs::write(root.join("base.txt"), "different file contents\n").unwrap();
+    let _ = git_command(&root)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(witness.exists());
+    fs::remove_file(&witness).unwrap();
+    let changed = work(&f, &pane, false);
+    assert!(
+        changed["total"].as_u64().is_some_and(|n| n > 0),
+        "{changed}"
+    );
+    assert!(!witness.exists());
+}
