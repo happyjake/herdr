@@ -160,7 +160,7 @@ pub(super) fn lookup(
         );
         match answer {
             Some(Probe::Ready(answer)) => return Some(answer),
-            Some(Probe::Retry) if local.is_none() && Instant::now() < deadline => continue,
+            Some(Probe::Retry) if Instant::now() < deadline => continue,
             _ => return local.map(|old| Arc::new(Folder::checked(path, old))),
         }
     }

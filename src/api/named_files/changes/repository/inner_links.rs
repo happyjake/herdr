@@ -99,22 +99,62 @@ fn links(path: &Path, stamp: Facts) -> Result<Links, Why> {
         return Ok(names.clone());
     }
     let dir = CheckedDirectory::open(path)?;
-    let mut names = Vec::new();
-    for name in dir.names()? {
-        if dir.entry(&name)? == DirectoryEntry::Link {
-            names.push(name);
+    // Git creates and renames lock files during a commit. Take a complete
+    // snapshot of the same directory, never a mixture of two versions.
+    for _ in 0..3 {
+        let current = dir.stamp()?;
+        if current.identity != stamp.identity {
+            return Err(GitElsewhere);
         }
-    }
-    if dir.stamp()? != stamp || named_file::directory_facts(path)? != stamp {
-        return Err(GitElsewhere);
-    }
-    let names: Links = names.into();
-    if names.len() <= 64 {
-        let mut cache = cache();
-        if cache.len() >= 512 {
-            cache.clear();
+        let mut names = Vec::new();
+        let mut vanished = false;
+        for name in dir.names()? {
+            match dir.entry(&name) {
+                Ok(DirectoryEntry::Link) => names.push(name),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    vanished = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        cache.insert(path.to_owned(), (stamp, names.clone()));
+        if vanished || dir.stamp()? != current || named_file::directory_facts(path)? != current {
+            continue;
+        }
+        let names: Links = names.into();
+        if names.len() <= 64 {
+            let mut cache = cache();
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(path.to_owned(), (current, names.clone()));
+        }
+        return Ok(names);
     }
-    Ok(names)
+    Err(GitElsewhere)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_commit_between_stat_and_scan_still_checks_the_current_links() {
+        let mut nonce = [0; 8];
+        getrandom::fill(&mut nonce).unwrap();
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("metadata-{:016x}", u64::from_ne_bytes(nonce)));
+        fs::create_dir(&dir).unwrap();
+        let stamp = named_file::directory_facts(&dir).unwrap();
+        fs::write(dir.join("index.lock"), "").unwrap();
+        symlink("HEAD", dir.join("alias")).unwrap();
+        let names = links(&dir, stamp);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(&*names.unwrap(), &[OsString::from("alias")]);
+    }
 }
