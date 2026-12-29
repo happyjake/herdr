@@ -3267,6 +3267,17 @@ mod tests {
     }
 
     #[test]
+    fn pane_url_omits_the_closing_angle_bracket() {
+        let mut terminal = crate::ghostty::Terminal::new(60, 3, 1024).unwrap();
+        terminal.write(b"Open <https://example.com/activate> now");
+        let target = terminal.viewport_link_target(10, 0).unwrap().unwrap();
+        assert_eq!(
+            url_from_link_target(target).as_deref(),
+            Some("https://example.com/activate")
+        );
+    }
+
+    #[test]
     fn apply_workspace_git_statuses_updates_matching_workspace() {
         let mut state = app_with_workspaces(&["one", "two"]);
         let first_id = state.workspaces[0].id.clone();

@@ -4243,6 +4243,22 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
+    fn pane_strip_ansi_removes_c1_strings_and_escape_intermediates() {
+        let text = concat!(
+            "start",
+            "\u{009b}31m",
+            " red",
+            "\u{009b}0m",
+            "\u{009d}title\u{009c}",
+            "\u{001b}Pdiscard\u{001b}\\",
+            "\u{001b}_discard\u{001b}\\",
+            "\u{001b}(B",
+            " plain",
+        );
+        assert_eq!(strip_ansi(text), "start red plain");
+    }
+
+    #[test]
     fn plain_page_keys_host_scroll_for_shell_like_decckm_with_bracketed_paste() {
         assert!(InputState {
             alternate_screen: false,
