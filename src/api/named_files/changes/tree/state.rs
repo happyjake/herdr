@@ -12,7 +12,7 @@ use crate::api::schema::{ChangeCheckout, FileCheckout, FlatFile, NamedFileMark};
 
 use super::super::super::{ConfirmedMark, NamedAt};
 use super::super::{checkout::Answer, checkouts::NamedReach, Lane, ListedFile};
-use super::{flat::FlatLists, DiskLevel};
+use super::{flat::FlatLists, DiskLevel, FlatRoot};
 
 const NAMED_LIMIT: usize = 512;
 const JOB_LIMIT: usize = 16;
@@ -334,17 +334,20 @@ impl TreeState {
         state.scoped_headers.retain(forget);
     }
 
-    pub(in crate::api::named_files) fn flat_file(&self, id: &str) -> Option<(ListedFile, PathBuf)> {
-        let State { flats, names, .. } = &mut *self.lock();
-        let (folder_id, path) = flats.file(id)?;
-        let folder = &names.get(folder_id)?.file;
+    pub(in crate::api::named_files) fn flat_file(
+        &self,
+        id: &str,
+    ) -> Option<(ListedFile, FlatRoot)> {
+        let mut state = self.lock();
+        let (source, path) = state.flats.file(id)?;
+        let folder = &source.folder;
         let relative = path.strip_prefix(&folder.canonical).ok()?;
         Some((
             ListedFile {
                 canonical: path.to_owned(),
                 spelling: folder.spelling.join(relative),
             },
-            folder.canonical.clone(),
+            source.clone(),
         ))
     }
 }
@@ -475,6 +478,7 @@ impl State {
 }
 
 pub(super) struct LevelKey {
+    pub(super) all_files: bool,
     pub(super) answer: Weak<Answer>,
     pub(super) folder: PathBuf,
     pub(super) generation: u64,
@@ -485,6 +489,7 @@ pub(super) struct LevelKey {
 impl LevelKey {
     fn same(&self, other: &Self) -> bool {
         self.generation == other.generation
+            && self.all_files == other.all_files
             && self.directory == other.directory
             && self.spelling == other.spelling
             && self.answer.ptr_eq(&other.answer)

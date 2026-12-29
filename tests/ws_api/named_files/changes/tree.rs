@@ -790,3 +790,12 @@ fn tree_slice_and_work_search_reuse_each_others_tracked_paths() {
         );
     }
 }
+
+#[path = "tree/all_files.rs"]
+mod all_files;
+
+#[path = "tree/live_folder.rs"]
+mod live_folder;
+
+#[path = "tree/readers.rs"]
+mod readers;

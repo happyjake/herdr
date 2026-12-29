@@ -77,7 +77,7 @@ pub(crate) fn capability() -> NamedFilesCapability {
         file_search: cfg!(unix),
         checkouts: cfg!(unix),
         work: cfg!(unix),
-        reach: cfg!(unix),
+        reach: false,
         work_search: cfg!(unix),
         named_commits: cfg!(unix),
         prompt_pictures: cfg!(unix),
@@ -402,12 +402,21 @@ impl Listing {
         });
         let roots = table.tree.relative_roots(policy.generation);
         let Clock(now) = self.clock;
+        // A repository can appear under a flat folder without a change to
+        // the live folder itself. Keep its candidate answers request-local.
+        let local;
+        let cache = if policy.policy.flat.is_some() {
+            local = Mutex::new(DiskAnswers::default());
+            &local
+        } else {
+            &policy.answers
+        };
         let mut answers = None;
         let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
                 let started = now();
                 let folders = Arc::new(context.reach.folders());
-                let mut read = ReadAnswers::new(&policy.answers, folders);
+                let mut read = ReadAnswers::new(cache, folders);
                 read.budget.spent = now().saturating_duration_since(started);
                 read.include_folders = named_folders;
                 read
@@ -986,7 +995,7 @@ enum FileScope {
     WrittenOutside,
     PromptPicture(Arc<prompt_pictures::Found>),
     Checkout,
-    Flat(PathBuf),
+    Flat(changes::FlatRoot),
 }
 
 impl FileLookup {

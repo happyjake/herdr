@@ -55,6 +55,7 @@ pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
     reached: Vec<PathBuf>,
+    pub(super) flat: Option<PathBuf>,
     git_storage: Vec<PathBuf>,
     withheld: Vec<PathBuf>,
     protected: Vec<Vec<String>>,
@@ -63,7 +64,15 @@ pub(crate) struct Policy {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub(super) enum AreaRoot {
+    Home,
+    Temp,
+    Listed,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Root {
+    kind: AreaRoot,
     lexical: PathBuf,
     canonical: Option<PathBuf>,
 }
@@ -87,6 +96,7 @@ impl PartialEq for Policy {
             && self.home == other.home
             && self.roots == other.roots
             && self.reached == other.reached
+            && self.flat == other.flat
             && self.git_storage == other.git_storage
             && self.withheld == other.withheld
             && self.protected == other.protected
@@ -95,10 +105,11 @@ impl PartialEq for Policy {
 }
 
 impl Root {
-    fn new(spelling: PathBuf) -> Self {
+    fn new(spelling: PathBuf, kind: AreaRoot) -> Self {
         let path = PathSpelling::new(&spelling);
         let canonical = path.canonical().ok().filter(|root| root.is_dir());
         Self {
+            kind,
             lexical: path.lexical,
             canonical,
         }
@@ -205,19 +216,21 @@ impl Policy {
         protected: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
         let home = home.filter(|path| path.is_absolute());
-        let home_root = home.clone().map(Root::new);
+        let home_root = home.clone().map(|root| Root::new(root, AreaRoot::Home));
         let roots = home_root
             .into_iter()
             .chain(
                 temp_roots
                     .into_iter()
-                    .chain(
-                        extra_roots
-                            .iter()
-                            .filter_map(|root| expand(root, home.as_deref())),
-                    )
                     .filter(|root| root.is_absolute())
-                    .map(Root::new),
+                    .map(|root| Root::new(root, AreaRoot::Temp)),
+            )
+            .chain(
+                extra_roots
+                    .iter()
+                    .filter_map(|root| expand(root, home.as_deref()))
+                    .filter(|root| root.is_absolute())
+                    .map(|root| Root::new(root, AreaRoot::Listed)),
             )
             .collect();
         let protected = protected
@@ -230,6 +243,7 @@ impl Policy {
             home,
             roots,
             reached: Vec::new(),
+            flat: None,
             git_storage: Vec::new(),
             withheld: Vec::new(),
             protected,
@@ -373,6 +387,7 @@ impl Policy {
         }
         if kind.is_dir()
             && self.may_name_folder(&resolved.canonical)
+            && self.flat_path_allowed(&resolved.canonical, true)
             && self.allows_folder(&resolved.canonical, spelling)
         {
             return Ok((
@@ -386,13 +401,15 @@ impl Policy {
         Err(Refusal::Refused)
     }
 
+    pub(super) fn area_root(&self, canonical: &Path) -> Option<&AreaRoot> {
+        self.roots
+            .iter()
+            .find(|root| root.forms().any(|path| canonical == path))
+            .map(|root| &root.kind)
+    }
+
     fn may_name_folder(&self, canonical: &Path) -> bool {
-        canonical.parent().is_some()
-            && !self
-                .roots
-                .iter()
-                .flat_map(Root::forms)
-                .any(|root| canonical == root)
+        canonical.parent().is_some() && self.area_root(canonical).is_none()
     }
 
     pub(super) fn named_folder(&self, file: &ListedFile) -> Result<PathBuf, Refusal> {
@@ -449,7 +466,10 @@ impl Policy {
     }
 
     pub(super) fn judge_open_exact(&self, path: &Path) -> Result<JudgedFile, RejectedPath> {
-        if !self.allows_spelling(path) || !self.allows_canonical(path) {
+        if !self.allows_spelling(path)
+            || !self.allows_canonical(path)
+            || !self.flat_path_allowed(path, false)
+        {
             return Err(RejectedPath {
                 reason: Refusal::Refused,
                 canonical: None,
@@ -471,7 +491,8 @@ impl Policy {
             Ok(judged) => Ok(Some(judged)),
             Err(rejected)
                 if matches!(rejected.reason, Refusal::Gone)
-                    && crate::platform::named_file::is_missing_without_links(spelling) =>
+                    && crate::platform::named_file::is_missing_without_links(spelling)
+                    && self.flat_path_allowed(spelling, false) =>
             {
                 Ok(None)
             }
@@ -483,6 +504,7 @@ impl Policy {
     pub(super) fn canonical_missing_file(&self, spelling: &Path) -> Option<PathBuf> {
         let canonical = canonical_missing_path(spelling)?;
         (self.allows_canonical(&canonical)
+            && self.flat_path_allowed(&canonical, false)
             && crate::platform::named_file::is_missing_without_links(&canonical))
         .then_some(canonical)
     }
@@ -557,9 +579,13 @@ impl Policy {
     }
 
     pub(super) fn judge_place(&self, spelling: &Path) -> Result<PathBuf, Refusal> {
-        self.resolve_absolute(spelling, ContentRule::Ending)
-            .map(|place| place.canonical)
-            .map_err(|rejected| rejected.reason)
+        let place = self
+            .resolve_absolute(spelling, ContentRule::Ending)
+            .map_err(|rejected| rejected.reason)?;
+        if self.flat_only(&place.canonical) {
+            return Err(Refusal::Refused);
+        }
+        Ok(place.canonical)
     }
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
@@ -579,6 +605,7 @@ impl Policy {
                 .iter()
                 .flat_map(Root::forms)
                 .chain(self.reached.iter().map(PathBuf::as_path))
+                .chain(self.flat.as_deref())
                 .any(|root| ascii_prefix(lexical, root))
             && !self.withheld.iter().any(|root| lexical.starts_with(root))
     }
@@ -620,11 +647,35 @@ impl Policy {
     }
 
     fn allows_canonical_file(&self, canonical: &Path, rule: ContentRule) -> bool {
-        self.holds_canonical(canonical) && !self.is_secret_file(canonical, rule)
+        self.holds_canonical(canonical)
+            && !self.is_secret_file(canonical, rule)
+            && self.flat_path_allowed(canonical, false)
+    }
+
+    // Only a checkout or a configured root can authorize Git storage.
+    // A live flat folder ends at each nested repository. Recheck markers
+    // on individual names and ids, even when the file predates the repo.
+    pub(super) fn flat_only(&self, path: &Path) -> bool {
+        self.flat
+            .as_ref()
+            .is_some_and(|folder| path.starts_with(folder))
+            && !self.in_area(path)
+            && !self.reached.iter().any(|root| path.starts_with(root))
+    }
+
+    fn flat_path_allowed(&self, path: &Path, folder: bool) -> bool {
+        !self.flat_only(path)
+            || (if folder { Some(path) } else { path.parent() })
+                .is_some_and(super::changes::outside_repositories)
     }
 
     fn holds_canonical(&self, canonical: &Path) -> bool {
-        (self.in_area(canonical) || self.reached.iter().any(|root| canonical.starts_with(root)))
+        (self.in_area(canonical)
+            || self
+                .reached
+                .iter()
+                .chain(&self.flat)
+                .any(|root| canonical.starts_with(root)))
             && !self.withheld.iter().any(|root| canonical.starts_with(root))
     }
 
@@ -648,7 +699,7 @@ impl Policy {
         self.is_secret_kind(path, true)
     }
 
-    fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
+    pub(super) fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
         self.is_secret_shape(path, file, ContentRule::Ending)
     }
 

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::super::Lane;
 use super::state::{Finished, Job};
-use super::FlatListing;
+use super::{FlatListing, FlatRoot};
 
 const FRESH_FOR: Duration = Duration::from_secs(10);
 const RETAINED_LISTS: usize = 8;
@@ -67,12 +67,28 @@ impl FlatLists {
         self.fresh(folder, generation).map(Ok)
     }
 
-    pub(super) fn file(&mut self, id: &str) -> Option<(&str, &Path)> {
+    pub(super) fn file(&mut self, id: &str) -> Option<(&FlatRoot, &Path)> {
         self.collect();
         self.listed.iter().find_map(|listed| {
             let path = listed.listing.paths.get(id)?;
-            Some((listed.folder.as_str(), path.as_path()))
+            Some((&listed.listing.root, path.as_path()))
         })
+    }
+
+    pub(super) fn cached(&mut self, folder: &str, generation: u64) -> Option<Arc<FlatListing>> {
+        self.collect();
+        self.fresh(folder, generation).map(|(_, list)| list)
+    }
+
+    pub(super) fn expire(&mut self, list: &Arc<FlatListing>) {
+        if let Some(held) = self
+            .listed
+            .iter_mut()
+            .find(|held| Arc::ptr_eq(&held.listing, list))
+        {
+            // Retain ids for unchanged paths until the replacement arrives.
+            held.generation = 0;
+        }
     }
 
     pub(super) fn drop_folder(&mut self, folder: &str) {

@@ -5359,6 +5359,10 @@
         "PaneTreeParams": {
           "additionalProperties": false,
           "properties": {
+            "all_files": {
+              "description": "Include untracked and ignored entries in a checkout level.",
+              "type": "boolean"
+            },
             "checkout_id": {
               "type": [
                 "string",
@@ -16942,6 +16946,17 @@
               },
               "type": "array"
             },
+            "folder": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WorkFolder"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The pane's working folder when it sits outside any checkout."
+            },
             "hidden": {
               "format": "uint",
               "minimum": 0,
@@ -16955,6 +16970,13 @@
               "minimum": 0,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "named": {
+              "description": "Whether Named has a file other than a session record, when known.",
+              "type": [
+                "boolean",
                 "null"
               ]
             },
@@ -22263,6 +22285,9 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "untracked": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -22293,6 +22318,9 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "untracked": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -22307,7 +22335,7 @@
         "TreeFolder": {
           "properties": {
             "id": {
-              "description": "Omitted at the checkout root, including when opened by a Named folder id.",
+              "description": "Omitted at the checkout root and for a pane's own flat listing.",
               "type": [
                 "string",
                 "null"
@@ -22420,6 +22448,28 @@
             "name",
             "on_default",
             "repo"
+          ],
+          "type": "object"
+        },
+        "WorkFolder": {
+          "properties": {
+            "closed": {
+              "description": "Why the server cannot list this working folder. Omitted when it can.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "path"
           ],
           "type": "object"
         },

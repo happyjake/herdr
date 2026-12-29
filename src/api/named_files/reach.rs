@@ -68,8 +68,9 @@ impl PaneReach {
         }
     }
 
-    fn folder_root(&self, _policy: &Policy) -> Option<PathBuf> {
-        None
+    fn folder_root(&self, policy: &Policy) -> Option<PathBuf> {
+        let folder = self.canonical_folder()?;
+        super::changes::admits_folder(folder, policy).then(|| folder.to_owned())
     }
 
     pub(super) fn listing(&self, base: &Arc<Listing>, table: &PaneFiles) -> Arc<Listing> {
@@ -110,10 +111,10 @@ impl PaneReach {
                     Err(error) => error.kind() != std::io::ErrorKind::NotFound,
                 }
             }) else {
-                return;
+                return false;
             };
             if folder.starts_with(root.join(".git")) {
-                return;
+                return true;
             }
             let answer = seen
                 .entry(root.to_owned())
@@ -125,19 +126,19 @@ impl PaneReach {
                 }
                 Err(why) => grants.block(policy, root, *why, member),
             }
+            true
         };
         // The initial folder can resolve a relative name inside the server
         // area, but cannot grant access if the live probe has failed.
-        if let Some(folder) = self.live_folder().and_then(|_| self.canonical_folder()) {
-            add(folder, None);
-        }
+        let own = self.live_folder().and_then(|_| self.canonical_folder());
+        let inside = own.is_some_and(|folder| add(folder, None));
         for pane in &self.family {
             if let Some(folder) = pane.live_folder() {
                 add(folder, Some(&pane.pane));
             }
         }
-        if self.live_folder().is_some() {
-            grants.roots.extend(self.folder_root(policy));
+        if own.is_some() && !inside {
+            grants.flat = self.folder_root(policy);
         }
         // Disk answers and Git jobs are shared only under the same policy.
         let mut cached = table.scoped.lock().unwrap_or_else(PoisonError::into_inner);
@@ -145,6 +146,7 @@ impl PaneReach {
         // move removes the last extra root and restores the server area.
         if cached.is_none()
             && grants.roots.is_empty()
+            && grants.flat.is_none()
             && grants.storage.is_empty()
             && grants.blocked.is_empty()
         {
@@ -162,6 +164,7 @@ impl PaneReach {
             ..Listing::default()
         });
         let mut policy = policy.with_roots(&grants.roots.iter().cloned().collect::<Vec<_>>());
+        policy.flat = grants.flat.clone();
         policy.add_git_storage(grants.storage.iter().cloned());
         policy.withhold(grants.denied.clone());
         listing.policy.publish(policy);
@@ -176,6 +179,7 @@ impl PaneReach {
 
 #[derive(Default, PartialEq, Eq)]
 struct Grants {
+    flat: Option<PathBuf>,
     roots: BTreeSet<PathBuf>,
     storage: BTreeSet<PathBuf>,
     denied: Vec<PathBuf>,

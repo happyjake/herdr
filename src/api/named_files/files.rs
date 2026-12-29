@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{Arc, OnceLock, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -147,6 +149,48 @@ fn describe_files(
 }
 
 impl PaneFiles {
+    /// Use the same window as pane.files without probing the disk on every poll.
+    pub(super) fn has_named_row(
+        &self,
+        written: &View,
+        policy: &Policy,
+        changed: Option<&HashMap<u64, Option<PathBuf>>>,
+    ) -> Option<bool> {
+        let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if table.by_id.is_empty() {
+            return Some(false);
+        }
+        if written.status() == Some(WrittenState::Reading) {
+            return None;
+        }
+        let mut unknown = false;
+        let found = table
+            .oldest_first
+            .iter()
+            .rev()
+            .take(MAX_FILES)
+            .filter_map(|id| table.by_id.get(id))
+            .any(|entry| {
+                let path = match changed.and_then(|rows| rows.get(&entry.seq)) {
+                    Some(None) => return false,
+                    Some(Some(path)) => path,
+                    None => &entry.file.canonical,
+                };
+                // A file from a previous checkout can now lie below a
+                // flat root. Wait for the background walk to check it.
+                if changed.is_none() && policy.flat_only(path) {
+                    unknown = true;
+                    return false;
+                }
+                !written.record(path)
+                    && policy.allows_canonical(path)
+                    && policy.allows_spelling(&entry.file.spelling)
+                    && (entry.file.spelling == entry.original.spelling
+                        || policy.allows_spelling(&entry.original.spelling))
+            });
+        (found || !unknown).then_some(found)
+    }
+
     fn newest_files(&self) -> (Vec<(String, IdEntry)>, usize) {
         let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         // Copy only the requested window, then release the table before disk work.

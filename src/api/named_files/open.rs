@@ -685,7 +685,12 @@ impl OpenState {
         trace: &mut OpenFacts,
     ) -> Result<JudgedFile, Failure> {
         if let super::FileScope::Flat(folder) = &listed.scope {
-            if !super::changes::flat_file_allowed(policy, folder, &listed.file) {
+            if !super::changes::flat_file_allowed(
+                policy,
+                folder,
+                listed.context.as_ref(),
+                &listed.file,
+            ) {
                 return Err(Failure::Refused);
             }
         }

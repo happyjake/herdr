@@ -21,7 +21,7 @@ fn named_file_preview_capabilities_include_the_probe_and_byte_places() {
         pong["result"]["capabilities"]["named_files"],
         json!({
             "chunk_bytes":783360,"max_bytes":67108864,"preview":2,"ticket_ttl_ms":600000,
-            "files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"reach":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true,"info_tree_text":true,
+            "files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true,"info_tree_text":true,
             "entries":{"folder":500,"max_bytes":33554432,"depth":3}
         })
     );

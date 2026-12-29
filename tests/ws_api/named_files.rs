@@ -825,7 +825,7 @@ fn named_files_capability_and_listing_follow_live_config() {
         json!({"pane_id":pane,"source":"recent","named_files":true,"lines":12}),
     );
     let limits = json!({
-        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"reach":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
+        "chunk_bytes":783360,"max_bytes":67108864,"files":true,"changes":true,"change_marks":true,"file_search":true,"checkouts":true,"work":true,"work_search":true,"named_commits":true,"prompt_pictures":true,"written":true,"tree":true,"history":true,"find_name":true,"preview":2,
         "ticket_ttl_ms":600000,"stat":true,"byte_places":true,"file_links":true,"bytes":65536,"info":true,"info_tree_text":true,
         "entries":{"folder":500,"max_bytes":33554432,"depth":3}
     });

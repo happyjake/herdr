@@ -1,4 +1,6 @@
 mod flat;
+mod level;
+pub(in crate::api::named_files) mod live;
 mod state;
 
 use std::collections::{HashMap, HashSet};
@@ -143,8 +145,15 @@ const FLAT_LIMIT: usize = 200;
 const WALK_LIMIT: usize = 5_000;
 const WALK_DEPTH: usize = 8;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::api::named_files) struct FlatRoot {
+    folder: Arc<ListedFile>,
+    live: bool,
+}
+
 #[derive(Clone)]
 struct FlatListing {
+    root: FlatRoot,
     files: Vec<crate::api::schema::FlatFile>,
     paths: HashMap<String, PathBuf>,
     total: usize,
@@ -152,8 +161,14 @@ struct FlatListing {
     truncated: bool,
 }
 
+struct Child {
+    name: PathBuf,
+    folder: bool,
+    untracked: bool,
+}
+
 struct DiskLevel {
-    entries: Vec<(PathBuf, bool)>,
+    entries: Vec<Child>,
     total: usize,
     hidden: usize,
     truncated: bool,
@@ -169,10 +184,14 @@ struct Selected {
 
 enum Location {
     Checkout(Box<CheckoutTarget>),
-    Flat {
-        named: Arc<ListedFile>,
-        folder: TreeFolder,
-    },
+    Flat { root: FlatRoot, folder: TreeFolder },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderSource {
+    RootOrNamed,
+    Tracked,
+    Untracked,
 }
 
 struct CheckoutTarget {
@@ -180,7 +199,8 @@ struct CheckoutTarget {
     folder: TreeFolder,
     relative: PathBuf,
     spelling: Option<PathBuf>,
-    tracked_id: bool,
+    all_files: bool,
+    source: FolderSource,
     directory: Facts,
     known: Option<ChangeCheckout>,
     submission: Option<Submission>,
@@ -222,7 +242,8 @@ fn prepare(
         .ok_or(PrepareError::Error("pane_not_found"))?;
     let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
     let rules = &policy.policy;
-    let mut tracked_id = false;
+    let mut source = FolderSource::RootOrNamed;
+    let all_files = params.all_files;
     let mut spelling = None;
     let mut named_witness = None;
     let (repo, relative) = if let Some(id) = &params.folder_id {
@@ -240,7 +261,10 @@ fn prepare(
                                 id: params.folder_id,
                                 path: rules.display_spelling(&named.spelling),
                             },
-                            named,
+                            root: FlatRoot {
+                                folder: named,
+                                live: false,
+                            },
                         },
                         table,
                         policy,
@@ -262,14 +286,18 @@ fn prepare(
             }
             (repo, relative)
         } else {
-            let path = table
+            let (path, untracked) = table
                 .changed_ids
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .folder(id)
                 .ok_or(PrepareError::Error("folder_unknown"))?;
             let repo = reached(&table, &context, &path.checkout, rules)?;
-            tracked_id = true;
+            source = if untracked {
+                FolderSource::Untracked
+            } else {
+                FolderSource::Tracked
+            };
             spelling = path.spelling;
             (repo, path.path)
         }
@@ -287,7 +315,41 @@ fn prepare(
             }
             repo
         } else {
-            chosen_checkout(&context, &table, None, rules)?.0
+            match chosen_checkout(&context, &table, None, rules) {
+                Ok((repo, _)) => repo,
+                Err(error @ PrepareError::NoCheckout(_)) => {
+                    if listing.blocked.iter().any(|row| row.own) {
+                        return Err(error);
+                    }
+                    let Some(path) = context.working_folder() else {
+                        return Err(error);
+                    };
+                    let Some(description) = live::describe(&path, rules) else {
+                        return Err(error);
+                    };
+                    if description.closed.is_some() {
+                        return Err(PrepareError::NoCheckout(ChangeListReason::NoCheckout));
+                    }
+                    return Ok(Selected {
+                        location: Location::Flat {
+                            root: FlatRoot {
+                                folder: Arc::new(ListedFile {
+                                    spelling: path.clone(),
+                                    canonical: path,
+                                }),
+                                live: true,
+                            },
+                            folder: TreeFolder {
+                                id: None,
+                                path: description.path,
+                            },
+                        },
+                        table,
+                        policy,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         };
         (repo, PathBuf::new())
     };
@@ -339,7 +401,8 @@ fn prepare(
             folder,
             relative,
             spelling,
-            tracked_id,
+            all_files,
+            source,
             directory,
             known,
             submission,
@@ -373,7 +436,27 @@ pub(in crate::api) fn handle_tree(
         move || {
             let context = lookup_pane(request_id, params.pane_id.clone(), &api_tx)?;
             let listing = context.listing(&listing);
-            prepare(context, &shared, listing.clone(), params).map(|selected| (listing, selected))
+            let selected = prepare(context, &shared, listing.clone(), params)?;
+            if let Location::Flat { root, folder } = &selected.location {
+                let key = folder
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| checkout_id(&root.folder.canonical));
+                let cached = selected
+                    .table
+                    .tree
+                    .lock()
+                    .flats
+                    .cached(&key, selected.policy.generation);
+                if let Some(list) = cached {
+                    // Probe a cached page on the resolver lane, outside the
+                    // table lock. A folder may now contain its own checkout.
+                    if !list.still_flat() {
+                        selected.table.tree.lock().flats.expire(&list);
+                    }
+                }
+            }
+            Ok((listing, selected))
         }
     };
     let selected = shared
@@ -409,7 +492,8 @@ pub(in crate::api) fn handle_tree(
                 folder,
                 relative,
                 spelling,
-                tracked_id,
+                all_files,
+                source,
                 directory,
                 known,
                 submission,
@@ -423,7 +507,8 @@ pub(in crate::api) fn handle_tree(
                 folder,
                 relative,
                 spelling,
-                tracked_id,
+                all_files,
+                source,
                 directory,
                 own,
                 grant,
@@ -437,8 +522,8 @@ pub(in crate::api) fn handle_tree(
             };
             query.render(result, submission)
         }
-        Location::Flat { named, folder } => {
-            render_flat(result, named, folder, &table, &policy, shared, deadline)
+        Location::Flat { root, folder } => {
+            render_flat(result, root, folder, &table, &policy, shared, deadline)
         }
     };
     if table.is_retired() {
@@ -496,7 +581,8 @@ struct CheckoutLevel<'a> {
     folder: TreeFolder,
     relative: PathBuf,
     spelling: Option<PathBuf>,
-    tracked_id: bool,
+    all_files: bool,
+    source: FolderSource,
     directory: Facts,
     own: bool,
     judged_at: Instant,
@@ -550,29 +636,37 @@ impl CheckoutLevel<'_> {
             deadline: self.deadline,
             cancelled: &|| false,
         };
-        let allowed = index::verdicts(
-            &ready.answer,
-            &self.repo.root,
-            self.policy,
-            move || snapshot.current_under(&shared.current()),
-            hold,
-        );
-        let allowed = match allowed {
-            Ok(allowed) => allowed,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                ) =>
-            {
-                return Ok(result)
-            }
-            Err(_) => {
-                result.reason = Some(ChangeListReason::GitFailed);
-                return Ok(settle(result));
-            }
+        let all_files = self.all_files
+            || (self.source == FolderSource::Untracked && !index.tracks_folder(&self.relative));
+        let allowed = if all_files {
+            None
+        } else {
+            let allowed = index::verdicts(
+                &ready.answer,
+                &self.repo.root,
+                self.policy,
+                move || snapshot.current_under(&shared.current()),
+                hold,
+            );
+            let allowed = match allowed {
+                Ok(allowed) => allowed,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(result)
+                }
+                Err(_) => {
+                    result.reason = Some(ChangeListReason::GitFailed);
+                    return Ok(settle(result));
+                }
+            };
+            Some(allowed)
         };
         let key = LevelKey {
+            all_files,
             answer: Arc::downgrade(&ready.answer),
             generation: self.policy.generation,
             folder: self.relative.clone(),
@@ -601,9 +695,19 @@ impl CheckoutLevel<'_> {
                                 policy.policy.allows_spelling(&spelling.join(relative))
                             })
                     };
+                    if all_files {
+                        return level::all_files(
+                            &root.join(&folder),
+                            spelling.as_deref(),
+                            index,
+                            &folder,
+                            &policy.policy,
+                        )
+                        .ok();
+                    }
                     let level = index.level(
                         &folder,
-                        &allowed,
+                        allowed.as_deref(),
                         spelling.as_ref().map(|_| &alias as &dyn Fn(&Path) -> bool),
                     );
                     judge_level(
@@ -626,7 +730,7 @@ impl CheckoutLevel<'_> {
         if judged.directory != Some(self.directory) {
             return Ok(result);
         }
-        if !judged.has_tracked && self.tracked_id && !judged.truncated {
+        if !judged.has_tracked && self.source == FolderSource::Tracked && !judged.truncated {
             return Err("folder_unknown");
         }
         if remaining(self.deadline).is_zero() {
@@ -698,7 +802,12 @@ impl CheckoutLevel<'_> {
         let entries: Vec<_> = judged
             .entries
             .iter()
-            .filter_map(|(name, folder)| {
+            .filter_map(|child| {
+                let Child {
+                    name,
+                    folder,
+                    untracked,
+                } = child;
                 let path = self.relative.join(name);
                 let changed = if *folder {
                     report
@@ -714,15 +823,18 @@ impl CheckoutLevel<'_> {
                         spelling: self.spelling.as_ref().map(|spelling| spelling.join(name)),
                     },
                     *folder,
+                    *folder && *untracked,
                 )?;
                 let entry = if *folder {
                     TreeEntry::Folder {
+                        untracked: *untracked,
                         id,
                         name: name.to_string_lossy().into_owned(),
                         changed,
                     }
                 } else {
                     TreeEntry::File {
+                        untracked: *untracked,
                         id,
                         name: name.to_string_lossy().into_owned(),
                         change: files.remove(name.as_os_str()),
@@ -794,7 +906,11 @@ fn judge_level(
                 Ok(DirectoryEntry::Other) => false,
             };
         if give {
-            result.entries.push((path, folder));
+            result.entries.push(Child {
+                name: path,
+                folder,
+                untracked: false,
+            });
         } else {
             result.total -= 1;
             result.hidden += 1;
@@ -808,26 +924,30 @@ fn judge_level(
 
 fn render_flat(
     mut result: PaneTree,
-    named: Arc<ListedFile>,
+    root: FlatRoot,
     folder: TreeFolder,
     table: &PaneFiles,
     policy: &Arc<PolicySnapshot>,
     shared: &SharedNamedFiles,
     deadline: Instant,
 ) -> Result<PaneTree, &'static str> {
-    let Some(id) = &folder.id else {
-        return Err("folder_unknown");
-    };
+    // Named ids and path keys have distinct prefixes. A walk for a previous
+    // working directory can finish after the pane has moved.
+    let key = folder
+        .id
+        .clone()
+        .unwrap_or_else(|| checkout_id(&root.folder.canonical));
+    let id = key.as_str();
     let request = {
         let mut state = table.tree.lock();
-        if state.named_folder(id).is_none() {
+        if folder.id.is_some() && state.named_folder(id).is_none() {
             return Err("folder_unknown");
         }
         state
             .flats
             .request(id, policy.generation, &shared.changes, {
                 let policy = policy.clone();
-                move || walk_flat(&named, &policy.policy).ok()
+                move || walk_flat(root, &policy.policy).ok()
             })
     };
     let ready = match request {
@@ -835,7 +955,7 @@ fn render_flat(
         Some(flat::Request::Walking(job)) => {
             let finished = job.wait(deadline).is_some();
             let mut state = table.tree.lock();
-            if state.named_folder(id).is_none() {
+            if folder.id.is_some() && state.named_folder(id).is_none() {
                 return Err("folder_unknown");
             }
             finished
@@ -877,18 +997,41 @@ fn repository_marker(dir: &CheckedDirectory) -> bool {
         || (present("HEAD") && present("objects") && (present("refs") || present("reftable")))
 }
 
-fn outside_repositories(path: &Path) -> bool {
+pub(in crate::api::named_files) fn outside_repositories(path: &Path) -> bool {
     path.ancestors()
         .filter(|path| path.parent().is_some())
         .all(|ancestor| CheckedDirectory::open(ancestor).is_ok_and(|dir| !repository_marker(&dir)))
 }
 
+impl FlatListing {
+    fn still_flat(&self) -> bool {
+        let root = &self.root.folder.canonical;
+        let mut checked = std::collections::HashSet::new();
+        for path in self.paths.values() {
+            for dir in path.ancestors().skip(1) {
+                if dir == root || !checked.insert(dir) {
+                    break;
+                }
+                if !CheckedDirectory::open(dir).is_ok_and(|opened| !repository_marker(&opened)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub(in crate::api::named_files) fn flat_file_allowed(
     policy: &Policy,
-    root: &Path,
+    source: &FlatRoot,
+    context: Option<&Context>,
     file: &ListedFile,
 ) -> bool {
-    file.canonical.starts_with(root)
+    let root = &source.folder.canonical;
+    (!source.live
+        || (context.and_then(Context::working_folder).as_ref() == Some(root)
+            && live::check(root, policy).is_ok()))
+        && file.canonical.starts_with(root)
         && file
             .canonical
             .parent()
@@ -960,7 +1103,8 @@ impl Walk<'_> {
     }
 }
 
-fn walk_flat(named: &ListedFile, policy: &Policy) -> io::Result<FlatListing> {
+fn walk_flat(source: FlatRoot, policy: &Policy) -> io::Result<FlatListing> {
+    let named = &source.folder;
     let root = &named.canonical;
     let start = Instant::now();
     let mut walk = Walk {
@@ -997,6 +1141,7 @@ fn walk_flat(named: &ListedFile, policy: &Policy) -> io::Result<FlatListing> {
         "read flat folder"
     );
     Ok(FlatListing {
+        root: source,
         files,
         paths,
         total,

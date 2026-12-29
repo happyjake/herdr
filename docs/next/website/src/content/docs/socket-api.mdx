@@ -2237,6 +2237,16 @@ each kind. Folder entries carry
 `{kind: "file", id, name, change?}` and share their file ids with Changes
 and Search. Change information comes from the held change list.
 
+With `capabilities.named_files.reach: true`, send `all_files: true` to
+include untracked and ignored files and folders on that level. These
+entries carry `untracked: true`. A folder containing tracked files stays
+tracked. The server skips `.git` and untracked symbolic links and counts
+protected names in `hidden`. The merged level keeps the same order and
+500-entry limit. A cut adds `truncated: true` and `more` counts visible
+entries beyond the limit. If Git’s index was cut, the server omits disk
+names whose tracking status is unknown. An untracked folder id includes disk entries
+even when the next request omits `all_files`.
+
 A Named folder outside repositories returns `kind: "flat"` with a
 `folder: {id, path}` and up to 200 `files`, newest first. Each file has
 `{id, name, folder, modified_ms, size}`. Its id works with file open, stat,
@@ -2248,6 +2258,17 @@ the Named folder also retires its ids. File access rechecks the current
 path without following links. The background walk visits at most 5,000
 entries and descends at most eight folders. It skips links, repositories,
 and protected directories.
+
+When `capabilities.named_files.reach` is true and the pane is outside
+every checkout, asking with just `pane_id` uses that same flat listing for
+its live working folder. The reply omits `checkout` and `folder.id`.
+The server can list a working folder outside its configured roots when
+its user owns the folder and the folder passes the system and protected
+path checks. Moving out makes its file ids unusable, even when the last
+list is still cached. A flat folder grants no access to Git storage or to
+checkouts inside it. A pane that enters a checkout needs its own project
+access. A closed folder returns `reason: "no_checkout"`
+without a listing.
 
 A listing reports `total`, `hidden`, `more`, and `partial: false`. A cut
 index or walk adds `truncated: true`. While work is incomplete, the result
@@ -2406,6 +2427,20 @@ Before the pane's own checkout is known the base result is
 `{"type":"pane_work","partial":true,"age_ms":0,"took_ms":0,"retry_ms":500}`.
 A pane with no checkout and no qualifying sections gets
 `reason: "no_checkout"` and zero counts.
+
+With `capabilities.named_files.reach: true`, both full and count-only
+replies include `named` when known. It is true if the pane's Named list
+has a file other than a session record, false if it has none.
+
+A pane outside every checkout also gets `folder: {name, path, closed?}`.
+A blocked checkout of the asking pane excludes this field. A blocked
+checkout occupied only by a started pane can appear alongside it.
+The path abbreviates the home folder as `~`. When `closed` is absent,
+`pane.tree` can list this folder. Otherwise `closed` identifies the home
+folder (`home`), a temporary root (`temp`), a drive root or `/` (`drive`),
+the root of a configured folder (`listed`), a system directory (`system`),
+a protected path (`private`), a directory owned by another user
+(`other_owner`), or a directory the server cannot read (`unreadable`).
 
 List sections use the changed-file shape and order of `pane.changes`,
 with `printed` relative to the asking pane or abbreviated with `~`.

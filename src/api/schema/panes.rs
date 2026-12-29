@@ -1673,6 +1673,9 @@ pub struct PaneTreeParams {
     pub checkout_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+    /// Include untracked and ignored entries in a checkout level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1716,7 +1719,7 @@ pub enum TreeListing {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TreeFolder {
-    /// Omitted at the checkout root, including when opened by a Named folder id.
+    /// Omitted at the checkout root and for a pane's own flat listing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub path: String,
@@ -1730,12 +1733,16 @@ pub enum TreeEntry {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         changed: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        untracked: bool,
     },
     File {
         id: String,
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         change: Option<TreeChange>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        untracked: bool,
     },
 }
 
@@ -1940,10 +1947,25 @@ pub struct BlockedCheckout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkFolder {
+    pub name: String,
+    pub path: String,
+    /// Why the server cannot list this working folder. Omitted when it can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneWork {
     /// Refused checkouts occupied by this pane or a pane it started, own first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<BlockedCheckout>,
+    /// The pane's working folder when it sits outside any checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<WorkFolder>,
+    /// Whether Named has a file other than a session record, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sections: Option<Vec<WorkSection>>,
     #[serde(skip_serializing_if = "Option::is_none")]

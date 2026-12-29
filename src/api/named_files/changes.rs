@@ -53,7 +53,9 @@ pub(in crate::api) use search::work::handle_work_search;
 pub(super) use search::work::Question as SearchQuestion;
 pub(in crate::api) use search::{handle_name_find, handle_related, handle_search};
 pub(in crate::api) use tree::handle_tree;
-pub(super) use tree::{flat_file_allowed, TreeState};
+pub(super) use tree::{
+    flat_file_allowed, live::admits_folder, outside_repositories, FlatRoot, TreeState,
+};
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
 
@@ -252,6 +254,7 @@ struct IdEntry {
     path: ChangedPath,
     used: u64,
     folder: bool,
+    untracked_folder: bool,
 }
 
 impl IdTable {
@@ -270,10 +273,10 @@ impl IdTable {
             .map(|entry| entry.path.clone())
     }
 
-    fn folder(&mut self, id: &str) -> Option<ChangedPath> {
+    fn folder(&mut self, id: &str) -> Option<(ChangedPath, bool)> {
         self.refresh(id)
             .filter(|entry| entry.folder)
-            .map(|entry| entry.path.clone())
+            .map(|entry| (entry.path.clone(), entry.untracked_folder))
     }
 
     pub(super) fn named_file(&mut self, id: &str) -> Option<ListedFile> {
@@ -281,13 +284,19 @@ impl IdTable {
     }
 
     fn remember(&mut self, path: ChangedPath) -> Option<String> {
-        self.remember_kind(path, false)
+        self.remember_kind(path, false, false)
     }
 
-    fn remember_kind(&mut self, path: ChangedPath, folder: bool) -> Option<String> {
+    fn remember_kind(
+        &mut self,
+        path: ChangedPath,
+        folder: bool,
+        untracked_folder: bool,
+    ) -> Option<String> {
         let key = path.key(folder);
         if let Some(id) = self.paths.get(&key).cloned() {
             if let Some(entry) = self.refresh(&id) {
+                entry.untracked_folder = untracked_folder;
                 // An independently issued file id may also use the ordinary
                 // checkout spelling. Opening an alias cannot grant that route.
                 if entry.path.spelling.is_some() {
@@ -312,6 +321,7 @@ impl IdTable {
                 path,
                 used: self.sequence,
                 folder,
+                untracked_folder,
             },
         );
         self.paths.insert(key, id.clone());

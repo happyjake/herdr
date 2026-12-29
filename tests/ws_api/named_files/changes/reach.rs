@@ -225,6 +225,7 @@ fn assert_blocked(f: &NamedFileServer, root: &Path, why: &str) {
         .unwrap_or(path.clone());
     for count in [false, true] {
         let result = work(f, &pane, count);
+        assert!(result.get("folder").is_none(), "{result}");
         assert_eq!(
             result["blocked"],
             json!([{"own":true,"name":path.file_name().unwrap().to_str().unwrap(),"path":display,"why":why}]),
@@ -666,4 +667,112 @@ fn pane_reach_starter_loses_search_and_commit_ids_when_a_descendant_closes() {
         complete(&f, "pane.commit.card", card)["error"]["code"],
         "commit_unknown"
     );
+}
+
+#[test]
+fn pane_reach_flat_parent_does_not_keep_nested_checkout_ids() {
+    let _lock = test_lock();
+    let f = server();
+    let project = external(&f, "project");
+    let parent = project.parent().unwrap().join("notes");
+    fs::create_dir(&parent).unwrap();
+    let nested = parent.join("repo");
+    fs::rename(&project, &nested).unwrap();
+    fs::write(parent.join("plain.txt"), "notes").unwrap();
+    fs::write(nested.join("base.txt"), "edited").unwrap();
+    let pane = f.pane_at(&nested);
+    name_files(&f, &pane, &[nested.join("base.txt").display().to_string()]);
+    let file = id(&f, &pane, "base.txt");
+    let before = work(&f, &pane, false);
+    let checkout = &before["sections"][0]["checkout"]["id"];
+    let changed = &before["sections"][0]["files"][0]["id"];
+    assert!(opened(&f, &pane, changed)["result"].is_object(), "{before}");
+    move_pane(&f, &pane, &parent);
+    let tree = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    assert_eq!(tree["result"]["kind"], "flat", "{tree}");
+    assert_eq!(tree["result"]["total"], 1, "{tree}");
+    let plain = &tree["result"]["files"][0]["id"];
+    assert_eq!(
+        opened(&f, &pane, plain)["result"]["text"]["content"],
+        "notes"
+    );
+    for old in [&file, changed] {
+        assert_eq!(opened(&f, &pane, old)["error"]["code"], "file_refused");
+    }
+    assert_eq!(
+        complete(
+            &f,
+            "pane.tree",
+            json!({"pane_id":pane,"checkout_id":checkout})
+        )["error"]["code"],
+        "checkout_unknown"
+    );
+    assert_eq!(checkouts::checkouts(&f, &pane)["checkouts"], json!([]));
+    assert_eq!(
+        f.request("pane.files", json!({"pane_id":pane}))["result"]["files"],
+        json!([])
+    );
+    let after = work(&f, &pane, true);
+    assert_eq!(after["reason"], "no_checkout", "{after}");
+    assert_eq!(after["folder"]["path"], json!(parent));
+    assert!(after.get("blocked").is_none());
+    assert_eq!(after["named"], false, "{after}");
+    // A live descendant grants independent checkout access inside a flat
+    // folder. Closing or blocking only that checkout leaves the folder.
+    let by = agent(&f, &pane);
+    let child = started(&by, &pane, &nested);
+    by.stop();
+    assert!(opened(&f, &pane, &file)["result"].is_object());
+    assert_eq!(work(&f, &pane, true)["total"], 1);
+    f.reload("extra_secrets = ['repo']");
+    let mixed = work(&f, &pane, true);
+    assert_eq!(mixed["blocked"][0]["panes"][0]["id"], child, "{mixed}");
+    assert_eq!(mixed["folder"]["path"], json!(parent), "{mixed}");
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+    work::close(&f, &child);
+    f.reload("extra_roots = []");
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+}
+
+#[test]
+fn pane_reach_flat_marks_stop_at_repository_boundaries_in_both_directions() {
+    let _lock = test_lock();
+    let f = server();
+    let top = f.home.parent().unwrap().canonicalize().unwrap().join("top");
+    let plain = top.join("notes");
+    let sub = plain.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("guide.md"), "hello").unwrap();
+    let pane = f.pane_at(&plain);
+    name_files(&f, &pane, &["sub/guide.md".to_string()]);
+    let file = id(&f, &pane, "guide.md");
+    assert_eq!(
+        opened(&f, &pane, &file)["result"]["text"]["content"],
+        "hello"
+    );
+    let flat = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    let flat_id = &flat["result"]["files"][0]["id"];
+    repo(&sub, "main");
+    assert_eq!(marks(&f, &pane), json!([]));
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+    assert_eq!(opened(&f, &pane, flat_id)["error"]["code"], "file_refused");
+    let again = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    assert_eq!(again["result"]["files"], json!([]), "{again}");
+    fs::rename(sub.join(".git"), top.join("saved")).unwrap();
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    let other = external(&f, "unrelated");
+    fs::write(
+        top.join(".git"),
+        format!("gitdir: {}\n", other.join(".git").display()),
+    )
+    .unwrap();
+    for count in [true, false] {
+        let blocked = work(&f, &pane, count);
+        assert_eq!(blocked["blocked"][0]["why"], "git_elsewhere", "{blocked}");
+        assert!(blocked.get("folder").is_none(), "{blocked}");
+    }
+    let denied = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    assert_eq!(denied["result"]["reason"], "no_checkout", "{denied}");
+    assert!(denied["result"].get("kind").is_none());
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
 }

@@ -925,3 +925,67 @@ fn written_files_work_search_keeps_written_reach_ahead_of_named_reach() {
     assert_eq!(group["files"][0]["written"], true);
     assert_eq!(group["files"][0]["changed"], true);
 }
+
+#[test]
+fn all_files_work_reports_named_files_except_the_session_record() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(unique_test_dir(), "", &[AUDIT]);
+    let pane = fixture.pane();
+    let check = |expected| {
+        for count_only in [true, false] {
+            let work = super::checkouts::complete(
+                &fixture,
+                WORK,
+                json!({"pane_id":pane,"count_only":count_only}),
+            );
+            assert_eq!(work["result"]["named"], Value::Bool(expected), "{work}");
+        }
+    };
+    check(false);
+    let gate = hold(&fixture);
+    let transcript = record(&fixture, "session");
+    write_record(&transcript, "");
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    name_file(&fixture, &pane, &transcript);
+    assert_eq!(state(&ask(&fixture, &pane, NAMED)), "reading");
+    expect_record_open(&fixture, 0);
+    for count_only in [true, false] {
+        let work = super::checkouts::complete(
+            &fixture,
+            WORK,
+            json!({"pane_id":pane,"count_only":count_only}),
+        );
+        assert!(work["result"].get("named").is_none(), "{work}");
+    }
+    fs::remove_file(gate).unwrap();
+    let named = ready(&fixture, &pane, NAMED);
+    assert_eq!(rows(&named)[0]["record"], true);
+    check(false);
+    let note = fixture.home.join("note.txt");
+    fs::write(&note, "text").unwrap();
+    name_file(&fixture, &pane, &note);
+    check(true);
+}
+
+#[test]
+fn all_files_work_follows_the_named_listing_when_a_file_becomes_private() {
+    use std::os::unix::fs::symlink;
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let pane = fixture.pane();
+    let file = fixture.home.join("note.txt");
+    fs::write(&file, "ordinary").unwrap();
+    name_file(&fixture, &pane, &file);
+    let work = || {
+        super::checkouts::complete(&fixture, WORK, json!({"pane_id":pane,"count_only":true}))
+            ["result"]
+            .clone()
+    };
+    assert_eq!(work()["named"], true);
+    let hidden = fixture.home.join(".env");
+    fs::write(&hidden, "hidden").unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&hidden, &file).unwrap();
+    assert!(rows(&ask(&fixture, &pane, NAMED)).is_empty());
+    until(|| (work()["named"] == false).then_some(()));
+}

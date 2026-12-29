@@ -12,7 +12,7 @@ use super::super::git_lane::{path_from_git, Command, Git};
 use super::super::repository::Repository;
 use super::{read_record, Hold};
 
-const PATH_LIMIT: usize = 200_000;
+pub(in crate::api::named_files::changes) const PATH_LIMIT: usize = 200_000;
 const CHUNK: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,20 +99,38 @@ impl Index {
             .ok()
     }
 
-    /// Cut the raw-byte range before visiting its immediate children.
-    /// A whole child subtree occupies one consecutive interval within it.
-    pub(in crate::api::named_files::changes) fn level(
+    pub(in crate::api::named_files::changes) fn tracks_folder(&self, folder: &Path) -> bool {
+        let (start, end, _) = self.folder_range(folder);
+        start < end
+    }
+
+    /// Git lists paths in byte order. Beyond a cut we cannot infer that
+    /// a disk name is absent. A folder's descendants sort with its slash.
+    pub(in crate::api::named_files::changes) fn covers_name(
         &self,
-        folder: &Path,
-        allowed: &[bool],
-        alias: Option<&dyn Fn(&Path) -> bool>,
-    ) -> LevelPaths {
+        parent: &Path,
+        name: &Path,
+        folder: bool,
+    ) -> bool {
+        if !self.truncated {
+            return true;
+        }
+        let mut prefix = parent.join(name).into_os_string();
+        if folder {
+            prefix.push("/");
+        }
+        self.entries
+            .last()
+            .is_some_and(|last| prefix.as_os_str() <= last.path.as_os_str())
+    }
+
+    fn folder_range(&self, folder: &Path) -> (usize, usize, usize) {
         let mut prefix = Vec::new();
         for part in folder.components() {
             prefix.extend_from_slice(part.as_os_str().as_encoded_bytes());
             prefix.push(b'/');
         }
-        let (mut at, end) = if prefix.is_empty() {
+        let (start, end) = if prefix.is_empty() {
             (0, self.entries.len())
         } else {
             let start = self
@@ -122,9 +140,20 @@ impl Index {
             prefix[last] = b'0';
             let end = start
                 + self.entries[start..].partition_point(|entry| bytes(entry) < prefix.as_slice());
-            prefix[last] = b'/';
             (start, end)
         };
+        (start, end, prefix.len())
+    }
+
+    /// Cut the raw-byte range before visiting its immediate children.
+    /// A whole child subtree occupies one consecutive interval within it.
+    pub(in crate::api::named_files::changes) fn level(
+        &self,
+        folder: &Path,
+        allowed: Option<&[bool]>,
+        alias: Option<&dyn Fn(&Path) -> bool>,
+    ) -> LevelPaths {
+        let (mut at, end, prefix_len) = self.folder_range(folder);
         let mut level = LevelPaths {
             folders: Vec::new(),
             files: Vec::new(),
@@ -134,17 +163,17 @@ impl Index {
         };
         while at < end {
             let entry = &self.entries[at];
-            let rest = &bytes(entry)[prefix.len()..];
+            let rest = &bytes(entry)[prefix_len..];
             if let Some(separator) = rest.iter().position(|&byte| byte == b'/') {
-                let mut upper = bytes(entry)[..prefix.len() + separator].to_vec();
+                let mut upper = bytes(entry)[..prefix_len + separator].to_vec();
                 upper.push(b'0');
                 let next = at
                     + self.entries[at..end]
                         .partition_point(|entry| bytes(entry) < upper.as_slice());
-                let visible = match alias {
+                let visible = allowed.is_none_or(|allowed| match alias {
                     Some(allows) => (at..next).any(|i| allowed[i] && allows(&self.entries[i].path)),
                     None => allowed[at..next].contains(&true),
-                };
+                });
                 if visible {
                     if let Some(name) = entry
                         .path
@@ -159,7 +188,9 @@ impl Index {
                 }
                 at = next;
             } else {
-                if allowed[at] && alias.is_none_or(|allows| allows(&entry.path)) {
+                if allowed.is_none_or(|allowed| allowed[at])
+                    && alias.is_none_or(|allows| allows(&entry.path))
+                {
                     if let Some(name) = entry.path.file_name() {
                         level.files.push(name.into());
                     }
@@ -471,7 +502,7 @@ mod level_tests {
         folder: &Path,
         allowed: &[bool],
     ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, bool) {
-        let level = index.level(folder, allowed, None);
+        let level = index.level(folder, Some(allowed), None);
         (level.folders, level.files, level.hidden, level.truncated)
     }
 

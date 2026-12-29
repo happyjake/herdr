@@ -1,5 +1,8 @@
 //! Inspect and open a regular file without following a final link.
 
+mod folder;
+pub(crate) use folder::system_folder;
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
