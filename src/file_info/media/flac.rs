@@ -81,6 +81,11 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         }
         at = start + len;
         if flags & 0x80 != 0 {
+            if at == source.size {
+                media.problems.push(Problem::cut_short(
+                    "The FLAC file ends before its first audio frame.",
+                ));
+            }
             if let Some(track) = &mut track {
                 let bytes = source.size - at;
                 track.bytes = (bytes > 0).then_some(bytes);
@@ -156,4 +161,18 @@ fn picture_kind(kind: u32) -> String {
         _ => return kind.to_string(),
     };
     name.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn complete_flac_metadata_without_frames_is_cut_short() {
+        let bytes = include_bytes!("../../../tests/fixtures/file-info/flac/stereo.flac");
+        let mut source = Source::new(Cursor::new(&bytes[..168])).unwrap();
+        let reply = serde_json::to_value(read(&mut source).unwrap()).unwrap();
+        assert_eq!(reply["parts"][0]["rows"][0]["label"], "Cut short");
+    }
 }

@@ -18,6 +18,7 @@ const PACKET_LIMIT: usize = 512 * 1024;
 const HEAD_BUDGET: usize = 4 * 1024 * 1024;
 const TAIL_STEP: u64 = 128 * 1024;
 const TAIL_STEPS: usize = 16;
+const LINK_PAGES: usize = 16_000;
 
 #[derive(Clone, Copy)]
 struct PageHead {
@@ -111,6 +112,7 @@ struct Stream {
     packet: Vec<u8>,
     track: Option<Track>,
     data_at: Option<u64>,
+    has_data: bool,
     granule: Option<u64>,
     pre_skip: u16,
     theora_granule: Option<(u8, u64)>,
@@ -125,6 +127,7 @@ impl Stream {
             packet: Vec::new(),
             track: None,
             data_at: None,
+            has_data: false,
             granule: None,
             pre_skip: 0,
             theora_granule: None,
@@ -145,6 +148,7 @@ impl Stream {
     ) {
         let mut at = page.body;
         let mut remaining = laces;
+        let media_laces = matches!(self.stage, Header::Data).then_some(laces);
         if page.head.flags & CONTINUED == 0 {
             self.packet.clear();
         } else if self.packet.is_empty() {
@@ -181,6 +185,12 @@ impl Stream {
             at += len as u64;
             remaining = rest;
         }
+        self.has_data |= matches!(self.stage, Header::Data)
+            && page.end <= source.size
+            && media_laces
+                .unwrap_or(remaining)
+                .iter()
+                .any(|&lace| lace > 0);
     }
 
     fn read_packet(&mut self, packet: &[u8], at: u64, size: u64, media: &mut Media) {
@@ -541,7 +551,13 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         return Err(Malformed);
     }
     let tail = Tail::read(source, at, &streams, !beginning)?;
-    let chain = chain.or(tail.chain);
+    let links = match chain.or(tail.chain) {
+        Some(page) => Some(Some(page)),
+        None if at == source.size || tail.payload.is_some() => Some(None),
+        None if beginning => None,
+        None => later_link(source, at, &streams),
+    };
+    let chain = links.flatten();
     if let Some(page) = chain {
         page.outline(&mut media.structure, "Chained stream");
         media.structure.leave();
@@ -566,11 +582,31 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         media.problems.push(Problem::cut_short(
             "An Ogg page runs past the end of the file.",
         ));
+    } else if (at == source.size || tail.payload == Some(0)) && chain.is_none() {
+        let mut audio_or_video = streams
+            .iter()
+            .filter(|stream| {
+                stream
+                    .track
+                    .as_ref()
+                    .is_some_and(|track| !matches!(track.kind, Kind::Other(_)))
+            })
+            .peekable();
+        if audio_or_video.peek().is_some() && audio_or_video.all(|stream| !stream.has_data) {
+            media.problems.push(Problem::cut_short(
+                "The Ogg file ends before its first media packet.",
+            ));
+        }
     }
-    let single_stream = streams.len() == 1 && chain.is_none() && !cut;
+    let complete_link = matches!(links, Some(None));
+    let single_stream = streams.len() == 1 && complete_link && !cut;
     for (mut stream, granule) in streams.into_iter().zip(tail.granules) {
         if let Some(mut track) = stream.track.take() {
-            stream.set_length(&mut track, granule.or(stream.granule));
+            if complete_link {
+                stream.set_length(&mut track, granule.or(stream.granule));
+            } else {
+                track.length = None;
+            }
             if single_stream {
                 track.bytes = stream
                     .data_at
@@ -592,6 +628,31 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         media.title = "Ogg stream".into();
     }
     media.into_info(source)
+}
+
+/// Check the unread span for a later link using only the page headers and
+/// lacing tables. A link can reuse the serial of the first stream.
+fn later_link(source: &mut Source, mut at: u64, streams: &[Stream]) -> Option<Option<Page>> {
+    for _ in 0..LINK_PAGES {
+        if at == source.size {
+            return Some(None);
+        }
+        let (page, _) = Page::read(source, at)?;
+        if page.end > source.size {
+            return None;
+        }
+        if page.head.flags & BOS != 0 {
+            return Some(Some(page));
+        }
+        if streams
+            .iter()
+            .all(|stream| stream.serial != page.head.serial)
+        {
+            return None;
+        }
+        at = page.end;
+    }
+    (at == source.size).then_some(None)
 }
 
 struct Tail {
@@ -841,5 +902,31 @@ mod tests {
         };
         assert_eq!(sound.sample_rate, Some(16_000));
         assert_eq!(sound.channels, Some(1));
+    }
+    #[test]
+    fn ogg_headers_without_a_sound_page_are_cut_short() {
+        let bytes = include_bytes!("../../../tests/fixtures/file-info/ogg/voice.opus");
+        let mut full = Source::new(std::io::Cursor::new(bytes)).unwrap();
+        let (head, _) = Page::read(&mut full, 0).unwrap();
+        let (comments, _) = Page::read(&mut full, head.end).unwrap();
+        let mut cut = Source::new(std::io::Cursor::new(&bytes[..comments.end as usize])).unwrap();
+        let reply = serde_json::to_value(read(&mut cut).unwrap()).unwrap();
+        assert_eq!(reply["parts"][0]["rows"][0]["label"], "Cut short");
+    }
+
+    #[test]
+    fn a_chained_ogg_does_not_use_its_first_link_as_the_file_length() {
+        let bytes = include_bytes!("../../../tests/fixtures/file-info/ogg/chained.ogg");
+        let mut source = Source::new(std::io::Cursor::new(bytes)).unwrap();
+        let reply = serde_json::to_value(read(&mut source).unwrap()).unwrap();
+        assert_eq!(reply["media"].get("duration_ms"), None);
+        assert!(reply["parts"].as_array().unwrap().iter().all(|part| {
+            part["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["label"] != "Bit rate")
+        }));
+        assert!(reply["pages"]["structure"]["parts"][0]["value"]["Chained stream"].is_object());
     }
 }

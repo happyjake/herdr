@@ -7,10 +7,6 @@
       "title": "Sound",
       "rows": [
         {
-          "label": "Length",
-          "value": "0:00.220"
-        },
-        {
           "label": "Codec",
           "value": "Opus"
         },
@@ -28,10 +24,6 @@
       "type": "rows",
       "title": "File",
       "rows": [
-        {
-          "label": "Bit rate",
-          "value": "213 kbit/s"
-        },
         {
           "label": "Written by",
           "value": "Lavc libopus"
@@ -106,7 +98,6 @@
   },
   "media": {
     "codecs": "opus",
-    "duration_ms": 220,
     "sound": true
   }
 }
