@@ -290,7 +290,17 @@ pub(super) fn handle_read(
     let scoped = context
         .table
         .upgrade()
-        .map(|table| context.reach.listing(&listing, &table))
+        .map(|table| {
+            // A newly named absolute path may be in a worktree that just
+            // moved out of the configured area.
+            let text = if read.continued.is_some() {
+                &context.full_text
+            } else {
+                &read.text
+            };
+            let confirm = named_files && text.split_whitespace().any(|word| word.starts_with('/'));
+            context.reach.listing_for_read(&listing, &table, confirm)
+        })
         .unwrap_or_else(|| listing.clone());
     if cfg!(unix) {
         read.issue_base = changes::read_issue_base(shared, &scoped, context);
@@ -349,6 +359,7 @@ pub(super) fn handle_read(
 struct Listing {
     server_generation: Option<u64>,
     scopes: Mutex<reach::Scopes>,
+    projects: Mutex<reach::Projects>,
     base: Option<Arc<Listing>>,
     config: NamedFilesConfig,
     policy: SnapshotCell,
@@ -953,7 +964,6 @@ impl DiskAnswers {
 pub(crate) struct PaneFiles {
     resolving: changes::PaneResolvers,
     scoped: Mutex<Option<reach::Scoped>>,
-    ordinary: Mutex<reach::Ordinary>,
     pub(crate) private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,

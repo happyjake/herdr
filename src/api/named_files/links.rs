@@ -206,10 +206,9 @@ pub(in crate::api) fn handle(
         // An earlier call may have timed out while this window was on disk.
         if reused {
             if let Some(scope) = &scan.scoped {
-                let scope = scope.clone();
+                let pane = live_pane(&scan.pane)?;
                 let params = params.clone();
                 let api_tx = api_tx.clone();
-                let pane = live_pane(&scan.pane)?;
                 let checked = shared
                     .changes
                     .resolve_disk(&pane, false, move || {
@@ -221,17 +220,17 @@ pub(in crate::api) fn handle(
                             None,
                         )?
                         .ok_or(Failure::Unknown)?;
-                        let context = source.context.ok_or(Failure::Unknown)?;
-                        let now = context.listing(&listing);
-                        scope
-                            .ptr_eq(&Arc::downgrade(&now))
-                            .then_some(())
-                            .ok_or(Failure::Busy)
+                        source.context.ok_or(Failure::Unknown)
                     })
                     .ok_or(Failure::Busy)?;
-                checked
+                let context = checked
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .map_err(|_| Failure::Busy)??;
+                let now = context.listing(&listing);
+                scope
+                    .ptr_eq(&Arc::downgrade(&now))
+                    .then_some(())
+                    .ok_or(Failure::Busy)?;
             }
         }
         scan.publish(&id, &params, shared)

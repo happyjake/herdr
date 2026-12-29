@@ -133,7 +133,7 @@ pub(super) fn independent_reach(
     reach
 }
 
-fn add_written_reach(reach: &mut Reach, written: impl IntoIterator<Item = Repository>) {
+pub(super) fn add_written_reach(reach: &mut Reach, written: impl IntoIterator<Item = Repository>) {
     let mut written_commons = HashSet::new();
     for repo in written {
         if written_commons.contains(&repo.common_dir) {
@@ -159,9 +159,10 @@ pub(super) fn family_reach(
     family: &[(Repository, FamilyPane)],
     policy: &Policy,
 ) -> Reach {
-    let own = cwd
-        .and_then(|cwd| Repository::discover(cwd, policy).ok())
-        .filter(|repo| may_give(&repo.root, policy).ok().as_ref() == Some(repo));
+    from_family(cwd.and_then(|cwd| discover_for_pane(cwd, policy)), family)
+}
+
+pub(super) fn from_family(own: Option<Repository>, family: &[(Repository, FamilyPane)]) -> Reach {
     let mut repositories = Vec::new();
     let mut commons = HashSet::new();
     if let Some(own) = &own {
@@ -426,10 +427,9 @@ pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Reposit
         .iter()
         .filter_map(|pane| {
             let cwd = pane.working_folder()?;
-            let repo = repos.entry(cwd.clone()).or_insert_with(|| {
-                let repo = Repository::discover(&cwd, policy).ok()?;
-                may_give(&repo.root, policy).ok()
-            });
+            let repo = repos
+                .entry(cwd.clone())
+                .or_insert_with(|| discover_for_pane(&cwd, policy));
             Some((repo.clone()?, pane.clone()))
         })
         .collect()
@@ -487,6 +487,17 @@ impl<'a> Walk<'a> {
             .or_insert_with(|| may_give(root, policy).ok())
             .clone()
     }
+}
+
+// Discovery has already read the checkout at this exact root. Only
+// the hand-over checks for its name and main checkout remain.
+pub(super) fn discover_for_pane(cwd: &Path, policy: &Policy) -> Option<Repository> {
+    let repo = Repository::discover(cwd, policy).ok()?;
+    if policy.judge_place(&repo.root).ok()? != repo.root {
+        return None;
+    }
+    main_checkout(&repo, policy).ok()?;
+    Some(repo)
 }
 
 /// The checkout at `root` when a pane may be given it: the hand-over rule's

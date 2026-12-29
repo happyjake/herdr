@@ -1,11 +1,14 @@
 //! A request carries probes, never a permission saved with a file id.
 //! Only the reader resolves the pane and the open panes it started.
-pub(super) use super::changes::repository::Ordinary;
-use super::changes::repository::{project, Why};
+pub(super) use super::changes::repository::Projects;
+use super::changes::repository::{project, Project, Repository, Why};
 use crate::api::schema::{BlockedCheckout, WorkPane};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+mod folders;
 
 use crate::pane::PaneProcessProbe;
 
@@ -16,13 +19,21 @@ use super::{
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaneReach {
-    resolved: Arc<OnceLock<(u64, Weak<Listing>)>>,
-    blocked: Arc<OnceLock<Vec<BlockedCheckout>>>,
-    working: OnceLock<Option<PathBuf>>,
-    canonical: OnceLock<Option<PathBuf>>,
+    resolved: Arc<OnceLock<Resolved>>,
+    working: Arc<OnceLock<Option<PathBuf>>>,
+    canonical: Arc<OnceLock<Option<PathBuf>>>,
     probe: Option<PaneProcessProbe>,
     cwd: Option<PathBuf>,
     pub(crate) family: Vec<FamilyPane>,
+}
+
+#[derive(Debug)]
+struct Resolved {
+    generation: u64,
+    listing: Scoped,
+    blocked: Vec<BlockedCheckout>,
+    main: Option<Repository>,
+    partial: bool,
 }
 
 impl PaneReach {
@@ -64,126 +75,145 @@ impl PaneReach {
             .map(PaneProcessProbe::read_folders)
             .unwrap_or_default();
         Folders {
-            foreground,
+            foreground: foreground.filter(|path| {
+                !self.partial() || policy.in_area(path) || self.canonical_folder().is_some()
+            }),
             pane: pane
                 .filter(|reported| policy.in_area(reported))
-                .or_else(|| self.working_folder()),
+                .or_else(|| self.canonical_folder().map(Path::to_owned)),
         }
     }
 
-    fn folder_root(&self, policy: &Policy) -> Option<PathBuf> {
-        let folder = self.canonical_folder()?;
-        super::changes::admits_folder(folder, policy).then(|| folder.to_owned())
+    pub(super) fn partial(&self) -> bool {
+        self.resolved.get().is_some_and(|answer| answer.partial)
     }
 
-    // Decide whether to use the last slot before touching a mount. These
-    // are kernel paths, not reports. A missing probe gets no preference.
     pub(super) fn local_to(&self, policy: &Policy) -> bool {
-        self.live_folder().is_some_and(|path| policy.in_area(path))
-            && self.family.iter().all(|pane| {
-                pane.probe
-                    .as_ref()
-                    .and_then(PaneProcessProbe::working_folder)
-                    .is_some_and(|path| policy.in_area(&path))
-            })
+        self.canonical_folder()
+            .is_some_and(|path| policy.in_area(path))
+            && self
+                .family
+                .iter()
+                .filter_map(FamilyPane::live_folder)
+                .all(|path| policy.in_area(path))
     }
 
     pub(super) fn blocked(&self) -> &[BlockedCheckout] {
-        self.blocked.get().map_or(&[], Vec::as_slice)
+        self.resolved.get().map_or(&[], |answer| &answer.blocked)
+    }
+
+    pub(super) fn main(&self) -> Option<&Repository> {
+        self.resolved.get()?.main.as_ref()
     }
 
     pub(super) fn listing(&self, base: &Arc<Listing>, table: &PaneFiles) -> Arc<Listing> {
+        self.listing_for_read(base, table, false)
+    }
+
+    pub(super) fn listing_for_read(
+        &self,
+        base: &Arc<Listing>,
+        table: &PaneFiles,
+        confirm: bool,
+    ) -> Arc<Listing> {
         let Some(snapshot) = base.policy.get() else {
             return base.clone();
         };
         if !cfg!(unix) {
             return base.clone();
         }
-        if let Some(held) = self
+        let resolved = self
             .resolved
-            .get()
-            .filter(|(generation, _)| *generation == snapshot.generation)
-            .and_then(|(_, held)| held.upgrade())
-        {
-            return held;
+            .get_or_init(|| self.resolve(base, table, &snapshot, confirm));
+        if resolved.generation == snapshot.generation {
+            resolved.listing.0.clone()
+        } else {
+            // A configuration change during this request retires its grants.
+            base.clone()
         }
-        let listing = self.resolve(base, table, &snapshot);
-        let _ = self
-            .resolved
-            .set((snapshot.generation, Arc::downgrade(&listing)));
-        listing
     }
 
     fn resolve(
         &self,
         base: &Arc<Listing>,
         table: &PaneFiles,
-        snapshot: &super::policy_cache::PolicySnapshot,
-    ) -> Arc<Listing> {
+        snapshot: &Arc<super::policy_cache::PolicySnapshot>,
+        confirm: bool,
+    ) -> Resolved {
         let policy = &snapshot.policy;
+        let mut main = None;
         let mut grants = Grants::default();
         let mut blocked = Vec::new();
-        self.canonical
-            .get_or_init(|| Some(policy.first_name(&self.working_folder()?.canonicalize().ok()?)));
+        let mut partial = false;
         let mut seen = HashMap::new();
-        let mut add = |folder: &Path, member: Option<&WorkPane>| {
-            let Some(root) = folder.ancestors().find(|ancestor| {
-                match ancestor.join(".git").symlink_metadata() {
-                    Ok(_) => true,
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                }
-            }) else {
-                return false;
-            };
-            if folder
-                .strip_prefix(root)
-                .ok()
-                .and_then(|relative| relative.iter().next())
-                .is_some_and(|first| {
-                    if !first.eq_ignore_ascii_case(".git") {
-                        return false;
-                    }
-                    let actual = crate::platform::named_file::directory_identity(&root.join(first));
-                    first == ".git"
-                        || (actual.is_some()
-                            && actual
-                                == crate::platform::named_file::directory_identity(
-                                    &root.join(".git"),
-                                ))
-                })
-            {
-                return true;
-            }
-            let answer = seen
-                .entry(root.to_owned())
-                .or_insert_with(|| project(root, policy, snapshot.generation, &table.ordinary));
-            match answer {
-                Ok(project) => {
-                    grants.roots.extend(project.roots.iter().cloned());
-                    grants.storage.extend(project.bare.iter().cloned());
-                }
-                Err(why) => grants.block(&mut blocked, policy, root, *why, member),
-            }
-            true
-        };
-        // The initial folder can resolve a relative name inside the server
-        // area, but cannot grant access if the live probe has failed.
-        let own = self.live_folder().and_then(|_| self.canonical_folder());
-        let inside = own.is_some_and(|folder| add(folder, None));
-        for pane in &self.family {
-            pane.live.get_or_init(|| {
-                Some(
-                    policy.first_name(&pane.probe.as_ref()?.working_folder()?.canonicalize().ok()?),
+        let since = Instant::now();
+        let deadline = since + super::changes::HOLD - Duration::from_millis(30);
+        let family_deadline = OnceLock::new();
+        let mut visit = |path: &Path, member: Option<&WorkPane>| {
+            let checked = seen.entry(path.to_owned()).or_insert_with(|| {
+                folders::lookup(
+                    base,
+                    snapshot,
+                    path,
+                    since,
+                    confirm,
+                    if member.is_none() {
+                        deadline
+                    } else {
+                        *family_deadline.get_or_init(|| {
+                            deadline.min(Instant::now() + Duration::from_millis(100))
+                        })
+                    },
                 )
             });
-            if let Some(folder) = pane.live_folder() {
-                add(folder, Some(&pane.pane));
+            let Some(folder) = checked else {
+                partial = true;
+                return policy.in_area(path).then(|| path.to_owned());
+            };
+            if let Some((root, result)) = &folder.checkout {
+                match result {
+                    Ok(project) => {
+                        if member.is_none() {
+                            main = project
+                                .main
+                                .as_ref()
+                                .filter(|repo| repo.root == *root)
+                                .cloned();
+                        }
+                        grants.roots.extend(project.roots.iter().cloned());
+                        grants.storage.extend(project.bare.iter().cloned());
+                    }
+                    Err(why) => grants.block(&mut blocked, policy, root, *why, member),
+                }
+            } else if member.is_none() && folder.flat {
+                grants.flat = Some(folder.path.clone());
             }
+            Some(folder.path.clone())
+        };
+        // Initial directories can help resolve a configured name when the
+        // process is gone, but cannot establish any new authority.
+        let fallback = |cwd: &Path| {
+            policy
+                .in_area(cwd)
+                .then(|| cwd.canonicalize().ok())
+                .flatten()
+        };
+        self.canonical.get_or_init(|| match self.live_folder() {
+            Some(path) => visit(path, None),
+            None => fallback(self.cwd.as_deref()?),
+        });
+        for pane in &self.family {
+            pane.live.get_or_init(|| {
+                match pane
+                    .probe
+                    .as_ref()
+                    .and_then(PaneProcessProbe::working_folder)
+                {
+                    Some(path) => visit(&path, Some(&pane.pane)),
+                    None => fallback(&pane.cwd),
+                }
+            });
         }
-        if own.is_some() && !inside {
-            grants.flat = self.folder_root(policy);
-        }
-        let _ = self.blocked.set(blocked);
         grants.storage.retain(|path| !policy.in_area(path));
         grants.denied.retain(|path| {
             grants
@@ -201,7 +231,13 @@ impl PaneReach {
         // registry keeps a scope alive when its last user leaves.
         *table.scoped.lock().unwrap_or_else(PoisonError::into_inner) =
             (!Arc::ptr_eq(base, &listing)).then(|| Scoped(listing.clone()));
-        listing
+        Resolved {
+            generation: snapshot.generation,
+            listing: Scoped(listing),
+            blocked,
+            partial,
+            main,
+        }
     }
 }
 
@@ -261,7 +297,7 @@ impl Grants {
         if withhold {
             self.denied.insert(root.to_owned());
         }
-        let path = if policy.is_home(root) {
+        let path = if matches!(policy.area_root(root), Some(super::policy::AreaRoot::Home)) {
             "~".to_owned()
         } else {
             policy.display_path(root)

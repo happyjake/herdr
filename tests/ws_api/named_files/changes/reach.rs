@@ -1178,3 +1178,149 @@ fn pane_reach_shares_warm_lists_between_panes_with_equal_grants() {
     }
     assert_eq!(runs(), warm);
 }
+
+#[test]
+fn pane_reach_a_stalled_started_project_leaves_local_files_available() {
+    let _lock = test_lock();
+    let log = checkouts::stand_in(&[
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+    ]);
+    let f = &log.fixture;
+    let here = f.home.join("local");
+    repo(&here, "main");
+    let pane = f.pane_at(&here);
+    let other = f.pane_at(&here);
+    name_files(f, &pane, &["base.txt".into()]);
+    let file = id(f, &pane, "base.txt");
+    assert_eq!(work(f, &pane, true)["total"], 0);
+    let away = external(f, "remote");
+    let by = agent(f, &pane);
+    let child = started(&by, &pane, &away);
+    let reported = external(f, "reported");
+    f.print(
+        &child,
+        &format!("\x1b]7;file://{}\x07\nrows ready\n", reported.display()),
+    );
+    started(&by, &pane, &away);
+    by.stop();
+    let stall = away.join(".git/stall");
+    fs::write(&stall, "").unwrap();
+    let poll = |id: &str| f.request("pane.work", json!({"pane_id":id,"count_only":true}));
+    let results: Vec<_> = (0..10).map(|_| poll(&pane)).collect();
+    let calls = checkouts::lane_calls(&log)
+        .into_iter()
+        .filter(|call| call.contains("/remote") && call.contains(" config "))
+        .count();
+    let nearby = poll(&other);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let socket = f.server.as_ref().unwrap().socket_path.clone();
+    let requests = [
+        request(
+            "pane.read",
+            json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+        ),
+        request("pane.files", json!({"pane_id":pane})),
+        request("pane.file.stat", json!({"pane_id":pane,"file_id":file})),
+        request(
+            "pane.file.open",
+            json!({"pane_id":pane,"file_id":file,"preview":2}),
+        ),
+    ];
+    let reader = thread::spawn(move || {
+        let _ = tx.send(requests.map(|text| unix_request(&socket, &text)));
+    });
+    let answers = rx.recv_timeout(Duration::from_secs(5));
+    fs::remove_file(stall).unwrap();
+    reader.join().unwrap();
+    assert_eq!(calls, 1);
+    let [read, files, stat, open] = answers.expect("home files waited for the stalled checkout");
+    assert_eq!(read["result"]["read"]["files"][0]["id"], file, "{read}");
+    assert_eq!(files["result"]["files"][0]["id"], file, "{files}");
+    assert!(stat["result"].is_object(), "{stat}");
+    assert!(open["result"]["text"]["content"].is_string(), "{open}");
+    assert_eq!(nearby["result"]["total"], 0, "{nearby}");
+    for reply in results {
+        assert_eq!(reply["result"]["partial"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["sections"][0]["checkout"]["name"], "local",
+            "{reply}"
+        );
+    }
+    let restored = work(f, &pane, true);
+    let rows = restored["sections"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{restored}");
+    assert_eq!(rows[1]["checkout"]["name"], "remote", "{restored}");
+    assert_eq!(rows[1]["panes"].as_array().unwrap().len(), 2, "{restored}");
+}
+
+#[test]
+fn pane_reach_confirms_one_project_once_for_all_started_worktrees() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let trace = base.join("checks");
+    let f = NamedFileServer::start_with(
+        base.clone(),
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_REACH_CHECKS", trace.to_str().unwrap()),
+        ],
+    );
+    let main = f.home.join("project");
+    repo(&main, "main");
+    let pane = f.pane_at(&main);
+    let by = agent(&f, &pane);
+    for number in 0..10 {
+        let name = format!("side-{number}");
+        let side = f.home.join(&name);
+        git(
+            &main,
+            &["worktree", "add", "-qb", &name, side.to_str().unwrap()],
+        );
+        if number < 6 {
+            let folder = if number % 2 == 0 {
+                side.join("src")
+            } else {
+                side
+            };
+            fs::create_dir_all(&folder).unwrap();
+            started(&by, &pane, &folder);
+        } else if number == 9 {
+            fs::remove_dir_all(side).unwrap();
+        }
+    }
+    by.stop();
+    name_files(&f, &pane, &["base.txt".into()]);
+    fs::write(&trace, "").unwrap();
+    assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
+    let counts: Vec<usize> = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert!(matches!(counts.as_slice(), [10..=99]), "{counts:?}");
+}
+
+#[test]
+fn pane_reach_shared_project_preserves_the_active_worktree() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "project");
+    let side = main.with_file_name("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    fs::write(side.join("base.txt"), "changed\n").unwrap();
+    let first = f.pane_at(&main);
+    let second = f.pane_at(&side);
+    assert_eq!(work(&f, &first, true)["total"], 0);
+    let list = work(&f, &second, false);
+    assert_eq!(list["sections"][0]["checkout"]["name"], "side", "{list}");
+    assert_eq!(
+        list["sections"][0]["files"][0]["path"], "base.txt",
+        "{list}"
+    );
+    assert_eq!(work(&f, &first, true)["total"], 0);
+}

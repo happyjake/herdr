@@ -433,6 +433,21 @@ pub(crate) fn volume_top(path: &Path) -> bool {
         || directory_identity(path).is_some_and(|id| Some(id) == directory_identity(Path::new("/")))
 }
 
+/// One non-following lookup for a previously checked metadata record.
+/// Admission still reads the record through the checked parent.
+pub(crate) fn record_facts(path: &Path) -> io::Result<Facts> {
+    #[cfg(unix)]
+    {
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() {
+            return Err(not_regular());
+        }
+        unix_facts(metadata)
+    }
+    #[cfg(not(unix))]
+    inspect(path)
+}
+
 pub(crate) fn directory_facts(path: &Path) -> io::Result<Facts> {
     #[cfg(unix)]
     {

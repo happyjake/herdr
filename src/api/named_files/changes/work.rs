@@ -133,10 +133,16 @@ fn candidates(
     };
     let written = context.written.view(listing);
     let written_repos = written.repos();
-    let mut reach = checkouts::independent_reach(
-        cwd.as_deref(),
-        &family,
-        policy,
+    // Admission already confirmed every record for this external main
+    // checkout. The final grant and Git jobs still check it independently.
+    let mut reach = match context.reach.main() {
+        Some(repo) if policy.judge_place(&repo.root).as_ref().ok() == Some(&repo.root) => {
+            checkouts::from_family(Some(repo.clone()), &family)
+        }
+        _ => checkouts::family_reach(cwd.as_deref(), &family, policy),
+    };
+    checkouts::add_written_reach(
+        &mut reach,
         written_repos.iter().map(|candidate| candidate.repo.clone()),
     );
     let has_names = table.has_named_files() || table.tree.has_opened_folders();
@@ -187,7 +193,7 @@ fn candidates(
         cwd,
         table,
         candidates,
-        resolving,
+        resolving: resolving || context.reach.partial(),
         discovery_pending: discovered.pending,
         written,
         reach,
@@ -383,8 +389,7 @@ fn resolve_family(
             let resolved = (|| {
                 let policy = &listing.policy.get()?.policy;
                 let cwd = pane.working_folder()?;
-                let repo = Repository::discover(&cwd, policy).ok()?;
-                let repo = checkouts::may_give(&repo.root, policy).ok()?;
+                let repo = checkouts::discover_for_pane(&cwd, policy)?;
                 Some((repo, pane))
             })();
             let _ = send.send(resolved);

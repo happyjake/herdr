@@ -78,7 +78,17 @@ pub(super) fn remember_reach(
     };
     let mut headers: HashMap<_, _> = headers
         .into_iter()
-        .filter(|(root, _)| reached(root))
+        // Work checked the grant for each displayed checkout just
+        // before handing over its header. Old witnesses still need a walk.
+        .filter(|(root, _)| {
+            matches!(judgment.source, Judgment::Work)
+                && reach
+                    .own
+                    .iter()
+                    .chain(&reach.family)
+                    .any(|repo| &repo.root == root)
+                || reached(root)
+        })
         .collect();
     let mut changed = judgment.changed;
     if judgment.named_at.is_none() {

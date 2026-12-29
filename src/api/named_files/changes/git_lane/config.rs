@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 pub(in crate::api::named_files::changes) struct ExternalConfig {
     pub(in crate::api::named_files::changes) bare: bool,
     pub(in crate::api::named_files::changes) worktree: Option<PathBuf>,
+    pub(in crate::api::named_files::changes) includes: bool,
     filters: HashSet<String>,
 }
 
@@ -59,7 +60,14 @@ pub(in crate::api::named_files::changes) fn external_config(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .find(|(k, _)| k == &key)
+        // Without includes or a core.worktree path, Git's answer is
+        // identical across worktrees with the same two config inputs.
+        .find(|(k, value)| {
+            k == &key
+                || (value.worktree.is_none()
+                    && k.common == key.common
+                    && k.contents == key.contents)
+        })
     {
         return Ok(value.clone());
     }
@@ -102,15 +110,19 @@ pub(in crate::api::named_files::changes) fn external_config(
         }
         Ok(output)
     };
-    let names = ask(&["--name-only", "--list"])?;
+    let fields = ask(&["--list"])?;
     let mut includes = false;
-    let mut has_bare = false;
+    let mut bare_value = None;
     let mut has_worktree = false;
     let mut filters = HashSet::new();
-    for raw in names.split(|&byte| byte == 0) {
-        let name = std::str::from_utf8(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+    for field in fields.split(|&byte| byte == 0) {
+        let mut parts = field.splitn(2, |&byte| byte == b'\n');
+        let name = std::str::from_utf8(parts.next().unwrap_or_default())
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         includes |= name.starts_with("include.") || name.starts_with("includeif.");
-        has_bare |= name == "core.bare";
+        if name == "core.bare" {
+            bare_value = Some(parts.next().unwrap_or_default());
+        }
         has_worktree |= name == "core.worktree";
         if let Some((driver, _)) = name
             .strip_prefix("filter.")
@@ -122,14 +134,16 @@ pub(in crate::api::named_files::changes) fn external_config(
             filters.insert(driver.to_owned());
         }
     }
-    let bare = if has_bare {
-        match ask(&["--type=bool", "--get", "core.bare"])?.as_slice() {
+    // Git writes literal true/false for a normal checkout. Unusual
+    // boolean spellings still need Git's conversion.
+    let bare = match bare_value {
+        None | Some(b"false") => false,
+        Some(b"true") => true,
+        Some(_) => match ask(&["--type=bool", "--get", "core.bare"])?.as_slice() {
             b"true" => true,
             b"false" => false,
             _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
-    } else {
-        false
+        },
     };
     let worktree = if has_worktree {
         let path = ask(&["--path", "--get", "core.worktree"])?;
@@ -143,6 +157,7 @@ pub(in crate::api::named_files::changes) fn external_config(
     let config = Arc::new(ExternalConfig {
         bare,
         worktree,
+        includes,
         filters,
     });
     if !includes {

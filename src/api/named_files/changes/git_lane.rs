@@ -511,20 +511,31 @@ impl PaneRequest {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            if active.contains_key(&self.pane) || active.len() >= JOBS {
+            if active.contains_key(&self.pane) {
                 let _ = send.send(Err(PrepareError::Pending));
                 return Some(receive);
             }
             active.insert(self.pane.clone(), self.search.map(|(kind, _)| kind));
             PendingPane(self.lane.requests.clone(), self.pane.clone())
         };
+        // Bound app lookups as before, but release the slot before
+        // waiting for any disk probe. The per-pane guard stays in force.
+        let Some(lookup) = self.lane.resolver_slot(JOBS) else {
+            let _ = send.send(Err(PrepareError::Pending));
+            return Some(receive);
+        };
         crate::thread_spawn::spawn_named("herdr-change-checkout", move || {
             let result = (|| {
                 let context = super::lookup_pane(self.id, self.pane, &self.api)?;
+                drop(lookup);
                 let table = context
                     .table
                     .upgrade()
                     .ok_or(PrepareError::Error("pane_not_found"))?;
+                let scoped = context.listing(&self.listing);
+                if context.reach.partial() && context.working_folder().is_none() {
+                    return Err(PrepareError::Pending);
+                }
                 // Two spellings can name the same live pane.
                 let _slot = table
                     .resolving
@@ -539,7 +550,6 @@ impl PaneRequest {
                         false,
                     )
                     .ok_or(PrepareError::Pending)?;
-                let scoped = context.listing(&self.listing);
                 prepare(context, scoped)
             })();
             drop(pending);

@@ -59,7 +59,7 @@ pub(super) use tree::{
 pub(in crate::api) use work::handle_work;
 pub(super) use work::NamedDiscovery;
 
-const HOLD: Duration = Duration::from_millis(250);
+pub(super) const HOLD: Duration = Duration::from_millis(250);
 const RETRY_MS: u64 = 500;
 
 #[derive(Clone, Debug, Default)]
@@ -78,7 +78,7 @@ pub(crate) struct FamilyPane {
     pub(crate) pane: crate::api::schema::WorkPane,
     pub(crate) probe: Option<PaneProcessProbe>,
     pub(crate) cwd: PathBuf,
-    pub(crate) live: OnceLock<Option<PathBuf>>,
+    pub(crate) live: Arc<OnceLock<Option<PathBuf>>>,
     pub(crate) order: u32,
 }
 
@@ -90,6 +90,11 @@ impl FamilyPane {
     }
 
     fn working_folder(&self) -> Option<PathBuf> {
+        // An initialized miss includes a folder omitted at the deadline.
+        // Never probe its mount again from a checkout resolver.
+        if let Some(folder) = self.live.get() {
+            return folder.clone();
+        }
         self.live_folder()
             .map(Path::to_owned)
             .or_else(|| self.cwd.canonicalize().ok())
