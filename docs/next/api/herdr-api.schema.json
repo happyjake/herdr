@@ -12855,6 +12855,17 @@
               "description": "The format's short name. Clients treat it as an opaque word.",
               "type": "string"
             },
+            "media": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/MediaFacts"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What a player needs to know as numbers. Only a video or a sound file has it."
+            },
             "pages": {
               "additionalProperties": {
                 "$ref": "#/schemas/success_response/$defs/InfoPage"
@@ -13564,6 +13575,80 @@
             "warn"
           ],
           "type": "string"
+        },
+        "MediaFacts": {
+          "description": "The facts of a video or a sound file that a player computes with.",
+          "properties": {
+            "codecs": {
+              "description": "The RFC 6381 words of the tracks with a picture or a sound, comma separated.\nAbsent when one of them has none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "duration_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "frame_rate": {
+              "description": "Its frames a second, as a numerator and a denominator. The average when `uneven`.",
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "frame_times_us": {
+              "description": "When each frame of an `uneven` track starts, in microseconds and in the\norder they are shown. Absent for one with more than 5,000 frames.",
+              "items": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "frames": {
+              "description": "How many frames the first picture track has.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sound": {
+              "description": "The file has a sound track.",
+              "type": "boolean"
+            },
+            "turned": {
+              "description": "How far a player turns the picture clockwise: 90, 180 or 270.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "uneven": {
+              "description": "Its frames do not come evenly, so a frame has no time by its number alone.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "sound"
+          ],
+          "type": "object"
         },
         "NameMatch": {
           "properties": {

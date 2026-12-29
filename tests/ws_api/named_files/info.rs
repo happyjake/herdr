@@ -8,6 +8,8 @@ mod disk_images;
 pub(super) mod dmg_fixture;
 #[path = "../../support/macho_fixture.rs"]
 mod macho_fixture;
+#[path = "info/media.rs"]
+mod media;
 #[path = "info/packages.rs"]
 mod packages;
 #[path = "info/plist.rs"]

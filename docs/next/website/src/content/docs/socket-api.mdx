@@ -2783,8 +2783,8 @@ of the file.
 
 When the pong advertises `capabilities.named_files.info: true`, an open
 with `preview: 2` may carry `accept: ["info"]`. The `file` object of a
-`text`, `archive`, or `other` file then has `format` when the server can
-read the file's format, such as `"macho"`. The kind stays the same. Treat
+`text`, `archive`, `video`, `audio`, or `other` file then has `format` when
+the server can read the file's format, such as `"macho"`. The kind stays the same. Treat
 `format` as an opaque word and call `pane.file.info` for the info itself.
 `info_first: true` on a text file asks the client to open on the info with
 the source second. The server ignores words in `accept` that it does not
@@ -2990,6 +2990,46 @@ compressed, the size of the disk, whether they are encrypted, and the
 partitions with their file system. `Contents` leads to `@entries` when the
 server can list the volumes. An image without its trailer, which is one a
 system writes to or a download that stopped, has no `format`.
+
+It reads videos and sound files that an open calls `video` or `audio`, by
+their bytes and whatever their name:
+
+| `format` | Files |
+| --- | --- |
+| `mp4` | MP4, M4V, M4A, MOV, and 3GP |
+| `webm` | WebM and Matroska |
+| `mp3` | MP3 |
+| `wav` | WAV |
+| `ogg` | Ogg with Opus, Vorbis, or FLAC |
+| `flac` | FLAC |
+
+It reads headers and indexes, never the picture or the sound itself. The info
+has rows for the picture, its colour, the sound and the file, each only when
+the file has something to say there, a table of the tracks when there is more
+than one of a kind, and the tags. A group of rows titled `Problems` comes
+first when something keeps the file from playing well. Such a row says what is
+wrong, and a second line of its value is a command that repairs it. The row
+`Structure` leads to a page with the parts of the file as a `tree`.
+
+Such an info also carries `media`, the facts a player computes with:
+
+```json
+{ "codecs": "avc1.64001f,mp4a.40.2", "duration_ms": 2500, "frames": 75,
+  "frame_rate": [30, 1], "sound": true }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `codecs` | The RFC 6381 names of the tracks with a picture or a sound, comma separated. Absent when one of them has none. |
+| `duration_ms` | The length. |
+| `frames` | How many frames the first picture track has. |
+| `frame_rate` | Its frames a second as `[numerator, denominator]`. The average when `uneven`. |
+| `uneven` | `true` when the frames do not come evenly. Absent otherwise. |
+| `frame_times_us` | When each frame of an `uneven` track starts, in microseconds, in the order they are shown. Absent for one with more than 5,000 frames. |
+| `turned` | How far a player turns the picture clockwise: 90, 180, or 270. |
+| `sound` | Whether the file has a sound track. Always present. |
+
+A fact the file does not state is absent. Ignore fields you do not know.
 
 Each read applies the current file policy and version, then runs in a
 separate process that has five seconds, counted from the request. At most
