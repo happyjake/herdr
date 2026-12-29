@@ -9,7 +9,7 @@ mod visibility;
 use super::super::{Malformed, Source};
 use super::shown::Shown;
 use super::{Kind, Media, Problem, UnreadTracks, MAX_TRACKS};
-use crate::api::schema::{FormatInfo, InfoPart};
+use crate::api::schema::FormatInfo;
 
 use ebml::{
     Cursor, Element, Reader, ATTACHMENTS, CHAPTERS, CLUSTER, CRC, CUES, HEADER, INFO, SEEK_HEAD,
@@ -84,29 +84,8 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         ));
     }
     segment_data.finish(&mut media, webm);
-    let has_length = media.length.is_some();
-    let mut info = media.into_info(reader.source)?;
-    if !has_length {
-        // A per-track tag can describe a track even when the Segment has no
-        // duration and we could not reach the end of its block stream.
-        if let Some(facts) = &mut info.media {
-            facts.duration_ms = None;
-        }
-        for part in &mut info.parts {
-            if let InfoPart::Rows {
-                title: Some(title),
-                rows,
-            } = part
-            {
-                match title.as_str() {
-                    "Picture" | "Sound" => rows.retain(|row| row.label != "Length"),
-                    "File" => rows.retain(|row| row.label != "Bit rate"),
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(info)
+    let length = media.length;
+    media.into_info_with_length(reader.source, length)
 }
 
 fn doc_type(reader: &mut Reader<'_>, header: Element) -> Option<String> {
@@ -236,6 +215,10 @@ impl Segment {
 
     fn finish(mut self, media: &mut Media, webm: bool) {
         let scale = self.info.scale.unwrap_or(DEFAULT_SCALE);
+        let stated_length = self.info.length();
+        let picture_end = stated_length
+            .filter(|_| self.tracks.len() == 1 && media.unread_tracks.is_none())
+            .map(|length| length.ticks);
         let mut end = Some(0i128);
         for mut entry in self.tracks {
             let stats = self.tags.stats(entry.uid);
@@ -243,7 +226,10 @@ impl Segment {
             entry.track.bytes = stats.bytes;
             entry.track.bit_rate = stats.bit_rate;
             if let Kind::Video(picture) = &mut entry.track.kind {
-                picture.shown = stats.frames.map(Shown::counted);
+                picture.shown = stats
+                    .frames
+                    .filter(|_| !self.walk.limited)
+                    .map(Shown::counted);
                 if webm
                     && !matches!(
                         entry.track.codec.tag.as_deref(),
@@ -257,24 +243,36 @@ impl Segment {
 
             if let Some(samples) = entry
                 .number
-                .filter(|_| self.walk.complete)
+                .filter(|_| self.walk.complete || self.walk.limited)
                 .and_then(|number| self.walk.tracks.remove(&number))
             {
-                let (frames, bytes) = blocks::totals(&samples, entry.visibility.is_some());
-                entry.track.bytes = bytes.or(entry.track.bytes);
-                let picture = matches!(entry.track.kind, Kind::Video(_));
-                let delay_ns = if matches!(entry.track.kind, Kind::Sound(_)) {
-                    entry.delay_ns
-                } else {
-                    0
-                };
-                let timing = frames
-                    .and_then(|frames| {
-                        blocks::timing(samples, frames, scale, entry.default_ns, delay_ns, picture)
-                    })
-                    .unwrap_or_default();
-                entry.track.length = entry.track.length.or_else(|| ns_time(timing.length_ns?));
-                end = end.zip(timing.end_ns).map(|(end, next)| end.max(next));
+                if self.walk.complete {
+                    entry.track.bytes = blocks::bytes(&samples).or(entry.track.bytes);
+                }
+                let timing = match &entry.track.kind {
+                    Kind::Video(_) => blocks::picture_timing(
+                        samples,
+                        scale,
+                        entry.default_ns,
+                        picture_end,
+                        entry.visibility.is_some(),
+                        self.walk.complete,
+                    ),
+                    kind if self.walk.complete => {
+                        let delay = if matches!(kind, Kind::Sound(_)) {
+                            entry.delay_ns
+                        } else {
+                            0
+                        };
+                        blocks::other_timing(samples, scale, entry.default_ns, delay)
+                    }
+                    _ => None,
+                }
+                .unwrap_or_default();
+                if self.walk.complete {
+                    entry.track.length = entry.track.length.or_else(|| ns_time(timing.length_ns?));
+                    end = end.zip(timing.end_ns).map(|(end, next)| end.max(next));
+                }
                 if let Kind::Video(picture) = &mut entry.track.kind {
                     picture.shown = timing.shown;
                     if let Some(rate) = picture
@@ -289,7 +287,7 @@ impl Segment {
             }
             media.tracks.push(entry.track);
         }
-        media.length = self.info.length().or_else(|| {
+        media.length = stated_length.or_else(|| {
             if self.walk.complete && self.walk.tracks.is_empty() {
                 end.and_then(ns_time)
             } else {
@@ -297,5 +295,40 @@ impl Segment {
             }
         });
         self.info.finish(media);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::InfoPart;
+
+    #[test]
+    fn webm_picture_rows_keep_the_count_when_length_is_unknown() {
+        let mut bytes =
+            include_bytes!("../../../tests/fixtures/file-info/webm/uneven.webm").to_vec();
+        // Remove Segment Duration, DefaultDuration, and the track's duration tag
+        // without changing the element sizes or the coded pictures.
+        for (id, other) in [(&[0x44, 0x89][..], 0x8a), (&[0x23, 0xe3, 0x83][..], 0x84)] {
+            let at = bytes
+                .windows(id.len())
+                .position(|bytes| bytes == id)
+                .unwrap();
+            bytes[at + id.len() - 1] = other;
+        }
+        let tags = [0x12, 0x54, 0xc3, 0x67];
+        let at = bytes
+            .windows(tags.len())
+            .rposition(|bytes| bytes == tags)
+            .unwrap();
+        bytes[at + tags.len() - 1] = 0x68;
+        let mut source = Source::new(std::io::Cursor::new(bytes)).unwrap();
+        let info = read(&mut source).unwrap();
+        let media = info.media.unwrap();
+        assert_eq!(media.duration_ms, None);
+        assert_eq!(media.frames, Some(9));
+        assert!(info.parts.iter().any(|part| matches!(part,
+            InfoPart::Rows {title: Some(title), rows} if title == "Picture" &&
+                rows.iter().any(|row| row.label == "Length" && row.value == "9 frames"))));
     }
 }

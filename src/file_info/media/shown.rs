@@ -29,11 +29,39 @@ impl Shown {
         end_ns: Option<u64>,
         tick_ns: u64,
     ) -> Option<Self> {
+        Self::measure(starts_ns, end_ns, tick_ns, None, true)
+    }
+
+    /// A container may state a nominal frame duration. A partial scan can
+    /// establish cadence but cannot supply the whole presentation timeline.
+    pub(super) fn from_starts_with_hint(
+        starts_ns: impl IntoIterator<Item = u64>,
+        end_ns: Option<u64>,
+        tick_ns: u64,
+        nominal_ns: Option<u64>,
+        complete: bool,
+    ) -> Option<Self> {
+        let mut shown = Self::measure(starts_ns, end_ns, tick_ns, nominal_ns, complete)?;
+        if shown.end_ns.is_none() && shown.frames.is_some_and(|count| count > 1) {
+            shown.end_ns = shown
+                .last_ns
+                .and_then(|last| last.checked_add(shown.steady_period_ns()?));
+        }
+        Some(shown)
+    }
+
+    fn measure(
+        starts_ns: impl IntoIterator<Item = u64>,
+        end_ns: Option<u64>,
+        tick_ns: u64,
+        nominal_ns: Option<u64>,
+        complete: bool,
+    ) -> Option<Self> {
         let mut starts = starts_ns.into_iter();
         let first = starts.next()?;
         let mut shown = Self::counted(1);
         let mut frames = 1;
-        shown.first_ns = Some(first);
+        shown.first_ns = complete.then_some(first);
         let mut clock = Clock::default();
         clock.observe(0, 0, tick_ns);
         // A remux can retain millisecond-rounded starts in a finer clock.
@@ -48,7 +76,9 @@ impl Shown {
         let mut previous = first;
         let mut shortest = u64::MAX;
         let mut longest = 0;
-        shown.times_us.push(micros(first));
+        if complete {
+            shown.times_us.push(micros(first));
+        }
         for start in starts {
             let gap = start.checked_sub(previous).filter(|&gap| gap != 0)?;
             if frames == MAX_STARTS as u64 {
@@ -65,14 +95,14 @@ impl Shown {
                 clock.observe(frames, start - first, NS_PER_MILLISECOND);
             }
             frames += 1;
-            if frames <= MAX_FRAME_TIMES as u64 {
+            if complete && frames <= MAX_FRAME_TIMES as u64 {
                 shown.times_us.push(micros(start));
             }
             previous = start;
         }
-        shown.frames = Some(frames);
-        shown.last_ns = Some(previous);
-        shown.end_ns = end_ns.filter(|&end| end > previous);
+        shown.frames = complete.then_some(frames);
+        shown.last_ns = complete.then_some(previous);
+        shown.end_ns = end_ns.filter(|&end| complete && end > previous);
         let clock = milliseconds.as_ref().unwrap_or(&clock);
         let even = clock.even();
         shown.uneven = !even;
@@ -82,6 +112,7 @@ impl Shown {
                 frames - 1,
                 previous - first,
                 shown.end_ns.map(|end| end - first),
+                nominal_ns,
             )
         } else {
             shown.end_ns.and_then(|end| {
@@ -106,6 +137,13 @@ impl Shown {
             last_ns: None,
             end_ns: None,
         }
+    }
+
+    pub(super) fn counted_groups(groups: impl IntoIterator<Item = u16>) -> Option<Self> {
+        let frames = groups
+            .into_iter()
+            .try_fold(0u64, |sum, count| sum.checked_add(u64::from(count)))?;
+        Some(Self::counted(frames))
     }
 
     /// Theora's identification header declares the playback clock itself.
@@ -140,6 +178,12 @@ impl Shown {
     pub(super) fn end_ns(&self) -> Option<u64> {
         self.end_ns
     }
+
+    pub(super) fn steady_period_ns(&self) -> Option<u64> {
+        let rate = self.rate.filter(|_| !self.uneven)?;
+        let frames = u64::from(rate.frames);
+        Some((u64::from(rate.per) * NS_PER_SECOND + frames / 2) / frames)
+    }
 }
 
 fn micros(ns: u64) -> u64 {
@@ -150,7 +194,13 @@ fn gap_rate(ns: u64) -> Option<u32> {
     u32::try_from((u128::from(NS_PER_SECOND) * 100 + u128::from(ns / 2)) / u128::from(ns)).ok()
 }
 
-fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Option<Rate> {
+fn clock_rate(
+    clock: &Clock,
+    gaps: u64,
+    width: u64,
+    duration: Option<u64>,
+    nominal_ns: Option<u64>,
+) -> Option<Rate> {
     if gaps == 0 {
         return measured_rate(1, duration?);
     }
@@ -164,6 +214,22 @@ fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Op
     // The bounds describe periods; inverting them reverses their order.
     let lower = clock.lower.limit?;
     let upper = clock.upper.limit?;
+    // The nominal period is rounded to nanoseconds too. Use its wire
+    // fraction only when it agrees with the observed clock.
+    let nominal = nominal_ns.and_then(|period| measured_rate(1, period));
+    if let Some(rate) = nominal.filter(|rate| {
+        let period = Slope {
+            rise: i128::from(rate.per) * i128::from(NS_PER_SECOND),
+            run: i128::from(rate.frames),
+        };
+        lower.at_most(period)
+            && period.at_most(Slope {
+                rise: -upper.rise,
+                run: upper.run,
+            })
+    }) {
+        return Some(rate);
+    }
     choose(
         frequency(upper.run, -upper.rise)?,
         frequency(lower.run, lower.rise).unwrap_or(Fraction(u128::from(u32::MAX), 1)),
@@ -175,19 +241,19 @@ fn clock_rate(clock: &Clock, gaps: u64, width: u64, duration: Option<u64>) -> Op
 }
 
 #[derive(Default)]
-pub(super) struct Clock {
+struct Clock {
     lower: Bounds,
     upper: Bounds,
 }
 
 impl Clock {
-    pub(super) fn observe(&mut self, frame: u64, ns: u64, scale: u64) {
+    fn observe(&mut self, frame: u64, ns: u64, scale: u64) {
         let (frame, ns, scale) = (i128::from(frame), i128::from(ns), i128::from(scale));
         self.lower.include(Point { frame, ns }, scale);
         self.upper.include(Point { frame, ns: -ns }, scale);
     }
 
-    pub(super) fn even(&self) -> bool {
+    fn even(&self) -> bool {
         // The second bound is on the negated clock slope.
         self.lower
             .limit
@@ -466,5 +532,28 @@ mod tests {
         assert_eq!(shown.frames(), Some(42));
         assert_eq!(shown.rate(), None);
         assert_eq!(shown.last_ns(), None);
+    }
+
+    #[test]
+    fn partial_starts_establish_cadence_without_claiming_a_timeline() {
+        for (starts, rate, uneven) in [
+            ([400, 600, 800], Rate::even(5, 1), false),
+            ([400, 500, 800], None, true),
+        ] {
+            let shown = Shown::from_starts_with_hint(
+                starts.map(|ms| ms * 1_000_000),
+                Some(1_000_000_000),
+                1_000_000,
+                Some(100_000_000),
+                false,
+            )
+            .unwrap();
+            assert_eq!(shown.rate(), rate);
+            assert_eq!(shown.uneven(), uneven);
+            assert_eq!(shown.frames(), None);
+            assert_eq!(shown.first_frame_us(), None);
+            assert_eq!(shown.end_ns(), None);
+            assert!(shown.times_us().is_empty());
+        }
     }
 }

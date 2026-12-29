@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::super::shown::{Clock, Shown};
+use super::super::shown::Shown;
 use super::ebml::{max_vint, Element, Reader, CRC, VOID};
 use super::visibility::VideoCodec;
 use super::Malformed;
@@ -14,6 +14,7 @@ pub(super) struct Walk {
     pub(super) tracks: HashMap<u64, Vec<Sample>>,
     pub(super) video_codecs: HashMap<u64, VideoCodec>,
     pub(super) complete: bool,
+    pub(super) limited: bool,
     remaining: usize,
 }
 
@@ -23,6 +24,7 @@ impl Default for Walk {
             tracks: HashMap::new(),
             video_codecs: HashMap::new(),
             complete: true,
+            limited: false,
             remaining: MAX_BLOCKS,
         }
     }
@@ -54,6 +56,7 @@ impl Walk {
                     0xe7 => timestamp = child.uint(reader),
                     0xa3 | 0xa0 => {
                         let Some(remaining) = self.remaining.checked_sub(1) else {
+                            self.limited = true;
                             complete = false;
                             break;
                         };
@@ -384,97 +387,111 @@ fn clip_picture_preroll(spans: Vec<Span>) -> Option<Vec<Span>> {
     Some(visible)
 }
 
-pub(super) fn totals(samples: &[Sample], check_visibility: bool) -> (Option<u64>, Option<u64>) {
-    let frames = samples.iter().try_fold(0, |sum, sample| {
-        let shown = if check_visibility {
-            sample.shown?
-        } else {
-            true
-        };
-        Some(sum + if shown { u64::from(sample.frames) } else { 0 })
-    });
-    let bytes = samples
+pub(super) fn bytes(samples: &[Sample]) -> Option<u64> {
+    samples
         .iter()
-        .try_fold(0u64, |sum, sample| sum.checked_add(sample.bytes));
-    (frames, bytes)
+        .try_fold(0u64, |sum, sample| sum.checked_add(sample.bytes))
 }
 
-pub(super) fn timing(
-    mut samples: Vec<Sample>,
-    frames: u64,
+fn spans(
+    samples: &mut [Sample],
     scale: u64,
     default_ns: Option<u64>,
-    delay: u64,
-    picture: bool,
-) -> Option<Timing> {
-    if picture {
-        samples.retain(|sample| sample.shown != Some(false));
-    }
+    delay_ns: u64,
+) -> Option<Vec<Span>> {
     samples.sort_by_key(|sample| sample.ticks);
-    let mut spans = samples
+    samples
         .iter()
-        .map(|sample| Span::of(sample, scale, default_ns, delay))
-        .collect::<Option<Vec<_>>>()?;
-    let trimmed = picture && spans.first().is_some_and(|span| span.start < 0);
-    let adjusted_frames = if trimmed {
-        spans = clip_picture_preroll(spans)?;
-        Some(spans.iter().map(|span| u64::from(span.frames)).sum())
-    } else {
-        None
-    };
-    let frames = adjusted_frames.unwrap_or(frames);
-    if adjusted_frames == Some(0) {
-        return Some(Timing {
-            shown: Some(Shown::counted(0)),
-            ..Timing::default()
-        });
-    }
-    let first = spans.first()?.start;
-    let last = spans.last()?.last()?;
-    let width = distance(last, first)?;
-    let gaps = frames.checked_sub(1)?;
-    let mut clock = Clock::default();
-    let mut index = 0u64;
-    for span in &spans {
-        let last = span.last()?;
-        clock.observe(index, distance(span.start, first)?, scale);
-        if span.frames > 1 {
-            index += u64::from(span.frames - 1);
-            clock.observe(index, distance(last, first)?, scale);
-        }
-        index += 1;
-    }
+        .map(|sample| Span::of(sample, scale, default_ns, delay_ns))
+        .collect()
+}
 
-    let even = clock.even();
-    let inferred_ns = (even && width > 0 && gaps > 0)
-        .then(|| (u128::from(width) + u128::from(gaps) / 2) / u128::from(gaps))
-        .and_then(|ns| u64::try_from(ns).ok());
-    let end_ns = spans.last()?.end(inferred_ns).map(|end| {
+fn starts(spans: &[Span], origin: i128) -> Option<impl Iterator<Item = u64> + '_> {
+    // Every lace start lies between the endpoints checked here.
+    for span in spans {
+        distance(span.start, origin)?;
+        distance(span.last()?, origin)?;
+    }
+    Some(spans.iter().flat_map(move |span| {
+        (0..span.frames).filter_map(move |index| {
+            distance(
+                span.start + i128::from(span.step) * i128::from(index),
+                origin,
+            )
+        })
+    }))
+}
+
+fn end_of_spans(spans: &[Span], inferred_ns: Option<u64>) -> Option<i128> {
+    let end = spans.last()?.end(inferred_ns)?;
+    Some(
         spans
             .iter()
             .filter_map(|span| span.end(inferred_ns))
-            .fold(end, i128::max)
-    });
-    let length_ns = end_ns.and_then(|end| end.checked_sub(first));
+            .fold(end, i128::max),
+    )
+}
 
-    let shown = if picture {
-        let starts = spans.iter().flat_map(|span| {
-            (0..span.frames).filter_map(|index| {
-                u64::try_from(span.start + i128::from(span.step) * i128::from(index)).ok()
-            })
+pub(super) fn picture_timing(
+    mut samples: Vec<Sample>,
+    scale: u64,
+    default_ns: Option<u64>,
+    stated_end: Option<u64>,
+    check_visibility: bool,
+    complete: bool,
+) -> Option<Timing> {
+    if check_visibility && samples.iter().any(|sample| sample.shown.is_none()) {
+        return None;
+    }
+    samples.retain(|sample| sample.shown != Some(false));
+    let Some(mut spans) = spans(&mut samples, scale, default_ns, 0) else {
+        // A lace may state its frame count without a clock for its starts.
+        let shown = (complete && samples.iter().all(|sample| sample.ticks >= 0))
+            .then(|| Shown::counted_groups(samples.iter().map(|sample| sample.frames)))
+            .flatten()?;
+        return Some(Timing {
+            shown: Some(shown),
+            ..Timing::default()
         });
-        Shown::from_starts(
-            starts,
-            end_ns.and_then(|end| u64::try_from(end).ok()),
-            scale,
-        )
-    } else {
-        None
     };
+    if spans.first().is_some_and(|span| span.start < 0) {
+        spans = clip_picture_preroll(spans)?;
+    }
+    let Some(first) = spans.first().map(|span| span.start) else {
+        return complete.then_some(Timing {
+            shown: Some(Shown::counted(0)),
+            ..Timing::default()
+        });
+    };
+    let end = end_of_spans(&spans, None)
+        .and_then(|end| u64::try_from(end).ok())
+        .or(stated_end);
+    let shown = Shown::from_starts_with_hint(starts(&spans, 0)?, end, scale, default_ns, complete)?;
+    let end_ns = shown.end_ns().map(i128::from);
+    let length_ns = end_ns.and_then(|end| end.checked_sub(first));
     Some(Timing {
         length_ns,
         end_ns,
-        shown,
+        shown: Some(shown),
+    })
+}
+
+pub(super) fn other_timing(
+    mut samples: Vec<Sample>,
+    scale: u64,
+    default_ns: Option<u64>,
+    delay_ns: u64,
+) -> Option<Timing> {
+    let spans = spans(&mut samples, scale, default_ns, delay_ns)?;
+    let first = spans.first()?.start;
+    let end_ns = end_of_spans(&spans, None).or_else(|| {
+        let shown = Shown::from_starts(starts(&spans, first)?, None, scale)?;
+        end_of_spans(&spans, shown.steady_period_ns())
+    });
+    Some(Timing {
+        length_ns: end_ns.and_then(|end| end.checked_sub(first)),
+        end_ns,
+        shown: None,
     })
 }
 
@@ -523,7 +540,7 @@ mod tests {
             duration: None,
             padding_ns: 0,
         });
-        let timing = timing(samples.into(), 7, 1_000_000, None, 0, true).unwrap();
+        let timing = picture_timing(samples.into(), 1_000_000, None, None, false, true).unwrap();
         let shown = timing.shown.unwrap();
         assert_eq!(shown.rate(), super::super::super::Rate::even(30, 1));
         assert_eq!(timing.end_ns, Some(233_333_333));
@@ -583,5 +600,126 @@ mod tests {
         let shown = picture.shown.unwrap();
         assert_eq!(shown.frames(), Some(3));
         assert_eq!(shown.times_us(), &[0, 40_000, 200_000]);
+    }
+    #[test]
+    fn webm_uses_a_compatible_nominal_clock_and_discards_a_conflicting_one() {
+        let compatible = [0, 33, 67, 100, 133, 167];
+        let incompatible = [0, 200, 400, 600, 800, 1000];
+        for (starts, hint, expected) in [
+            (compatible, 33_366_667, [30_000, 1001]),
+            (incompatible, 100_000_000, [5, 1]),
+        ] {
+            let samples = starts.map(|ticks| Sample {
+                track: 1,
+                ticks,
+                frames: 1,
+                shown: Some(true),
+                bytes: 12,
+                duration: None,
+                padding_ns: 0,
+            });
+            let timing =
+                picture_timing(samples.into(), 1_000_000, Some(hint), None, true, true).unwrap();
+            let rate = timing.shown.unwrap().rate().unwrap();
+            assert_eq!([rate.frames, rate.per], expected);
+        }
+    }
+
+    #[test]
+    fn webm_at_the_block_limit_reports_only_the_observed_cadence() {
+        use super::super::track::Entry;
+        use super::super::Segment;
+        use crate::file_info::media::{Codec, Kind, Media, Picture, Track};
+
+        for (stamps, expected_rate, uneven) in [
+            (
+                [0, 200, 400, 600],
+                Some(crate::file_info::media::Rate::even(5, 1).unwrap()),
+                false,
+            ),
+            ([0, 100, 400, 600], None, true),
+        ] {
+            let mut data = b"\xe7\x81\0".to_vec();
+            for tick in stamps.map(i16::to_be_bytes) {
+                data.extend([0xa3, 0x85, 0x81, tick[0], tick[1], 0x80, 1]);
+            }
+            let end = data.len() as u64;
+            let mut source = Source::new(std::io::Cursor::new(data)).unwrap();
+            let mut segment = Segment::default();
+            segment.walk.remaining = 3;
+            segment.tracks.push(Entry {
+                number: Some(1),
+                uid: None,
+                default_ns: Some(100_000_000),
+                delay_ns: 0,
+                visibility: None,
+                track: Track::new(Kind::Video(Picture::default()), Codec::named("H.264")),
+            });
+            segment.walk.cluster(
+                &mut Reader::new(&mut source),
+                Element {
+                    id: 0x1f43b675,
+                    at: 0,
+                    data: 0,
+                    end,
+                    declared: Some(end),
+                },
+            );
+            let mut media = Media::default();
+            segment.finish(&mut media, false);
+            let Kind::Video(picture) = media.tracks.pop().unwrap().kind else {
+                panic!("expected a picture track");
+            };
+            let shown = picture.shown.unwrap();
+            assert_eq!(shown.frames(), None);
+            assert_eq!(shown.rate(), expected_rate);
+            assert_eq!(shown.uneven(), uneven);
+            assert!(shown.times_us().is_empty());
+        }
+    }
+
+    #[test]
+    fn webm_single_picture_tracks_can_use_the_segment_end_for_the_vfr_average() {
+        use super::super::track::Entry;
+        use super::super::Segment;
+        use crate::file_info::media::{Codec, Kind, Media, Picture, Track};
+
+        let mut segment = Segment::default();
+        segment.info.duration = Some(1000.0);
+        segment.tracks.push(Entry {
+            number: Some(1),
+            uid: None,
+            default_ns: None,
+            delay_ns: 0,
+            visibility: None,
+            track: Track::new(Kind::Video(Picture::default()), Codec::named("VP9")),
+        });
+        let stamps = [0, 100, 200, 500, 600, 800, 900];
+        segment.walk.tracks.insert(
+            1,
+            stamps
+                .into_iter()
+                .map(|ticks| Sample {
+                    track: 1,
+                    ticks,
+                    frames: 1,
+                    shown: Some(true),
+                    bytes: 12,
+                    duration: None,
+                    padding_ns: 0,
+                })
+                .collect(),
+        );
+        let mut media = Media::default();
+        segment.finish(&mut media, true);
+        let Kind::Video(picture) = media.tracks.pop().unwrap().kind else {
+            panic!("expected a picture track");
+        };
+        let shown = picture.shown.unwrap();
+        assert_eq!(shown.frames(), Some(7));
+        assert_eq!(shown.times_us(), &stamps.map(|ticks| ticks as u64 * 1000));
+        assert!(shown.uneven());
+        let rate = shown.rate().unwrap();
+        assert_eq!([rate.frames, rate.per], [7, 1]);
     }
 }

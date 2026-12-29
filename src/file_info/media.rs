@@ -401,10 +401,20 @@ pub(super) struct Media {
 }
 
 impl Media {
-    pub(super) fn into_info(mut self, source: &mut Source) -> Result<FormatInfo, Malformed> {
+    pub(super) fn into_info(self, source: &mut Source) -> Result<FormatInfo, Malformed> {
         let length = self
             .length
             .or_else(|| longest(self.tracks.iter().filter_map(|track| track.length)));
+        self.into_info_with_length(source, length)
+    }
+
+    /// Containers with their own timeline can keep per-track lengths even
+    /// when the end of the file's timeline is unknown.
+    fn into_info_with_length(
+        mut self,
+        source: &mut Source,
+        length: Option<Time>,
+    ) -> Result<FormatInfo, Malformed> {
         let facts = self.facts(length);
         let mut parts = Vec::new();
         if !self.problems.is_empty() {
