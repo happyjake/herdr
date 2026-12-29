@@ -634,6 +634,7 @@ impl Lane {
     }
 
     pub(super) fn work_evidence(&self, repo: &Repository, listing: &Arc<Listing>) -> WorkEvidence {
+        let listing = repo.work_listing(listing);
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let work_read = state
             .work_reads
@@ -692,6 +693,7 @@ impl Lane {
     }
 
     pub(super) fn list_in_progress(&self, repo: &Repository, listing: &Arc<Listing>) -> bool {
+        let listing = repo.work_listing(listing);
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state
             .checkouts
@@ -749,7 +751,8 @@ impl Lane {
             .is_some()
     }
 
-    pub(super) fn queue_work(&self, work: Work) -> Option<Arc<Flight>> {
+    pub(super) fn queue_work(&self, mut work: Work) -> Option<Arc<Flight>> {
+        work.listing = work.repo.work_listing(&work.listing).clone();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.work_queue.retain(|flight| flight.wanted());
         let current = state

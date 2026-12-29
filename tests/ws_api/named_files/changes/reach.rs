@@ -1137,3 +1137,44 @@ fn pane_reach_keeps_changes_in_a_worktree_linked_to_home() {
     assert!(result.get("blocked").is_none(), "{result}");
     assert_blocked(&f, &f.home, "too_wide");
 }
+
+#[test]
+fn pane_reach_shares_warm_lists_between_panes_with_equal_grants() {
+    let _lock = test_lock();
+    let log = checkouts::stand_in(&[
+        ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+        ("CHANGE_TEST_SKIP_NICE_LOG", "1"),
+    ]);
+    let f = &log.fixture;
+    let root = external(f, "project");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let first = f.pane_at(&root);
+    let second = f.pane_at(&root);
+    let closed = root.with_file_name("unavailable");
+    fs::create_dir(&closed).unwrap();
+    fs::write(closed.join(".git"), "gitdir: missing").unwrap();
+    let by = agent(f, &first);
+    let child = started(&by, &first, &closed);
+    by.stop();
+    let runs = || {
+        checkouts::lane_calls(&log)
+            .into_iter()
+            .filter(|call| call.contains(" status ") || call.contains(" diff "))
+            .count()
+    };
+    let list = work(f, &first, false);
+    assert_eq!(list["blocked"][0]["panes"][0]["id"], child, "{list}");
+    let warm = runs();
+    assert!(warm > 0);
+    for pane in [&second, &first, &second] {
+        let answer = f.request("pane.work", json!({"pane_id":pane}));
+        let list = &answer["result"];
+        assert_eq!(list["partial"], false, "{answer}");
+        assert_eq!(
+            list["sections"][0]["files"][0]["path"], "base.txt",
+            "{answer}"
+        );
+        assert_eq!(list.get("blocked").is_some(), pane == &first, "{answer}");
+    }
+    assert_eq!(runs(), warm);
+}

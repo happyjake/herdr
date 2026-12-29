@@ -230,7 +230,7 @@ impl TreeState {
         still_reachable: &HashSet<PathBuf>,
     ) {
         let mut state = self.lock();
-        if next.generation >= state.reach.generation && next.judged_at >= state.reach.judged_at {
+        if next.judged_at >= state.reach.judged_at {
             let Some(at) = next.judged_at else { return };
             let generation = next.generation;
             let keep = |root: &PathBuf, header: &mut Header| {
@@ -270,9 +270,7 @@ impl TreeState {
         named: Option<NamedReach>,
     ) {
         let mut state = self.lock();
-        if generation < state.reach.generation
-            || state.reach.judged_at.is_some_and(|last| last > judged_at)
-        {
+        if state.reach.judged_at.is_some_and(|last| last > judged_at) {
             return;
         }
         if state

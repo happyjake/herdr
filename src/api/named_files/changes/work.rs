@@ -100,6 +100,7 @@ impl Candidate {
 }
 
 struct Prepared {
+    blocked: Vec<crate::api::schema::BlockedCheckout>,
     named: Option<bool>,
     cwd: Option<PathBuf>,
     table: Arc<PaneFiles>,
@@ -181,6 +182,7 @@ fn candidates(
         )
     };
     Ok(Prepared {
+        blocked: context.reach.blocked().to_vec(),
         named,
         cwd,
         table,
@@ -590,6 +592,7 @@ struct Entry {
 }
 
 struct Queued {
+    blocked: Vec<crate::api::schema::BlockedCheckout>,
     named: Option<bool>,
     cwd: Option<PathBuf>,
     table: Arc<PaneFiles>,
@@ -725,6 +728,7 @@ fn queue(
         );
     }
     Queued {
+        blocked: prepared.blocked,
         named: prepared.named,
         cwd: prepared.cwd,
         table: prepared.table,
@@ -961,6 +965,7 @@ fn render(
     deadline: Instant,
 ) -> Option<PaneWork> {
     let Queued {
+        blocked,
         named,
         cwd,
         table,
@@ -1170,11 +1175,11 @@ fn render(
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
     let status = (!count_only).then(|| written.status()).flatten();
     Some(PaneWork {
-        blocked: listing.blocked.clone(),
         folder: cwd
             .as_deref()
-            .filter(|_| reach.own.is_none() && !listing.blocked.iter().any(|row| row.own))
+            .filter(|_| reach.own.is_none() && !blocked.iter().any(|row| row.own))
             .and_then(|path| super::tree::live::describe(path, policy)),
+        blocked,
         named,
         sections: Some(sections),
         total: Some(total),

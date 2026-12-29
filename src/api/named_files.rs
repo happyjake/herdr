@@ -348,7 +348,8 @@ pub(super) fn handle_read(
 #[derive(Default)]
 struct Listing {
     server_generation: Option<u64>,
-    blocked: Vec<super::schema::BlockedCheckout>,
+    scopes: Mutex<reach::Scopes>,
+    base: Option<Arc<Listing>>,
     config: NamedFilesConfig,
     policy: SnapshotCell,
     clock: Clock,

@@ -31,6 +31,29 @@ pub(in crate::api::named_files) struct Repository {
 }
 
 impl Repository {
+    // Work counts and lists judge only paths under this checkout. A
+    // sibling's extra grants must not evict an in-area checkout's answers.
+    pub(super) fn work_listing<'a>(
+        &self,
+        listing: &'a std::sync::Arc<super::Listing>,
+    ) -> &'a std::sync::Arc<super::Listing> {
+        listing
+            .base
+            .as_ref()
+            .filter(|base| {
+                self.external.is_none()
+                    && base.policy.get().is_some_and(|snapshot| {
+                        listing.server_generation == Some(snapshot.generation)
+                            && snapshot.policy.in_area(&self.git_dir)
+                            && self
+                                .object_stores
+                                .iter()
+                                .all(|path| snapshot.policy.in_area(path))
+                    })
+            })
+            .unwrap_or(listing)
+    }
+
     pub(super) fn shares_checked_objects(&self, checked: &Self) -> bool {
         self.common_dir == checked.common_dir
             && self.objects == checked.objects

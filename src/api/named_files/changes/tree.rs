@@ -318,7 +318,7 @@ fn prepare(
             match chosen_checkout(&context, &table, None, rules) {
                 Ok((repo, _)) => repo,
                 Err(error @ PrepareError::NoCheckout(_)) => {
-                    if listing.blocked.iter().any(|row| row.own) {
+                    if context.reach.blocked().iter().any(|row| row.own) {
                         return Err(error);
                     }
                     let Some(path) = context.working_folder() else {
