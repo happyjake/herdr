@@ -293,6 +293,7 @@ mod tests {
                 };
                 let mut request = open_password_request(&call, &socket.path, &params).unwrap();
                 assert!(request.poll().unwrap().is_none());
+                request.assert_nonblocking();
                 advance.send(()).unwrap();
                 ready_to_poll.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert!(request.poll().unwrap().is_none());

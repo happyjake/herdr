@@ -556,6 +556,16 @@ impl PasswordRequest<'_> {
         self.read_end()
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn assert_nonblocking(&self) {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        let crate::ipc::LocalStream::UdSocket(stream) = &self.reader.stream;
+        // SAFETY: The request owns this descriptor throughout the flag query.
+        let flags = unsafe { libc::fcntl(stream.as_fd().as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+    }
+
     fn read_end(&mut self) -> Result<Option<RequestEnd>, Failure> {
         if self.ended {
             return Err(Failure::Unavailable);
