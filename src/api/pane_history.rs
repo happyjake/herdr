@@ -99,7 +99,9 @@ fn matching_panes(
         }
         let (worn_label, session_value) = match &event {
             Event::LabelWorn { label, key, .. } => (label.as_deref(), Some(key.value.as_str())),
-            Event::SessionReported { key, .. } => (None, Some(key.value.as_str())),
+            Event::SessionReported { key, .. } | Event::TerminalRestored { key, .. } => {
+                (None, Some(key.value.as_str()))
+            }
             Event::PaneClosed { session, .. } => (None, session.as_ref().map(|s| s.id.as_str())),
             _ => return,
         };
@@ -123,6 +125,7 @@ fn event_pane(event: &Event) -> Option<&str> {
     match event {
         Event::LabelWorn { pane, .. }
         | Event::SessionReported { pane, .. }
+        | Event::TerminalRestored { pane, .. }
         | Event::PaneMoved { pane, .. }
         | Event::PaneClosed { pane, .. }
         | Event::WouldClose { pane, .. }

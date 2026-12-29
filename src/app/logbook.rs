@@ -377,6 +377,104 @@ mod tests {
     }
 
     #[test]
+    fn logbook_startup_failure_reports_history_unavailable() {
+        let mut app = app_with_policy(AppPolicy::TEST);
+        let missing = stale_terminal_message(&mut app, "term_unknown");
+        assert!(!missing.contains("Pane history"), "{missing}");
+
+        // A failed spawn leaves the event queue initialized and the writer absent.
+        app.policy.persist_session = true;
+        app.state.logbook_events = Some(Vec::new());
+        let unavailable = stale_terminal_message(&mut app, "term_unknown");
+        assert!(
+            unavailable.contains("Pane history is unavailable"),
+            "{unavailable}"
+        );
+    }
+
+    #[test]
+    fn logbook_restored_terminals_preserve_search_activity_and_since_filter() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        use crate::api::schema::ServerSearchSessionsParams;
+        use crate::session_search::{Catalog, Desk, SearchResult};
+
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let root = ConfigRoot::new();
+        let mut app = app_with_policy(AppPolicy::TEST);
+        let restored = app.state.workspaces[0].tabs[0].root_pane;
+        let unreported = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        app.state.ensure_test_terminals();
+        for (pane, session_id) in [(restored, "older"), (unreported, "unreported")] {
+            let terminal = app.state.terminal_id_for_pane(0, pane).unwrap();
+            app.state
+                .terminals
+                .get_mut(&terminal)
+                .unwrap()
+                .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr:claude".into(),
+                    agent: "claude".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id(session_id).unwrap(),
+                });
+        }
+        let restored_pane = app.public_pane_id(0, restored).unwrap();
+        let history = root.path();
+        std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+        let prior = [(restored_pane.as_str(), "older", 1000), ("other:p1", "newer", 2000)]
+            .map(|(pane, session, at)| json!({
+                "type":"session_reported","pane":pane,"terminal":crate::terminal::TerminalId::alloc(),
+                "key":{"agent":"claude","kind":"id","value":session},"cwd":"/","at":at
+            }));
+        std::fs::write(&history, format!("{}\n{}\n", prior[0], prior[1])).unwrap();
+
+        app.policy.persist_session = true;
+        app.initialize_logbook();
+        settle(&mut app);
+
+        let catalog = Catalog::new(Desk {
+            home: None,
+            processes: Box::new(|| Ok(Vec::new())),
+            registry_retry_sleep: Box::new(std::thread::sleep),
+            logbook: history,
+        });
+        let search = |since_ms| {
+            catalog.refresh();
+            let result = Mutex::new(SearchResult::default());
+            catalog
+                .search(
+                    &ServerSearchSessionsParams {
+                        since_ms,
+                        ..Default::default()
+                    },
+                    &[],
+                    Instant::now() + Duration::from_secs(2),
+                    &Instant::now,
+                    &result,
+                )
+                .unwrap();
+            result
+                .into_inner()
+                .unwrap()
+                .sessions
+                .into_iter()
+                .map(|hit| (hit.key.value, hit.last_active_at_ms))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            search(None),
+            [("newer".to_owned(), 2000), ("older".to_owned(), 1000)]
+        );
+        assert_eq!(search(Some(1500)), [("newer".to_owned(), 2000)]);
+
+        report(&mut app, unreported, "unreported", 1, "startup");
+        let filtered = search(Some(1500));
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].0, "unreported");
+        assert_eq!(filtered[1], ("newer".to_owned(), 2000));
+    }
+
+    #[test]
     fn logbook_seeds_live_layout_once_even_after_restart_and_resume() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let root = ConfigRoot::new();

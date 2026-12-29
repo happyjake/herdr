@@ -5,7 +5,27 @@ fn pane_refs_follow_declared_reach_for_panes_and_agents() {
     let session = Session::new();
     let id = &session.starter;
     let socket = &session.socket;
-    assert!(session.pane(id).get("pane_ref").is_none());
+    let pane = session.pane(id);
+    assert!(pane.get("pane_ref").is_none());
+    let terminal_id = pane["terminal_id"].as_str().unwrap();
+    for mode in ["--table", "--brief"] {
+        let output = run_cli(
+            socket,
+            &[
+                "pane",
+                "list",
+                mode,
+                "--fields",
+                "pane_ref,pane_id,terminal_id",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let projected = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            projected.contains(id) && projected.contains(terminal_id),
+            "{mode}: {projected}"
+        );
+    }
     for reach in [
         "A.b_c-2",
         "a",
@@ -134,7 +154,7 @@ fn pane_refs_work_as_ids_without_changing_names_or_payloads() {
     );
     assert!(message.contains("same server and session"), "{message}");
     assert!(
-        message.contains("--fields pane_ref,terminal_id"),
+        message.contains("--fields pane_ref,pane_id,terminal_id"),
         "{message}"
     );
     assert!(!message.contains("last recorded"), "{message}");

@@ -5,7 +5,7 @@
 //! Repeated reports are deduplicated by pane, session key, and terminal
 //! generation. Label text and provenance changes remain separate events.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,13 @@ pub enum Event {
         terminal: TerminalId,
         at: u64,
     },
+    /// A runtime changed during restore without a new agent session report.
+    TerminalRestored {
+        pane: String,
+        terminal: TerminalId,
+        key: SessionKey,
+        at: u64,
+    },
     LabelWorn {
         key: SessionKey,
         pane: String,
@@ -144,7 +151,8 @@ impl Event {
     fn terminal_pane(&self) -> Option<(&TerminalId, &str)> {
         match self {
             Self::SessionReported { terminal, pane, .. }
-            | Self::PaneMoved { terminal, pane, .. } => Some((terminal, pane)),
+            | Self::PaneMoved { terminal, pane, .. }
+            | Self::TerminalRestored { terminal, pane, .. } => Some((terminal, pane)),
             _ => None,
         }
     }
@@ -210,25 +218,31 @@ const RECENT_TERMINAL_LIMIT: usize = 4096;
 
 #[derive(Default)]
 struct RecentPanes {
-    panes: HashMap<TerminalId, String>,
-    order: VecDeque<TerminalId>,
+    panes: HashMap<TerminalId, (String, u64)>,
+    order: BTreeMap<u64, TerminalId>,
+    next_sequence: u64,
 }
 
 impl RecentPanes {
+    fn pane(&self, terminal: &str) -> Option<&str> {
+        self.panes.get(terminal).map(|(pane, _)| pane.as_str())
+    }
+
     fn record(&mut self, terminal: &TerminalId, pane: &str) {
-        if self
-            .panes
-            .get(terminal)
-            .is_some_and(|previous| previous == pane)
-        {
-            return;
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        if let Some((previous_pane, previous_sequence)) = self.panes.get_mut(terminal) {
+            self.order.remove(previous_sequence);
+            if previous_pane.as_str() != pane {
+                pane.clone_into(previous_pane);
+            }
+            *previous_sequence = sequence;
+        } else {
+            self.panes.insert(terminal.clone(), (pane.into(), sequence));
         }
-        if self.panes.insert(terminal.clone(), pane.into()).is_some() {
-            self.order.retain(|id| id != terminal);
-        }
-        self.order.push_back(terminal.clone());
+        self.order.insert(sequence, terminal.clone());
         if self.order.len() > RECENT_TERMINAL_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
+            if let Some((_, oldest)) = self.order.pop_first() {
                 self.panes.remove(&oldest);
             }
         }
@@ -299,14 +313,40 @@ impl Writer {
             writer.remember(&event);
             replayed_panes.record_event(&event);
         })?;
+        // The initial seed supplies metadata for sessions without a logbook.
+        // In an existing logbook a new runtime is only an attribution update.
+        let restored: Vec<_> = seed
+            .iter()
+            .filter_map(|event| match event {
+                Event::SessionReported {
+                    pane,
+                    terminal,
+                    key,
+                    at,
+                    ..
+                } if replayed_panes.pane(terminal.as_str()) != Some(pane.as_str())
+                    && writer.sessions.get(&(pane.clone(), key.clone())) != Some(terminal) =>
+                {
+                    Some(Event::TerminalRestored {
+                        pane: pane.clone(),
+                        terminal: terminal.clone(),
+                        key: key.clone(),
+                        at: *at,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
         {
             let mut history = recorded_panes
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             // Reports and moves observed while replay ran are newer than the
             // file snapshot, including observations queued during an I/O failure.
-            for terminal in &history.recent.order {
-                replayed_panes.record(terminal, &history.recent.panes[terminal]);
+            for terminal in history.recent.order.values() {
+                if let Some(pane) = history.recent.pane(terminal.as_str()) {
+                    replayed_panes.record(terminal, pane);
+                }
             }
             history.recent = replayed_panes;
             history.replay = Replay::Complete;
@@ -320,10 +360,8 @@ impl Writer {
         writer
             .labels
             .retain(|(pane, _), _| live_panes.contains(pane));
-        for event in seed {
-            if matches!(event, Event::SessionReported { .. }) {
-                writer.append(event)?;
-            }
+        for event in &restored {
+            writer.append(event)?;
         }
         Ok(writer)
     }
@@ -383,6 +421,18 @@ impl Writer {
             } => {
                 self.sessions
                     .insert((pane.clone(), key.clone()), terminal.clone());
+            }
+            Event::TerminalRestored {
+                pane,
+                terminal,
+                key,
+                ..
+            } => {
+                // A repeat report from the same session should stay deduped
+                // after restore. An unreported session still needs its first report.
+                if let Some(previous) = self.sessions.get_mut(&(pane.clone(), key.clone())) {
+                    previous.clone_from(terminal);
+                }
             }
             Event::LabelWorn {
                 pane,
@@ -463,8 +513,40 @@ mod terminal_history_tests {
         recent.record(&newest, "w1:p4");
         assert_eq!(recent.panes.len(), RECENT_TERMINAL_LIMIT);
         assert_eq!(recent.order.len(), RECENT_TERMINAL_LIMIT);
-        assert!(!recent.panes.contains_key(&oldest));
-        assert_eq!(recent.panes[&moved], "w2:p1");
-        assert_eq!(recent.panes[&newest], "w1:p4");
+        assert_eq!(recent.pane(oldest.as_str()), None);
+        assert_eq!(recent.pane(moved.as_str()), Some("w2:p1"));
+        assert_eq!(recent.pane(newest.as_str()), Some("w1:p4"));
+    }
+
+    #[test]
+    fn terminal_history_refreshes_a_session_report_in_the_same_pane() {
+        let mut recent = RecentPanes::default();
+        let terminal = TerminalId::alloc();
+        let report = |value: &str| Event::SessionReported {
+            pane: "w1:p1".into(),
+            terminal: terminal.clone(),
+            key: SessionKey {
+                agent: "claude".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: value.into(),
+            },
+            cwd: "/".into(),
+            project: None,
+            at: 1000,
+        };
+        recent.record_event(&report("first"));
+        let next_oldest = TerminalId::alloc();
+        recent.record(&next_oldest, "w1:p2");
+        for _ in 2..RECENT_TERMINAL_LIMIT {
+            recent.record(&TerminalId::alloc(), "w1:p3");
+        }
+        recent.record_event(&report("second"));
+        let replacement = TerminalId::alloc();
+        recent.record(&replacement, "w1:p1");
+        assert_eq!(recent.panes.len(), RECENT_TERMINAL_LIMIT);
+        assert_eq!(recent.order.len(), RECENT_TERMINAL_LIMIT);
+        assert_eq!(recent.pane(next_oldest.as_str()), None);
+        assert_eq!(recent.pane(terminal.as_str()), Some("w1:p1"));
+        assert_eq!(recent.pane(replacement.as_str()), Some("w1:p1"));
     }
 }

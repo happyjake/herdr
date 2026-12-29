@@ -56,8 +56,8 @@ impl BackgroundWriter {
             .recorded_panes
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(pane) = history.recent.panes.get(terminal) {
-            return TerminalPaneLookup::Found(pane.clone());
+        if let Some(pane) = history.recent.pane(terminal) {
+            return TerminalPaneLookup::Found(pane.to_owned());
         }
         match history.replay {
             Replay::Loading => TerminalPaneLookup::Loading,

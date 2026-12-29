@@ -2974,12 +2974,17 @@ impl App {
                     "Terminal ID {target} is not live. The pane may have restarted with a new terminal ID."
                 );
                 use crate::persist::logbook::TerminalPaneLookup;
-                match self
+                let history = self
                     .logbook_writer
                     .as_ref()
                     .map(|writer| writer.pane_for_terminal(target))
-                {
-                    Some(TerminalPaneLookup::Found(pane_id)) => {
+                    .unwrap_or(if self.policy.persist_session {
+                        TerminalPaneLookup::Unavailable
+                    } else {
+                        TerminalPaneLookup::Missing
+                    });
+                match history {
+                    TerminalPaneLookup::Found(pane_id) => {
                         let pane_ref = self
                             .server_reach
                             .as_ref()
@@ -2987,16 +2992,16 @@ impl App {
                             .unwrap_or(pane_id);
                         message.push_str(&format!(" Pane history last recorded it in {pane_ref}."));
                     }
-                    Some(TerminalPaneLookup::Loading) => {
+                    TerminalPaneLookup::Loading => {
                         message.push_str(" Pane history is still loading.");
                     }
-                    Some(TerminalPaneLookup::Unavailable) => {
+                    TerminalPaneLookup::Unavailable => {
                         message.push_str(" Pane history is unavailable.");
                     }
-                    Some(TerminalPaneLookup::Missing) | None => {}
+                    TerminalPaneLookup::Missing => {}
                 }
                 message.push_str(
-                    " Run `herdr pane list` on the same server and session for the current pane_ref and terminal_id. Use the pane_ref (or pane_id) to target the pane. With --table or --brief, pass --fields pane_ref,terminal_id.",
+                    " Run `herdr pane list` on the same server and session for the current pane_ref, pane_id, and terminal_id. Use the pane_ref (or pane_id) to target the pane. With --table or --brief, pass --fields pane_ref,pane_id,terminal_id.",
                 );
                 Err(encode_error(
                     request_id.to_string(),

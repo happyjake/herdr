@@ -17,6 +17,7 @@ pub(super) fn read(path: &Path) -> std::io::Result<BTreeMap<SearchSessionKey, Se
     let mut labels = HashMap::new();
     logbook::for_each_event(path, |event| match event {
         Event::PaneMoved { .. }
+        | Event::TerminalRestored { .. }
         | Event::WouldClose { .. }
         | Event::DebriefSent { .. }
         | Event::DebriefProgress { .. }
