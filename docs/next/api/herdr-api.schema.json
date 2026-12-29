@@ -5359,6 +5359,10 @@
         "PaneTreeParams": {
           "additionalProperties": false,
           "properties": {
+            "all_files": {
+              "description": "Include untracked and ignored entries in a checkout level.",
+              "type": "boolean"
+            },
             "checkout_id": {
               "type": [
                 "string",
@@ -16919,6 +16923,13 @@
                 "null"
               ]
             },
+            "named": {
+              "description": "Whether Named has a file other than a session record, when known.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "outside": {
               "anyOf": [
                 {
@@ -22224,6 +22235,9 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "untracked": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -22254,6 +22268,9 @@
                 },
                 "name": {
                   "type": "string"
+                },
+                "untracked": {
+                  "type": "boolean"
                 }
               },
               "required": [

@@ -475,6 +475,7 @@ impl State {
 }
 
 pub(super) struct LevelKey {
+    pub(super) all_files: bool,
     pub(super) answer: Weak<Answer>,
     pub(super) folder: PathBuf,
     pub(super) generation: u64,
@@ -485,6 +486,7 @@ pub(super) struct LevelKey {
 impl LevelKey {
     fn same(&self, other: &Self) -> bool {
         self.generation == other.generation
+            && self.all_files == other.all_files
             && self.directory == other.directory
             && self.spelling == other.spelling
             && self.answer.ptr_eq(&other.answer)

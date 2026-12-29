@@ -12,7 +12,7 @@ use super::super::git_lane::{path_from_git, Command, Git};
 use super::super::repository::Repository;
 use super::{read_record, Hold};
 
-const PATH_LIMIT: usize = 200_000;
+pub(in crate::api::named_files::changes) const PATH_LIMIT: usize = 200_000;
 const CHUNK: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,7 @@ impl Index {
     pub(in crate::api::named_files::changes) fn level(
         &self,
         folder: &Path,
-        allowed: &[bool],
+        allowed: Option<&[bool]>,
         alias: Option<&dyn Fn(&Path) -> bool>,
     ) -> LevelPaths {
         let mut prefix = Vec::new();
@@ -141,10 +141,10 @@ impl Index {
                 let next = at
                     + self.entries[at..end]
                         .partition_point(|entry| bytes(entry) < upper.as_slice());
-                let visible = match alias {
+                let visible = allowed.is_none_or(|allowed| match alias {
                     Some(allows) => (at..next).any(|i| allowed[i] && allows(&self.entries[i].path)),
                     None => allowed[at..next].contains(&true),
-                };
+                });
                 if visible {
                     if let Some(name) = entry
                         .path
@@ -159,7 +159,9 @@ impl Index {
                 }
                 at = next;
             } else {
-                if allowed[at] && alias.is_none_or(|allows| allows(&entry.path)) {
+                if allowed.is_none_or(|allowed| allowed[at])
+                    && alias.is_none_or(|allows| allows(&entry.path))
+                {
                     if let Some(name) = entry.path.file_name() {
                         level.files.push(name.into());
                     }
@@ -471,7 +473,7 @@ mod level_tests {
         folder: &Path,
         allowed: &[bool],
     ) -> (Vec<PathBuf>, Vec<PathBuf>, usize, bool) {
-        let level = index.level(folder, allowed, None);
+        let level = index.level(folder, Some(allowed), None);
         (level.folders, level.files, level.hidden, level.truncated)
     }
 

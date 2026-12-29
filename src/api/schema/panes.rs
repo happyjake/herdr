@@ -1673,6 +1673,9 @@ pub struct PaneTreeParams {
     pub checkout_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+    /// Include untracked and ignored entries in a checkout level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1730,12 +1733,16 @@ pub enum TreeEntry {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         changed: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        untracked: bool,
     },
     File {
         id: String,
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         change: Option<TreeChange>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        untracked: bool,
     },
 }
 
@@ -1930,6 +1937,9 @@ pub struct OutsideFiles {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneWork {
+    /// Whether Named has a file other than a session record, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sections: Option<Vec<WorkSection>>,
     #[serde(skip_serializing_if = "Option::is_none")]
