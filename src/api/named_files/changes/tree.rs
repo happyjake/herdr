@@ -386,7 +386,7 @@ pub(in crate::api) fn handle_tree(
         location,
     } = match selected {
         Some(Ok(selected)) => selected,
-        Some(Err(PrepareError::Api(_))) => return failure(id, "pane_not_found"),
+        Some(Err(PrepareError::Api(response))) => return response,
         Some(Err(PrepareError::Error(code))) => return failure(id, code),
         Some(Err(PrepareError::NoCheckout(reason))) => {
             result.reason = Some(reason);

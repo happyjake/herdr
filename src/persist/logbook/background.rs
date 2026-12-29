@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use super::{Event, RecordedPanes, Writer};
+use super::{Event, RecordedPanes, Replay, TerminalHistory, TerminalPaneLookup, Writer};
 
 pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -34,7 +34,11 @@ impl BackgroundWriter {
         live_panes: HashSet<String>,
     ) -> std::io::Result<Self> {
         let (sender, jobs) = mpsc::channel();
-        let recorded_panes = RecordedPanes::default();
+        let mut history = TerminalHistory::default();
+        for event in &seed {
+            history.recent.record_event(event);
+        }
+        let recorded_panes = Arc::new(RwLock::new(history));
         let worker_panes = Arc::clone(&recorded_panes);
         let _ = std::thread::Builder::new()
             .name("herdr-logbook".into())
@@ -47,15 +51,33 @@ impl BackgroundWriter {
         })
     }
 
-    pub(crate) fn pane_for_terminal(&self, terminal: &str) -> Option<String> {
-        self.recorded_panes
+    pub(crate) fn pane_for_terminal(&self, terminal: &str) -> TerminalPaneLookup {
+        let history = self
+            .recorded_panes
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(terminal)
-            .cloned()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pane) = history.recent.panes.get(terminal) {
+            return TerminalPaneLookup::Found(pane.clone());
+        }
+        match history.replay {
+            Replay::Loading => TerminalPaneLookup::Loading,
+            Replay::Complete => TerminalPaneLookup::Missing,
+            Replay::Unavailable => TerminalPaneLookup::Unavailable,
+        }
     }
 
     pub(crate) fn append(&self, events: Vec<Event>) {
+        // Record observations before handing off I/O. A stalled or failing
+        // writer must not hide a pane we can still identify in this process.
+        {
+            let mut history = self
+                .recorded_panes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for event in &events {
+                history.recent.record_event(event);
+            }
+        }
         self.send(Job::Append(events));
     }
 
@@ -109,9 +131,15 @@ fn open(
     live_panes: &HashSet<String>,
     recorded_panes: &RecordedPanes,
 ) -> Option<Writer> {
-    match Writer::open(path, seed, live_panes, Arc::clone(recorded_panes)) {
+    match Writer::open(path, seed, live_panes, recorded_panes) {
         Ok(writer) => Some(writer),
         Err(err) => {
+            let mut history = recorded_panes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !matches!(history.replay, Replay::Complete) {
+                history.replay = Replay::Unavailable;
+            }
             tracing::warn!(%err, "failed to open session logbook");
             None
         }

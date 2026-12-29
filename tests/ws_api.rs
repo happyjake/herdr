@@ -1400,6 +1400,17 @@ fn stale_terminal_id_reports_its_historical_pane_ref_over_websocket() {
     let pane_id = pane["pane_id"].as_str().unwrap();
     let pane_ref = pane["pane_ref"].as_str().unwrap();
     let terminal_id = pane["terminal_id"].as_str().unwrap();
+    let pane_only = ws.request(
+        &json!({"id":"get","method":"pane.get","params":{"pane_id":terminal_id}}).to_string(),
+    );
+    assert_eq!(pane_only["error"]["code"], "pane_not_found", "{pane_only}");
+    assert!(
+        !pane_only["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not live"),
+        "{pane_only}"
+    );
     let reported = ws.request(
         &json!({"id":"report","method":"pane.report_agent_session","params":{
             "pane_id":pane_id,"source":"herdr:claude","agent":"claude","seq":1,
@@ -1441,6 +1452,36 @@ fn stale_terminal_id_reports_its_historical_pane_ref_over_websocket() {
         message.contains(pane_ref) && message.contains("herdr pane list"),
         "{message}"
     );
+    for method in [
+        "pane.files",
+        "pane.changes",
+        "pane.commits",
+        "pane.work",
+        "pane.checkouts",
+        "pane.tree",
+    ] {
+        let stale = ws.request(
+            &json!({"id":"stale","method":method,"params":{"pane_id":terminal_id}}).to_string(),
+        );
+        assert_eq!(stale["error"], response["error"], "{method}: {stale}");
+        let unknown = ws.request(
+            &json!({"id":"unknown","method":method,"params":{"pane_id":"term_unknown"}})
+                .to_string(),
+        );
+        assert_eq!(
+            unknown["error"]["code"], "pane_not_found",
+            "{method}: {unknown}"
+        );
+        let message = unknown["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("term_unknown") && message.contains("not live"),
+            "{method}: {message}"
+        );
+        assert!(
+            !message.contains("last recorded") && !message.contains(pane_ref),
+            "{method}: {message}"
+        );
+    }
 
     cleanup_spawned_herdr(server.child, server.base);
 }

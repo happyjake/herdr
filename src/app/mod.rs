@@ -763,6 +763,7 @@ impl App {
         app.configure_window_title(&config.ui.window_title);
         app.refresh_restored_workspace_git_metadata();
         app.initialize_logbook();
+        app.wait_for_logbook_replay();
         app.sync_flag_deadline();
         app.configure_auto_close(config.auto_close.clone());
         app.initialize_auto_close_history();
@@ -875,7 +876,6 @@ impl App {
         });
         app.refresh_restored_workspace_git_metadata();
         app.policy = AppPolicy::HANDOFF_REPLACEMENT;
-        app.initialize_logbook();
         app.sync_flag_deadline();
         app.configure_auto_close(config.auto_close.clone());
         app.initialize_auto_close_history();
@@ -890,6 +890,8 @@ impl App {
 
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
+        // The imported terminal IDs belong in history only after commit.
+        self.initialize_logbook();
         let mut ended = Vec::new();
         for (&pane, folder) in &mut self.private_folders {
             folder.assume_ownership();

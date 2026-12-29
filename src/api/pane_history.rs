@@ -123,6 +123,7 @@ fn event_pane(event: &Event) -> Option<&str> {
     match event {
         Event::LabelWorn { pane, .. }
         | Event::SessionReported { pane, .. }
+        | Event::PaneMoved { pane, .. }
         | Event::PaneClosed { pane, .. }
         | Event::WouldClose { pane, .. }
         | Event::DebriefSent { pane, .. }

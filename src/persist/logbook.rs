@@ -2,16 +2,18 @@
 //!
 //! `logbook.jsonl` is never rotated or cleared by layout persistence. Each line
 //! is an [`Event`]. [`read`] supplies the typed file interface.
-//! Repeated reports are deduplicated by pane and
-//! session key, while changes to label text or provenance remain separate events.
+//! Repeated reports are deduplicated by pane, session key, and terminal
+//! generation. Label text and provenance changes remain separate events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
+
+use crate::terminal::TerminalId;
 
 pub use crate::api::schema::{DebriefOutcome, PaneCloseBy as CloseBy};
 
@@ -66,7 +68,7 @@ pub enum LabelSource {
 pub enum Event {
     SessionReported {
         pane: String,
-        terminal: crate::terminal::TerminalId,
+        terminal: TerminalId,
         key: SessionKey,
         cwd: PathBuf,
         /// The checkout `cwd` belongs to when it is not that checkout's own
@@ -77,6 +79,11 @@ pub enum Event {
         /// repository and on lines written before it was recorded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<PathBuf>,
+        at: u64,
+    },
+    PaneMoved {
+        pane: String,
+        terminal: TerminalId,
         at: u64,
     },
     LabelWorn {
@@ -131,6 +138,16 @@ pub enum Event {
         outcome: CloseDebrief,
         at: u64,
     },
+}
+
+impl Event {
+    fn terminal_pane(&self) -> Option<(&TerminalId, &str)> {
+        match self {
+            Self::SessionReported { terminal, pane, .. }
+            | Self::PaneMoved { terminal, pane, .. } => Some((terminal, pane)),
+            _ => None,
+        }
+    }
 }
 
 pub fn path() -> PathBuf {
@@ -189,24 +206,78 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// Replayed and updated by the logbook worker so a terminal lookup never has
-// to read the history file on the app thread.
-type RecordedPanes = Arc<RwLock<HashMap<crate::terminal::TerminalId, String>>>;
+const RECENT_TERMINAL_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct RecentPanes {
+    panes: HashMap<TerminalId, String>,
+    order: VecDeque<TerminalId>,
+}
+
+impl RecentPanes {
+    fn record(&mut self, terminal: &TerminalId, pane: &str) {
+        if self
+            .panes
+            .get(terminal)
+            .is_some_and(|previous| previous == pane)
+        {
+            return;
+        }
+        if self.panes.insert(terminal.clone(), pane.into()).is_some() {
+            self.order.retain(|id| id != terminal);
+        }
+        self.order.push_back(terminal.clone());
+        if self.order.len() > RECENT_TERMINAL_LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.panes.remove(&oldest);
+            }
+        }
+    }
+
+    fn record_event(&mut self, event: &Event) {
+        if let Some((terminal, pane)) = event.terminal_pane() {
+            self.record(terminal, pane);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Replay {
+    #[default]
+    Loading,
+    Complete,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct TerminalHistory {
+    recent: RecentPanes,
+    replay: Replay,
+}
+
+type RecordedPanes = Arc<RwLock<TerminalHistory>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TerminalPaneLookup {
+    Found(String),
+    Missing,
+    Loading,
+    Unavailable,
+}
 
 pub(crate) struct Writer {
     path: PathBuf,
-    sessions: HashSet<(String, SessionKey)>,
+    sessions: HashMap<(String, SessionKey), TerminalId>,
     labels: HashMap<(String, SessionKey), (Option<String>, LabelSource)>,
     parents: HashSet<(SessionKey, SessionKey)>,
-    recorded_panes: RecordedPanes,
 }
 
 impl Writer {
-    pub(crate) fn open(
+    fn open(
         path: &Path,
         seed: &[Event],
         live_panes: &HashSet<String>,
-        recorded_panes: RecordedPanes,
+        recorded_panes: &RecordedPanes,
     ) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -219,31 +290,41 @@ impl Writer {
         }
         let mut writer = Self {
             path: path.to_owned(),
-            sessions: HashSet::new(),
+            sessions: HashMap::new(),
             labels: HashMap::new(),
             parents: HashSet::new(),
-            recorded_panes,
         };
-        let mut replayed_panes = HashMap::new();
+        let mut replayed_panes = RecentPanes::default();
         for_each_event(path, |event| {
             writer.remember(&event);
-            if let Event::SessionReported { pane, terminal, .. } = event {
-                replayed_panes.insert(terminal, pane);
-            }
+            replayed_panes.record_event(&event);
         })?;
-        *writer
-            .recorded_panes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = replayed_panes;
+        {
+            let mut history = recorded_panes
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Reports and moves observed while replay ran are newer than the
+            // file snapshot, including observations queued during an I/O failure.
+            for terminal in &history.recent.order {
+                replayed_panes.record(terminal, &history.recent.panes[terminal]);
+            }
+            history.recent = replayed_panes;
+            history.replay = Replay::Complete;
+        }
         // A predecessor may still be writing a close after a handoff timeout.
         // The imported layout, not that delayed event, determines which pane
         // identities can retain deduplication entries in the new writer.
         writer
             .sessions
-            .retain(|(pane, _)| live_panes.contains(pane));
+            .retain(|(pane, _), _| live_panes.contains(pane));
         writer
             .labels
             .retain(|(pane, _), _| live_panes.contains(pane));
+        for event in seed {
+            if matches!(event, Event::SessionReported { .. }) {
+                writer.append(event)?;
+            }
+        }
         Ok(writer)
     }
 
@@ -254,11 +335,12 @@ impl Writer {
             {
                 return Ok(())
             }
-            Event::SessionReported { pane, key, .. }
-                if self.sessions.contains(&(pane.clone(), key.clone())) =>
-            {
-                return Ok(())
-            }
+            Event::SessionReported {
+                pane,
+                key,
+                terminal,
+                ..
+            } if self.sessions.get(&(pane.clone(), key.clone())) == Some(terminal) => return Ok(()),
             Event::LabelWorn {
                 pane,
                 key,
@@ -288,19 +370,19 @@ impl Writer {
         }
         file.write_all(&line)?;
         self.remember(event);
-        if let Event::SessionReported { pane, terminal, .. } = event {
-            self.recorded_panes
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(terminal.clone(), pane.clone());
-        }
         Ok(())
     }
 
     fn remember(&mut self, event: &Event) {
         match event {
-            Event::SessionReported { pane, key, .. } => {
-                self.sessions.insert((pane.clone(), key.clone()));
+            Event::SessionReported {
+                pane,
+                key,
+                terminal,
+                ..
+            } => {
+                self.sessions
+                    .insert((pane.clone(), key.clone()), terminal.clone());
             }
             Event::LabelWorn {
                 pane,
@@ -314,11 +396,12 @@ impl Writer {
             }
             Event::PaneClosed { pane, .. } => {
                 self.sessions
-                    .retain(|(recorded_pane, _)| recorded_pane != pane);
+                    .retain(|(recorded_pane, _), _| recorded_pane != pane);
                 self.labels
                     .retain(|(recorded_pane, _), _| recorded_pane != pane);
             }
-            Event::WouldClose { .. }
+            Event::PaneMoved { .. }
+            | Event::WouldClose { .. }
             | Event::DebriefSent { .. }
             | Event::DebriefProgress { .. }
             | Event::DebriefOutcome { .. } => {}
@@ -359,4 +442,29 @@ fn seed_once(path: &Path, seed: &[Event]) -> io::Result<()> {
     })();
     let _ = std::fs::remove_file(pending);
     result
+}
+
+#[cfg(test)]
+mod terminal_history_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_history_evicts_old_terminals_and_keeps_recent_moves() {
+        let mut recent = RecentPanes::default();
+        let oldest = TerminalId::alloc();
+        let moved = TerminalId::alloc();
+        recent.record(&oldest, "w1:p1");
+        recent.record(&moved, "w1:p2");
+        for _ in 2..RECENT_TERMINAL_LIMIT {
+            recent.record(&TerminalId::alloc(), "w1:p3");
+        }
+        recent.record(&moved, "w2:p1");
+        let newest = TerminalId::alloc();
+        recent.record(&newest, "w1:p4");
+        assert_eq!(recent.panes.len(), RECENT_TERMINAL_LIMIT);
+        assert_eq!(recent.order.len(), RECENT_TERMINAL_LIMIT);
+        assert!(!recent.panes.contains_key(&oldest));
+        assert_eq!(recent.panes[&moved], "w2:p1");
+        assert_eq!(recent.panes[&newest], "w1:p4");
+    }
 }

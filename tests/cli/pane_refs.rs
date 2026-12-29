@@ -132,6 +132,12 @@ fn pane_refs_work_as_ids_without_changing_names_or_payloads() {
         message.contains("herdr pane list") && message.contains("pane_ref"),
         "{message}"
     );
+    assert!(message.contains("same server and session"), "{message}");
+    assert!(
+        message.contains("--fields pane_ref,terminal_id"),
+        "{message}"
+    );
+    assert!(!message.contains("last recorded"), "{message}");
 }
 
 #[test]

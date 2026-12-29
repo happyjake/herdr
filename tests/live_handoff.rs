@@ -2929,6 +2929,92 @@ contains = ["4;3;"]
 }
 
 #[test]
+fn live_handoff_keeps_stale_terminal_history_across_generations() {
+    use serde_json::json;
+
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let runtime = base.join("runtime");
+    let socket = runtime.join("herdr.sock");
+    let spawned = spawn_server_with_config_and_env(
+        &base.join("config"),
+        &runtime,
+        &socket,
+        "onboarding = false\n[websocket_api]\nreach = \"handoff-host\"\n",
+        &[],
+    );
+    register_runtime_dir(&runtime);
+    wait_for_socket(&socket, Duration::from_secs(10));
+    let stop = StopTestServerOnDrop(socket.clone());
+    let ask = |method: &str, params| {
+        request(
+            &socket,
+            json!({"id":method,"method":method,"params":params}),
+        )
+    };
+    let created = ask("workspace.create", json!({"cwd":base,"focus":true}));
+    let pane = &created["result"]["root_pane"];
+    let pane_id = pane["pane_id"].as_str().unwrap();
+    let pane_ref = pane["pane_ref"].as_str().unwrap();
+    assert_eq!(pane_ref, format!("handoff-host/{pane_id}"));
+    let first = pane["terminal_id"].as_str().unwrap();
+    let reporter = support::InPaneReporter::write(&base, "claude", &socket);
+    assert_ok(ask(
+        "pane.send_input",
+        json!({"pane_id":pane_id,"text":reporter.command(),"keys":["Enter"]}),
+    ));
+    reporter.wait_until_started(Duration::from_secs(10));
+    reporter.ok(&[
+        "pane",
+        "report-agent-session",
+        pane_id,
+        "--source",
+        "herdr:claude",
+        "--agent",
+        "claude",
+        "--seq",
+        "1",
+        "--agent-session-id",
+        "handoff-history-session",
+        "--session-start-source",
+        "startup",
+    ]);
+
+    let stale = |terminal: &str| {
+        let reply = ask("pane.read", json!({"pane_id":terminal,"source":"visible"}));
+        assert_eq!(reply["error"]["code"], "pane_not_found", "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains(pane_ref), "{message}");
+    };
+    let live_terminal = || {
+        ask("pane.get", json!({"pane_id":pane_ref}))["result"]["pane"]["terminal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let original_pid = spawned.child.process_id().unwrap();
+    assert_ok(ask("server.live_handoff", json!({})));
+    let replacement_pid =
+        wait_for_replacement_server_pid(&runtime, original_pid, Duration::from_secs(10));
+    drop(spawned);
+    wait_for_api(&socket, Duration::from_secs(10));
+    let second = live_terminal();
+    assert_ne!(second, first);
+    stale(first);
+
+    assert_ok(ask("server.live_handoff", json!({})));
+    wait_for_replacement_server_pid(&runtime, replacement_pid, Duration::from_secs(10));
+    wait_for_api(&socket, Duration::from_secs(10));
+    let third = live_terminal();
+    assert_ne!(third, second);
+    stale(first);
+    stale(&second);
+
+    drop(stop);
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn live_handoff_keeps_the_date_of_a_working_agent_with_a_resumable_session() {
     let _lock = test_lock();
     let base = unique_test_dir();

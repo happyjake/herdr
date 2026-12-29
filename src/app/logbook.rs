@@ -242,6 +242,14 @@ impl App {
         }
     }
 
+    pub(crate) fn wait_for_logbook_replay(&self) {
+        if let Some(writer) = &self.logbook_writer {
+            // Publish history before serving requests when storage responds in
+            // time. The lookup reports incomplete history if replay runs longer.
+            writer.drain_timeout(std::time::Duration::from_secs(1));
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn drain_logbook(&mut self) {
         self.flush_logbook();
@@ -349,6 +357,25 @@ mod tests {
         })
     }
 
+    fn set_test_reach(app: &mut App) {
+        app.set_server_reach(Some(crate::api::SharedServerReach::from_config(
+            &crate::config::WebSocketApiConfig {
+                reach: Some("logbook-host".into()),
+                ..Default::default()
+            },
+        )));
+    }
+
+    fn stale_terminal_message(app: &mut App, terminal: &str) -> String {
+        let request = serde_json::from_value(json!({
+            "id":"stale","method":"pane.read","params":{"pane_id":terminal,"source":"visible"}
+        }))
+        .unwrap();
+        let response: Value = serde_json::from_str(&app.handle_api_request(request)).unwrap();
+        assert_eq!(response["error"]["code"], "pane_not_found", "{response}");
+        response["error"]["message"].as_str().unwrap().to_owned()
+    }
+
     #[test]
     fn logbook_seeds_live_layout_once_even_after_restart_and_resume() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
@@ -399,23 +426,30 @@ mod tests {
 
         let mut restarted = app_with_policy(AppPolicy::TEST);
         restarted.state.workspaces[0].id = "wseed".into();
-        restarted.policy.persist_session = true;
-        restarted.initialize_logbook();
-        settle(&mut restarted);
-        assert_eq!(std::fs::read(root.path()).unwrap(), seeded);
         let pane_id = restarted.state.workspaces[0].tabs[0].root_pane;
         let pane = restarted.public_pane_id(0, pane_id).unwrap();
         let stale_terminal = expected[0]["terminal"].as_str().unwrap();
         let live_terminal = restarted.state.terminal_id_for_pane(0, pane_id).unwrap();
         assert_ne!(stale_terminal, live_terminal.as_str());
-        let request = serde_json::from_value(json!({
-            "id":"stale","method":"pane.read","params":{"pane_id":stale_terminal,"source":"visible"}
-        }))
-        .unwrap();
-        let response: Value = serde_json::from_str(&restarted.handle_api_request(request)).unwrap();
-        assert_eq!(response["error"]["code"], "pane_not_found", "{response}");
-        let message = response["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&pane), "{message}");
+        let terminal = restarted.state.terminals.get_mut(&live_terminal).unwrap();
+        terminal.cwd = "project".into();
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("session-0").unwrap(),
+        });
+        set_test_reach(&mut restarted);
+        restarted.policy.persist_session = true;
+        restarted.initialize_logbook();
+        restarted.wait_for_logbook_replay();
+        let message = stale_terminal_message(&mut restarted, stale_terminal);
+        let pane_ref = format!("logbook-host/{pane}");
+        assert!(message.contains(&pane_ref), "{message}");
+        let unknown = stale_terminal_message(&mut restarted, "term_unknown");
+        assert!(!unknown.contains("Pane history"), "{unknown}");
+        let after_restore = std::fs::read(root.path()).unwrap();
+        assert!(after_restore.starts_with(&seeded));
+        assert_ne!(after_restore, seeded);
         rename(
             &mut restarted,
             &pane,
@@ -423,14 +457,19 @@ mod tests {
             Some(LabelSource::Editor),
         );
         report(&mut restarted, pane_id, "session-0", 1, "resume");
-        assert_eq!(std::fs::read(root.path()).unwrap(), seeded);
+        assert_eq!(std::fs::read(root.path()).unwrap(), after_restore);
         report(&mut restarted, pane_id, "new-session", 2, "clear");
         let appended = std::fs::read(root.path()).unwrap();
         assert!(appended.starts_with(&seeded));
         assert_eq!(
             rows(&mut restarted, &root.path(), before).len(),
-            expected.len() + 2
+            expected.len() + 3
         );
+        drop(restarted);
+        let mut next = self::app();
+        set_test_reach(&mut next);
+        let message = stale_terminal_message(&mut next, live_terminal.as_str());
+        assert!(message.contains(&pane_ref), "{message}");
     }
 
     fn rename(app: &mut App, pane: &str, label: Option<&str>, source: Option<LabelSource>) {
@@ -762,6 +801,11 @@ mod tests {
             let pane_id = app.state.workspaces[0].tabs[0].root_pane;
             let pane = app.public_pane_id(0, pane_id).unwrap();
             let terminal = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+            if fail_at_start {
+                let message = stale_terminal_message(&mut app, "term_unknown");
+                assert!(message.contains("Pane history is unavailable"), "{message}");
+                assert!(!message.contains("last recorded"), "{message}");
+            }
             report(&mut app, pane_id, "session", 1, "startup");
             rename(
                 &mut app,
@@ -783,7 +827,7 @@ mod tests {
             assert_eq!(state.label_source, Some(LabelSource::Editor));
             let response = app.handle_api_request(Request {
                 id: "close".into(),
-                method: Method::PaneClose(PaneCloseParams::new(pane)),
+                method: Method::PaneClose(PaneCloseParams::new(pane.clone())),
             });
             assert!(
                 serde_json::from_str::<Value>(&response)
@@ -794,6 +838,11 @@ mod tests {
             );
             assert!(app.state.workspaces.is_empty());
             assert!(root.path().is_dir());
+            let message = stale_terminal_message(&mut app, terminal.as_str());
+            assert!(
+                message.contains(&format!("last recorded it in {pane}")),
+                "{message}"
+            );
             drop(app);
             std::fs::remove_dir(root.path()).unwrap();
             if !fail_at_start {
@@ -1035,6 +1084,7 @@ mod tests {
             .drain_timeout(Duration::from_millis(10)));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let action_pane = pane.clone();
+        let action_terminal = terminal.clone();
         let actions = std::thread::spawn(move || {
             app.handle_internal_event(AppEvent::AgentSessionReported {
                 pane_id,
@@ -1057,14 +1107,19 @@ mod tests {
                 id: "close".into(),
                 method: Method::PaneClose(PaneCloseParams::new(action_pane)),
             });
-            done_tx.send((app, renamed, closed)).unwrap();
+            let stale = stale_terminal_message(&mut app, action_terminal.as_str());
+            done_tx.send((app, renamed, closed, stale)).unwrap();
         });
         let result = done_rx.recv_timeout(Duration::from_secs(5));
         let while_paused = std::fs::read(root.path()).unwrap();
         drop(paused);
         actions.join().unwrap();
-        let (mut app, renamed, closed) =
+        let (mut app, renamed, closed, stale) =
             result.expect("app actions must finish while the writer is paused");
+        assert!(
+            stale.contains(&format!("last recorded it in {pane}")),
+            "{stale}"
+        );
         assert!(
             while_paused.is_empty(),
             "the worker must remain paused throughout the actions"
@@ -1410,6 +1465,17 @@ mod tests {
             );
         }
 
+        set_test_reach(&mut app);
+        let message = stale_terminal_message(&mut app, moved_terminal.as_str());
+        assert!(
+            message.contains(&format!("logbook-host/{moved_after}")),
+            "{message}"
+        );
+        assert!(
+            !message.contains(&format!("logbook-host/{moved_before}")),
+            "{message}"
+        );
+
         let key_a = json!({"agent":"claude","kind":"id","value":"session-a"});
         let key_b = json!({"agent":"claude","kind":"id","value":"session-b"});
         let key_moved = json!({"agent":"claude","kind":"id","value":"session-moved"});
@@ -1419,9 +1485,18 @@ mod tests {
                 json!({"type":"session_reported","pane":aba_pane,"terminal":aba_terminal,"key":key_a,"cwd":"project"}),
                 json!({"type":"session_reported","pane":aba_pane,"terminal":aba_terminal,"key":key_b,"cwd":"project"}),
                 json!({"type":"session_reported","pane":moved_before,"terminal":moved_terminal,"key":key_moved,"cwd":"project"}),
+                json!({"type":"pane_moved","pane":moved_after,"terminal":moved_terminal}),
                 json!({"type":"pane_closed","pane":aba_pane,"by":"phone","reason":"ended","session":{"agent":"claude","id":"session-a"}}),
                 json!({"type":"pane_closed","pane":moved_after,"by":"phone","reason":"dormant","session":{"agent":"claude","id":"session-moved"}}),
             ]
+        );
+        drop(app);
+        let mut reopened = self::app();
+        set_test_reach(&mut reopened);
+        let message = stale_terminal_message(&mut reopened, moved_terminal.as_str());
+        assert!(
+            message.contains(&format!("logbook-host/{moved_after}")),
+            "{message}"
         );
     }
 }

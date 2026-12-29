@@ -1478,6 +1478,15 @@ impl App {
         if cross_workspace {
             self.state
                 .retarget_starter(&previous_pane_id, pane.pane_id.clone());
+            if !pane.private {
+                self.state
+                    .enqueue_logbook_events([crate::persist::logbook::Event::PaneMoved {
+                        pane: pane.pane_id.clone(),
+                        terminal: source_terminal_id,
+                        at: crate::persist::logbook::now_ms(),
+                    }]);
+                self.flush_logbook();
+            }
         }
         let source_layout = if closed_workspace_id.is_none() {
             self.parse_tab_id(&previous_tab_id)
@@ -1985,8 +1994,9 @@ impl App {
         pane: &str,
         capture: &crate::api::named_files::PaneFilesCapture,
     ) -> String {
-        let Ok(target) = self.resolve_terminal_target(pane) else {
-            return pane_not_found(id, pane);
+        let target = match self.resolve_pane_command_target(&id, pane) {
+            Ok(target) => target,
+            Err(response) => return response,
         };
         let family = self.capture_work_family(target.ws_idx, target.pane_id);
         let written = self.capture_written_family(target.pane_id, &family);
@@ -2016,8 +2026,9 @@ impl App {
         pane: &str,
         capture: &crate::api::named_files::PaneChangesCapture,
     ) -> String {
-        let Some(target) = self.resolve_terminal_target(pane).ok() else {
-            return pane_not_found(id, pane);
+        let target = match self.resolve_pane_command_target(&id, pane) {
+            Ok(target) => target,
+            Err(response) => return response,
         };
         let ws = &self.state.workspaces[target.ws_idx];
         let terminal = ws.terminal_id(target.pane_id);
@@ -2962,20 +2973,30 @@ impl App {
                 let mut message = format!(
                     "Terminal ID {target} is not live. The pane may have restarted with a new terminal ID."
                 );
-                if let Some(pane_id) = self
+                use crate::persist::logbook::TerminalPaneLookup;
+                match self
                     .logbook_writer
                     .as_ref()
-                    .and_then(|writer| writer.pane_for_terminal(target))
+                    .map(|writer| writer.pane_for_terminal(target))
                 {
-                    let pane_ref = self
-                        .server_reach
-                        .as_ref()
-                        .and_then(|reach| reach.pane_ref(&pane_id))
-                        .unwrap_or(pane_id);
-                    message.push_str(&format!(" Pane history last recorded it in {pane_ref}."));
+                    Some(TerminalPaneLookup::Found(pane_id)) => {
+                        let pane_ref = self
+                            .server_reach
+                            .as_ref()
+                            .and_then(|reach| reach.pane_ref(&pane_id))
+                            .unwrap_or(pane_id);
+                        message.push_str(&format!(" Pane history last recorded it in {pane_ref}."));
+                    }
+                    Some(TerminalPaneLookup::Loading) => {
+                        message.push_str(" Pane history is still loading.");
+                    }
+                    Some(TerminalPaneLookup::Unavailable) => {
+                        message.push_str(" Pane history is unavailable.");
+                    }
+                    Some(TerminalPaneLookup::Missing) | None => {}
                 }
                 message.push_str(
-                    " Use the pane_ref (or pane_id) from `herdr pane list`, which also shows the current terminal_id.",
+                    " Run `herdr pane list` on the same server and session for the current pane_ref and terminal_id. Use the pane_ref (or pane_id) to target the pane. With --table or --brief, pass --fields pane_ref,terminal_id.",
                 );
                 Err(encode_error(
                     request_id.to_string(),
