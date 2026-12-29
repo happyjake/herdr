@@ -126,7 +126,7 @@ fn codec(id: &str, config: &[u8]) -> (Codec, Sound) {
         _ => {
             let codec = match id {
                 "V_VP8" => codecs::vp("VP8", id, config),
-                "V_VP9" => codecs::vp("VP9", id, config),
+                "V_VP9" => vp9(config),
                 "V_AV1" => codecs::av1(id, config),
                 "V_MPEG4/ISO/AVC" => codecs::avc(id, config),
                 "V_MPEGH/ISO/HEVC" => codecs::hevc(id, config),
@@ -157,15 +157,73 @@ fn codec(id: &str, config: &[u8]) -> (Codec, Sound) {
             (codec, Sound::default())
         }
     };
-    if config.is_empty() {
-        codec.rfc6381 = match id {
-            "V_VP8" => Some("vp8".into()),
-            "V_VP9" => Some("vp9".into()),
-            _ => codec.rfc6381,
-        };
+    if id == "V_VP8" && config.is_empty() {
+        codec.rfc6381 = Some("vp8".into());
     }
     codec.tag = Some(id.to_owned());
     (codec, sound)
+}
+
+fn vp9(config: &[u8]) -> Codec {
+    let mut codec = Codec {
+        rfc6381: Some("vp9".into()),
+        ..Codec::named("VP9")
+    };
+    let Some([profile, level, depth, chroma]) = vp9_features(config) else {
+        return codec;
+    };
+    let profile = profile.filter(|&code| code <= 3);
+    let level = level.filter(|&code| {
+        matches!(
+            code,
+            10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62
+        )
+    });
+    let depth = depth.filter(|&bits| matches!(bits, 8 | 10 | 12));
+    codec.profile = match (profile, level) {
+        (Some(p), Some(l)) => Some(format!("Profile {p}, level {}.{}", l / 10, l % 10)),
+        (Some(p), None) => Some(format!("Profile {p}")),
+        (None, Some(l)) => Some(format!("level {}.{}", l / 10, l % 10)),
+        (None, None) => None,
+    };
+    if let (Some(profile), Some(level), Some(depth)) = (profile, level, depth) {
+        codec.rfc6381 = Some(format!("vp09.{profile:02}.{level:02}.{depth:02}"));
+    }
+    let chroma = match chroma {
+        Some(0 | 1) => Some("4:2:0"),
+        Some(2) => Some("4:2:2"),
+        Some(3) => Some("4:4:4"),
+        _ => None,
+    };
+    codec.pixels = chroma
+        .zip(depth)
+        .map(|(chroma, bits)| Pixels { chroma, bits });
+    codec
+}
+
+/// Matroska encodes VP9 features as an ID and a length followed by the value.
+fn vp9_features(mut config: &[u8]) -> Option<[Option<u8>; 4]> {
+    let mut features = [None; 4];
+    while !config.is_empty() {
+        let [id, len, rest @ ..] = config else {
+            return None;
+        };
+        let (value, next) = rest.split_at_checked(usize::from(*len))?;
+        if let Some(feature) = id
+            .checked_sub(1)
+            .and_then(|index| features.get_mut(usize::from(index)))
+        {
+            let &[value] = value else { return None };
+            if feature
+                .replace(value)
+                .is_some_and(|previous| previous != value)
+            {
+                return None;
+            }
+        }
+        config = next;
+    }
+    Some(features)
 }
 
 fn vorbis_head(config: &[u8]) -> Option<&[u8]> {
@@ -287,7 +345,9 @@ fn picture(
         .unwrap_or_default();
     Picture {
         size,
-        stored: raw.filter(|_| raw != size),
+        stored: raw.filter(|&(width, height)| {
+            raw != size || (matches!(turned, 90 | 270) && width != height)
+        }),
         turned,
         colour,
         ..Picture::default()
@@ -459,10 +519,16 @@ mod tests {
     fn vp_tracks_name_the_codec_from_the_track_id_or_configuration() {
         assert_eq!(codec("V_VP8", &[]).0.rfc6381.as_deref(), Some("vp8"));
         assert_eq!(codec("V_VP9", &[]).0.rfc6381.as_deref(), Some("vp9"));
-        let configuration = [0, 10, 0x82, 1, 1, 1, 0, 0];
+        let configuration = [1, 1, 2, 2, 1, 10, 3, 1, 10, 4, 1, 1];
+        let codec = codec("V_VP9", &configuration).0;
+        assert_eq!(codec.rfc6381.as_deref(), Some("vp09.02.10.10"));
+        assert_eq!(codec.profile.as_deref(), Some("Profile 2, level 1.0"));
         assert_eq!(
-            codec("V_VP9", &configuration).0.rfc6381.as_deref(),
-            Some("vp09.00.10.08.01.01.01.01.00")
+            codec.pixels,
+            Some(Pixels {
+                chroma: "4:2:0",
+                bits: 10
+            })
         );
     }
 
@@ -480,5 +546,28 @@ mod tests {
         let tracks = &reply["parts"][0]["rows"][0];
         assert_eq!(tracks[1], "S_X�Y");
         assert_eq!(tracks[3], format!("a�{}…", "b".repeat(298)));
+    }
+    #[test]
+    fn turned_nonsquare_picture_reports_its_stored_dimensions() {
+        for (width, roll, expected) in [
+            (160, -90.0f32, Some((160, 96))),
+            (160, 90.0, Some((160, 96))),
+            (160, 180.0, None),
+            (96, -90.0, None),
+        ] {
+            let mut data = vec![
+                0xb0, 0x81, width, 0xba, 0x81, 96, 0x76, 0x70, 0x87, 0x76, 0x75, 0x84,
+            ];
+            data.extend(roll.to_be_bytes());
+            let mut source = Source::new(Cursor::new(data.clone())).unwrap();
+            let mut reader = Reader::new(&mut source);
+            let picture = picture(
+                &mut reader,
+                element(&data, 0xe0),
+                &mut Codec::default(),
+                &mut Outline::default(),
+            );
+            assert_eq!(picture.stored, expected, "{width}, {roll}");
+        }
     }
 }
