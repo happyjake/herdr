@@ -114,3 +114,29 @@ fn all_files_restores_the_normal_level_when_a_folder_becomes_tracked() {
     let normal = level(&fixture, json!({"pane_id":pane,"folder_id":folder["id"]}));
     assert_eq!(rows(&normal, "entries"), ["one.rs"]);
 }
+
+#[test]
+fn all_files_does_not_label_the_unread_tail_of_the_index_untracked() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_SEARCH_PATH_LIMIT", "2")],
+    );
+    let root = checkout(&fixture, "checkout");
+    write(&root, "src-file", "tracked");
+    write(&root, "src/leaf", "tracked");
+    write(&root, "z.txt", "tracked");
+    commit(&root);
+    write(&root, "early/file", "loose");
+    write(&root, "notes", "loose");
+    let pane = fixture.pane_at(&root);
+    let result = level(&fixture, json!({"pane_id":pane,"all_files":true}));
+    assert_eq!(result["truncated"], true);
+    assert_eq!(
+        rows(&result, "entries"),
+        ["early", "base.txt", "notes", "src-file"]
+    );
+    assert_eq!(result["entries"][0]["untracked"], true);
+    assert_eq!(result["entries"][2]["untracked"], true);
+}

@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 pub(super) fn all_files(
     absolute: &Path,
     spelling: Option<&Path>,
-    level: index::LevelPaths,
+    index: &index::Index,
+    relative: &Path,
     policy: &Policy,
 ) -> io::Result<DiskLevel> {
+    let level = index.level(relative, None, None);
     let dir = CheckedDirectory::open(absolute)?;
     let stamp = dir.stamp()?;
     let mut result = DiskLevel {
@@ -51,17 +53,21 @@ pub(super) fn all_files(
                     .as_deref()
                     .is_none_or(|path| policy.allows_spelling(path))
         };
-        if visible {
+        if !visible {
+            result.hidden += 1;
+        } else if !untracked || index.covers_name(relative, &name, folder) {
             result.entries.push(Child {
                 name,
                 folder,
                 untracked,
             });
-        } else {
-            result.hidden += 1;
         }
     };
-    for (at, name) in dir.names()?.enumerate() {
+    for (at, name) in dir
+        .names()?
+        .filter(|name| !name.eq_ignore_ascii_case(".git"))
+        .enumerate()
+    {
         if at == index::PATH_LIMIT {
             result.truncated = true;
             break;

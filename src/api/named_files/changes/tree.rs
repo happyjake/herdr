@@ -673,11 +673,11 @@ impl CheckoutLevel<'_> {
                             })
                     };
                     if all_files {
-                        let level = index.level(&folder, None, None);
                         return level::all_files(
-                            &root.join(folder),
+                            &root.join(&folder),
                             spelling.as_deref(),
-                            level,
+                            index,
+                            &folder,
                             &policy.policy,
                         )
                         .ok();

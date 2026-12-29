@@ -104,6 +104,26 @@ impl Index {
         start < end
     }
 
+    /// Git lists paths in byte order. Beyond a cut we cannot infer that
+    /// a disk name is absent. A folder's descendants sort with its slash.
+    pub(in crate::api::named_files::changes) fn covers_name(
+        &self,
+        parent: &Path,
+        name: &Path,
+        folder: bool,
+    ) -> bool {
+        if !self.truncated {
+            return true;
+        }
+        let mut prefix = parent.join(name).into_os_string();
+        if folder {
+            prefix.push("/");
+        }
+        self.entries
+            .last()
+            .is_some_and(|last| prefix.as_os_str() <= last.path.as_os_str())
+    }
+
     fn folder_range(&self, folder: &Path) -> (usize, usize, usize) {
         let mut prefix = Vec::new();
         for part in folder.components() {
@@ -120,7 +140,6 @@ impl Index {
             prefix[last] = b'0';
             let end = start
                 + self.entries[start..].partition_point(|entry| bytes(entry) < prefix.as_slice());
-            prefix[last] = b'/';
             (start, end)
         };
         (start, end, prefix.len())

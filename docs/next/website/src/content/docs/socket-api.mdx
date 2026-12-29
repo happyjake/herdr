@@ -2228,7 +2228,8 @@ entries carry `untracked: true`. A folder containing tracked files stays
 tracked. The server skips `.git` and untracked symbolic links and counts
 protected names in `hidden`. The merged level keeps the same order and
 500-entry limit. A cut adds `truncated: true` and `more` counts visible
-entries beyond the limit. An untracked folder id includes disk entries
+entries beyond the limit. If Git’s index was cut, the server omits disk
+names whose tracking status is unknown. An untracked folder id includes disk entries
 even when the next request omits `all_files`.
 
 A Named folder outside repositories returns `kind: "flat"` with a
