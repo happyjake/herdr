@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{EndedBy, Outcome, PasswordRequestInfo, RequestAt, RequestFacts};
-use crate::api::schema::{PasswordAnswerSource, PasswordRequestRecordParams};
+use crate::api::schema::{PasswordAnswerSource, PasswordRequestRecordParams, SignInKind};
 use crate::platform::named_file::{open_read, open_readable_log, read_exact_at};
 
 const FILE_NAME: &str = "password-requests.log";
@@ -28,7 +28,63 @@ pub(crate) struct RecordPane {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RecordEntry {
+#[serde(untagged)]
+pub enum RecordEntry {
+    SignIn(SignInRecordEntry),
+    Password(PasswordRecordEntry),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SignInRecordEntry {
+    id: String,
+    asks: SignInKind,
+    checked: bool,
+    requester: SignInRecordRequester,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::api::schema::is_false")]
+    command_cut: bool,
+    secret: SignInRecordSecret,
+    asked_at: u64,
+    ended_at: u64,
+    pane_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<PasswordAnswerSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<RecordActor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+struct SignInRecordRequester {
+    program: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    system: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+struct SignInRecordSecret {
+    name: String,
+    sign_in: SignInRecordTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+struct SignInRecordTarget {
+    site: String,
+    code_back: bool,
+    path: String,
+    cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PasswordRecordEntry {
     id: String,
     #[serde(flatten)]
     facts: RequestFacts,
@@ -88,6 +144,47 @@ impl RecordEntry {
         by: Option<EndedBy>,
         answer: Option<RecordAnswer>,
     ) -> Self {
+        let by = by
+            .filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined))
+            .map(RecordActor::from);
+        let ended_at = crate::pane::unix_now_secs();
+        if let Some((secret, sign_in)) = info
+            .facts
+            .secret
+            .as_ref()
+            .and_then(|secret| Some((secret, secret.sign_in.as_ref()?)))
+        {
+            return Self::SignIn(SignInRecordEntry {
+                id: info.id,
+                asks: SignInKind::SignIn,
+                checked: info.facts.checked,
+                requester: SignInRecordRequester {
+                    program: info.facts.requester.program,
+                    path: info.facts.requester.path,
+                    system: info.facts.requester.system,
+                },
+                command: info.facts.command,
+                command_cut: info.facts.command_cut,
+                secret: SignInRecordSecret {
+                    name: secret.name.clone(),
+                    sign_in: SignInRecordTarget {
+                        site: sign_in.site.clone(),
+                        code_back: sign_in.code_back,
+                        path: sign_in.program.path.clone(),
+                        cwd: sign_in.program.cwd.clone(),
+                        project: sign_in.program.project.clone(),
+                    },
+                },
+                asked_at: info.asked_at,
+                ended_at,
+                pane_id: pane.pane_id,
+                pane_label: pane.pane_label,
+                agent: pane.agent,
+                outcome,
+                with: (outcome == Outcome::Answered).then_some(PasswordAnswerSource::Typed),
+                by,
+            });
+        }
         let (with, opened_grace, grace_of) = match answer.filter(|_| outcome == Outcome::Answered) {
             Some(RecordAnswer::Person {
                 source,
@@ -102,14 +199,14 @@ impl RecordEntry {
             Some(RecordAnswer::Grace(id)) => (Some("grace".into()), false, Some(id)),
             None => (None, false, None),
         };
-        Self {
+        Self::Password(PasswordRecordEntry {
             id: info.id,
             facts: info.facts,
             prompt: info.prompt,
             asked_at: info.asked_at,
             at: info.at,
             again: info.again,
-            ended_at: crate::pane::unix_now_secs(),
+            ended_at,
             pane,
             outcome: match outcome {
                 Outcome::Answered => "answered",
@@ -122,9 +219,21 @@ impl RecordEntry {
             with,
             opened_grace,
             grace_of,
-            by: by
-                .filter(|_| matches!(outcome, Outcome::Answered | Outcome::Declined))
-                .map(RecordActor::from),
+            by,
+        })
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::SignIn(entry) => &entry.id,
+            Self::Password(entry) => &entry.id,
+        }
+    }
+
+    fn pane_id(&self) -> &str {
+        match self {
+            Self::SignIn(entry) => &entry.pane_id,
+            Self::Password(entry) => &entry.pane.pane_id,
         }
     }
 }
@@ -345,7 +454,7 @@ fn read_page(dir: &Path, max_bytes: u64, query: Query) -> io::Result<Page> {
                 continue;
             };
             if let Some(anchor) = before {
-                if anchor == entry.id {
+                if anchor == entry.id() {
                     before = None;
                 }
                 continue;
@@ -353,7 +462,7 @@ fn read_page(dir: &Path, max_bytes: u64, query: Query) -> io::Result<Page> {
             if query
                 .pane_id
                 .as_ref()
-                .is_some_and(|pane| pane != &entry.pane.pane_id)
+                .is_some_and(|pane| pane != entry.pane_id())
             {
                 continue;
             }
@@ -363,7 +472,7 @@ fn read_page(dir: &Path, max_bytes: u64, query: Query) -> io::Result<Page> {
                 // everything before it was lost with that generation.
                 let next = entries
                     .last()
-                    .map(|entry| format!("{CURSOR_VERSION}{}", entry.id));
+                    .map(|entry| format!("{CURSOR_VERSION}{}", entry.id()));
                 return Ok((entries, next));
             }
             entries.push(entry);

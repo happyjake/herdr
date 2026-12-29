@@ -205,7 +205,7 @@ operations::define_operations! {
     PaneClearFlag(PaneTarget) => "pane.clear_flag", false, false, Resources;
     ServerAgentSettings(EmptyParams) => "server.agent_settings", false, false, Independent;
     AutoClosePlan(EmptyParams) => "auto_close.plan", false, false, Resources;
-    PasswordRequestAsk(PasswordRequestAskParams) => "password_request.ask", false, false, Resources;
+    PasswordRequestAsk(PasswordRequestAskInput) => "password_request.ask", false, false, Resources;
     PasswordRequestAnswer(PasswordRequestAnswerParams) => "password_request.answer", false, false, Resources;
     PasswordRequestDecline(PasswordRequestTarget) => "password_request.decline", false, false, Resources;
     PasswordRequestMarkRead(PasswordRequestTarget) => "password_request.mark_read", false, false, Resources;

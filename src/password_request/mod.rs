@@ -169,6 +169,12 @@ impl Judgment {
     }
 }
 
+impl RequestFacts {
+    pub(crate) fn sign_in_code_back(&self) -> Option<bool> {
+        Some(self.secret.as_ref()?.sign_in.as_ref()?.code_back)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn judge_requester(
     peer: ProcessIdentity,
@@ -258,7 +264,7 @@ pub struct Resolution {
 
 pub(crate) struct Answer {
     pub(crate) password: Password,
-    pub(crate) with: PasswordAnswerSource,
+    pub(crate) with: Option<PasswordAnswerSource>,
     pub(crate) grace: bool,
 }
 
@@ -541,7 +547,7 @@ impl Requests {
         };
         request.close_reply();
         let with = answer.map(|answer| RecordAnswer::Person {
-            source: answer.with,
+            source: answer.with.unwrap_or_default(),
             opened_grace: outcome == Outcome::Answered
                 && answer.grace
                 && self.graces.open(&request, answer.password),

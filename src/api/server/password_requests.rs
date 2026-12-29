@@ -12,7 +12,7 @@ use super::{
 };
 use crate::api::credentials::CredentialContext;
 use crate::api::schema::{
-    PasswordAnswerSource, PasswordGraceTarget, PasswordRequestAskParams,
+    present, PasswordAnswerSource, PasswordGraceTarget, PasswordRequestAskInput,
     PasswordRequestRecordParams, PasswordRequestTarget, ResponseResult, SuccessResponse,
 };
 use crate::password_request::{
@@ -51,8 +51,8 @@ struct AnswerParams<'a> {
     request_id: String,
     #[serde(borrow)]
     password: &'a RawValue,
-    #[serde(default)]
-    with: PasswordAnswerSource,
+    #[serde(default, deserialize_with = "present")]
+    with: Option<PasswordAnswerSource>,
     #[serde(default)]
     grace: bool,
 }
@@ -171,7 +171,7 @@ pub(super) fn parse_local_request(
     };
     match envelope.method.as_str() {
         "password_request.ask" => {
-            let Some(params) = envelope.params::<PasswordRequestAskParams>() else {
+            let Some(params) = envelope.params::<PasswordRequestAskInput>() else {
                 return invalid_params(stream, envelope.id);
             };
             let id = envelope.id;
@@ -196,7 +196,7 @@ pub(super) fn parse_local_request(
 fn serve_ask(
     stream: &mut LocalStream,
     id: String,
-    params: PasswordRequestAskParams,
+    params: PasswordRequestAskInput,
     api_tx: &ApiRequestSender,
 ) -> io::Result<Option<Request>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

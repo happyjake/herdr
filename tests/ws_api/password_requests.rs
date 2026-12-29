@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 mod prompts;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod secret_cli;
+#[path = "password_requests/sign_in.rs"]
+mod sign_in;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 const FIXTURE_PROMPT: &str = "Fixture\n\u{202e}prompt";

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PasswordRequestAskParams {
+#[serde(bound(deserialize = "S: Deserialize<'de>"))]
+#[schemars(rename = "PasswordRequestAskParams")]
+pub struct PasswordRequestAskParams<S = PasswordRequestSecretParams> {
     pub prompt: String,
     /// Checked requests made by the local Herdr executable.
     #[serde(
@@ -9,15 +11,64 @@ pub struct PasswordRequestAskParams {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(with = "PasswordRequestSecretParams")]
-    pub secret: Option<PasswordRequestSecretParams>,
+    #[schemars(with = "S")]
+    pub secret: Option<S>,
 }
 
 // A missing field is optional. A present field must have its declared type.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+pub type PasswordRequestAskInput = PasswordRequestAskParams<PasswordRequestSecretInput>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum PasswordRequestSecretInput {
+    SignIn(PasswordRequestSignInClaim),
+    Password(PasswordRequestSecretParams),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum SignInKind {
+    #[serde(rename = "sign-in")]
+    SignIn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRequestSignInClaim {
+    pub kind: SignInKind,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String", length(min = 1, max = 200))]
+    pub purpose: Option<String>,
+    pub sign_in: PasswordRequestSignInParams,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordRequestSignInParams {
+    /// Resolved absolute path of the executable, at most 4,096 UTF-8 bytes without parent components.
+    pub path: String,
+    /// Complete UTF-8 arguments, including the program name.
+    #[schemars(length(min = 1))]
+    pub argv: Vec<String>,
+    /// Absolute working directory, at most 4,096 UTF-8 bytes without parent components.
+    pub cwd: String,
+    /// Absolute HTTPS URL without user information.
+    #[schemars(regex(pattern = "^https://"), length(max = 2000))]
+    pub link: String,
+    /// Plain program output, up to 20 lines joined by LF, without other controls.
+    #[schemars(length(max = 2000))]
+    pub words: String,
+    /// The tool expects one code on standard input.
+    pub code_back: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

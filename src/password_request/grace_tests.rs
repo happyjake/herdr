@@ -93,7 +93,7 @@ fn answer(requests: &mut Requests, id: &str, marker: &str) {
             Outcome::Answered,
             Some(Answer {
                 password: Password::from_json(&json).unwrap(),
-                with: PasswordAnswerSource::Typed,
+                with: Some(PasswordAnswerSource::Typed),
                 grace: true,
             }),
             Some(EndedBy::Managing),
@@ -169,7 +169,7 @@ fn a_grace_crosses_the_helper_and_terminal_and_stops_on_repeat() {
         Outcome::Answered,
         Some(Answer {
             password: Password::from_json(&json).unwrap(),
-            with: PasswordAnswerSource::Typed,
+            with: Some(PasswordAnswerSource::Typed),
             grace: true,
         }),
         Some(EndedBy::Managing),
@@ -217,7 +217,7 @@ fn a_pane_without_a_record_has_no_kept_password_and_no_grace() {
             let json = serde_json::value::to_raw_value(&marker).unwrap();
             let answer = Answer {
                 password: Password::from_json(&json).unwrap(),
-                with: PasswordAnswerSource::Typed,
+                with: Some(PasswordAnswerSource::Typed),
                 grace: true,
             };
             assert_eq!(

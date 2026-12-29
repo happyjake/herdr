@@ -13,6 +13,8 @@ pub struct SecretRequestInfo {
     pub run: Option<SecretRunInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save: Option<SecretSaveInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SecretSignInInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -32,13 +34,25 @@ pub struct SecretSaveInfo {
     pub creates: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SecretSignInInfo {
+    pub site: String,
+    pub link: String,
+    pub words: String,
+    pub code_back: bool,
+    #[serde(flatten)]
+    pub program: SecretRunInfo,
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) mod local {
-    use super::{SecretRequestInfo, SecretRunInfo, SecretSaveInfo};
+    use super::{SecretRequestInfo, SecretRunInfo, SecretSaveInfo, SecretSignInInfo};
     use crate::api::schema::{
-        PasswordRequestRunParams, PasswordRequestSaveParams, PasswordRequestSecretParams,
+        PasswordRequestRunParams, PasswordRequestSaveParams, PasswordRequestSecretInput,
+        PasswordRequestSecretParams, PasswordRequestSignInClaim, PasswordRequestSignInParams,
         SecretKind,
     };
+    use crate::app::actions::safe_web_url;
     use crate::password_request::{
         keep, requester::escape_text, Judgment, RequestFacts, Requester,
     };
@@ -46,7 +60,7 @@ pub(super) mod local {
     use std::path::{Component, Path};
 
     pub(crate) struct Claim {
-        kind: SecretKind,
+        asks: &'static str,
         name: String,
         purpose: Option<String>,
         step: Option<u8>,
@@ -57,10 +71,26 @@ pub(super) mod local {
     enum Target {
         Run(PasswordRequestRunParams),
         Save(PasswordRequestSaveParams),
+        SignIn {
+            run: PasswordRequestRunParams,
+            link: String,
+            words: String,
+            code_back: bool,
+        },
     }
 
     impl Claim {
-        pub(crate) fn validate(prompt: &str, params: PasswordRequestSecretParams) -> Option<Self> {
+        pub(crate) fn validate(prompt: &str, params: PasswordRequestSecretInput) -> Option<Self> {
+            if !prompt.is_empty() {
+                return None;
+            }
+            match params {
+                PasswordRequestSecretInput::Password(params) => Self::validate_password(params),
+                PasswordRequestSecretInput::SignIn(params) => Self::validate_sign_in(params),
+            }
+        }
+
+        fn validate_password(params: PasswordRequestSecretParams) -> Option<Self> {
             let PasswordRequestSecretParams {
                 kind,
                 name,
@@ -70,12 +100,7 @@ pub(super) mod local {
                 run,
                 save,
             } = params;
-            if !prompt.is_empty()
-                || !valid_name(&name)
-                || purpose
-                    .as_ref()
-                    .is_some_and(|text| !(1..=200).contains(&text.chars().count()))
-            {
+            if !valid_name(&name) || !valid_purpose(purpose.as_deref()) {
                 return None;
             }
             let target = match (run, save) {
@@ -85,12 +110,7 @@ pub(super) mod local {
                         (Some(step), Some(steps @ 2..=5)) => (1..=steps).contains(&step),
                         _ => false,
                     };
-                    if !valid_path(&run.path)
-                        || !valid_path(&run.cwd)
-                        || run.argv.is_empty()
-                        || run.argv.iter().any(|arg| arg.contains('\0'))
-                        || !valid_steps
-                    {
+                    if !valid_run(&run) || !valid_steps {
                         return None;
                     }
                     Target::Run(run)
@@ -118,7 +138,11 @@ pub(super) mod local {
                 _ => return None,
             };
             Some(Self {
-                kind,
+                asks: match kind {
+                    SecretKind::Key => "key",
+                    SecretKind::Password => "password",
+                    SecretKind::Code => "code",
+                },
                 name,
                 purpose,
                 step,
@@ -127,18 +151,53 @@ pub(super) mod local {
             })
         }
 
+        fn validate_sign_in(params: PasswordRequestSignInClaim) -> Option<Self> {
+            let PasswordRequestSignInParams {
+                path,
+                argv,
+                cwd,
+                link,
+                words,
+                code_back,
+            } = params.sign_in;
+            let run = PasswordRequestRunParams { path, argv, cwd };
+            if !valid_purpose(params.purpose.as_deref())
+                || !valid_run(&run)
+                || words.chars().count() > 2000
+                || words.split('\n').count() > 20
+                || words.chars().any(|ch| ch != '\n' && ch.is_control())
+            {
+                return None;
+            }
+            Some(Self {
+                asks: "sign-in",
+                name: sign_in_site(&link)?,
+                purpose: params.purpose,
+                step: None,
+                steps: None,
+                target: Target::SignIn {
+                    run,
+                    link,
+                    words,
+                    code_back,
+                },
+            })
+        }
+
         pub(crate) fn judgment(self, peer: ProcessIdentity, executable: &Path) -> Judgment {
-            let (directory, grace) = match &self.target {
-                Target::Run(run) => (&run.cwd, true),
-                Target::Save(save) => (&save.project, false),
+            let (directory, keep_grace) = match &self.target {
+                Target::Run(run) => (&run.cwd, Some(true)),
+                Target::Save(save) => (&save.project, Some(false)),
+                Target::SignIn { run, .. } => (&run.cwd, None),
             };
             let project =
                 keep::project_folder(Path::new(directory)).filter(|path| path.to_str().is_some());
             let keep = project
                 .as_deref()
                 .and_then(Path::to_str)
-                .filter(|_| self.kind != SecretKind::Code)
-                .map(|project| keep::identity(&["secret", &self.name, project], grace));
+                .filter(|_| self.asks != "code")
+                .zip(keep_grace)
+                .map(|(project, grace)| keep::identity(&["secret", &self.name, project], grace));
             let home = crate::worktree::home_dir();
             let canonical_home = home.as_ref().and_then(|path| path.canonicalize().ok());
             let abbreviate = |text: &Path| {
@@ -152,6 +211,11 @@ pub(super) mod local {
                     None => text.to_string_lossy().into_owned(),
                 }
             };
+            let run_info = |run: &PasswordRequestRunParams| SecretRunInfo {
+                path: display(&abbreviate(Path::new(&run.path))),
+                cwd: display(&abbreviate(Path::new(&run.cwd))),
+                project: project.as_deref().map(|path| display(&abbreviate(path))),
+            };
             let mut secret = SecretRequestInfo {
                 name: self.name,
                 purpose: self.purpose.as_deref().map(display),
@@ -159,13 +223,25 @@ pub(super) mod local {
                 steps: self.steps,
                 run: None,
                 save: None,
+                sign_in: None,
             };
             let command = match self.target {
                 Target::Run(run) => {
-                    secret.run = Some(SecretRunInfo {
-                        path: display(&abbreviate(Path::new(&run.path))),
-                        cwd: display(&abbreviate(Path::new(&run.cwd))),
-                        project: project.as_deref().map(|path| display(&abbreviate(path))),
+                    secret.run = Some(run_info(&run));
+                    run.argv.join(" ")
+                }
+                Target::SignIn {
+                    run,
+                    link,
+                    words,
+                    code_back,
+                } => {
+                    secret.sign_in = Some(SecretSignInInfo {
+                        site: secret.name.clone(),
+                        link,
+                        words,
+                        code_back,
+                        program: run_info(&run),
                     });
                     run.argv.join(" ")
                 }
@@ -193,12 +269,7 @@ pub(super) mod local {
                 caller: peer,
                 keep: keep.filter(|_| !command_cut),
                 facts: RequestFacts {
-                    asks: match self.kind {
-                        SecretKind::Key => "key",
-                        SecretKind::Password => "password",
-                        SecretKind::Code => "code",
-                    }
-                    .into(),
+                    asks: self.asks.into(),
                     checked: true,
                     unknown: Vec::new(),
                     requester: Requester {
@@ -218,6 +289,47 @@ pub(super) mod local {
                 prompt_digest: None,
             }
         }
+    }
+
+    fn sign_in_site(link: &str) -> Option<String> {
+        let authority = safe_web_url(link)?
+            .strip_prefix("https://")?
+            .split(['/', '?', '#'])
+            .next()?;
+        // The URL parser can normalize extra slashes, backslashes, whitespace,
+        // and empty user information. Refuse those forms before parsing.
+        if authority.is_empty()
+            || authority.contains('@')
+            || link.chars().count() > 2000
+            || link
+                .chars()
+                .any(|ch| ch == '\\' || ch.is_control() || ch.is_whitespace())
+        {
+            return None;
+        }
+        let url = url::Url::parse(link).ok()?;
+        let host = url.host_str()?;
+        // Url elides an explicit default port. The site includes any port
+        // present in the original authority, including :443.
+        if let Some((_, port)) = authority
+            .rsplit_once(':')
+            .filter(|_| !authority.ends_with(']'))
+        {
+            Some(format!("{host}:{}", port.parse::<u16>().ok()?))
+        } else {
+            Some(host.to_owned())
+        }
+    }
+
+    fn valid_purpose(purpose: Option<&str>) -> bool {
+        purpose.is_none_or(|text| (1..=200).contains(&text.chars().count()))
+    }
+
+    fn valid_run(run: &PasswordRequestRunParams) -> bool {
+        valid_path(&run.path)
+            && valid_path(&run.cwd)
+            && !run.argv.is_empty()
+            && !run.argv.iter().any(|arg| arg.contains('\0'))
     }
 
     fn valid_name(name: &str) -> bool {

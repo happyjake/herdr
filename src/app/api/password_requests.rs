@@ -1,5 +1,7 @@
 use super::responses;
-use crate::api::schema::{EventData, EventEnvelope, EventKind, ResponseResult};
+use crate::api::schema::{
+    EventData, EventEnvelope, EventKind, PasswordAnswerSource, ResponseResult,
+};
 use crate::app::App;
 use crate::layout::PaneId;
 use crate::password_request::{
@@ -102,6 +104,28 @@ impl App {
         if let Some(outcome) = self.password_request_ended(index) {
             self.finish_password_request(index, outcome, None, None);
             return closed(id);
+        }
+        if let (Some(answer), Some(code_back)) = (
+            answer.as_ref(),
+            self.password_requests.open[index]
+                .info
+                .facts
+                .sign_in_code_back(),
+        ) {
+            if !code_back {
+                return responses::encode_error(
+                    id,
+                    "invalid_params",
+                    "this sign-in request does not accept a code",
+                );
+            }
+            if answer.with != Some(PasswordAnswerSource::Typed) {
+                return responses::encode_error(
+                    id,
+                    "invalid_params",
+                    "sign-in codes must be sent with typed",
+                );
+            }
         }
         if answer.as_ref().is_some_and(|answer| answer.grace)
             && self.password_requests.open[index]
