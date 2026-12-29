@@ -190,13 +190,13 @@ fn named_file_open_names_a_format_only_when_asked() {
         ("notes.md", b"# Notes\n", "text"),
         ("drawing.svg", b"<svg/>", "svg"),
         ("paper.pdf", b"%PDF-1.7\n", "pdf"),
+        ("data.bin", b"\0\x01\x02\x03", "other"),
         (
             "sound.wav",
             b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0data\0\0\0\0",
             "audio",
         ),
         ("clip.mp4", b"\0\0\0\x10ftypisom\0\0\0\0", "video"),
-        ("data.bin", b"\0\x01\x02\x03", "other"),
     ];
     for (name, bytes, _) in files {
         fs::write(fixture.home.join(name), bytes).unwrap();
@@ -211,12 +211,11 @@ fn named_file_open_names_a_format_only_when_asked() {
     let mut kinds: Vec<_> = files.iter().map(|(name, _, kind)| (*name, *kind)).collect();
     // The files with a format come last, so a server without this part can
     // still be compared on every other kind.
-    kinds.extend([
-        ("still.png", "image"),
-        ("bundle.zip", "archive"),
-        ("tool", "other"),
-        ("source.herdr-test-text", "text"),
-    ]);
+    kinds.splice(
+        kinds.len() - 2..kinds.len() - 2,
+        [("still.png", "image"), ("bundle.zip", "archive")],
+    );
+    kinds.extend([("tool", "other"), ("source.herdr-test-text", "text")]);
     let names: Vec<_> = kinds.iter().map(|(name, _)| *name).collect();
     let marks = listed_here(&fixture, &pane, &names);
     let mut ws = WsClient::connect(fixture.server.as_ref().unwrap().ws_addr, TEST_TOKEN);
@@ -251,6 +250,8 @@ fn named_file_open_names_a_format_only_when_asked() {
         let asked = open(name, 2, Some(json!(["later", "info"])));
         let added = match name {
             "tool" => ",\"format\":\"macho\"}",
+            "sound.wav" => ",\"format\":\"wav\"}",
+            "clip.mp4" => ",\"format\":\"mp4\"}",
             "source.herdr-test-text" if cfg!(debug_assertions) => {
                 ",\"format\":\"test-text\",\"info_first\":true}"
             }
