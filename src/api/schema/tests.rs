@@ -2494,6 +2494,16 @@ fn server_advertises_agent_prompt_expectations() {
 }
 
 #[test]
+fn sign_in_request_capability_defaults_to_false_in_older_pongs() {
+    let legacy: ServerCapabilities = serde_json::from_str(r#"{"live_handoff":true}"#).unwrap();
+    assert!(!legacy.sign_in_requests);
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("sign_in_requests")
+        .is_none());
+}
+
+#[test]
 fn agent_prompt_rejects_unknown_fields() {
     let err = serde_json::from_value::<Request>(serde_json::json!({
         "id": "req_1",
@@ -2519,6 +2529,7 @@ fn success_response_round_trips() {
             capabilities: Some(ServerCapabilities {
                 password_requests: false,
                 secret_requests: false,
+                sign_in_requests: false,
                 password_keep: false,
                 password_prompts: false,
                 input_activity: false,

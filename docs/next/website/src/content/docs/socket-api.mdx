@@ -1289,7 +1289,7 @@ completion sequence, and state labels. Requests follow the terminal when its
 pane moves. Saved sessions, handoff manifests, and plugin hooks carry no
 requests. Helper answers travel in the answer call and the reply to the helper.
 
-Record entries carry the request fields except `ends_at`, `read`, and `keep`, plus `ended_at`
+Password record entries carry the request fields except `ends_at`, `read`, and `keep`, plus `ended_at`
 in Unix seconds, `pane_id`, and `outcome`. They include `pane_label` and `agent`
 when present at completion. An answered entry carries `with` (`typed`,
 `kept`, or `grace`). Answers and declines from a person carry `by.tier`
@@ -1406,6 +1406,65 @@ booleans. Its `command` gives older clients a line such as
 display limit as a command line. A replacement adds
 ` (replaces the one there)`, and a save that appends to an existing file has
 no suffix. Clients that display `secret.save` omit this line.
+
+#### Sign-in requests
+
+Check for `pong.capabilities.sign_in_requests: true` before sending a sign-in
+claim with `password_request.ask` on a dedicated local socket. It uses the
+same executable check, pane placement by process ancestry, and held replies
+as the other checked requests.
+
+```json
+{
+  "prompt": "",
+  "secret": {
+    "kind": "sign-in",
+    "purpose": "Publish the build",
+    "sign_in": {
+      "path": "/usr/bin/tool",
+      "argv": ["tool", "login"],
+      "cwd": "/project",
+      "link": "https://example.com/activate",
+      "words": "Open the activation page\nEnter ABCD-1234",
+      "code_back": false
+    }
+  }
+}
+```
+
+`path`, `argv`, and `cwd` use the rules for `run`. `purpose` is optional and
+has 1 to 200 characters. `code_back` is a required boolean. Send an absolute
+`https://` link with a host, no user information, and at most 2,000 characters.
+Send plain `words` with at most 2,000 characters and at most 20 lines joined
+by LF. Control characters other than LF, including terminal escape sequences,
+are refused. The caller omits `name`, `site`, `project`, `run`, `save`, `step`,
+and `steps`. A malformed claim returns `invalid_params`.
+
+The item appears in `password_requests[]` with `asks: "sign-in"`,
+`checked: true`, an empty `prompt`, and the checked Herdr requester. Its
+`secret.name` and `secret.sign_in.site` both come from the link's ASCII,
+lowercase host and include an explicit port when present. The `sign_in`
+projection carries `link`, `words`, `code_back`, `path`, `cwd`, and optional
+`project`. Its paths and the enclosing `command` use the same display rules
+as a `run` request. The item has no `keep` and its `secret` stays fixed while
+it is open.
+
+Use `password_request.decline` to end the request as `declined`. If `code_back`
+is true, `password_request.answer` accepts a code in `password` with explicit
+`with: "typed"` and no grace. The standard password value limits apply. It
+ends the request as `answered` and delivers the code in the held socket reply.
+Other answers return `invalid_params` and leave the request open. Opening the
+link requires no API call. After 600 seconds the request ends as `expired`.
+Closing the caller's connection ends it as `command_ended`. Server stop or
+handoff ends it as `server_ended`.
+
+The sign-in record contains `id`, `asks`, `checked`, `requester`, `command`,
+`command_cut` when set, `secret.name`, and `secret.sign_in` with `site`,
+`code_back`, `path`, `cwd`, and optional `project`. It also carries `asked_at`,
+`ended_at`, the pane fields, `outcome`, and the usual `by` field for answers and
+declines. Answered records carry `with: "typed"`. The record omits the link,
+the tool's words, `purpose`, `prompt`, and the code. Private panes leave no
+record line.
 Projected paths abbreviate the home directory as `~`, and the
 display escapes control and direction characters in paths and purpose.
 `again` is omitted. An answered save request records delivery of the

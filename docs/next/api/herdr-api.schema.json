@@ -1861,6 +1861,16 @@
                 }
               ]
             },
+            "sign_in": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/SecretSignInInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "step": {
               "format": "uint8",
               "maximum": 255,
@@ -1927,6 +1937,43 @@
             "project",
             "replaces",
             "creates"
+          ],
+          "type": "object"
+        },
+        "SecretSignInInfo": {
+          "properties": {
+            "code_back": {
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "link": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "site": {
+              "type": "string"
+            },
+            "words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "link",
+            "words",
+            "code_back",
+            "path",
+            "cwd"
           ],
           "type": "object"
         },
@@ -5496,7 +5543,7 @@
               "type": "string"
             },
             "secret": {
-              "$ref": "#/schemas/request/$defs/PasswordRequestSecretParams",
+              "$ref": "#/schemas/request/$defs/PasswordRequestSecretInput",
               "description": "Checked requests made by the local Herdr executable."
             }
           },
@@ -5582,6 +5629,16 @@
           ],
           "type": "object"
         },
+        "PasswordRequestSecretInput": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/request/$defs/PasswordRequestSignInClaim"
+            },
+            {
+              "$ref": "#/schemas/request/$defs/PasswordRequestSecretParams"
+            }
+          ]
+        },
         "PasswordRequestSecretParams": {
           "oneOf": [
             {
@@ -5631,6 +5688,72 @@
           "required": [
             "kind",
             "name"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestSignInClaim": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "$ref": "#/schemas/request/$defs/SignInKind"
+            },
+            "purpose": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "sign_in": {
+              "$ref": "#/schemas/request/$defs/PasswordRequestSignInParams"
+            }
+          },
+          "required": [
+            "kind",
+            "sign_in"
+          ],
+          "type": "object"
+        },
+        "PasswordRequestSignInParams": {
+          "additionalProperties": false,
+          "properties": {
+            "argv": {
+              "description": "Complete UTF-8 arguments, including the program name.",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "code_back": {
+              "description": "The tool expects one code on standard input.",
+              "type": "boolean"
+            },
+            "cwd": {
+              "description": "Absolute working directory, at most 4,096 UTF-8 bytes without parent components.",
+              "type": "string"
+            },
+            "link": {
+              "description": "Absolute HTTPS URL without user information.",
+              "maxLength": 2000,
+              "pattern": "^https://",
+              "type": "string"
+            },
+            "path": {
+              "description": "Resolved absolute path of the executable, at most 4,096 UTF-8 bytes without parent components.",
+              "type": "string"
+            },
+            "words": {
+              "description": "Plain program output, up to 20 lines joined by LF, without other controls.",
+              "maxLength": 2000,
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "argv",
+            "cwd",
+            "link",
+            "words",
+            "code_back"
           ],
           "type": "object"
         },
@@ -6265,6 +6388,12 @@
             "socket_path"
           ],
           "type": "object"
+        },
+        "SignInKind": {
+          "enum": [
+            "sign-in"
+          ],
+          "type": "string"
         },
         "SplitDirection": {
           "enum": [
@@ -10554,6 +10683,16 @@
                 }
               ]
             },
+            "sign_in": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/SecretSignInInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "step": {
               "format": "uint8",
               "maximum": 255,
@@ -10620,6 +10759,43 @@
             "project",
             "replaces",
             "creates"
+          ],
+          "type": "object"
+        },
+        "SecretSignInInfo": {
+          "properties": {
+            "code_back": {
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "link": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "site": {
+              "type": "string"
+            },
+            "words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "link",
+            "words",
+            "code_back",
+            "path",
+            "cwd"
           ],
           "type": "object"
         },
@@ -16939,6 +17115,13 @@
           ],
           "type": "object"
         },
+        "PasswordAnswerSource": {
+          "enum": [
+            "typed",
+            "kept"
+          ],
+          "type": "string"
+        },
         "PasswordGraceInfo": {
           "properties": {
             "asks": {
@@ -16993,6 +17176,132 @@
           "required": [
             "id",
             "grace"
+          ],
+          "type": "object"
+        },
+        "PasswordRecordEntry": {
+          "properties": {
+            "again": {
+              "type": "boolean"
+            },
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "type": "string"
+            },
+            "at": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RequestAt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "by": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RecordActor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ended_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "far": {
+              "type": "boolean"
+            },
+            "grace_of": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "opened_grace": {
+              "type": "boolean"
+            },
+            "outcome": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pane_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "requester": {
+              "$ref": "#/schemas/success_response/$defs/Requester"
+            },
+            "secret": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretRequestInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "unknown": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "with": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "prompt",
+            "asked_at",
+            "ended_at",
+            "pane_id",
+            "outcome"
           ],
           "type": "object"
         },
@@ -18187,130 +18496,14 @@
           "type": "object"
         },
         "RecordEntry": {
-          "properties": {
-            "again": {
-              "type": "boolean"
+          "anyOf": [
+            {
+              "$ref": "#/schemas/success_response/$defs/SignInRecordEntry"
             },
-            "agent": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "asked_at": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "asks": {
-              "type": "string"
-            },
-            "at": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/RequestAt"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "by": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/RecordActor"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "checked": {
-              "type": "boolean"
-            },
-            "command": {
-              "description": "Escaped command line or save summary, at most 4,096 bytes.\nClients that display `secret.save` can omit the save summary.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "command_cut": {
-              "type": "boolean"
-            },
-            "ended_at": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "far": {
-              "type": "boolean"
-            },
-            "grace_of": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "id": {
-              "type": "string"
-            },
-            "opened_grace": {
-              "type": "boolean"
-            },
-            "outcome": {
-              "type": "string"
-            },
-            "pane_id": {
-              "type": "string"
-            },
-            "pane_label": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "prompt": {
-              "type": "string"
-            },
-            "requester": {
-              "$ref": "#/schemas/success_response/$defs/Requester"
-            },
-            "secret": {
-              "anyOf": [
-                {
-                  "$ref": "#/schemas/success_response/$defs/SecretRequestInfo"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "unknown": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "with": {
-              "type": [
-                "string",
-                "null"
-              ]
+            {
+              "$ref": "#/schemas/success_response/$defs/PasswordRecordEntry"
             }
-          },
-          "required": [
-            "id",
-            "asks",
-            "checked",
-            "requester",
-            "prompt",
-            "asked_at",
-            "ended_at",
-            "pane_id",
-            "outcome"
-          ],
-          "type": "object"
+          ]
         },
         "RelatedHistoryFile": {
           "properties": {
@@ -20908,6 +21101,16 @@
                 }
               ]
             },
+            "sign_in": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/SecretSignInInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "step": {
               "format": "uint8",
               "maximum": 255,
@@ -20974,6 +21177,43 @@
             "project",
             "replaces",
             "creates"
+          ],
+          "type": "object"
+        },
+        "SecretSignInInfo": {
+          "properties": {
+            "code_back": {
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "link": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "site": {
+              "type": "string"
+            },
+            "words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "link",
+            "words",
+            "code_back",
+            "path",
+            "cwd"
           ],
           "type": "object"
         },
@@ -21094,6 +21334,10 @@
             "send_affirm": {
               "default": false,
               "description": "Whether `pane.send_input` dedupes by `send_id`, so a client may\nsafely re-issue an unacked send after a reconnect. Additive: absent\n(false) in pongs of servers that predate it.",
+              "type": "boolean"
+            },
+            "sign_in_requests": {
+              "description": "Supports sign-in claims through `password_request.ask`.",
               "type": "boolean"
             },
             "ssh_agent_registration": {
@@ -21530,6 +21774,165 @@
             "branch"
           ],
           "type": "string"
+        },
+        "SignInKind": {
+          "enum": [
+            "sign-in"
+          ],
+          "type": "string"
+        },
+        "SignInRecordEntry": {
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asked_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "asks": {
+              "$ref": "#/schemas/success_response/$defs/SignInKind"
+            },
+            "by": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/RecordActor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command_cut": {
+              "type": "boolean"
+            },
+            "ended_at": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/schemas/success_response/$defs/Outcome"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pane_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requester": {
+              "$ref": "#/schemas/success_response/$defs/SignInRecordRequester"
+            },
+            "secret": {
+              "$ref": "#/schemas/success_response/$defs/SignInRecordSecret"
+            },
+            "with": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PasswordAnswerSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "asks",
+            "checked",
+            "requester",
+            "secret",
+            "asked_at",
+            "ended_at",
+            "pane_id",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "SignInRecordRequester": {
+          "properties": {
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "type": "string"
+            },
+            "system": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "program",
+            "system"
+          ],
+          "type": "object"
+        },
+        "SignInRecordSecret": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "sign_in": {
+              "$ref": "#/schemas/success_response/$defs/SignInRecordTarget"
+            }
+          },
+          "required": [
+            "name",
+            "sign_in"
+          ],
+          "type": "object"
+        },
+        "SignInRecordTarget": {
+          "properties": {
+            "code_back": {
+              "type": "boolean"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "site": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "site",
+            "code_back",
+            "path",
+            "cwd"
+          ],
+          "type": "object"
         },
         "Spared": {
           "properties": {

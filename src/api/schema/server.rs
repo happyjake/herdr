@@ -288,6 +288,9 @@ pub struct ServerCapabilities {
     /// Supports the checked `secret` form of `password_request.ask`.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub secret_requests: bool,
+    /// Supports sign-in claims through `password_request.ask`.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub sign_in_requests: bool,
     /// Supports keeping and reusing answers to eligible password requests.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub password_keep: bool,

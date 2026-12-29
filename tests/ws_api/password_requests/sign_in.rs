@@ -18,11 +18,31 @@ fn launch(fixture: &Fixture, pane: &str, tag: &str, params: &Value) -> (PathBuf,
 }
 
 #[test]
+fn sign_in_request_capability_is_advertised_on_both_transports() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let local = fixture.local("ping", json!({}));
+    let remote = fixture.ws().request(&call("ping", "ping", json!({})));
+    assert_eq!(local["result"]["capabilities"]["sign_in_requests"], true);
+    assert_eq!(remote["result"]["capabilities"]["sign_in_requests"], true);
+}
+
+#[test]
 fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     fixture.install_stand_in_helper();
     let pane = fixture.pane();
+    let mut subscriber = fixture.ws();
+    let subscription = subscriber.request(&call(
+        "subscribe",
+        "events.subscribe",
+        json!({"live_only": true, "subscriptions": [
+            {"type": "pane.updated"},
+            {"type": "pane.agent_status_changed", "pane_id": pane}
+        ]}),
+    ));
+    assert_eq!(subscription["result"]["type"], "subscription_started");
     let cwd = fixture.server().base.join("home").join("project");
     fs::create_dir(&cwd).unwrap();
     let link = "https://BÜCHER.Example:443/activate?ticket=from-tool";
@@ -51,6 +71,28 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
             }
         }])
     );
+    let mut observe = |requests: &Value| {
+        for (kind, pointer) in [
+            ("pane_updated", "/data/pane"),
+            ("pane.agent_status_changed", "/data"),
+        ] {
+            wait_for_event_matching(
+                &mut |timeout| subscriber.read_json(timeout),
+                kind,
+                ASK_TIMEOUT,
+                |event| {
+                    let data = event.pointer(pointer).unwrap();
+                    data["pane_id"] == pane && data["password_requests"] == *requests
+                },
+            );
+        }
+    };
+    observe(&projected);
+    let marked = fixture.local("password_request.mark_read", json!({"request_id": id}));
+    assert_eq!(marked["result"]["type"], "ok");
+    let mut expected_read = projected;
+    expected_read[0]["read"] = json!(true);
+    observe(&expected_read);
 
     let mut ws = fixture.ws();
     let marker = secret_marker(id);
@@ -70,6 +112,7 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
     );
     assert!(fixture.get(&pane).get("password_requests").is_none());
     assert!(fixture.get(&pane).get("password_graces").is_none());
+    observe(&Value::Null);
 
     let entries = record_entries(&mut ws);
     let record = fs::read_to_string(fixture.record_path()).unwrap();
@@ -91,6 +134,75 @@ fn sign_in_request_projects_the_site_and_records_only_the_allowed_fields() {
         })
     );
     assert_eq!(entries, vec![line]);
+}
+
+#[test]
+fn plugin_events_omit_sign_in_requests_and_server_stop_ends_them() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    fixture.install_stand_in_helper();
+    let plugin = fixture.server().base.join("plugin");
+    fs::create_dir(&plugin).unwrap();
+    let hooks = plugin.join("hooks.jsonl");
+    let command = format!(
+        r#"printf '%s\n' "$HERDR_PLUGIN_EVENT_JSON" >> '{}'"#,
+        hooks.display()
+    );
+    fs::write(
+        plugin.join("herdr-plugin.toml"),
+        format!(
+            r#"id = "test.sign-in-events"
+name = "Sign-in hook fixture"
+version = "0.1.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["/bin/sh", "-c", {}]
+"#,
+            json!(command)
+        ),
+    )
+    .unwrap();
+    let linked = fixture.local("plugin.link", json!({"path": plugin, "enabled": true}));
+    assert_eq!(linked["result"]["type"], "plugin_linked");
+    let link = "https://example.com/activate?fixture=one";
+    let words = "Copy the one-time code ABCD-1234";
+    let params = claim(&fixture.server().base, link, words, false);
+    let (dir, opened) = launch(&fixture, &pane, "sign-in-shutdown", &params);
+    let id = opened["result"]["request_id"].as_str().unwrap();
+    assert_eq!(fixture.get(&pane)["password_requests"][0]["id"], id);
+
+    let label = "Signed-in tool fixture";
+    let renamed = fixture.local("pane.rename", json!({"pane_id": pane, "label": label}));
+    assert_eq!(renamed["result"]["pane"]["label"], label);
+    let hook = wait_for(ASK_TIMEOUT, || {
+        fs::read_to_string(&hooks)
+            .ok()
+            .filter(|text| text.contains(label))
+    });
+    for private in ["password_requests", id, link, words] {
+        assert!(!hook.contains(private));
+    }
+
+    let stop = fixture.local("server.stop", json!({}));
+    assert_eq!(stop["result"]["type"], "ok");
+    let ended = helper_reply(&dir, "ended-0", ASK_TIMEOUT);
+    assert_eq!(
+        ended["result"],
+        json!({"type": "password_request_ended", "request_id": id, "outcome": "server_ended"})
+    );
+    wait_for(ASK_TIMEOUT, || {
+        (!fixture.server().socket_path.exists()).then_some(())
+    });
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.record_path()).unwrap()).unwrap();
+    assert_eq!(record["id"], id);
+    assert_eq!(record["outcome"], "server_ended");
+    assert!(record.get("by").is_none());
+    assert!(record.get("with").is_none());
 }
 
 #[test]

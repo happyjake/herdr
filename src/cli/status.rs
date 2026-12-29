@@ -421,6 +421,7 @@ mod tests {
             capabilities: Some(crate::api::schema::ServerCapabilities {
                 password_requests: false,
                 secret_requests: false,
+                sign_in_requests: false,
                 password_keep: false,
                 password_prompts: false,
                 input_activity: false,
