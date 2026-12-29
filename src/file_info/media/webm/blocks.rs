@@ -626,18 +626,18 @@ mod tests {
     }
 
     #[test]
-    fn webm_at_the_block_limit_reports_only_the_observed_cadence() {
+    fn webm_at_the_block_limit_reports_the_origin_and_observed_cadence() {
         use super::super::track::Entry;
         use super::super::Segment;
         use crate::file_info::media::{Codec, Kind, Media, Picture, Track};
 
         for (stamps, expected_rate, uneven) in [
             (
-                [0, 200, 400, 600],
+                [400, 600, 800, 1000],
                 Some(crate::file_info::media::Rate::even(5, 1).unwrap()),
                 false,
             ),
-            ([0, 100, 400, 600], None, true),
+            ([400, 500, 800, 1000], None, true),
         ] {
             let mut data = b"\xe7\x81\0".to_vec();
             for tick in stamps.map(i16::to_be_bytes) {
@@ -667,14 +667,17 @@ mod tests {
             );
             let mut media = Media::default();
             segment.finish(&mut media, false);
-            let Kind::Video(picture) = media.tracks.pop().unwrap().kind else {
+            let Kind::Video(picture) = &media.tracks.last().unwrap().kind else {
                 panic!("expected a picture track");
             };
-            let shown = picture.shown.unwrap();
+            let shown = picture.shown.as_ref().unwrap();
             assert_eq!(shown.frames(), None);
             assert_eq!(shown.rate(), expected_rate);
             assert_eq!(shown.uneven(), uneven);
             assert!(shown.times_us().is_empty());
+            assert_eq!(shown.last_ns(), None);
+            let facts = media.into_info(&mut source).unwrap().media.unwrap();
+            assert_eq!(facts.first_frame_us, Some(400_000));
         }
     }
 

@@ -61,7 +61,7 @@ impl Shown {
         let first = starts.next()?;
         let mut shown = Self::counted(1);
         let mut frames = 1;
-        shown.first_ns = complete.then_some(first);
+        shown.first_ns = Some(first);
         let mut clock = Clock::default();
         clock.observe(0, 0, tick_ns);
         // A remux can retain millisecond-rounded starts in a finer clock.
@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_starts_establish_cadence_without_claiming_a_timeline() {
+    fn partial_starts_establish_the_origin_and_cadence() {
         for (starts, rate, uneven) in [
             ([400, 600, 800], Rate::even(5, 1), false),
             ([400, 500, 800], None, true),
@@ -551,7 +551,8 @@ mod tests {
             assert_eq!(shown.rate(), rate);
             assert_eq!(shown.uneven(), uneven);
             assert_eq!(shown.frames(), None);
-            assert_eq!(shown.first_frame_us(), None);
+            assert_eq!(shown.first_frame_us(), Some(400_000));
+            assert_eq!(shown.last_ns(), None);
             assert_eq!(shown.end_ns(), None);
             assert!(shown.times_us().is_empty());
         }
