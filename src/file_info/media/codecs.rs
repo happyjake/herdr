@@ -16,8 +16,11 @@ pub(super) fn avc(tag: &str, config: &[u8]) -> Codec {
         77 => "Main",
         88 => "Extended",
         100 => "High",
+        110 if constraints & 0x10 != 0 => "High 10 Intra",
         110 => "High 10",
+        122 if constraints & 0x10 != 0 => "High 4:2:2 Intra",
         122 => "High 4:2:2",
+        244 if constraints & 0x10 != 0 => "High 4:4:4 Intra",
         244 => "High 4:4:4 Predictive",
         44 => "CAVLC 4:4:4 Intra",
         _ => "",
@@ -560,12 +563,14 @@ pub(super) fn aac_sound(config: &[u8]) -> Sound {
         }),
         sample_rate: config.rate,
         bits: None,
+        surround: config.surround,
     })
 }
 
 struct AudioConfig {
     rate: Option<u32>,
     channels: Option<u16>,
+    surround: bool,
     sbr: bool,
     ps: bool,
 }
@@ -607,6 +612,7 @@ impl AudioConfig {
         Some(Self {
             rate,
             channels,
+            surround: matches!(channel_code, 6 | 7 | 12 | 14),
             sbr,
             ps,
         })
@@ -800,5 +806,24 @@ mod tests {
         assert_eq!(codec.rfc6381.as_deref(), Some("mp4a.40.29"));
         assert_eq!(aac_sound(&config).sample_rate, Some(44_100));
         assert_eq!(aac_sound(&config).channels, Some(2));
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn avc_constraint_set_three_names_high_intra_profiles() {
+        for (id, profile) in [
+            (110, "High 10 Intra, level 1.0"),
+            (122, "High 4:2:2 Intra, level 1.0"),
+            (244, "High 4:4:4 Intra, level 1.0"),
+        ] {
+            assert_eq!(
+                avc("avc1", &[1, id, 0x10, 10]).profile.as_deref(),
+                Some(profile)
+            );
+        }
     }
 }

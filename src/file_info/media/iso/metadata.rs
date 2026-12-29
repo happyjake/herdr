@@ -95,7 +95,7 @@ fn items(reader: &mut Reader<'_>, atom: Atom, media: &mut Media, keys: &[String]
             if let Some(label) = label.filter(|&label| {
                 &data.tag == b"data" && (label == "Encoder" || media.tags.len() < MAX_TAGS)
             }) {
-                if let Some(value) = value(reader, data) {
+                if let Some(value) = value(reader, data, &item.tag) {
                     add(media, label, value);
                 }
             }
@@ -105,10 +105,19 @@ fn items(reader: &mut Reader<'_>, atom: Atom, media: &mut Media, keys: &[String]
     }
 }
 
-fn value(reader: &mut Reader<'_>, data: Atom) -> Option<String> {
+fn value(reader: &mut Reader<'_>, data: Atom, tag: &[u8; 4]) -> Option<String> {
     let bytes = reader.prefix(data, 8 + MAX_TEXT)?;
     let body = bytes.get(8..)?;
     match u32_at(&bytes, 0)? {
+        0 if matches!(tag, b"trkn" | b"disk") => {
+            let number = u16_at(body, 2)?;
+            let total = u16_at(body, 4)?;
+            match (number, total) {
+                (0, _) => None,
+                (_, 0) => Some(number.to_string()),
+                _ => Some(format!("{number}/{total}")),
+            }
+        }
         1 => text(body),
         2 => {
             let mut units = body
@@ -171,6 +180,8 @@ fn old_label(atom: Atom) -> Option<&'static str> {
         b"\xa9ART" | b"\xa9aut" => Some("Artist"),
         b"aART" => Some("Album artist"),
         b"\xa9alb" => Some("Album"),
+        b"trkn" => Some("Track"),
+        b"disk" => Some("Disc"),
         b"\xa9cmt" | b"\xa9inf" => Some("Comment"),
         b"\xa9day" => Some("Date"),
         b"\xa9gen" => Some("Genre"),
@@ -197,5 +208,45 @@ fn key_label(key: &str) -> &str {
         "description" => "Description",
         "encoder" | "software" => "Encoder",
         _ => key,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::file_info::Source;
+
+    #[test]
+    fn binary_track_and_disc_numbers_keep_their_totals() {
+        let mut bytes = Vec::new();
+        for (tag, number, total) in [(b"trkn", 3, 10), (b"disk", 1, 2)] {
+            bytes.extend(32_u32.to_be_bytes());
+            bytes.extend(tag);
+            bytes.extend(24_u32.to_be_bytes());
+            bytes.extend(b"data");
+            bytes.extend([0; 10]);
+            bytes.extend([0, number, 0, total, 0, 0]);
+        }
+        let mut source = Source::new(Cursor::new(bytes)).unwrap();
+        let size = source.size;
+        let mut reader = Reader::new(&mut source);
+        let mut media = Media::default();
+        let ilst = Atom {
+            tag: *b"ilst",
+            start: 0,
+            body: 0,
+            end: size,
+            size,
+        };
+        items(&mut reader, ilst, &mut media, &[]);
+        assert_eq!(
+            media.tags,
+            [
+                ("Track".into(), "3/10".into()),
+                ("Disc".into(), "1/2".into())
+            ]
+        );
     }
 }

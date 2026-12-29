@@ -205,6 +205,7 @@ struct WaveFormat {
     align: u16,
     bits: u16,
     valid_bits: Option<u16>,
+    channel_mask: Option<u32>,
     samples_per_block: Option<u16>,
 }
 
@@ -237,6 +238,7 @@ impl WaveFormat {
             align: le16(&bytes, 12)?,
             bits,
             valid_bits,
+            channel_mask: subformat.and_then(|_| le32(&bytes, 20)),
             samples_per_block,
         })
     }
@@ -287,6 +289,10 @@ impl WaveFormat {
     fn sound(&self) -> Sound {
         Sound {
             channels: (self.channels != 0).then_some(self.channels),
+            surround: matches!(
+                (self.channels, self.channel_mask),
+                (6, Some(0x3f | 0x60f)) | (8, Some(0xff | 0x63f))
+            ),
             sample_rate: (self.rate != 0).then_some(self.rate),
             bits: if matches!(self.code(), Some(1 | 3 | 6 | 7)) {
                 self.valid_bits.or(Some(self.bits)).filter(|&bits| bits > 0)

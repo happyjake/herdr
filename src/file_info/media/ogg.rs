@@ -411,6 +411,7 @@ fn speex(packet: &[u8]) -> (Codec, Sound) {
     (
         codec,
         Sound {
+            surround: false,
             channels,
             sample_rate: rate,
             bits: None,

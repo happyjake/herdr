@@ -82,6 +82,7 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
             channels: Some(frame.channels()),
             sample_rate: Some(frame.sample_rate),
             bits: None,
+            surround: false,
         }),
         Codec {
             name: name.into(),

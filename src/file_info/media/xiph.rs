@@ -8,6 +8,7 @@ const MAX_COMMENTS: usize = 4096;
 
 pub(super) struct OpusHead {
     channels: u8,
+    surround: bool,
     pub(super) pre_skip: u16,
     pub(super) source_rate: u32,
 }
@@ -43,6 +44,7 @@ impl OpusHead {
         }
         Some(Self {
             channels,
+            surround: mapping == 1 && matches!(channels, 6 | 8),
             pre_skip: u16_from([skip_a, skip_b]),
             source_rate: u32_from([rate_a, rate_b, rate_c, rate_d]),
         })
@@ -56,6 +58,7 @@ impl OpusHead {
             named("Opus", "opus"),
             Sound {
                 channels: Some(head.channels.into()),
+                surround: head.surround,
                 sample_rate: Some(OPUS_RATE),
                 bits: None,
             },
@@ -102,6 +105,7 @@ pub(super) fn vorbis(head: &[u8]) -> (Codec, Sound) {
         named("Vorbis", "vorbis"),
         Sound {
             channels: (head.channels > 0).then_some(head.channels.into()),
+            surround: matches!(head.channels, 6 | 8),
             sample_rate: (head.sample_rate > 0).then_some(head.sample_rate),
             bits: None,
         },
@@ -123,6 +127,7 @@ pub(super) fn flac(streaminfo: &[u8]) -> (Codec, Sound, Option<u64>) {
         named("FLAC", "flac"),
         Sound {
             channels: Some(((packed >> 41) as u16 & 7) + 1),
+            surround: matches!((packed >> 41) & 7, 5 | 7),
             sample_rate: (rate > 0).then_some(rate),
             bits: Some(((packed >> 36) as u16 & 31) + 1),
         },

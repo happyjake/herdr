@@ -22,7 +22,7 @@
         {"label": "Codec", "value": "PCM"},
         {"label": "Codec tag", "value": "lpcm", "mono": true},
         {"label": "Bit rate", "value": "18.4 Mbit/s"},
-        {"label": "Channels", "value": "5.1"},
+        {"label": "Channels", "value": "6 channels"},
         {"label": "Sample rate", "value": "96 kHz"},
         {"label": "Sample size", "value": "32 bits"}
       ]

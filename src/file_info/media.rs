@@ -111,7 +111,7 @@ pub(super) struct Colour {
 
 impl Colour {
     /// None when every part says "unspecified".
-    fn words(self) -> Option<String> {
+    fn words(self, pixels: Option<Pixels>) -> Option<String> {
         let primaries = match self.primaries {
             1 => Some("BT.709"),
             5 => Some("BT.601 (PAL)"),
@@ -124,15 +124,18 @@ impl Colour {
         let transfer = match self.transfer {
             13 => Some("sRGB curve"),
             8 => Some("linear"),
-            16 => Some("HDR10 (PQ)"),
-            18 => Some("HDR (HLG)"),
+            16 if self.primaries == 9 && pixels.is_some_and(|pixels| pixels.bits >= 10) => {
+                Some("HDR10 (PQ)")
+            }
+            16 => Some("PQ"),
+            18 => Some("HLG"),
             _ => None,
         };
         let range = self
             .full_range
             .map(|full| if full { "full range" } else { "limited range" });
         let words: Vec<_> = [primaries, transfer].into_iter().flatten().collect();
-        if words.is_empty() {
+        if words.is_empty() && self.full_range != Some(true) {
             return None;
         }
         Some(
@@ -223,6 +226,8 @@ pub(super) struct Picture {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Sound {
     pub(super) channels: Option<u16>,
+    /// The header identifies a 5.1 or 7.1 speaker arrangement.
+    pub(super) surround: bool,
     pub(super) sample_rate: Option<u32>,
     /// For a sound that is kept in samples of a fixed size.
     pub(super) bits: Option<u16>,
@@ -566,8 +571,9 @@ fn picture_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
     if let Some(pixels) = track.codec.pixels {
         rows.push(InfoRow::new("Pixel format", pixels.words()));
     }
-    let colour = picture.colour.and_then(Colour::words);
-    if let Some(colour) = colour.or_else(|| track.codec.colour.and_then(Colour::words)) {
+    let words = |colour: Colour| colour.words(track.codec.pixels);
+    let colour = picture.colour.and_then(words);
+    if let Some(colour) = colour.or_else(|| track.codec.colour.and_then(words)) {
         rows.push(InfoRow::new("Colour", colour));
     }
     rows
@@ -586,9 +592,9 @@ fn sound_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
         let words = match channels {
             1 => "mono".into(),
             2 => "stereo".into(),
-            6 => "5.1".into(),
-            8 => "7.1".into(),
-            count => count.to_string(),
+            6 if sound.surround => "5.1".into(),
+            8 if sound.surround => "7.1".into(),
+            count => format!("{count} channels"),
         };
         rows.push(InfoRow::new("Channels", words));
     }
@@ -765,5 +771,75 @@ mod tests {
         assert!(facts.sound);
         media.tracks[1].codec.rfc6381 = None;
         assert_eq!(media.facts(None).codecs, None);
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    fn row(rows: &[InfoRow], label: &str) -> Option<String> {
+        rows.iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.clone())
+    }
+
+    #[test]
+    fn colour_names_only_what_the_transfer_primaries_and_depth_establish() {
+        for (primaries, transfer, full_range, bits, expected) in [
+            (
+                12,
+                16,
+                Some(false),
+                8,
+                Some("Display P3, PQ, limited range"),
+            ),
+            (9, 16, Some(false), 8, Some("BT.2020, PQ, limited range")),
+            (
+                9,
+                16,
+                Some(false),
+                10,
+                Some("BT.2020, HDR10 (PQ), limited range"),
+            ),
+            (9, 18, Some(false), 10, Some("BT.2020, HLG, limited range")),
+            (2, 2, Some(true), 8, Some("full range")),
+            (2, 2, Some(false), 8, None),
+        ] {
+            let mut codec = Codec::named("Example");
+            codec.pixels = Some(Pixels {
+                chroma: "4:2:0",
+                bits,
+            });
+            let picture = Picture {
+                colour: Some(Colour {
+                    primaries,
+                    transfer,
+                    matrix: 2,
+                    full_range,
+                }),
+                ..Picture::default()
+            };
+            let track = Track::new(Kind::Video(picture), codec);
+            assert_eq!(
+                row(&picture_rows(&track, None), "Colour").as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn channel_counts_without_speaker_positions_do_not_claim_surround() {
+        for (channels, expected) in [(6, "6 channels"), (8, "8 channels")] {
+            let sound = Sound {
+                channels: Some(channels),
+                ..Sound::default()
+            };
+            let track = Track::new(Kind::Sound(sound), Codec::named("PCM"));
+            assert_eq!(
+                row(&sound_rows(&track, None), "Channels").as_deref(),
+                Some(expected)
+            );
+        }
     }
 }

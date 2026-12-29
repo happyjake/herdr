@@ -391,5 +391,7 @@ fn sound(reader: &mut Reader<'_>, element: Element, codec: Sound, outline: &mut 
         channels: channels.or(codec.channels).or(Some(1)),
         sample_rate: sample_rate.or(Some(8000)),
         bits: bits.or(codec.bits),
+        surround: codec.surround
+            && channels.is_none_or(|channels| Some(channels) == codec.channels),
     }
 }
