@@ -16,15 +16,14 @@
       "type": "rows",
       "title": "Picture",
       "rows": [
-        {"label": "Size", "value": "48 × 32"},
-        {"label": "Shape", "value": "3:2"},
-        {"label": "Length", "value": "0:00.300"},
-        {"label": "Frames", "value": "3"},
-        {"label": "Frame rate", "value": "10 a second"},
+        {"label": "Size", "value": "48 × 32 · 3:2"},
+        {"label": "Length", "value": "0:00.300 · 3 frames"},
+        {"label": "Frame rate", "value": "10 fps, steady"},
         {"label": "Codec", "value": "H.264, High 4:4:4 Predictive, level 1.0"},
         {"label": "Codec tag", "value": "avc1", "mono": true},
         {"label": "Bit rate", "value": "21 kbit/s"},
-        {"label": "Pixel format", "value": "4:4:4, 8 bits"}
+        {"label": "Pixel format", "value": "4:4:4, 8 bits"},
+        {"label": "Sound", "value": "none"}
       ]
     },
     {

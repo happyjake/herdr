@@ -16,15 +16,14 @@
       "type": "rows",
       "title": "Picture",
       "rows": [
-        {"label": "Size", "value": "64 × 48"},
-        {"label": "Shape", "value": "4:3"},
-        {"label": "Length", "value": "0:00.500"},
-        {"label": "Frames", "value": "4"},
-        {"label": "Frame rate", "value": "8 a second"},
+        {"label": "Size", "value": "64 × 48 · 4:3"},
+        {"label": "Length", "value": "0:00.500 · 4 frames"},
+        {"label": "Frame rate", "value": "8 fps, steady"},
         {"label": "Codec", "value": "HEVC, Main, level 1.0, Main tier"},
         {"label": "Codec tag", "value": "hev1", "mono": true},
         {"label": "Bit rate", "value": "15 kbit/s"},
-        {"label": "Pixel format", "value": "4:2:0, 8 bits"}
+        {"label": "Pixel format", "value": "4:2:0, 8 bits"},
+        {"label": "Sound", "value": "none"}
       ]
     },
     {

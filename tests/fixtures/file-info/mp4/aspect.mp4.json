@@ -6,17 +6,16 @@
       "type": "rows",
       "title": "Picture",
       "rows": [
-        {"label": "Size", "value": "85 × 48"},
-        {"label": "Shape", "value": "1.77:1"},
+        {"label": "Size", "value": "85 × 48 · 1.77:1"},
         {"label": "Stored as", "value": "64 × 48"},
-        {"label": "Length", "value": "0:00.200"},
-        {"label": "Frames", "value": "3"},
-        {"label": "Frame rate", "value": "15 a second"},
+        {"label": "Length", "value": "0:00.200 · 3 frames"},
+        {"label": "Frame rate", "value": "15 fps, steady"},
         {"label": "Codec", "value": "VP9, Profile 0, level 1.0"},
         {"label": "Codec tag", "value": "vp09", "mono": true},
         {"label": "Bit rate", "value": "52 kbit/s"},
         {"label": "Pixel format", "value": "4:2:0, 8 bits"},
-        {"label": "Colour", "value": "BT.709, limited range"}
+        {"label": "Colour", "value": "BT.709, limited range"},
+        {"label": "Sound", "value": "none"}
       ]
     },
     {

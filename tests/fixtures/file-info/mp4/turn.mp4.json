@@ -6,18 +6,17 @@
       "type": "rows",
       "title": "Picture",
       "rows": [
-        {"label": "Size", "value": "32 × 48"},
-        {"label": "Shape", "value": "2:3"},
+        {"label": "Size", "value": "32 × 48 · 2:3"},
         {"label": "Stored as", "value": "48 × 32"},
         {"label": "Turned", "value": "90° clockwise"},
-        {"label": "Length", "value": "0:00.500"},
-        {"label": "Frames", "value": "6"},
-        {"label": "Frame rate", "value": "12 a second"},
+        {"label": "Length", "value": "0:00.500 · 6 frames"},
+        {"label": "Frame rate", "value": "12 fps, steady"},
         {"label": "Codec", "value": "H.264, High, level 4.0"},
         {"label": "Codec tag", "value": "avc1", "mono": true},
         {"label": "Bit rate", "value": "11 kbit/s"},
         {"label": "Pixel format", "value": "4:2:0, 8 bits"},
-        {"label": "Colour", "value": "BT.709, limited range"}
+        {"label": "Colour", "value": "BT.709, limited range"},
+        {"label": "Sound", "value": "none"}
       ]
     },
     {
