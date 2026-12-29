@@ -21,6 +21,7 @@ pub(super) const CRC: u32 = 0xbf;
 pub(super) struct Reader<'a> {
     pub(super) source: &'a mut Source,
     reads: usize,
+    frame_head_reads: usize,
     left: u64,
     pub(super) cut_short: bool,
 }
@@ -30,19 +31,44 @@ impl<'a> Reader<'a> {
         Self {
             source,
             reads: MAX_READS,
+            frame_head_reads: super::blocks::MAX_BLOCKS * super::visibility::MAX_HEAD_READS,
             left: MAX_BYTES,
             cut_short: false,
         }
     }
 
     pub(super) fn read(&mut self, at: u64, len: u64, end: u64) -> Result<Vec<u8>, Malformed> {
+        self.read_bounded(at, len, end, false)
+    }
+
+    pub(super) fn read_frame_head(
+        &mut self,
+        at: u64,
+        len: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, Malformed> {
+        self.read_bounded(at, len, end, true)
+    }
+
+    fn read_bounded(
+        &mut self,
+        at: u64,
+        len: u64,
+        end: u64,
+        frame_head: bool,
+    ) -> Result<Vec<u8>, Malformed> {
         if at > end || len > end - at {
             return Err(Malformed);
         }
         if len == 0 {
             return Ok(Vec::new());
         }
-        self.reads = self.reads.checked_sub(1).ok_or(Malformed)?;
+        let reads = if frame_head {
+            &mut self.frame_head_reads
+        } else {
+            &mut self.reads
+        };
+        *reads = reads.checked_sub(1).ok_or(Malformed)?;
         self.left = self.left.checked_sub(len).ok_or(Malformed)?;
         self.source.bytes(at, len)
     }

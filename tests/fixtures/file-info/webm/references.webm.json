@@ -1,0 +1,155 @@
+{
+  "format": "webm",
+  "title": "WebM video",
+  "parts": [
+    {
+      "type": "rows",
+      "title": "Picture",
+      "rows": [
+        {
+          "label": "Size",
+          "value": "128 × 80 · 8:5"
+        },
+        {
+          "label": "Length",
+          "value": "0:02.100 · 63 frames"
+        },
+        {
+          "label": "Frame rate",
+          "value": "30 fps, steady"
+        },
+        {
+          "label": "Codec",
+          "value": "VP8"
+        },
+        {
+          "label": "Codec tag",
+          "value": "V_VP8",
+          "mono": true
+        },
+        {
+          "label": "Bit rate",
+          "value": "60 kbit/s"
+        },
+        {
+          "label": "Sound",
+          "value": "none"
+        }
+      ]
+    },
+    {
+      "type": "rows",
+      "title": "File",
+      "rows": [
+        {
+          "label": "Container",
+          "value": "webm"
+        },
+        {
+          "label": "Bit rate",
+          "value": "64 kbit/s"
+        },
+        {
+          "label": "Written by",
+          "value": "Lavf"
+        },
+        {
+          "label": "Structure",
+          "value": "13 parts",
+          "to": "structure"
+        }
+      ]
+    }
+  ],
+  "pages": {
+    "structure": {
+      "title": "Structure",
+      "parts": [
+        {
+          "type": "tree",
+          "value": {
+            "EBML": {
+              "at": 0,
+              "size": 36,
+              "DocType": "webm"
+            },
+            "Segment": {
+              "at": 36,
+              "size": 16733,
+              "SeekHead": {
+                "at": 48,
+                "size": 63
+              },
+              "Void": {
+                "at": 111,
+                "size": 98
+              },
+              "Info": {
+                "at": 209,
+                "size": 37,
+                "Timestamp scale (ns)": 1000000,
+                "Duration": "0:02.100"
+              },
+              "Tracks": {
+                "at": 246,
+                "size": 92,
+                "TrackEntry": {
+                  "at": 251,
+                  "size": 87,
+                  "Kind": "picture",
+                  "Codec": "V_VP8",
+                  "Number": 1,
+                  "UID": 1,
+                  "Language": "und",
+                  "Default duration (ns)": 33333333,
+                  "Video": {
+                    "at": 305,
+                    "size": 18,
+                    "Pixel width": 128,
+                    "Pixel height": 80,
+                    "Colour": {
+                      "at": 316,
+                      "size": 7,
+                      "Range": 1
+                    }
+                  }
+                }
+              },
+              "Tags": {
+                "at": 338,
+                "size": 85,
+                "Tag": {
+                  "at": 343,
+                  "size": 80,
+                  "Track UID": 1,
+                  "Duration": "0:02.100"
+                },
+                "Tags": 1
+              },
+              "Cluster": {
+                "at": 423,
+                "size": 16324,
+                "Timestamp": 0,
+                "Blocks": 66
+              },
+              "Cues": {
+                "at": 16747,
+                "size": 22
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "media": {
+    "codecs": "vp8",
+    "duration_ms": 2100,
+    "frames": 63,
+    "frame_rate": [
+      1000000000,
+      33333333
+    ],
+    "sound": false
+  }
+}

@@ -4,6 +4,7 @@ mod blocks;
 mod ebml;
 mod metadata;
 mod track;
+mod visibility;
 
 use super::super::{Malformed, Source};
 use super::shown::Shown;
@@ -214,9 +215,14 @@ impl Segment {
                 continue;
             }
             self.track_entries += 1;
-            if self.tracks.len() < MAX_TRACKS {
-                self.tracks
-                    .extend(track::read(reader, track, &mut media.structure));
+            if let Some(entry) = (self.tracks.len() < MAX_TRACKS)
+                .then(|| track::read(reader, track, &mut media.structure))
+                .flatten()
+            {
+                if let Some((number, codec)) = entry.number.zip(entry.visibility) {
+                    self.walk.video_codecs.insert(number, codec);
+                }
+                self.tracks.push(entry);
             }
         }
         if fields.at != fields.end || !element.complete() {
@@ -254,18 +260,21 @@ impl Segment {
                 .filter(|_| self.walk.complete)
                 .and_then(|number| self.walk.tracks.remove(&number))
             {
-                let (frames, bytes) = blocks::totals(&samples);
+                let (frames, bytes) = blocks::totals(&samples, entry.visibility.is_some());
                 entry.track.bytes = bytes.or(entry.track.bytes);
                 let picture = matches!(entry.track.kind, Kind::Video(_));
-                let timing = blocks::timing(
-                    samples,
-                    frames,
-                    scale,
-                    entry.default_ns,
-                    entry.delay_ns,
-                    picture,
-                )
-                .unwrap_or_default();
+                let timing = frames
+                    .and_then(|frames| {
+                        blocks::timing(
+                            samples,
+                            frames,
+                            scale,
+                            entry.default_ns,
+                            entry.delay_ns,
+                            picture,
+                        )
+                    })
+                    .unwrap_or_default();
                 entry.track.length = entry.track.length.or_else(|| ns_time(timing.length_ns?));
                 end = end.zip(timing.end_ns).map(|(end, next)| end.max(next));
                 if let Kind::Video(picture) = &mut entry.track.kind {

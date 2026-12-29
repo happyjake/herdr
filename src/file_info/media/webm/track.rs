@@ -4,6 +4,7 @@ use super::super::{
     clip, codecs, xiph, Codec, Colour, Kind, Outline, Picture, Pixels, Sound, Track,
 };
 use super::ebml::{Element, Reader};
+use super::visibility::VideoCodec;
 
 #[derive(Debug)]
 pub(super) struct Entry {
@@ -11,6 +12,7 @@ pub(super) struct Entry {
     pub(super) uid: Option<u64>,
     pub(super) default_ns: Option<u64>,
     pub(super) delay_ns: u64,
+    pub(super) visibility: Option<VideoCodec>,
     pub(super) track: Track,
 }
 
@@ -74,7 +76,13 @@ pub(super) fn read(
     if let Some(ns) = default_ns {
         outline.fact("Default duration (ns)", ns);
     }
-    let (mut codec, codec_sound) = codec(&id, config.as_deref().unwrap_or_default());
+    let config = config.as_deref().unwrap_or_default();
+    let visibility = if kind == "picture" {
+        VideoCodec::new(&id, config)
+    } else {
+        None
+    };
+    let (mut codec, codec_sound) = codec(&id, config);
     let kind = match kind {
         "picture" => Kind::Video(video.map_or_else(Picture::default, |video| {
             picture(reader, video, &mut codec, outline)
@@ -96,6 +104,7 @@ pub(super) fn read(
         uid,
         default_ns,
         delay_ns,
+        visibility,
         track,
     })
 }
