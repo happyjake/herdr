@@ -127,11 +127,6 @@ impl Observed {
         seen.members.push(main.to_owned());
         seen.file(&common.join("HEAD"))?;
         seen.file(&common.join("config"))?;
-        for name in ["commondir", "config.worktree", "objects/info/alternates"] {
-            if present(&common.join(name)).ok()? {
-                return None;
-            }
-        }
         let entries = common.join("worktrees");
         if seen.note(&entries, true)? {
             let dir = named_file::CheckedDirectory::open(&entries).ok()?;
@@ -180,6 +175,12 @@ impl Observed {
         } else {
             seen.dir(&common.join("objects"))?;
             seen.note(&common.join("objects/info"), true)?;
+        }
+        // Stamp the enclosing directories before relying on absent records.
+        for name in ["commondir", "config.worktree", "objects/info/alternates"] {
+            if present(&common.join(name)).ok()? {
+                return None;
+            }
         }
         Some(seen)
     }
