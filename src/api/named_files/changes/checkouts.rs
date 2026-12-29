@@ -538,7 +538,7 @@ pub(super) fn main_checkout(
         .map_err(|_| DiscoveryError::Refused)?;
     // A linked checkout in the server area may use Git storage in
     // the home directory without exposing home as a checkout.
-    let storage_only = policy.in_area(&repo.root) && policy.is_home(&root);
+    let storage_only = repo.external.is_none() && policy.is_home(&root);
     let checked = if storage_only {
         Repository::resolve_storage(&root, policy)
     } else {

@@ -269,3 +269,44 @@ fn scoped_git_links_recheck_the_worktrees_own_refs_after_warming() {
     assert_eq!(marks(&f, &pane), json!([]));
     assert_eq!(work(&f, &pane, true)["blocked"][0]["why"], "git_elsewhere");
 }
+
+#[test]
+fn scoped_git_links_in_external_bare_storage_block_local_and_external_worktrees() {
+    let _lock = test_lock();
+    let f = server();
+    let source = external(&f, "source");
+    let parent = source.parent().unwrap();
+    let storage = parent.join("store.git");
+    git(&source, &["clone", "--bare", ".", storage.to_str().unwrap()]);
+    let mut readers = Vec::new();
+    for side in [parent.join("outside"), f.home.join("inside")] {
+        git(&storage, &["worktree", "add", "-q", side.to_str().unwrap()]);
+        fs::write(side.join("base.txt"), "edited\n").unwrap();
+        let pane = f.pane_at(&side);
+        let list = work(&f, &pane, false);
+        let changed = &list["sections"][0]["files"][0]["id"];
+        assert!(changed.is_string(), "{list}");
+        assert!(open(&f, &pane, changed)["result"]["patch"].is_string());
+        let commits = complete(&f, "pane.commits", json!({"pane_id":pane}));
+        let commit = &commits["result"]["landed"][0]["id"];
+        assert!(commit.is_string(), "{commits}");
+        let card = json!({"pane_id":pane,"id":commit});
+        let files = complete(&f, "pane.commit.files", card.clone());
+        assert_eq!(files["result"]["files"][0]["path"], "base.txt", "{files}");
+        readers.push((pane, card, changed.clone()));
+    }
+    let link = storage.join("objects/pack/link");
+    symlink(source.join(".git/HEAD"), &link).unwrap();
+    for (pane, card, changed) in readers {
+        let list = work(&f, &pane, false);
+        assert_eq!(list["blocked"][0]["why"], "git_elsewhere", "{list}");
+        assert_eq!(list["sections"], json!([]), "{list}");
+        let commits = complete(&f, "pane.commits", json!({"pane_id":pane}));
+        assert_eq!(commits["result"]["reason"], "no_checkout", "{commits}");
+        assert_eq!(commits["result"]["landed"], json!([]), "{commits}");
+        let files = complete(&f, "pane.commit.files", card);
+        assert_eq!(files["error"]["code"], "commit_unknown", "{files}");
+        let change = open(&f, &pane, &changed);
+        assert_eq!(change["error"]["code"], "change_unknown", "{change}");
+    }
+}

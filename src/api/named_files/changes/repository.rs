@@ -45,7 +45,6 @@ impl Repository {
                 self.external.is_none()
                     && base.policy.get().is_some_and(|snapshot| {
                         listing.server_generation == Some(snapshot.generation)
-                            && snapshot.policy.in_area(&self.git_dir)
                             && self
                                 .object_stores
                                 .iter()
@@ -230,7 +229,7 @@ impl Repository {
                 }
             }
         }
-        let external = if !policy.in_area(root) || !policy.in_area(&common_dir) {
+        let external = if !admission::layout_in_area(policy, root, &git_dir, &common_dir) {
             let config = super::git_lane::external_config(root, &git_dir, &common_dir)
                 .map_err(|_| DiscoveryError::Refused)?;
             admission::check_layout(root, &git_dir, &common_dir, policy, &config)

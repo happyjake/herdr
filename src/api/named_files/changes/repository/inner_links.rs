@@ -14,10 +14,7 @@ type Links = Arc<[OsString]>;
 type Cache = HashMap<PathBuf, (Facts, Links)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-pub(super) fn check(root: &Path, dir: &Path, common: &Path, policy: &Policy) -> Result<(), Why> {
-    if policy.in_area(root) {
-        return Ok(());
-    }
+pub(super) fn check(dir: &Path, common: &Path, policy: &Policy) -> Result<(), Why> {
     let storage = Storage {
         dir,
         common,

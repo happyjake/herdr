@@ -136,14 +136,17 @@ fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> 
     Ok(())
 }
 
+pub(super) fn layout_in_area(policy: &Policy, root: &Path, dir: &Path, common: &Path) -> bool {
+    policy.in_area(root) && policy.in_area(dir) && policy.in_area(common)
+}
+
 fn linked(policy: &Policy, root: &Path, admin: &Path, common: &Path) -> Result<(), Why> {
     if admin
         .parent()
         .is_none_or(|parent| parent != common.join("worktrees"))
         || pointer(policy, &admin.join("commondir"), false)? != common
         || reverse(policy, admin)? != root
-        || (policy.in_area(root)
-            && policy.in_area(common)
+        || (layout_in_area(policy, root, admin, common)
             && setting_at(&admin.join("config.worktree"), "core", "worktree")?.is_some_and(
                 |path| {
                     admin
@@ -193,7 +196,7 @@ pub(super) fn check_layout(
     policy: &Policy,
     config: &ExternalConfig,
 ) -> Result<(), Why> {
-    super::inner_links::check(root, dir, common, policy)?;
+    super::inner_links::check(dir, common, policy)?;
     if worktree(policy, config, dir)?.is_some_and(|path| path != root) {
         return Err(GitElsewhere);
     }
@@ -270,7 +273,6 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
         if policy.private_folder(&dir) {
             return Err(GitElsewhere);
         }
-        let listed = policy.in_area(&top) && policy.in_area(&dir);
         if dir
             .parent()
             .is_some_and(|parent| parent.ends_with("worktrees"))
@@ -280,7 +282,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
             if policy.private_folder(&common) {
                 return Err(GitElsewhere);
             }
-            let bare = if listed && policy.in_area(&common) {
+            let bare = if layout_in_area(policy, &top, &dir, &common) {
                 bare_storage(&common)?
             } else {
                 external_config(&top, &dir, &common)
@@ -300,7 +302,7 @@ fn project_roots(root: &Path, policy: &Policy) -> Result<Project, Why> {
         }
         // Preserve separate storage already allowed
         // by the server. It is not evidence for adding another root.
-        if listed {
+        if policy.in_area(&top) && policy.in_area(&dir) {
             break top.clone();
         }
         let parent = module_parent(policy, &top, &dir)?;
