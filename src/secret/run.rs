@@ -627,6 +627,11 @@ mod tests {
                 }
             };
             descendant.set_nonblocking(false).unwrap();
+            // Set the timeout while the peer is still connected. macOS can
+            // reject the change after the descendant dies.
+            descendant
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
 
             process.stop();
             let mut seen = Vec::new();
@@ -651,9 +656,6 @@ mod tests {
                 }
             );
             // Only the descendant owns the other end of this connection.
-            descendant
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
             assert_eq!(
                 descendant.read(&mut [0]).expect("descendant survived stop"),
                 0
