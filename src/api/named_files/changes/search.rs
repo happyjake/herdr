@@ -300,6 +300,7 @@ enum Request {
 }
 
 struct Prepared {
+    listing: Arc<Listing>,
     repo: Repository,
     grant: Option<checkouts::Grant>,
     own: bool,
@@ -322,7 +323,7 @@ impl Prepared {
         policy: &PolicySnapshot,
     ) -> bool {
         !self.table.is_retired()
-            && Arc::ptr_eq(&shared.current(), listing)
+            && listing.current_under(&shared.current())
             && listing
                 .policy
                 .get()
@@ -428,7 +429,7 @@ fn handle(
     if !current.config.enabled {
         return failure(id, "named_files_off");
     }
-    if !Arc::ptr_eq(&listing, &current) {
+    if !listing.current_under(&current) {
         return pending(id, &request, known());
     }
     let Some(ready) = answer else {
@@ -466,6 +467,7 @@ fn handle(
             return unavailable(id, &request, ChangeListReason::NoCheckout, 0)
         }
     };
+    let listing = prepared.listing.clone();
     let Some(policy) = listing.policy.get() else {
         return pending(id, &request, Some(checkout));
     };
@@ -475,7 +477,7 @@ fn handle(
         let listing = listing.clone();
         let generation = policy.generation;
         move || {
-            Arc::ptr_eq(&shared.current(), &listing)
+            listing.current_under(&shared.current())
                 && listing
                     .policy
                     .get()
@@ -511,7 +513,7 @@ fn handle(
                 &policy,
                 hold,
             );
-            if cancelled() || !Arc::ptr_eq(&shared.current(), &listing) {
+            if cancelled() || !listing.current_under(&shared.current()) {
                 return pending(id, &request, Some(checkout));
             }
             if let Some(grant) = &prepared.grant {
@@ -599,6 +601,7 @@ fn prepare(
     cancelled: Option<&AtomicBool>,
 ) -> Result<Prepared, PrepareError> {
     let context = lookup_pane(id, pane, api_tx)?;
+    let listing = context.listing(&listing);
     let table = context
         .table
         .upgrade()
@@ -653,7 +656,7 @@ fn prepare(
                     checkout_id: checkout_id(&repo.root),
                     repo: repo.clone(),
                     query: Query::Identify,
-                    listing,
+                    listing: listing.clone(),
                     owner: context.table,
                     access: shared.access.clone(),
                 })
@@ -663,6 +666,7 @@ fn prepare(
         None
     };
     Ok(Prepared {
+        listing,
         repo,
         grant,
         own,
@@ -1243,10 +1247,8 @@ mod tests {
             })
             .unwrap();
         let context = Context {
-            probe: None,
-            cwd: None,
+            reach: Default::default(),
             table: Arc::downgrade(&table),
-            family: Vec::new(),
             written: super::super::super::WrittenFamily::default(),
         };
         let resolved = resolve_file(&context, &table, &id, &Listing::default());

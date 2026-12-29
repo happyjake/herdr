@@ -25,6 +25,7 @@ pub(crate) struct PaneFilesCapture(Arc<OnceLock<CapturedFiles>>);
 
 #[derive(Debug)]
 struct CapturedFiles {
+    reach: super::PaneReach,
     table: Weak<PaneFiles>,
     written: WrittenFamily,
 }
@@ -38,8 +39,14 @@ impl PartialEq for PaneFilesCapture {
 impl Eq for PaneFilesCapture {}
 
 impl PaneFilesCapture {
-    pub(crate) fn record(&self, table: &Arc<PaneFiles>, written: WrittenFamily) {
+    pub(crate) fn record(
+        &self,
+        reach: super::PaneReach,
+        table: &Arc<PaneFiles>,
+        written: WrittenFamily,
+    ) {
         let _ = self.0.set(CapturedFiles {
+            reach,
             table: Arc::downgrade(table),
             written,
         });
@@ -82,6 +89,15 @@ pub(in crate::api) fn handle_files(
         return disabled();
     }
     let captured = capture.0.get();
+    let listing = captured
+        .and_then(|capture| {
+            Some(
+                capture
+                    .reach
+                    .listing(&listing, capture.table.upgrade()?.as_ref()),
+            )
+        })
+        .unwrap_or(listing);
     let written = captured.map_or_else(View::default, |captured| {
         if let Some(owner) = captured.table.upgrade() {
             captured.written.watch_outside(&owner, &listing);

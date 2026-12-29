@@ -1958,11 +1958,7 @@ impl App {
             pictures: pictures.map(|pictures| pictures.entries),
         };
         if let Some(capture) = &params.named_files_capture {
-            let folders = pane.folder_probe();
-            let initial_cwd = self.state.workspaces[ws_idx]
-                .terminal_id(pane_id)
-                .and_then(|terminal| self.state.terminals.get(terminal))
-                .map(|terminal| terminal.cwd.clone());
+            let reach = self.capture_pane_reach(ws_idx, pane_id);
             let session = (params.named_files && params.prompt_pictures)
                 .then(|| self.written_session(pane_id));
             let table = self.named_file_panes.entry(pane_id).or_default();
@@ -1976,14 +1972,13 @@ impl App {
                 capture.record(
                     at_live_end,
                     revision,
-                    folders,
-                    initial_cwd,
+                    reach,
                     table,
                     Some((read, continuity.elided_text)),
                 );
                 return encode_success(id, ResponseResult::Ok {});
             }
-            capture.record(at_live_end, revision, folders, initial_cwd, table, None);
+            capture.record(at_live_end, revision, reach, table, None);
         }
         encode_success(id, ResponseResult::PaneRead { read })
     }
@@ -1998,10 +1993,10 @@ impl App {
             Ok(target) => target,
             Err(response) => return response,
         };
-        let family = self.capture_work_family(target.ws_idx, target.pane_id);
-        let written = self.capture_written_family(target.pane_id, &family);
+        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id);
+        let written = self.capture_written_family(target.pane_id, &reach.family);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
-        capture.record(table, written);
+        capture.record(reach, table, written);
         encode_success(id, ResponseResult::Ok {})
     }
 
@@ -2016,7 +2011,11 @@ impl App {
         let table = self.named_file_panes.get(&target.pane_id);
         (
             Some(self.state.is_private(target.ws_idx)),
-            table.and_then(|table| table.lookup_for_open(file)),
+            table
+                .and_then(|table| table.lookup_for_open(file))
+                .map(|file| {
+                    file.with_reach(self.capture_pane_reach(target.ws_idx, target.pane_id))
+                }),
         )
     }
 
@@ -2030,18 +2029,10 @@ impl App {
             Ok(target) => target,
             Err(response) => return response,
         };
-        let ws = &self.state.workspaces[target.ws_idx];
-        let terminal = ws.terminal_id(target.pane_id);
-        let cwd = terminal
-            .and_then(|terminal| self.state.terminals.get(terminal))
-            .map(|terminal| terminal.cwd.clone());
-        let probe = terminal
-            .and_then(|terminal| self.terminal_runtimes.get(terminal))
-            .map(|runtime| runtime.folder_probe());
-        let family = self.capture_work_family(target.ws_idx, target.pane_id);
-        let written = self.capture_written_family(target.pane_id, &family);
+        let reach = self.capture_pane_reach(target.ws_idx, target.pane_id);
+        let written = self.capture_written_family(target.pane_id, &reach.family);
         let table = self.named_file_panes.entry(target.pane_id).or_default();
-        capture.record(probe, cwd, table, family, written);
+        capture.record(reach, table, written);
         encode_success(id, ResponseResult::Ok {})
     }
 
@@ -2084,6 +2075,25 @@ impl App {
             members
                 .iter()
                 .map(|(table, session)| (table, session.clone())),
+        )
+    }
+
+    fn capture_pane_reach(
+        &self,
+        workspace: usize,
+        pane: crate::layout::PaneId,
+    ) -> crate::api::named_files::PaneReach {
+        let terminal = self.state.workspaces[workspace].terminal_id(pane);
+        let cwd = terminal
+            .and_then(|id| self.state.terminals.get(id))
+            .map(|terminal| terminal.cwd.clone());
+        let probe = terminal
+            .and_then(|id| self.terminal_runtimes.get(id))
+            .map(|runtime| runtime.folder_probe());
+        crate::api::named_files::PaneReach::new(
+            probe,
+            cwd,
+            self.capture_work_family(workspace, pane),
         )
     }
 

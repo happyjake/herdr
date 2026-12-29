@@ -422,6 +422,7 @@ fn rules_for_named_folder(
 pub(super) fn resolve_family(context: &Context, policy: &Policy) -> Vec<(Repository, FamilyPane)> {
     let mut repos = HashMap::new();
     context
+        .reach
         .family
         .iter()
         .filter_map(|pane| {
@@ -1103,6 +1104,7 @@ struct Job {
 }
 
 struct Prepared {
+    listing: Arc<Listing>,
     table: Arc<PaneFiles>,
     reach: Reach,
     jobs: Vec<Job>,
@@ -1164,6 +1166,7 @@ fn prepare(
         })
         .collect();
     Ok(Prepared {
+        listing,
         table,
         reach,
         jobs,
@@ -1199,6 +1202,7 @@ pub(in crate::api) fn handle_checkouts(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             prepare(&lane, context, listing, access)
         }
     };
@@ -1231,6 +1235,7 @@ pub(in crate::api) fn handle_checkouts(
     if !Arc::ptr_eq(&current, &listing) {
         return not_known(id);
     }
+    let listing = prepared.listing.clone();
     let Some(policy) = listing.policy.get() else {
         return not_known(id);
     };

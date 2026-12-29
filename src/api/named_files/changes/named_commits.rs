@@ -382,10 +382,11 @@ impl Job {
     fn judge(&self, table: &PaneFiles) -> Option<Arc<Judgment>> {
         let begun = Instant::now();
         let context = lookup_pane(String::new(), self.pane.clone(), &self.api_tx).ok()?;
+        let listing = context.listing(&self.listing);
         if !context.table.ptr_eq(&self.owner) || table.is_retired() {
             return None;
         }
-        let policy = self.listing.policy.get()?;
+        let policy = listing.policy.get()?;
         let policy = &policy.policy;
         let cwd = context.working_folder();
         let family = checkouts::resolve_family(&context, policy);
@@ -397,7 +398,7 @@ impl Job {
         let own = cwd
             .as_deref()
             .and_then(|cwd| Repository::discover(cwd, policy).ok());
-        let (work, _) = super::work::marks(&context, &self.listing, &self.lane);
+        let (work, _) = super::work::marks(&context, &listing, &self.lane);
         let other_repositories = reach.repositories.into_iter().filter(|repo| {
             own.as_ref()
                 .is_none_or(|own| own.common_dir != repo.common_dir)
@@ -859,6 +860,7 @@ pub(in crate::api) fn handle_named_commits(
         let shared = shared.clone();
         move || {
             let context = lookup_pane(id, pane.clone(), &api_tx)?;
+            let listing = context.listing(&listing);
             let table = context
                 .table
                 .upgrade()

@@ -622,8 +622,11 @@ async fn named_files_policy_cache_reuses_one_build_and_never_waits_for_a_pending
     let context = || ReadContext {
         full_text: rows.clone(),
         revision: 0,
-        folders: pane.process_probe(),
-        initial_cwd: Some(temp.path().into()),
+        reach: crate::api::named_files::PaneReach::new(
+            Some(pane.process_probe()),
+            Some(temp.path().into()),
+            Vec::new(),
+        ),
         table: Arc::downgrade(&table),
     };
     let config = NamedFilesConfig::default();
@@ -997,8 +1000,11 @@ async fn a_pem_not_reached_in_time_is_left_out_until_a_later_listing() {
     let context = ReadContext {
         full_text: rows.clone(),
         revision: 0,
-        folders: pane.process_probe(),
-        initial_cwd: Some(temp.path().into()),
+        reach: crate::api::named_files::PaneReach::new(
+            Some(pane.process_probe()),
+            Some(temp.path().into()),
+            Vec::new(),
+        ),
         table: Arc::downgrade(&table),
     };
     let listing = Listing {

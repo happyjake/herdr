@@ -50,6 +50,7 @@ pub(super) struct RejectedPath {
 
 /// Loaded path forms and secret rules. Every open rechecks the stored
 /// spelling and file identity against this policy.
+#[derive(Clone)]
 pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
@@ -59,7 +60,7 @@ pub(crate) struct Policy {
     extra_secrets: Option<Vec<regex::Regex>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Root {
     lexical: PathBuf,
     canonical: Option<PathBuf>,
@@ -105,6 +106,15 @@ impl Root {
 }
 
 impl Policy {
+    pub(super) fn with_roots(&self, roots: &[PathBuf]) -> Self {
+        let mut policy = self.clone();
+        policy.roots.extend(roots.iter().map(|path| Root {
+            lexical: path.clone(),
+            canonical: Some(path.clone()),
+        }));
+        policy
+    }
+
     pub(super) fn expand_path(&self, path: &str) -> Option<PathBuf> {
         expand(path, self.home.as_deref())
     }

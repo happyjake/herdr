@@ -693,6 +693,7 @@ pub(in crate::api) fn handle_commits(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = context
                 .table
                 .upgrade()
@@ -705,13 +706,13 @@ pub(in crate::api) fn handle_commits(
                 params.checkout_id.as_deref(),
                 &policy.policy,
             )?;
-            Ok((context, table, repo))
+            Ok((listing, context, table, repo))
         }
     };
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let (context, table, repo) = match receiver.recv_timeout(remaining(deadline)) {
+    let (listing, context, table, repo) = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => return no_commits(id, reason),
         Ok(Err(PrepareError::RepositoryRefused)) => {
@@ -835,6 +836,7 @@ pub(in crate::api) fn handle_commit_card(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = context
                 .table
                 .upgrade()
@@ -850,13 +852,13 @@ pub(in crate::api) fn handle_commit_card(
             let repo =
                 super::named_commits::reached_commit(&table, &context, &entry, &policy.policy)
                     .ok_or(PrepareError::Error("commit_unknown"))?;
-            Ok((context, table, entry, repo))
+            Ok((listing, context, table, entry, repo))
         }
     };
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let (context, table, entry, repo) = match receiver.recv_timeout(remaining(deadline)) {
+    let (listing, context, table, entry, repo) = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::Api(response))) => return response,
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
@@ -913,7 +915,7 @@ pub(in crate::api) fn handle_commit_card(
     if table.is_retired() {
         return failure(id, "pane_not_found");
     }
-    if !Arc::ptr_eq(&listing, &shared.current()) {
+    if !listing.current_under(&shared.current()) {
         return if shared.enabled() {
             pending_card(id, commit)
         } else {

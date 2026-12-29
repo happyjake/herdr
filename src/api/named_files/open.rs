@@ -605,6 +605,11 @@ impl OpenState {
         if !current.config.enabled {
             return Err(Failure::Off);
         }
+        let current = listed
+            .context
+            .as_ref()
+            .map(|context| context.listing(&current))
+            .unwrap_or(current);
         let snapshot = current.policy.get().ok_or(Failure::Refused)?;
         let policy = &snapshot.policy;
         if let super::FileScope::PromptPicture(picture) = &listed.scope {

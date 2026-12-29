@@ -65,10 +65,8 @@ pub(crate) struct PaneChangesCapture(Arc<OnceLock<Context>>, Option<super::Looku
 
 #[derive(Debug, Clone)]
 pub(super) struct Context {
-    probe: Option<PaneProcessProbe>,
-    cwd: Option<PathBuf>,
+    reach: super::PaneReach,
     table: Weak<PaneFiles>,
-    family: Vec<FamilyPane>,
     written: super::WrittenFamily,
 }
 
@@ -97,10 +95,7 @@ pub(super) fn read_issue_base(
     if table.is_retired() {
         return None;
     }
-    let cwd = context
-        .folders
-        .working_folder()
-        .or_else(|| context.initial_cwd.clone())?;
+    let cwd = context.reach.working_folder()?;
     let issue_base = shared
         .changes
         .trackers
@@ -131,9 +126,22 @@ pub(super) fn wait_for_issue_base(
 }
 
 impl Context {
+    pub(super) fn for_file(reach: super::PaneReach, table: Weak<PaneFiles>) -> Self {
+        Self {
+            reach,
+            table,
+            written: Default::default(),
+        }
+    }
+    pub(super) fn listing(&self, base: &Arc<Listing>) -> Arc<Listing> {
+        self.table
+            .upgrade()
+            .map_or_else(|| base.clone(), |table| self.reach.listing(base, &table))
+    }
+
     /// The pane's working folder, canonical.
     fn working_folder(&self) -> Option<PathBuf> {
-        working_folder(self.probe.as_ref(), self.cwd.as_deref())
+        self.reach.working_folder()?.canonicalize().ok()
     }
 
     fn is_own_checkout(&self, repo: &Repository, policy: &policy::Policy) -> bool {
@@ -180,20 +188,16 @@ impl Eq for PaneChangesCapture {}
 impl PaneChangesCapture {
     pub(crate) fn record(
         &self,
-        probe: Option<PaneProcessProbe>,
-        cwd: Option<PathBuf>,
+        reach: super::PaneReach,
         table: &Arc<PaneFiles>,
-        family: Vec<FamilyPane>,
         written: super::WrittenFamily,
     ) {
         if let Some(audit) = &self.1 {
             audit.confirm(!table.private);
         }
         let _ = self.0.set(Context {
-            probe,
-            cwd,
+            reach,
             table: Arc::downgrade(table),
-            family,
             written,
         });
     }
@@ -436,6 +440,7 @@ fn handle(
     let capture = written.clone();
     let Some(receiver) = shared.changes.resolve(move || {
         let context = lookup_pane(request_id, pane_id, &api_tx)?;
+        let policy = context.listing(&policy);
         if matches!(request_params, QueryParams::List { .. }) {
             if let Some(owner) = context.table.upgrade() {
                 context.written.watch_outside(&owner, &policy);
@@ -443,18 +448,22 @@ fn handle(
             context.written.kick(&policy);
             let _ = capture.set(context.written.clone());
         }
-        prepare(lane, context, request_params, policy, access)
+        prepare(lane, context, request_params, policy.clone(), access)
+            .map(|prepared| (policy, prepared))
     }) else {
         return failure(id, "changes_busy");
     };
-    let Prepared {
-        root,
-        cwd,
-        table,
-        submission,
-        grant,
-        own,
-    } = match receiver.recv_timeout(remaining(deadline)) {
+    let (
+        listing,
+        Prepared {
+            root,
+            cwd,
+            table,
+            submission,
+            grant,
+            own,
+        },
+    ) = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => {
             return no_checkout(
@@ -498,7 +507,7 @@ fn handle(
     if !current.config.enabled {
         return failure(id, "named_files_off");
     }
-    if !Arc::ptr_eq(&current, &listing) {
+    if !listing.current_under(&current) {
         return pending(id, params, None);
     }
     let written = written.get().map(|family| family.view(&listing));
@@ -1075,10 +1084,8 @@ mod tests {
             })
             .unwrap();
         let context = Context {
-            probe: None,
-            cwd: None,
+            reach: Default::default(),
             table: Arc::downgrade(&table),
-            family: Vec::new(),
             written: super::super::WrittenFamily::default(),
         };
         let listing = Arc::new(Listing::default());

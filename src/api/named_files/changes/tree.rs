@@ -372,7 +372,8 @@ pub(in crate::api) fn handle_tree(
         let listing = listing.clone();
         move || {
             let context = lookup_pane(request_id, params.pane_id.clone(), &api_tx)?;
-            prepare(context, &shared, listing, params)
+            let listing = context.listing(&listing);
+            prepare(context, &shared, listing.clone(), params).map(|selected| (listing, selected))
         }
     };
     let selected = shared
@@ -380,11 +381,14 @@ pub(in crate::api) fn handle_tree(
         .resolve(lookup)
         .and_then(|receive| receive.recv_timeout(remaining(deadline)).ok());
     let mut result = pending();
-    let Selected {
-        table,
-        policy,
-        location,
-    } = match selected {
+    let (
+        listing,
+        Selected {
+            table,
+            policy,
+            location,
+        },
+    ) = match selected {
         Some(Ok(selected)) => selected,
         Some(Err(PrepareError::Api(response))) => return response,
         Some(Err(PrepareError::Error(code))) => return failure(id, code),
@@ -444,8 +448,8 @@ pub(in crate::api) fn handle_tree(
     if !current.config.enabled {
         return failure(id, "named_files_off");
     }
-    if !Arc::ptr_eq(&listing, &current)
-        || current
+    if !listing.current_under(&current)
+        || listing
             .policy
             .get()
             .is_none_or(|current| current.generation != policy.generation)
@@ -550,7 +554,7 @@ impl CheckoutLevel<'_> {
             &ready.answer,
             &self.repo.root,
             self.policy,
-            move || Arc::ptr_eq(&snapshot, &shared.current()),
+            move || snapshot.current_under(&shared.current()),
             hold,
         );
         let allowed = match allowed {

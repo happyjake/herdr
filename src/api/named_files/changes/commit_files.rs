@@ -282,6 +282,7 @@ pub(in crate::api) fn handle_commit_files(
         let shared = shared.clone();
         move || {
             let context = lookup_pane(request, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = pane_table(&context)?;
             let commit = table
                 .commits
@@ -327,7 +328,7 @@ pub(in crate::api) fn handle_commit_files(
             if table.is_retired() {
                 return Err(PrepareError::Error("pane_not_found"));
             }
-            if !Arc::ptr_eq(&listing, &shared.current()) {
+            if !listing.current_under(&shared.current()) {
                 return Err(PrepareError::Pending);
             }
             let mut ids = table
@@ -560,6 +561,7 @@ fn handle(
         let shared = shared.clone();
         move || {
             let context = lookup_pane(response_id.clone(), pane, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = pane_table(&context)?;
             let entry = table
                 .commit_files
@@ -727,7 +729,7 @@ fn handle(
             if table.is_retired() {
                 return Err(PrepareError::Error("pane_not_found"));
             }
-            if !Arc::ptr_eq(&listing, &shared.current()) {
+            if !listing.current_under(&shared.current()) {
                 return Err(PrepareError::Pending);
             }
             Ok((result, tracker_folder.map(|folder| (folder, table))))
@@ -743,7 +745,7 @@ fn handle(
             if table.is_retired() {
                 return failure(id, "pane_not_found");
             }
-            if !Arc::ptr_eq(&listing, &shared.current()) {
+            if !listing.current_under(&shared.current()) {
                 return if shared.enabled() {
                     request.pending(id)
                 } else {
