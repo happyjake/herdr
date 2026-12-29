@@ -350,7 +350,7 @@ fn resolve_family(
     let (send, receive) = std::sync::mpsc::channel();
     let limit = (Instant::now() + Duration::from_millis(100)).min(deadline);
     let mut incomplete = 0;
-    for pane in &context.family {
+    for pane in &context.reach.family {
         let pane = pane.clone();
         let listing = listing.clone();
         let send = send.clone();
@@ -371,7 +371,7 @@ fn resolve_family(
             incomplete += 1;
         }
     }
-    let dropped = incomplete != context.family.len();
+    let dropped = incomplete != context.reach.family.len();
     drop(send);
     let mut family = Vec::new();
     while incomplete != 0 {
@@ -810,6 +810,7 @@ pub(in crate::api) fn handle_work(
     let capture = written.clone();
     let Some(receiver) = shared.changes.resolve(move || {
         let context = lookup_pane(request_id, params.pane_id, &api_tx)?;
+        let snapshot = context.listing(&snapshot);
         if let Some(owner) = context.table.upgrade() {
             context.written.watch_outside(&owner, &snapshot);
         }

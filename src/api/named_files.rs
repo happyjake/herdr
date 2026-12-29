@@ -10,7 +10,9 @@ mod output;
 pub(crate) mod policy;
 mod policy_cache;
 mod prompt_pictures;
+mod reach;
 mod written;
+pub(crate) use reach::PaneReach;
 
 use std::{
     borrow::Cow,
@@ -30,7 +32,7 @@ use super::schema::{
     NamedFilesCapability, PaneReadParams, PaneReadResult, ReadFormat, Request, ResponseResult,
     SuccessResponse,
 };
-use crate::{api::ApiRequestSender, config::NamedFilesConfig, pane::PaneProcessProbe};
+use crate::{api::ApiRequestSender, config::NamedFilesConfig};
 
 pub(super) use changes::handle_tree;
 pub(super) use changes::{handle_change_hunks, handle_change_open, handle_changes};
@@ -209,8 +211,7 @@ impl Eq for ReadCapture {}
 struct ReadContext {
     full_text: String,
     revision: u64,
-    folders: PaneProcessProbe,
-    initial_cwd: Option<PathBuf>,
+    reach: PaneReach,
     table: Weak<PaneFiles>,
 }
 
@@ -219,8 +220,7 @@ impl ReadCapture {
         &self,
         at_live_end: bool,
         revision: u64,
-        folders: PaneProcessProbe,
-        initial_cwd: Option<PathBuf>,
+        reach: PaneReach,
         table: &Arc<PaneFiles>,
         ansi: Option<(PaneReadResult, String)>,
     ) {
@@ -231,8 +231,7 @@ impl ReadCapture {
             context: ReadContext {
                 full_text: full_text.unwrap_or_default(),
                 revision,
-                folders,
-                initial_cwd,
+                reach,
                 table: Arc::downgrade(table),
             },
         });
@@ -308,7 +307,12 @@ pub(super) fn handle_read(
     // same window. Hash its rows once, outside either history lock.
     let window = (read.effective_offset.unwrap_or_default() == 0)
         .then(|| output::Window::new(read.source, read.format, context.revision, text));
-    let (files, folders) = listing.list(
+    let scoped = context
+        .table
+        .upgrade()
+        .map(|table| context.reach.listing(&listing, &table))
+        .unwrap_or_else(|| listing.clone());
+    let (files, folders) = scoped.list(
         text,
         read.format,
         read.cols,
@@ -342,6 +346,7 @@ pub(super) fn handle_read(
 
 #[derive(Default)]
 struct Listing {
+    server_generation: Option<u64>,
     config: NamedFilesConfig,
     policy: SnapshotCell,
     clock: Clock,
@@ -357,6 +362,15 @@ impl Default for Clock {
 }
 
 impl Listing {
+    fn current_under(self: &Arc<Self>, server: &Arc<Self>) -> bool {
+        Arc::ptr_eq(self, server)
+            || self.server_generation.is_some_and(|generation| {
+                server
+                    .policy
+                    .get()
+                    .is_some_and(|current| current.generation == generation)
+            })
+    }
     fn list(
         &self,
         text: &str,
@@ -386,11 +400,7 @@ impl Listing {
         let found = find_marks(text, format, cols, |path| {
             let read = answers.get_or_insert_with(|| {
                 let started = now();
-                let (foreground, pane) = context.folders.read_folders();
-                let folders = Arc::new(Folders {
-                    foreground,
-                    pane: pane.or_else(|| context.initial_cwd.clone()),
-                });
+                let folders = Arc::new(context.reach.folders());
                 let mut read = ReadAnswers::new(&policy.answers, folders);
                 read.budget.spent = now().saturating_duration_since(started);
                 read.include_folders = named_folders;
@@ -929,6 +939,7 @@ impl DiskAnswers {
 
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
+    scoped: Mutex<Option<reach::Scoped>>,
     pub(crate) private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,
@@ -969,6 +980,13 @@ enum FileScope {
     PromptPicture(Arc<prompt_pictures::Found>),
     Checkout,
     Flat(changes::FlatRoot),
+}
+
+impl FileLookup {
+    pub(crate) fn with_reach(mut self, reach: PaneReach) -> Self {
+        self.context = Some(changes::Context::for_file(reach, self.pane.clone()));
+        self
+    }
 }
 
 impl PartialEq for FileLookup {
@@ -1371,6 +1389,48 @@ mod tests {
             );
             params.continue_from = Some(read.continuity.unwrap().token);
         }
+    }
+
+    #[tokio::test]
+    async fn named_file_lookup_captures_the_current_pane_context() {
+        let (_, rx) = crate::api::request_channel();
+        let mut app = crate::app::App::new(
+            &Default::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            rx,
+            Default::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("files")];
+        app.state.ensure_test_terminals();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        app.state.insert_test_runtime(
+            pane,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b""),
+        );
+        let capture = ReadCapture::default();
+        let mut params: PaneReadParams = serde_json::from_value(serde_json::json!({
+            "pane_id":pane_id, "named_files":true,"source":"recent_unwrapped","format":"text","lines":24
+        })).unwrap();
+        params.named_files_capture = Some(capture.clone());
+        app.handle_api_request(Request {
+            id: "read".into(),
+            method: Method::PaneRead(params),
+        });
+        let table = capture
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .context
+            .table
+            .upgrade()
+            .unwrap();
+        let id = &table.publish(vec![mark(0, listed("file.txt", "file.txt"))])[0].id;
+        let (_, found) = app.lookup_named_file(&pane_id, id);
+        assert!(found.unwrap().context.is_some());
     }
 
     fn listed(canonical: &str, spelling: &str) -> Arc<ListedFile> {

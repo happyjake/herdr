@@ -770,6 +770,7 @@ pub(in crate::api) fn handle_line_change(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = table_of(&context)?;
             let file = resolve_file(&context, &table, &params.file_id, &listing)?;
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
@@ -785,13 +786,14 @@ pub(in crate::api) fn handle_line_change(
             if !has_line(&working, params.line).map_err(|_| PrepareError::Error("file_gone"))? {
                 return Err(PrepareError::Error("invalid_params"));
             }
-            Ok((context, table, file, version))
+            Ok((listing, context, table, file, version))
         }
     };
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let (context, table, file, version) = match receiver.recv_timeout(remaining(deadline)) {
+    let (listing, context, table, file, version) = match receiver.recv_timeout(remaining(deadline))
+    {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => return no_line_checkout(id, reason),
         Ok(Err(PrepareError::RepositoryRefused)) => {
@@ -839,7 +841,7 @@ pub(in crate::api) fn handle_line_change(
         return failure(id, "named_files_off");
     }
     // A reload while git ran: the client asks again under the new rules.
-    if !Arc::ptr_eq(&current, &listing) {
+    if !listing.current_under(&current) {
         return pending_line(id, line);
     }
     let blamed = match ready.answer.as_ref() {
@@ -935,15 +937,16 @@ pub(in crate::api) fn handle_file_history(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = table_of(&context)?;
             let file = resolve_file(&context, &table, &params.file_id, &listing)?;
-            Ok((context, table, file))
+            Ok((listing, context, table, file))
         }
     };
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let (context, table, file) = match receiver.recv_timeout(remaining(deadline)) {
+    let (listing, context, table, file) = match receiver.recv_timeout(remaining(deadline)) {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(PrepareError::NoCheckout(reason))) => return no_history(id, reason),
         Ok(Err(PrepareError::RepositoryRefused)) => {
@@ -986,7 +989,7 @@ pub(in crate::api) fn handle_file_history(
     if !current.config.enabled {
         return failure(id, "named_files_off");
     }
-    if !Arc::ptr_eq(&current, &listing) {
+    if !listing.current_under(&current) {
         return pending_history(id);
     }
     let log = match ready.answer.as_ref() {
@@ -995,7 +998,7 @@ pub(in crate::api) fn handle_file_history(
         Answer::RepositoryRefused => return no_history(id, ChangeListReason::NoCheckout),
         _ => return pending_history(id),
     };
-    let Some(policy) = current.policy.get() else {
+    let Some(policy) = listing.policy.get() else {
         return pending_history(id);
     };
     // The history ends where the file came from a name the rule refuses:
@@ -1102,6 +1105,7 @@ pub(in crate::api) fn handle_commit_change(
         let id = id.clone();
         move || {
             let context = lookup_pane(id, params.pane_id, &api_tx)?;
+            let listing = context.listing(&listing);
             let table = table_of(&context)?;
             // The commit id is settled first, through the reach judgment.
             let entry: CommitEntry = table
@@ -1148,13 +1152,13 @@ pub(in crate::api) fn handle_commit_change(
             {
                 return Err(PrepareError::Error("file_refused"));
             }
-            Ok((context, table, entry, commit_repo, file, path_then))
+            Ok((listing, context, table, entry, commit_repo, file, path_then))
         }
     };
     let Some(receiver) = shared.changes.resolve(resolver) else {
         return failure(id, "changes_busy");
     };
-    let (context, table, entry, repo, file, path_then) =
+    let (listing, context, table, entry, repo, file, path_then) =
         match receiver.recv_timeout(remaining(deadline)) {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(PrepareError::Api(response))) => return response,
@@ -1204,7 +1208,7 @@ pub(in crate::api) fn handle_commit_change(
         if !current.config.enabled {
             return failure(id, "named_files_off");
         }
-        if !Arc::ptr_eq(&current, &listing) {
+        if !listing.current_under(&current) {
             return pending_commit(id, commit);
         }
         let from = match ready.answer.as_ref() {
@@ -1215,7 +1219,7 @@ pub(in crate::api) fn handle_commit_change(
         };
         // The name the file came from is judged at this request too.
         if let Some(from) = from {
-            let Some(policy) = current.policy.get() else {
+            let Some(policy) = listing.policy.get() else {
                 return pending_commit(id, commit);
             };
             if !checkout::allowed_in_commit(&policy.policy, &file.repo.root.join(from)) {

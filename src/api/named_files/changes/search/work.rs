@@ -370,6 +370,7 @@ pub(in crate::api) fn handle_work_search(
         let cancelled = request.cancelled.clone();
         move || {
             let context = lookup_pane(id, pane, &api_tx)?;
+            let listing = context.listing(&listing);
             let policy = listing.policy.get().ok_or(PrepareError::Pending)?;
             let SearchCheckouts {
                 table,
@@ -417,7 +418,7 @@ pub(in crate::api) fn handle_work_search(
             if table.is_retired() {
                 return Err(PrepareError::Error("pane_not_found"));
             }
-            if !Arc::ptr_eq(&listing, &shared.current())
+            if !listing.current_under(&shared.current())
                 || listing
                     .policy
                     .get()
@@ -462,7 +463,7 @@ pub(in crate::api) fn handle_work_search(
         return failure(id, "named_files_off");
     }
     let response = match answer {
-        Some(Ok(response)) if !cancelled() && Arc::ptr_eq(&shared.current(), &listing) => response,
+        Some(Ok(response)) if !cancelled() && listing.current_under(&shared.current()) => response,
         Some(Err(PrepareError::Api(response))) => return response,
         Some(Err(PrepareError::Error(code))) => return failure(id, code),
         _ => not_known(),

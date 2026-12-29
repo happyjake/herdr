@@ -62,7 +62,7 @@ struct Binding {
     media_type: &'static str,
     kind: PaneFileKind,
     credential: CredentialContext,
-    link_api: Option<ApiRequestSender>,
+    lookup_api: Option<ApiRequestSender>,
 }
 
 impl Binding {
@@ -74,7 +74,7 @@ impl Binding {
         let Some(pane) = self.live_pane() else {
             return Ok(None);
         };
-        if let Some(api_tx) = &self.link_api {
+        if let Some(api_tx) = &self.lookup_api {
             return Ok(lookup(
                 api_tx,
                 &self.pane_id,
@@ -298,8 +298,7 @@ pub(in crate::api) fn handle_ticket(
                             media_type,
                             kind,
                             credential: credential.clone(),
-                            link_api: (listed.scope == super::super::FileScope::Link)
-                                .then(|| api_tx.clone()),
+                            lookup_api: Some(api_tx.clone()),
                         },
                     )
                 },
@@ -682,7 +681,7 @@ mod tests {
             media_type: "audio/mpeg",
             kind: PaneFileKind::Audio,
             credential: credential(&dir),
-            link_api: None,
+            lookup_api: None,
         };
         let issued = state
             .tickets
@@ -760,7 +759,7 @@ mod tests {
             media_type: "image/png",
             kind: PaneFileKind::Image,
             credential: credential(home.path()),
-            link_api: None,
+            lookup_api: None,
         };
         let reply = state
             .tickets
@@ -901,7 +900,7 @@ mod tests {
             media_type: "audio/mpeg",
             kind: PaneFileKind::Audio,
             credential: credential(&dir),
-            link_api: None,
+            lookup_api: None,
         };
         let reply = state
             .tickets
@@ -945,7 +944,7 @@ mod tests {
                     credential: CredentialContext::local_socket(
                         crate::api::SharedCredentialRegistry::open(dir.join("credentials.json")),
                     ),
-                    link_api: None,
+                    lookup_api: None,
                 },
             )
             .unwrap();

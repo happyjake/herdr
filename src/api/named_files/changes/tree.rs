@@ -145,19 +145,11 @@ const FLAT_LIMIT: usize = 200;
 const WALK_LIMIT: usize = 5_000;
 const WALK_DEPTH: usize = 8;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::api::named_files) struct FlatRoot {
     folder: Arc<ListedFile>,
-    live: Option<live::Live>,
+    live: bool,
 }
-
-impl PartialEq for FlatRoot {
-    fn eq(&self, other: &Self) -> bool {
-        self.folder == other.folder && self.live.is_some() == other.live.is_some()
-    }
-}
-
-impl Eq for FlatRoot {}
 
 #[derive(Clone)]
 struct FlatListing {
@@ -264,7 +256,7 @@ fn prepare(
                             },
                             root: FlatRoot {
                                 folder: named,
-                                live: None,
+                                live: false,
                             },
                         },
                         table,
@@ -332,7 +324,7 @@ fn prepare(
                                     spelling: path.clone(),
                                     canonical: path,
                                 }),
-                                live: Some(live::Live::new(context)),
+                                live: true,
                             },
                             folder: TreeFolder {
                                 id: None,
@@ -430,7 +422,8 @@ pub(in crate::api) fn handle_tree(
         let listing = listing.clone();
         move || {
             let context = lookup_pane(request_id, params.pane_id.clone(), &api_tx)?;
-            prepare(context, &shared, listing, params)
+            let listing = context.listing(&listing);
+            prepare(context, &shared, listing.clone(), params).map(|selected| (listing, selected))
         }
     };
     let selected = shared
@@ -438,11 +431,14 @@ pub(in crate::api) fn handle_tree(
         .resolve(lookup)
         .and_then(|receive| receive.recv_timeout(remaining(deadline)).ok());
     let mut result = pending();
-    let Selected {
-        table,
-        policy,
-        location,
-    } = match selected {
+    let (
+        listing,
+        Selected {
+            table,
+            policy,
+            location,
+        },
+    ) = match selected {
         Some(Ok(selected)) => selected,
         Some(Err(PrepareError::Api(response))) => return response,
         Some(Err(PrepareError::Error(code))) => return failure(id, code),
@@ -504,8 +500,8 @@ pub(in crate::api) fn handle_tree(
     if !current.config.enabled {
         return failure(id, "named_files_off");
     }
-    if !Arc::ptr_eq(&listing, &current)
-        || current
+    if !listing.current_under(&current)
+        || listing
             .policy
             .get()
             .is_none_or(|current| current.generation != policy.generation)
@@ -615,7 +611,7 @@ impl CheckoutLevel<'_> {
                 &ready.answer,
                 &self.repo.root,
                 self.policy,
-                move || Arc::ptr_eq(&snapshot, &shared.current()),
+                move || snapshot.current_under(&shared.current()),
                 hold,
             );
             let allowed = match allowed {
@@ -977,13 +973,13 @@ fn outside_repositories(path: &Path) -> bool {
 pub(in crate::api::named_files) fn flat_file_allowed(
     policy: &Policy,
     source: &FlatRoot,
+    context: Option<&Context>,
     file: &ListedFile,
 ) -> bool {
     let root = &source.folder.canonical;
-    source
-        .live
-        .as_ref()
-        .is_none_or(|live| live.still_here(root, policy))
+    (!source.live
+        || (context.and_then(Context::working_folder).as_ref() == Some(root)
+            && live::check(root, policy).is_ok()))
         && file.canonical.starts_with(root)
         && file
             .canonical
