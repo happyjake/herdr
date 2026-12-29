@@ -172,3 +172,35 @@ fn scoped_library_marks_and_lists_source_files_beside_a_copied_store() {
     assert!(entries.iter().any(|row| row["name"] == "library"), "{tree}");
     assert!(!entries.iter().any(|row| row["name"] == "src"), "{tree}");
 }
+
+#[test]
+fn scoped_library_tree_follows_the_case_on_disk_when_the_index_differs() {
+    let _lock = test_lock();
+    let f = server();
+    let root = f.home.join("checkout");
+    repo(&root, "main");
+    for path in [
+        "source/Library/accounts/login.rb",
+        "copy/library/Sharing/entry.txt",
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "text").unwrap();
+    }
+    commit(&root);
+    if !root.join("source/library").exists() {
+        return;
+    }
+    for (from, to) in [
+        ("source/Library", "source/library"),
+        ("copy/library", "copy/Library"),
+    ] {
+        fs::rename(root.join(from), root.join("between")).unwrap();
+        fs::rename(root.join("between"), root.join(to)).unwrap();
+    }
+    let pane = f.pane_at(&root);
+    let result = complete(&f, "pane.tree", json!({"pane_id":pane}));
+    let rows = result["result"]["entries"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["name"] == "source"), "{result}");
+    assert!(!rows.iter().any(|row| row["name"] == "copy"), "{result}");
+}

@@ -467,7 +467,7 @@ impl Policy {
 
     pub(super) fn judge_open_exact(&self, path: &Path) -> Result<JudgedFile, RejectedPath> {
         if !self.allows_spelling(path)
-            || !self.allows_canonical(path)
+            || !self.indexed_paths()(path, true)
             || !self.flat_path_allowed(path, false)
         {
             return Err(RejectedPath {
@@ -541,7 +541,7 @@ impl Policy {
 
     pub(super) fn allows_folder(&self, canonical: &Path, spelling: &Path) -> bool {
         self.allows_lexical(spelling, &PathSpelling::new(spelling).lexical, false)
-            && self.allows_canonical_kind(canonical, false)
+            && self.indexed_paths()(canonical, false)
     }
 
     /// Check an issued alias against the current policy and its expected
@@ -590,11 +590,12 @@ impl Policy {
 
     fn allows_lexical(&self, spelling: &Path, lexical: &Path, file: bool) -> bool {
         self.holds_lexical(spelling, lexical)
-            && !self.is_secret_shape(spelling, file, ContentRule::Ending, false)
+            && !self.is_secret_shape(spelling, file, ContentRule::Ending, |_| false)
     }
 
     fn allows_file_lexical(&self, spelling: &Path, lexical: &Path, rule: ContentRule) -> bool {
-        self.holds_lexical(spelling, lexical) && !self.is_secret_shape(spelling, true, rule, false)
+        self.holds_lexical(spelling, lexical)
+            && !self.is_secret_shape(spelling, true, rule, |_| false)
     }
 
     /// Whether a spelling lies in the allowed area.
@@ -640,11 +641,30 @@ impl Policy {
     }
 
     pub(super) fn allows_canonical(&self, canonical: &Path) -> bool {
-        self.allows_canonical_kind(canonical, true)
+        self.holds_canonical(canonical) && !self.is_secret_kind(canonical, true)
     }
 
-    fn allows_canonical_kind(&self, canonical: &Path, file: bool) -> bool {
-        self.holds_canonical(canonical) && !self.is_secret_kind(canonical, file)
+    /// An index can retain an old spelling after a case-only rename.
+    /// Resolve just the ambiguous store directory, once for adjacent paths.
+    pub(super) fn indexed_paths(&self) -> impl FnMut(&Path, bool) -> bool + '_ {
+        let mut last: Option<(PathBuf, bool)> = None;
+        move |path, file| {
+            self.holds_canonical(path)
+                && !self.is_secret_shape(path, file, ContentRule::Ending, |folder| {
+                    if let Some((_, value)) = last.as_ref().filter(|(name, _)| name == folder) {
+                        return *value;
+                    }
+                    let protected = match folder.canonicalize() {
+                        Ok(resolved) => library_name(&resolved),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            library_name(folder)
+                        }
+                        Err(_) => true,
+                    };
+                    last = Some((folder.to_owned(), protected));
+                    protected
+                })
+        }
     }
 
     fn allows_canonical_file(&self, canonical: &Path, rule: ContentRule) -> bool {
@@ -701,14 +721,20 @@ impl Policy {
     }
 
     pub(super) fn is_secret_kind(&self, path: &Path, file: bool) -> bool {
-        self.is_secret_shape(path, file, ContentRule::Ending, true)
+        self.is_secret_shape(path, file, ContentRule::Ending, library_name)
     }
 
     fn is_secret_file(&self, path: &Path, rule: ContentRule) -> bool {
-        self.is_secret_shape(path, true, rule, true)
+        self.is_secret_shape(path, true, rule, library_name)
     }
 
-    fn is_secret_shape(&self, path: &Path, file: bool, rule: ContentRule, resolved: bool) -> bool {
+    fn is_secret_shape(
+        &self,
+        path: &Path,
+        file: bool,
+        rule: ContentRule,
+        mut is_library: impl FnMut(&Path) -> bool,
+    ) -> bool {
         let Some(globs) = &self.extra_secrets else {
             return true;
         };
@@ -760,8 +786,7 @@ impl Policy {
                     .nth(shapes.len() - index - 1)
                     .is_some_and(|library| {
                         library.parent().is_some_and(|parent| self.is_home(parent))
-                            || (resolved
-                                && library.file_name().is_some_and(|name| name == "Library"))
+                            || is_library(library)
                     })
             })
             || if file || globs.is_empty() {
@@ -1193,6 +1218,10 @@ fn browser_variant(name: &str, product: &str) -> bool {
                     | "gx"
             )
     })
+}
+
+fn library_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "Library")
 }
 
 fn private_library_store(path: &[&str]) -> bool {

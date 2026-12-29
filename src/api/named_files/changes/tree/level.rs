@@ -27,6 +27,7 @@ pub(super) fn all_files(
         .map(|name| (name, false))
         .chain(level.folders.into_iter().map(|name| (name, true)))
         .collect();
+    let mut allowed = policy.indexed_paths();
     let mut judge = |name: PathBuf, tracked_folder: Option<bool>| {
         if name.as_os_str().eq_ignore_ascii_case(".git") {
             return;
@@ -48,7 +49,7 @@ pub(super) fn all_files(
         let visible = if folder {
             policy.allows_folder(&path, alias.as_deref().unwrap_or(&path))
         } else {
-            policy.allows_canonical(&path)
+            allowed(&path, true)
                 && alias
                     .as_deref()
                     .is_none_or(|path| policy.allows_spelling(path))

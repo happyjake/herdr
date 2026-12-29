@@ -6,7 +6,9 @@ use std::time::Instant;
 use crate::api::schema::ChangeCheckout;
 use crate::platform::named_file::{self, Facts};
 
-use super::super::super::{policy::Policy, policy_cache::PolicySnapshot};
+#[cfg(test)]
+use super::super::super::policy::Policy;
+use super::super::super::policy_cache::PolicySnapshot;
 use super::super::checkout::{ms, Answer, Work};
 use super::super::git_lane::{path_from_git, Command, Git};
 use super::super::repository::Repository;
@@ -325,6 +327,7 @@ struct Pass {
 impl Pass {
     fn run(self, current: impl Fn() -> bool) {
         let mut judged = Vec::new();
+        let mut allowed = self.policy.policy.indexed_paths();
         loop {
             // Keep the index alive only for the current chunk.
             let Some(answer) = self.answer.upgrade() else {
@@ -348,16 +351,10 @@ impl Pass {
                 index.entries[start..]
                     .iter()
                     .take(CHUNK)
-                    .map(|entry| allowed_path(&self.policy.policy, &self.root, &entry.path)),
+                    .map(|entry| allowed(&self.root.join(&entry.path), true)),
             );
         }
     }
-}
-
-pub(super) fn allowed_path(policy: &Policy, root: &Path, path: &Path) -> bool {
-    // Git's validated relative path is under the canonical checkout root.
-    // Only the path is judged here. A named-file read checks the filesystem.
-    policy.allows_canonical(&root.join(path))
 }
 
 pub(super) fn judge_in_job(
@@ -384,6 +381,7 @@ pub(super) fn judge_in_job(
     }
     state.running = true;
     drop(state);
+    let mut allowed = policy.policy.indexed_paths();
     let mut entries = Vec::with_capacity(index.entries.len());
     for chunk in index.entries.chunks(CHUNK) {
         if let Err(error) = git.check() {
@@ -393,7 +391,7 @@ pub(super) fn judge_in_job(
         entries.extend(
             chunk
                 .iter()
-                .map(|entry| allowed_path(&policy.policy, root, &entry.path)),
+                .map(|entry| allowed(&root.join(&entry.path), true)),
         );
     }
     let entries: Arc<[bool]> = entries.into();
