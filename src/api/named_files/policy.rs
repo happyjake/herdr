@@ -54,6 +54,8 @@ pub(super) struct RejectedPath {
 pub(crate) struct Policy {
     home: Option<PathBuf>,
     roots: Vec<Root>,
+    reached: Vec<PathBuf>,
+    withheld: Vec<PathBuf>,
     protected: Vec<Vec<String>>,
     agent_dirs: Vec<(Vec<String>, &'static [&'static str])>,
     extra_secrets: Option<Vec<regex::Regex>>,
@@ -83,6 +85,8 @@ impl PartialEq for Policy {
         same_secrets
             && self.home == other.home
             && self.roots == other.roots
+            && self.reached == other.reached
+            && self.withheld == other.withheld
             && self.protected == other.protected
             && self.agent_dirs == other.agent_dirs
     }
@@ -106,11 +110,31 @@ impl Root {
 impl Policy {
     pub(super) fn with_roots(&self, roots: &[PathBuf]) -> Self {
         let mut policy = self.clone();
-        policy.roots.extend(roots.iter().map(|path| Root {
-            lexical: path.clone(),
-            canonical: Some(path.clone()),
-        }));
+        policy.reached = roots.to_vec();
         policy
+    }
+
+    pub(super) fn withhold(&mut self, roots: Vec<PathBuf>) {
+        self.withheld = roots;
+    }
+
+    pub(super) fn is_home(&self, path: &Path) -> bool {
+        self.home.is_some()
+            && self
+                .roots
+                .first()
+                .is_some_and(|root| root.forms().any(|form| form == path))
+    }
+
+    pub(super) fn private_folder(&self, path: &Path) -> bool {
+        self.is_secret_kind(path, false)
+    }
+
+    pub(super) fn in_area(&self, path: &Path) -> bool {
+        self.roots
+            .iter()
+            .filter_map(|root| root.canonical.as_ref())
+            .any(|root| path.starts_with(root))
     }
 
     pub(super) fn expand_path(&self, path: &str) -> Option<PathBuf> {
@@ -195,6 +219,8 @@ impl Policy {
         Self {
             home,
             roots,
+            reached: Vec::new(),
+            withheld: Vec::new(),
             protected,
             agent_dirs: Vec::new(),
             extra_secrets: extra_secrets
@@ -516,7 +542,9 @@ impl Policy {
                 .roots
                 .iter()
                 .flat_map(Root::forms)
+                .chain(self.reached.iter().map(PathBuf::as_path))
                 .any(|root| ascii_prefix(lexical, root))
+            && !self.withheld.iter().any(|root| lexical.starts_with(root))
     }
 
     fn resolve_absolute(
@@ -560,10 +588,8 @@ impl Policy {
     }
 
     fn holds_canonical(&self, canonical: &Path) -> bool {
-        self.roots
-            .iter()
-            .filter_map(|root| root.canonical.as_ref())
-            .any(|root| canonical.starts_with(root))
+        (self.in_area(canonical) || self.reached.iter().any(|root| canonical.starts_with(root)))
+            && !self.withheld.iter().any(|root| canonical.starts_with(root))
     }
 
     /// Whether the secret rules refuse an archive entry, by its path inside
@@ -635,9 +661,10 @@ impl Policy {
                 .iter()
                 .any(|tree| shapes.windows(tree.len()).any(|parts| parts == *tree))
             || browser_store(parents)
-            || shapes.iter().enumerate().any(|(index, part)| {
-                *part == "library" && private_library_store(&shapes[index..])
-            })
+            || shapes
+                .iter()
+                .enumerate()
+                .any(|(index, part)| *part == "library" && private_library_store(&shapes[index..]))
             || if file || globs.is_empty() {
                 extra_secret(path, globs)
             } else {

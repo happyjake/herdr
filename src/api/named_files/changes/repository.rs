@@ -7,6 +7,9 @@ use crate::platform::{git_job, named_file};
 
 use super::super::policy::{Policy, Refusal};
 
+mod admission;
+pub(in crate::api::named_files) use admission::{project, Ordinary, Why};
+
 const METADATA_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +139,9 @@ impl Repository {
     }
 
     fn resolve(root: &Path, policy: &Policy) -> Result<Self, DiscoveryError> {
+        if policy.is_home(root) || git_job::drive_root(root).unwrap_or(true) {
+            return Err(DiscoveryError::Refused);
+        }
         let marker_path = root.join(".git");
         let marker = place(policy, &marker_path)?;
         let metadata = marker
@@ -193,6 +199,10 @@ impl Repository {
                     Ok(_) => return Err(DiscoveryError::Invalid),
                 }
             }
+        }
+        if !policy.in_area(root) || !policy.in_area(&common_dir) {
+            admission::check_layout(root, &git_dir, &common_dir, policy)
+                .map_err(|_| DiscoveryError::Refused)?;
         }
         Ok(Self {
             root: root.to_path_buf(),

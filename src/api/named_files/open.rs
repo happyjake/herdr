@@ -447,7 +447,12 @@ impl OpenState {
             None,
             trace,
             |path, policy, opened, trace, listed| {
-                let listing = shared.current();
+                let base = shared.current();
+                let listing = listed
+                    .context
+                    .as_ref()
+                    .map(|context| context.listing(&base))
+                    .unwrap_or(base);
                 let mut file = self.file_info(path, policy, &opened)?;
                 if let Some(picture) = &opened.disk.picture {
                     file.path.clear();

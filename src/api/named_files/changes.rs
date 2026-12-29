@@ -101,7 +101,7 @@ pub(super) fn read_issue_base(
         .trackers
         .lookup(listing, &cwd, false)
         .cached();
-    if Arc::ptr_eq(listing, &shared.current()) {
+    if listing.current_under(&shared.current()) {
         issue_base
     } else {
         None
@@ -114,7 +114,7 @@ pub(super) fn wait_for_issue_base(
     table: &PaneFiles,
     folder: &Path,
 ) -> Option<String> {
-    if table.is_retired() || !Arc::ptr_eq(listing, &shared.current()) {
+    if table.is_retired() || !listing.current_under(&shared.current()) {
         return None;
     }
     let base = shared
@@ -122,7 +122,7 @@ pub(super) fn wait_for_issue_base(
         .trackers
         .lookup(listing, folder, true)
         .wait(listing)?;
-    (!table.is_retired() && Arc::ptr_eq(listing, &shared.current())).then_some(base)
+    (!table.is_retired() && listing.current_under(&shared.current())).then_some(base)
 }
 
 impl Context {

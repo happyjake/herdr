@@ -14,6 +14,8 @@ mod lines_and_names;
 mod marks;
 #[path = "changes/named_commits.rs"]
 mod named_commits;
+#[path = "changes/reach.rs"]
+mod reach;
 #[path = "changes/search.rs"]
 mod search;
 #[path = "changes/tree.rs"]
@@ -1091,41 +1093,37 @@ fn change_review_feature_off_and_named_file_wire_bytes_are_preserved() {
 }
 
 #[test]
-fn change_review_refuses_files_after_the_checkout_leaves_the_allowed_area() {
+fn change_review_requires_a_live_folder_or_an_allowed_named_file() {
     let _lock = test_lock();
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")],
+    );
+    let outside = fixture
+        .home
+        .parent()
+        .unwrap()
         .canonicalize()
-        .unwrap();
-    if ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|root| {
-        Path::new(root)
-            .canonicalize()
-            .is_ok_and(|root| checkout.starts_with(root))
-    }) {
-        return;
-    }
-    let unique = unique_test_dir();
-    let outside = ExternalDir(checkout.join(format!(
-        ".{}",
-        unique.file_name().unwrap().to_str().unwrap()
-    )));
-    repo(&outside.0, "main");
-    fs::write(outside.0.join("base.txt"), "outside edit\n").unwrap();
-    let fixture = NamedFileServer::start();
-    let pane = fixture.pane_at(&outside.0);
+        .unwrap()
+        .join("external");
+    repo(&outside, "main");
+    fs::write(outside.join("base.txt"), "outside edit\n").unwrap();
+    let pane = fixture.pane_at(&outside);
+    let changes = listed(&fixture, &pane);
+    let id = &file(&changes, "base.txt")["id"];
+    let root = serde_json::to_string(&outside).unwrap();
+    fixture.reload(&format!("extra_roots = [{root}]"));
+    checkouts::name_file(&fixture, &pane, &outside.join("base.txt"));
+    checkouts::move_pane(&fixture, &pane, &fixture.home);
+    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
+    fixture.reload("extra_roots = []");
     let refused = listed(&fixture, &pane);
     assert_eq!(refused["reason"], "no_checkout", "{refused}");
     assert!(refused["checkout"].is_null());
     assert_eq!(refused["hidden"], 0);
     assert_eq!(refused["total"], 0);
     assert!(!refused.to_string().contains("base.txt"));
-
-    let root = serde_json::to_string(&outside.0).unwrap();
-    fixture.reload(&format!("extra_roots = [{root}]"));
-    let listed = listed(&fixture, &pane);
-    let id = &file(&listed, "base.txt")["id"];
-    assert_eq!(open(&fixture, &pane, id)["result"]["type"], "pane_change");
-    fixture.reload("extra_roots = []");
-    // A checkout the pane may not use answers as an id never given.
     assert_eq!(open(&fixture, &pane, id)["error"]["code"], "change_unknown");
 }
 

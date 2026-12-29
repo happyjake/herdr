@@ -119,6 +119,7 @@ impl fmt::Debug for NamedDiscovery {
 
 #[derive(Default)]
 struct Discovery {
+    listing: std::sync::Weak<Listing>,
     held: Option<Completed>,
     flight: Option<Arc<Flight>>,
 }
@@ -163,6 +164,13 @@ impl NamedDiscovery {
         listing: &Arc<Listing>,
     ) -> Discovered {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = Arc::downgrade(listing);
+        if !state.listing.ptr_eq(&current) {
+            *state = Discovery {
+                listing: current,
+                ..Discovery::default()
+            };
+        }
         if let Some(ready) = state.flight.as_ref().and_then(|flight| flight.take()) {
             state.held = Some(ready);
             state.flight = None;

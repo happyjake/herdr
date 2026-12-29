@@ -11231,6 +11231,34 @@
           ],
           "type": "object"
         },
+        "BlockedCheckout": {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "own": {
+              "type": "boolean"
+            },
+            "panes": {
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/WorkPane"
+              },
+              "type": "array"
+            },
+            "path": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "path",
+            "why"
+          ],
+          "type": "object"
+        },
         "Candidate": {
           "properties": {
             "action": {
@@ -16902,6 +16930,13 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "blocked": {
+              "description": "Refused checkouts occupied by this pane or a pane it started, own first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/BlockedCheckout"
+              },
+              "type": "array"
             },
             "hidden": {
               "format": "uint",

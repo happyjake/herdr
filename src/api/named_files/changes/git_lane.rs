@@ -757,7 +757,7 @@ impl Lane {
             })
     }
 
-    pub(super) fn resolve<T: Send + 'static>(
+    pub(in crate::api::named_files) fn resolve<T: Send + 'static>(
         &self,
         prepare: impl FnOnce() -> T + Send + 'static,
     ) -> Option<std::sync::mpsc::Receiver<T>> {

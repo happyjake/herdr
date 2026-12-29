@@ -379,6 +379,19 @@ pub(crate) fn descriptor_facts(file: &File) -> io::Result<Facts> {
     unix_facts(metadata)
 }
 
+pub(crate) fn directory_facts(path: &Path) -> io::Result<Facts> {
+    #[cfg(unix)]
+    {
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        unix_facts(metadata)
+    }
+    #[cfg(not(unix))]
+    CheckedDirectory::open(path)?.stamp()
+}
+
 #[cfg(unix)]
 fn unix_facts(metadata: std::fs::Metadata) -> io::Result<Facts> {
     use std::os::unix::fs::MetadataExt as _;

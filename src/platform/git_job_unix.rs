@@ -8,6 +8,15 @@ pub(crate) fn executable(metadata: &std::fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o100 != 0
 }
 
+pub(crate) fn drive_root(path: &Path) -> io::Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(true);
+    };
+    let folder = path.symlink_metadata()?;
+    let above = parent.symlink_metadata()?;
+    Ok(folder.dev() != above.dev() || folder.ino() == above.ino())
+}
+
 pub(crate) fn owns_paths(paths: &[&Path]) -> io::Result<bool> {
     // SAFETY: geteuid has no arguments or preconditions.
     let uid = unsafe { libc::geteuid() };

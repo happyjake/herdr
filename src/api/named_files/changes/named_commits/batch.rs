@@ -180,13 +180,20 @@ pub(super) fn local_setting(
     section: &str,
     key: &str,
 ) -> io::Result<Option<String>> {
-    let path = repo.common_dir.join("config");
+    setting_at(&repo.common_dir.join("config"), section, key)
+}
+
+pub(in crate::api::named_files::changes) fn setting_at(
+    path: &std::path::Path,
+    section: &str,
+    key: &str,
+) -> io::Result<Option<String>> {
     match path.symlink_metadata() {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Ok(metadata) if metadata.is_file() => {}
         _ => return Err(invalid()),
     }
-    let bytes = super::super::repository::read_metadata(&path).map_err(|_| invalid())?;
+    let bytes = super::super::repository::read_metadata(path).map_err(|_| invalid())?;
     let config = String::from_utf8_lossy(&bytes);
     let mut in_section = false;
     let mut found = None;

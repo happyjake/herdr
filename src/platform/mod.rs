@@ -846,6 +846,10 @@ pub(crate) mod git_job {
         false
     }
 
+    pub(crate) fn drive_root(_: &std::path::Path) -> std::io::Result<bool> {
+        Ok(true)
+    }
+
     /// No ownership check exists here, so no checkout counts as owned.
     pub(crate) fn owns_paths(_: &[&std::path::Path]) -> std::io::Result<bool> {
         Ok(false)

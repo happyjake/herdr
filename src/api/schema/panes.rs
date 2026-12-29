@@ -1929,7 +1929,21 @@ pub struct OutsideFiles {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BlockedCheckout {
+    pub name: String,
+    pub path: String,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<WorkPane>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneWork {
+    /// Refused checkouts occupied by this pane or a pane it started, own first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<BlockedCheckout>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sections: Option<Vec<WorkSection>>,
     #[serde(skip_serializing_if = "Option::is_none")]

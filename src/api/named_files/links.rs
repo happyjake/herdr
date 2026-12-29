@@ -160,6 +160,7 @@ pub(super) struct Window {
 }
 
 struct Scan {
+    scoped: Option<Weak<Listing>>,
     pane: Weak<PaneFiles>,
     source: ListedFile,
     generation: u64,
@@ -190,7 +191,7 @@ pub(in crate::api) fn handle(
         return changes::handle_commit_links(id, params, api_tx, shared);
     }
     let queue = &shared.link_reads.0;
-    let Some(job) = queue.submit(&params, len, api_tx, shared, &listing) else {
+    let Some((job, reused)) = queue.submit(&params, len, api_tx, shared, &listing) else {
         return pending(&id, params.version);
     };
     let Some(answer) = job.wait(deadline) else {
@@ -201,7 +202,39 @@ pub(in crate::api) fn handle(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|held| !Arc::ptr_eq(held, &job));
-    let reply = answer.and_then(|scan| scan.publish(&id, &params, shared));
+    let reply = answer.and_then(|scan| {
+        // An earlier call may have timed out while this window was on disk.
+        if reused {
+            if let Some(scope) = &scan.scoped {
+                let scope = scope.clone();
+                let params = params.clone();
+                let api_tx = api_tx.clone();
+                let checked = shared
+                    .changes
+                    .resolve(move || {
+                        let source = changes::lookup_link_source(
+                            &params.pane_id,
+                            &params.file_id,
+                            &api_tx,
+                            &mut None,
+                            None,
+                        )?
+                        .ok_or(Failure::Unknown)?;
+                        let context = source.context.ok_or(Failure::Unknown)?;
+                        let now = context.listing(&listing);
+                        scope
+                            .ptr_eq(&Arc::downgrade(&now))
+                            .then_some(())
+                            .ok_or(Failure::Busy)
+                    })
+                    .ok_or(Failure::Busy)?;
+                checked
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| Failure::Busy)??;
+            }
+        }
+        scan.publish(&id, &params, shared)
+    });
     match reply {
         Ok(reply) => reply,
         Err(Failure::Busy) => pending(&id, params.version),
@@ -217,11 +250,11 @@ impl ReadQueue {
         api_tx: &ApiRequestSender,
         shared: &SharedNamedFiles,
         listing: &Arc<Listing>,
-    ) -> Option<Arc<Job>> {
+    ) -> Option<(Arc<Job>, bool)> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         jobs.retain(|job| job.held(listing, params));
         if let Some(job) = jobs.iter().find(|job| job.params == *params) {
-            return Some(job.clone());
+            return Some((job.clone(), true));
         }
         if jobs.len() == HELD_SCANS {
             return None;
@@ -247,7 +280,7 @@ impl ReadQueue {
         };
         crate::thread_spawn::spawn_named("herdr-file-links", worker).ok()?;
         jobs.push(job.clone());
-        Some(job)
+        Some((job, false))
     }
 }
 
@@ -272,6 +305,7 @@ fn prepare(
     let mut reach = changes::LinkReach::new(&context, &pane, &snapshot.policy);
     let (found, partial) = scan(&window, &snapshot.policy, &mut reach, || pane.is_retired());
     Ok(Scan {
+        scoped: scoped.server_generation.map(|_| Arc::downgrade(&scoped)),
         pane: Arc::downgrade(&pane),
         source: file,
         generation: scoped.server_generation.unwrap_or(snapshot.generation),

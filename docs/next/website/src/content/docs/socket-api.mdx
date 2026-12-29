@@ -1985,8 +1985,21 @@ path and any line suffix. When a suffix is present, `at` gives a one-based
 `line` and an optional `col` or `end_line`.
 
 The server confirms regular files in its home and temporary directories,
-plus any configured roots. It checks the printed path's resolved spelling
-and the symlink target against the secret list. The list refuses a `.pem`
+plus any configured roots. With `capabilities.named_files.reach: true`, a
+pane also reaches the project containing its live working folder on any
+drive. The same applies to the live folders of open panes it started,
+directly or indirectly. This includes linked worktrees with matching Git
+records in both directions. A submodule's Git directory must belong to
+its parent project and point back to the module. A home directory and
+the root of a filesystem cannot be projects.
+
+The server judges these additional roots again for each listing, read,
+ticket issue and renewal. Printing a path or keeping an id grants no
+access after the pane leaves. A read already handed over can finish.
+The server checks the printed path's resolved spelling
+and the symlink target against the secret list. Private application data
+under a `Library` directory stays private at any depth, including copies
+inside an archive. The list refuses a `.pem`
 unless it is at most 1 MiB, is text to its last byte, and every PEM block in
 it is a `CERTIFICATE`, a `TRUSTED CERTIFICATE`, or an `X509 CRL`. It refuses a
 `.key` unless it is a Keynote deck: a zip whose index names
@@ -2332,6 +2345,23 @@ asking pane. Each section has a `checkout` with the same identity and
 branch fields as `pane.checkouts`, and a `why` list in `own`, `started`,
 `named`, `written` order. Started sections include up to three open panes with their
 public ids and labels, newest first.
+
+When a pane occupies a refused checkout, `pane.work` includes `blocked`
+even with `count_only: true`. Each entry has the project's `name`, display
+`path` and a `why` code. The asking pane's checkout comes first with
+`own: true`. Started panes in the same checkout share one entry, with
+`panes` as in a section. The list has at most eight entries and is
+omitted when empty. With no work the reply still gives `no_checkout`.
+
+| `why` | Meaning |
+| --- | --- |
+| `too_wide` | Home directory or root of a filesystem |
+| `git_elsewhere` | Unrelated Git storage or inconsistent pointers |
+| `other_owner` | Another user owns the project |
+| `private` | The secret list covers the folder |
+| `unreadable` | The operating system denied the read |
+
+Clients should use a general refusal message for unknown codes.
 
 The own section comes first. Counted sections with changes, withheld
 files, or commits ahead follow, ordered by `changed_ms` descending, and

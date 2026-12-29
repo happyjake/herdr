@@ -286,8 +286,17 @@ pub(super) fn handle_read(
     if !listing.config.enabled {
         return serde_json::to_string(&reply).unwrap_or(response);
     }
+    let scoped = if named_files {
+        context
+            .table
+            .upgrade()
+            .map(|table| context.reach.listing(&listing, &table))
+            .unwrap_or_else(|| listing.clone())
+    } else {
+        listing.clone()
+    };
     if cfg!(unix) {
-        read.issue_base = changes::read_issue_base(shared, &listing, context);
+        read.issue_base = changes::read_issue_base(shared, &scoped, context);
     }
     if !named_files {
         return if read.issue_base.is_some() {
@@ -307,11 +316,6 @@ pub(super) fn handle_read(
     // same window. Hash its rows once, outside either history lock.
     let window = (read.effective_offset.unwrap_or_default() == 0)
         .then(|| output::Window::new(read.source, read.format, context.revision, text));
-    let scoped = context
-        .table
-        .upgrade()
-        .map(|table| context.reach.listing(&listing, &table))
-        .unwrap_or_else(|| listing.clone());
     let (files, folders) = scoped.list(
         text,
         read.format,
@@ -323,7 +327,7 @@ pub(super) fn handle_read(
     read.files = Some(files);
     read.folders = named_folders.then_some(folders);
     if named_commits {
-        let commits = changes::commit_marks(shared, &listing, api_tx, context, read, text, window);
+        let commits = changes::commit_marks(shared, &scoped, api_tx, context, read, text, window);
         read.commits = Some(if Arc::ptr_eq(&listing, &shared.current()) {
             commits
         } else {
@@ -347,6 +351,7 @@ pub(super) fn handle_read(
 #[derive(Default)]
 struct Listing {
     server_generation: Option<u64>,
+    blocked: Vec<super::schema::BlockedCheckout>,
     config: NamedFilesConfig,
     policy: SnapshotCell,
     clock: Clock,
@@ -940,6 +945,7 @@ impl DiskAnswers {
 #[derive(Debug, Default)]
 pub(crate) struct PaneFiles {
     scoped: Mutex<Option<reach::Scoped>>,
+    ordinary: Mutex<reach::Ordinary>,
     pub(crate) private: bool,
     ids: Mutex<IdTable>,
     link_ids: Mutex<links::Ids>,

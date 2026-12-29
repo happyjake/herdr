@@ -771,6 +771,7 @@ fn not_known(id: String, written: Option<WrittenState>) -> String {
     reply(
         id,
         ResponseResult::PaneWork(PaneWork {
+            blocked: Vec::new(),
             sections: None,
             total: None,
             hidden: None,
@@ -1146,6 +1147,7 @@ fn render(
         .or_else(|| (sections.is_empty() && !partial).then_some(ChangeListReason::NoCheckout));
     let status = (!count_only).then(|| written.status()).flatten();
     Some(PaneWork {
+        blocked: listing.blocked.clone(),
         sections: Some(sections),
         total: Some(total),
         hidden: Some(hidden),

@@ -1,0 +1,407 @@
+use super::checkouts::{complete, move_pane, name_files};
+use super::work::{agent, started};
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn server() -> NamedFileServer {
+    NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")],
+    )
+}
+
+fn external(f: &NamedFileServer, name: &str) -> PathBuf {
+    let path = f.home.parent().unwrap().canonicalize().unwrap().join(name);
+    repo(&path, "main");
+    path
+}
+
+fn work(f: &NamedFileServer, pane: &str, count: bool) -> Value {
+    complete(f, "pane.work", json!({"pane_id":pane,"count_only":count}))["result"].clone()
+}
+
+fn id(f: &NamedFileServer, pane: &str, name: &str) -> Value {
+    let files = f.request("pane.files", json!({"pane_id":pane}));
+    files["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("{name} missing from {files}"))["id"]
+        .clone()
+}
+
+fn marks(f: &NamedFileServer, pane: &str) -> Value {
+    f.request(
+        "pane.read",
+        json!({"pane_id":pane,"source":"recent","lines":24,"named_files":true}),
+    )["result"]["read"]["files"]
+        .clone()
+}
+
+fn opened(f: &NamedFileServer, pane: &str, file: &Value) -> Value {
+    f.request(
+        "pane.file.open",
+        json!({"pane_id":pane,"file_id":file,"preview":2}),
+    )
+}
+
+#[test]
+fn pane_reach_readers_follow_the_live_folder() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "project");
+    let next = external(&f, "next");
+    let mut tar = Vec::new();
+    super::super::open::preview_kinds::fixtures::tar_entry(&mut tar, b"note.txt", b'0', b"hello");
+    tar.extend([0; 1024]);
+    fs::write(root.join("bundle.tar"), tar).unwrap();
+    fs::write(
+        root.join("sound.mp3"),
+        include_bytes!("../fixtures/id3.mp3"),
+    )
+    .unwrap();
+    fs::write(root.join("readme.txt"), "base.txt\n").unwrap();
+    commit(&root);
+    fs::write(root.join("base.txt"), "changed\n").unwrap();
+    let pane = f.pane_at(&root);
+    let names =
+        ["readme.txt", "sound.mp3", "bundle.tar"].map(|name| root.join(name).display().to_string());
+    name_files(&f, &pane, &names);
+    let list = work(&f, &pane, false);
+    assert_eq!(list["total"], 1, "{list}");
+    let checkout = list["sections"][0]["checkout"]["id"].clone();
+    assert!(checkout.is_string(), "{list}");
+    let mut checkout_requests = Vec::new();
+    for method in [
+        "pane.changes",
+        "pane.tree",
+        "pane.commits",
+        "pane.file.search",
+    ] {
+        let mut params = json!({"pane_id":pane,"checkout_id":checkout});
+        if method == "pane.file.search" {
+            params["query"] = json!("base.txt");
+        }
+        let response = complete(&f, method, params.clone());
+        assert_eq!(
+            response["result"]["checkout"]["id"], checkout,
+            "{method} {response}"
+        );
+        if method != "pane.commits" {
+            assert!(response.to_string().contains("base.txt"), "{response}");
+        }
+        checkout_requests.push((method, params));
+    }
+    let mut reads = Vec::new();
+    for (name, methods) in [
+        ("readme.txt", &["stat", "chunk", "bytes", "links"][..]),
+        ("sound.mp3", &["info", "ticket"]),
+        ("bundle.tar", &["entries"]),
+    ] {
+        let file = id(&f, &pane, name);
+        let open = opened(&f, &pane, &file);
+        let version = &open["result"]["file"]["version"];
+        assert!(version.is_string(), "{open}");
+        reads.push((
+            "pane.file.open".to_owned(),
+            json!({"pane_id":pane,"file_id":file}),
+        ));
+        for &method in methods {
+            let mut params = json!({"pane_id":pane,"file_id":file,"version":version});
+            match method {
+                "stat" => {
+                    params.as_object_mut().unwrap().remove("version");
+                }
+                "bytes" | "chunk" => params["offset"] = json!(0),
+                "links" => {
+                    params["start_byte"] = json!(0);
+                    params["end_byte"] = open["result"]["text"]["end_byte"].clone();
+                }
+                _ => {}
+            }
+            let call = format!("pane.file.{method}");
+            let response = complete(&f, &call, params.clone());
+            assert!(response["result"].is_object(), "{method} {response}");
+            if method == "ticket" {
+                let renew =
+                    json!({"pane_id":pane,"file_id":file,"ticket":response["result"]["ticket"]});
+                let renewed = f.request(&call, renew.clone());
+                assert!(renewed["result"]["ticket"].is_string(), "{renewed}");
+                reads.push((call.clone(), renew));
+            }
+            if method == "entries" || method == "links" {
+                let child = &response["result"][method][0]["id"];
+                assert!(child.is_string(), "{response}");
+                assert!(opened(&f, &pane, child)["result"].is_object());
+                reads.push((
+                    "pane.file.open".to_owned(),
+                    json!({"pane_id":pane,"file_id":child}),
+                ));
+            }
+            reads.push((call, params));
+        }
+    }
+    move_pane(&f, &pane, &next);
+    assert_eq!(work(&f, &pane, true)["total"], 0);
+    assert_eq!(
+        f.request("pane.files", json!({"pane_id":pane}))["result"]["files"],
+        json!([])
+    );
+    for (method, params) in reads {
+        let denied = complete(&f, &method, params);
+        assert_eq!(denied["error"]["code"], "file_refused", "{method} {denied}");
+    }
+    for (method, params) in checkout_requests {
+        let denied = complete(&f, method, params);
+        assert_eq!(
+            denied["error"]["code"], "checkout_unknown",
+            "{method} {denied}"
+        );
+    }
+}
+
+#[test]
+fn pane_reach_cache_follows_started_panes_and_linked_checkouts() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "main");
+    let side = main.with_file_name("side");
+    git(
+        &main,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let next = external(&f, "next");
+    let starter = f.pane();
+    let reporter = agent(&f, &starter);
+    let child = started(&reporter, &starter, &side);
+    reporter.stop();
+    let target = main.join("base.txt");
+    let names = [
+        target.display().to_string(),
+        side.join("base.txt").display().to_string(),
+    ];
+    name_files(&f, &starter, &names);
+    assert_eq!(
+        checkouts::checkouts(&f, &starter)["checkouts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let file = id(&f, &starter, "base.txt");
+    assert!(opened(&f, &starter, &file)["result"].is_object());
+    let other = f.pane();
+    f.print(&other, &format!("{}\nrows ready\n", target.display()));
+    assert_eq!(marks(&f, &other), json!([]));
+    move_pane(&f, &child, &next);
+    assert_eq!(marks(&f, &starter), json!([]));
+    assert_eq!(opened(&f, &starter, &file)["error"]["code"], "file_refused");
+    move_pane(&f, &child, &main);
+    assert_eq!(marks(&f, &starter).as_array().unwrap().len(), 2);
+    fs::write(
+        main.join(".git/worktrees/side/gitdir"),
+        format!("{}\n", next.join(".git").display()),
+    )
+    .unwrap();
+    assert_eq!(marks(&f, &starter).as_array().unwrap().len(), 1);
+    assert_blocked(&f, &side, "git_elsewhere");
+}
+
+fn assert_blocked(f: &NamedFileServer, root: &Path, why: &str) {
+    let pane = f.pane_at(root);
+    let path = root.canonicalize().unwrap();
+    let home = f.home.canonicalize().unwrap();
+    let display = path
+        .strip_prefix(home)
+        .map(|p| Path::new("~").join(p))
+        .unwrap_or(path.clone());
+    for count in [false, true] {
+        let result = work(f, &pane, count);
+        assert_eq!(
+            result["blocked"],
+            json!([{"own":true,"name":path.file_name().unwrap().to_str().unwrap(),"path":display,"why":why}]),
+            "{result}"
+        );
+        assert_eq!(result["reason"], "no_checkout", "{result}");
+    }
+}
+
+#[test]
+fn pane_reach_checks_git_pointers_and_submodules() {
+    let _lock = test_lock();
+    let f = server();
+    let main = external(&f, "project");
+    let elsewhere = external(&f, "unrelated");
+    let module = main.join("module");
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            elsewhere.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let sub = f.pane_at(&module);
+    name_files(
+        &f,
+        &sub,
+        &[
+            "base.txt".into(),
+            main.join("base.txt").display().to_string(),
+        ],
+    );
+    assert_eq!(listed(&f, &sub)["checkout"]["name"], "module");
+    git(
+        &module,
+        &["config", "core.worktree", elsewhere.to_str().unwrap()],
+    );
+    assert_blocked(&f, &module, "git_elsewhere");
+    let gitfile = main.with_file_name("gitfile");
+    fs::create_dir(&gitfile).unwrap();
+    fs::write(
+        gitfile.join(".git"),
+        format!("gitdir: {}\n", elsewhere.join(".git").display()),
+    )
+    .unwrap();
+    assert_blocked(&f, &gitfile, "git_elsewhere");
+    for record in ["commondir", "objects/info/alternates"] {
+        let path = main.join(".git").join(record);
+        let data = if record == "commondir" {
+            elsewhere.join(".git")
+        } else {
+            elsewhere.join(".git/objects")
+        };
+        fs::write(&path, format!("{}\n", data.display())).unwrap();
+        assert_blocked(&f, &main, "git_elsewhere");
+        fs::remove_file(path).unwrap();
+    }
+    git(
+        &main,
+        &["config", "core.worktree", elsewhere.to_str().unwrap()],
+    );
+    assert_blocked(&f, &main, "git_elsewhere");
+}
+
+#[test]
+fn pane_reach_blocks_wide_private_and_unreadable_projects() {
+    let _lock = test_lock();
+    let f = server();
+    repo(&f.home, "main");
+    let alias = f.home.with_file_name("alias");
+    symlink(&f.home, &alias).unwrap();
+    assert_blocked(&f, &alias, "too_wide");
+    let hidden = f
+        .home
+        .parent()
+        .unwrap()
+        .join("copy/Library/Application Support/Signal");
+    repo(&hidden, "main");
+    assert_blocked(&f, &hidden, "private");
+    let unreadable = external(&f, "unreadable");
+    let marker = unreadable.join(".git");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0)).unwrap();
+    let own = f.pane_at(&unreadable);
+    let result = work(&f, &own, true);
+    fs::set_permissions(marker, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result["blocked"][0]["why"], "unreadable", "{result}");
+}
+
+#[test]
+fn pane_reach_blocked_family_is_bounded_and_own_first() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "current");
+    let own = f.pane_at(&root);
+    let reporter = agent(&f, &own);
+    let same = started(&reporter, &own, &root);
+    let mut children = Vec::new();
+    for n in 0..9 {
+        let project = external(&f, &format!("closed-{n}"));
+        children.push(started(&reporter, &own, &project));
+    }
+    reporter.stop();
+    f.reload("extra_secrets = ['current', 'closed-*']");
+    for count in [true, false] {
+        let result = work(&f, &own, count);
+        let rows = result["blocked"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert_eq!(rows.len(), 8, "{result}");
+        assert_eq!(
+            rows[0],
+            json!({"name":"current","path":root,"why":"private","own":true,"panes":[{"id":same,"label":null}]})
+        );
+        for row in &rows[1..] {
+            assert!(row.get("own").is_none());
+            assert_eq!(row["why"], "private");
+            assert!(children.iter().any(|id| row["panes"][0]["id"] == *id));
+        }
+    }
+}
+
+#[test]
+fn pane_reach_rejudges_a_held_links_window_after_a_move() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let probe = base.join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    fs::write(probe.join("hold"), "").unwrap();
+    let f = NamedFileServer::start_with(
+        base,
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_FILE_LINKS_PROBE", probe.to_str().unwrap()),
+        ],
+    );
+    let root = external(&f, "project");
+    let pane = f.pane_at(&root);
+    fs::write(root.join("readme.txt"), "base.txt\n").unwrap();
+    name_files(&f, &pane, &["readme.txt".to_owned()]);
+    let file = id(&f, &pane, "readme.txt");
+    let source = opened(&f, &pane, &file);
+    let params = json!({"pane_id":pane,"file_id":file,"version":source["result"]["file"]["version"],"start_byte":0,"end_byte":9});
+    let first = f.request("pane.file.links", params.clone());
+    assert_eq!(first["result"]["retry_ms"], 500, "{first}");
+    assert!(probe.join("started").exists());
+    move_pane(&f, &pane, &f.home);
+    fs::remove_file(probe.join("hold")).unwrap();
+    let retry = until(|| {
+        let response = f.request("pane.file.links", params.clone());
+        response["result"]["retry_ms"].is_null().then_some(response)
+    });
+    assert_eq!(retry["error"]["code"], "file_refused", "{retry}");
+}
+
+#[test]
+fn pane_reach_preserves_links_into_a_project_and_rejects_escaping_links() {
+    let _lock = test_lock();
+    let f = server();
+    let root = external(&f, "repo");
+    let other = external(&f, "outside");
+    let alias = f.home.join("alias");
+    symlink(&root, &alias).unwrap();
+    let pane = f.pane_at(&alias);
+    let spellings = [
+        "~/alias/base.txt".to_owned(),
+        root.join("base.txt").display().to_string(),
+    ];
+    name_files(&f, &pane, &spellings);
+    let file = id(&f, &pane, "base.txt");
+    assert!(opened(&f, &pane, &file)["result"].is_object());
+    fs::rename(root.join("base.txt"), root.join("saved")).unwrap();
+    symlink(other.join("base.txt"), root.join("base.txt")).unwrap();
+    assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+    let spectator = f.pane();
+    f.print(
+        &spectator,
+        &format!("{}\nrows ready\n", spellings.join("\n")),
+    );
+    assert_eq!(marks(&f, &spectator), json!([]));
+}

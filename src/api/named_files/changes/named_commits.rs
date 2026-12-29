@@ -25,6 +25,7 @@ use super::{
 };
 
 pub(super) use batch::header as batch_header;
+pub(super) use batch::setting_at;
 pub(super) use batch::{read as read_batch, Batch};
 
 const NAMED_LIMIT: usize = 512;
@@ -302,7 +303,6 @@ fn launch(
 ) {
     let lane = shared.changes.clone();
     let api_tx = api_tx.clone();
-    let listing = listing.clone();
     let access = shared.access.clone();
     let owner = Arc::downgrade(table);
     let mut state = table
@@ -315,12 +315,12 @@ fn launch(
         && state
             .reach
             .as_ref()
-            .filter(|held| held.current(&listing))
+            .filter(|held| held.current(listing))
             .is_none_or(|held| held.finished.elapsed() >= REACH_AGE);
     if judgment_due {
         let job = Job {
             lane: lane.clone(),
-            listing: listing.clone(),
+            listing: shared.current(),
             api_tx: api_tx.clone(),
             pane: pane.clone(),
             owner: owner.clone(),
@@ -338,7 +338,7 @@ fn launch(
     {
         let job = Job {
             lane,
-            listing,
+            listing: shared.current(),
             api_tx,
             pane,
             owner,
@@ -440,7 +440,7 @@ impl Job {
         Some(Arc::new(Judgment {
             begun,
             finished: Instant::now(),
-            listing: Arc::downgrade(&self.listing),
+            listing: Arc::downgrade(&listing),
             repositories,
         }))
     }
@@ -537,7 +537,10 @@ impl Job {
                         words: words.clone(),
                         deadline,
                     },
-                    listing: self.listing.clone(),
+                    listing: judgment
+                        .listing
+                        .upgrade()
+                        .unwrap_or_else(|| self.listing.clone()),
                     checkout_id: super::checkout_id(&reachable.repo.root),
                     owner: self.owner.clone(),
                     access: self.access.clone(),
