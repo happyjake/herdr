@@ -175,11 +175,11 @@ impl Rate {
         let average = hundredths(self.hundredths());
         match self.uneven {
             Some((least, most)) => format!(
-                "uneven, {} to {} a second, {average} on average",
+                "uneven, {} to {} fps, {average} on average",
                 hundredths(least.into()),
                 hundredths(most.into()),
             ),
-            None => format!("{average} a second"),
+            None => format!("{average} fps, steady"),
         }
     }
 }
@@ -290,7 +290,7 @@ impl Problem {
     pub(super) fn uneven_frames(rate: Rate) -> Self {
         Self {
             label: "Uneven frame rate".into(),
-            why: format!("The frames come {}.", rate.words()),
+            why: format!("The frame rate is {}.", rate.words()),
             fix: Some(format!(
                 "ffmpeg -i in.mp4 -fps_mode cfr -r {} out.mp4",
                 hundredths(rate.hundredths())
@@ -374,7 +374,11 @@ impl Media {
         let video = self.first(|kind| matches!(kind, Kind::Video(_)));
         let sound = self.first(|kind| matches!(kind, Kind::Sound(_)));
         if let Some(track) = video {
-            parts.push(rows_part("Picture", picture_rows(track, length)));
+            let mut rows = picture_rows(track, length);
+            if sound.is_none() {
+                rows.push(InfoRow::new("Sound", "none"));
+            }
+            parts.push(rows_part("Picture", rows));
         }
         if let Some(track) = sound {
             let length = length.filter(|_| video.is_none());
@@ -521,8 +525,11 @@ fn picture_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
             90 | 270 => (height, width),
             _ => (width, height),
         };
-        rows.push(InfoRow::new("Size", format!("{width} × {height}")));
-        rows.push(InfoRow::new("Shape", shape(width, height)));
+        let shape = shape(width, height);
+        rows.push(InfoRow::new(
+            "Size",
+            format!("{width} × {height} · {shape}"),
+        ));
     }
     if let Some((width, height)) = picture.stored {
         rows.push(InfoRow::new("Stored as", format!("{width} × {height}")));
@@ -533,11 +540,14 @@ fn picture_rows(track: &Track, length: Option<Time>) -> Vec<InfoRow> {
             format!("{}° clockwise", picture.turned),
         ));
     }
-    if let Some(length) = length {
-        rows.push(InfoRow::new("Length", length.words()));
-    }
-    if let Some(frames) = picture.frames {
-        rows.push(InfoRow::new("Frames", thousands(frames)));
+    let length = length.map(Time::words);
+    let frames = picture.frames.map(|frames| match frames {
+        1 => "1 frame".into(),
+        _ => format!("{} frames", thousands(frames)),
+    });
+    let lasts: Vec<_> = [length, frames].into_iter().flatten().collect();
+    if !lasts.is_empty() {
+        rows.push(InfoRow::new("Length", lasts.join(" · ")));
     }
     if let Some(rate) = picture.rate {
         rows.push(InfoRow::new("Frame rate", rate.words()));
@@ -688,13 +698,16 @@ mod tests {
 
     #[test]
     fn rates_shapes_and_counts_are_said_shortly() {
-        assert_eq!(Rate::even(30_000, 1001).unwrap().words(), "29.97 a second");
-        assert_eq!(Rate::even(30, 1).unwrap().words(), "30 a second");
+        assert_eq!(
+            Rate::even(30_000, 1001).unwrap().words(),
+            "29.97 fps, steady"
+        );
+        assert_eq!(Rate::even(30, 1).unwrap().words(), "30 fps, steady");
         let uneven = Rate {
             uneven: Some((1200, 6000)),
             ..Rate::even(25, 2).unwrap()
         };
-        assert_eq!(uneven.words(), "uneven, 12 to 60 a second, 12.5 on average");
+        assert_eq!(uneven.words(), "uneven, 12 to 60 fps, 12.5 on average");
         assert_eq!(shape(1920, 1080), "16:9");
         assert_eq!(shape(1080, 1920), "9:16");
         assert_eq!(shape(1998, 1080), "1.85:1");
