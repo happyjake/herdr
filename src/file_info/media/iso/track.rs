@@ -103,9 +103,6 @@ impl MovieTrack {
         };
         let name = track.codec.name.as_str();
         let tag = track.codec.tag.as_deref();
-        if name == "HEVC" && tag == Some("hev1") {
-            problems.push(Problem::refused_tag());
-        }
         if let Some(pixels) = track
             .codec
             .pixels
@@ -116,7 +113,8 @@ impl MovieTrack {
         if let Some(rate) = picture.rate.filter(|rate| rate.uneven.is_some()) {
             problems.push(Problem::uneven_frames(rate));
         }
-        if name.starts_with("ProRes")
+        if matches!(name, "MPEG-4 Visual" | "H.263" | "MPEG-1" | "MPEG-2")
+            || name.starts_with("ProRes")
             || matches!(
                 tag,
                 Some(

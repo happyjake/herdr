@@ -283,22 +283,33 @@ pub(super) struct Problem {
     fix: Option<String>,
 }
 
+const COPY_TRACKS: &str = r#"-map "0:v?" -map "0:a?" -map "0:s?" -c copy -write_tmcd 0"#;
+
 impl Problem {
     /// The index stands behind the frames.
     pub(super) fn index_at_the_end() -> Self {
         Self {
             label: "Index at the end".into(),
             why: "A player has to reach the end of the file before it can start.".into(),
-            fix: Some("ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4".into()),
+            fix: Some(format!(
+                "ffmpeg -i in.mp4 {COPY_TRACKS} -movflags +faststart out.mp4"
+            )),
         }
     }
 
     /// HEVC under the tag `hev1`.
-    pub(super) fn refused_tag() -> Self {
+    pub(super) fn refused_tag(video_indexes: &[usize]) -> Self {
+        use std::fmt::Write as _;
+
+        let mut command = format!("ffmpeg -i in.mp4 {COPY_TRACKS}");
+        for index in video_indexes {
+            let _ = write!(command, " -tag:v:{index} hvc1");
+        }
+        command.push_str(" out.mp4");
         Self {
             label: "Tagged hev1".into(),
             why: "Safari and the iPhone play HEVC only under the tag hvc1.".into(),
-            fix: Some("ffmpeg -i in.mp4 -c copy -tag:v hvc1 out.mp4".into()),
+            fix: Some(command),
         }
     }
 
@@ -322,11 +333,19 @@ impl Problem {
         }
     }
 
-    /// A codec or a container that no phone's player takes.
+    /// A codec or container with limited playback support.
     pub(super) fn refused_format(what: &str) -> Self {
         Self {
             label: what.into(),
-            why: "Phones do not play it.".into(),
+            why: match what {
+                "Matroska" => "iPhones and Safari do not play it.",
+                name if name.starts_with("ProRes") => {
+                    "Android phones and most browsers do not play it."
+                }
+                "MPEG-4 Visual" | "H.263" | "MPEG-1" | "MPEG-2" => "Browsers do not play it.",
+                _ => "Phones do not play it.",
+            }
+            .into(),
             fix: Some("ffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4".into()),
         }
     }
@@ -355,6 +374,13 @@ impl Pixels {
     }
 }
 
+/// Tracks whose headers could not all be read.
+#[derive(Debug)]
+enum UnreadTracks {
+    Counted(u64),
+    Unknown,
+}
+
 /// What one file holds.
 #[derive(Debug, Default)]
 pub(super) struct Media {
@@ -365,6 +391,7 @@ pub(super) struct Media {
     pub(super) length: Option<Time>,
     /// In the order of the file.
     pub(super) tracks: Vec<Track>,
+    unread_tracks: Option<UnreadTracks>,
     /// `isom`, `webm`, `matroska`.
     pub(super) brand: Option<String>,
     pub(super) writer: Option<String>,
@@ -374,13 +401,6 @@ pub(super) struct Media {
     pub(super) tags: Vec<(String, String)>,
     pub(super) structure: Outline,
 }
-/// Tracks whose headers could not all be read.
-#[derive(Debug)]
-enum UnreadTracks {
-    Counted(u64),
-    Unknown,
-}
-
 
 impl Media {
     pub(super) fn into_info(mut self, source: &mut Source) -> Result<FormatInfo, Malformed> {
@@ -391,7 +411,6 @@ impl Media {
         let mut parts = Vec::new();
         if !self.problems.is_empty() {
             let rows = std::mem::take(&mut self.problems);
-    unread_tracks: Option<UnreadTracks>,
             parts.push(rows_part("Problems", rows.into_iter().map(Problem::row)));
         }
         let video = self.first(|kind| matches!(kind, Kind::Video(_)));
@@ -464,6 +483,7 @@ impl Media {
         let rate = picture.and_then(|picture| picture.rate);
         MediaFacts {
             codecs: codecs
+                .filter(|_| self.unread_tracks.is_none())
                 .filter(|codecs| !codecs.is_empty())
                 .map(|codecs| codecs.join(",")),
             duration_ms: length.map(Time::milliseconds),
@@ -483,7 +503,6 @@ impl Media {
     }
 
     fn track_table(&self) -> InfoPart {
-                .filter(|_| self.unread_tracks.is_none())
         let text = |text: &str| Some(InfoCell::Text(clip(text)));
         let rows = self.tracks.iter().take(MAX_TRACKS).map(|track| {
             let kind = match track.kind {
@@ -873,5 +892,33 @@ mod presentation_tests {
         };
         assert_eq!(rows[0][1], Some(InfoCell::Text("a�b".into())));
         assert_eq!(rows[0][3], Some(InfoCell::Text(clip(&language))));
+    }
+
+    #[test]
+    fn playback_problems_name_the_affected_players() {
+        for (name, expected) in [
+            ("Matroska", "iPhones and Safari do not play it."),
+            (
+                "ProRes 422 HQ",
+                "Android phones and most browsers do not play it.",
+            ),
+            ("MPEG-4 Visual", "Browsers do not play it."),
+            ("H.263", "Browsers do not play it."),
+            ("MPEG-1", "Browsers do not play it."),
+            ("MPEG-2", "Browsers do not play it."),
+        ] {
+            assert_eq!(Problem::refused_format(name).why, expected);
+        }
+    }
+
+    #[test]
+    fn copy_repairs_map_picture_sound_and_subtitles() {
+        for problem in [Problem::index_at_the_end(), Problem::refused_tag(&[0, 2])] {
+            let command = problem.fix.unwrap();
+            assert!(
+                command.contains(r#"-map "0:v?" -map "0:a?" -map "0:s?""#),
+                "{command}"
+            );
+        }
     }
 }

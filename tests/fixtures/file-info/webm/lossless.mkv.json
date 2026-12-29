@@ -8,7 +8,7 @@
       "rows": [
         {
           "label": "Matroska",
-          "value": "Phones do not play it.\nffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4"
+          "value": "iPhones and Safari do not play it.\nffmpeg -i in.mkv -pix_fmt yuv420p -movflags +faststart out.mp4"
         }
       ]
     },

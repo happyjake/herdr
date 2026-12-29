@@ -81,6 +81,20 @@ pub(in super::super) fn read(source: &mut Source) -> Result<FormatInfo, Malforme
         }
     }
 
+    let mut video_indexes = Vec::new();
+    let mut video_index = 0;
+    for track in &movie.tracks {
+        if matches!(track.track.kind, Kind::Video(_)) {
+            if track.track.codec.name == "HEVC" && track.track.codec.tag.as_deref() == Some("hev1")
+            {
+                video_indexes.push(video_index);
+            }
+            video_index += 1;
+        }
+    }
+    if !video_indexes.is_empty() {
+        media.problems.push(Problem::refused_tag(&video_indexes));
+    }
     for track in movie.tracks {
         track.note_problems(&mut media.problems);
         media.tracks.push(track.track);
@@ -131,6 +145,12 @@ fn file_type(reader: &mut Reader<'_>, atom: Atom, media: &mut Media) -> Option<T
 impl Movie {
     fn read(&mut self, reader: &mut Reader<'_>, atom: Atom, media: &mut Media) {
         let children = reader.children(atom, 0);
+        let count = children
+            .atoms
+            .iter()
+            .filter(|child| &child.tag == b"trak")
+            .count();
+        let complete = children.complete;
         // An edit's duration uses the movie timescale even if mvhd follows trak.
         let head = children
             .atoms
@@ -145,12 +165,6 @@ impl Movie {
         }
         for child in children.atoms {
             reader.enter(child);
-        let count = children
-            .atoms
-            .iter()
-            .filter(|child| &child.tag == b"trak")
-            .count();
-        let complete = children.complete;
             match &child.tag {
                 b"mvhd" => note_clock(reader, head),
                 b"trak" => {
@@ -163,6 +177,11 @@ impl Movie {
                 _ => {}
             }
             reader.leave();
+        }
+        if !complete {
+            media.unread_tracks = Some(UnreadTracks::Unknown);
+        } else if self.tracks.len() < count {
+            media.unread_tracks = Some(UnreadTracks::Counted(count as u64));
         }
     }
 }
@@ -178,11 +197,6 @@ struct Clock {
 fn clock(head: &[u8], movie: bool) -> Option<Clock> {
     let (created, scale_at, duration, language_at) = match head.first()? {
         0 => (
-        if !complete {
-            media.unread_tracks = Some(UnreadTracks::Unknown);
-        } else if self.tracks.len() < count {
-            media.unread_tracks = Some(UnreadTracks::Counted(count as u64));
-        }
             u32_at(head, 4)?.into(),
             12,
             u64::from(u32_at(head, 16)?),
