@@ -263,16 +263,14 @@ impl Segment {
                 let (frames, bytes) = blocks::totals(&samples, entry.visibility.is_some());
                 entry.track.bytes = bytes.or(entry.track.bytes);
                 let picture = matches!(entry.track.kind, Kind::Video(_));
+                let delay_ns = if matches!(entry.track.kind, Kind::Sound(_)) {
+                    entry.delay_ns
+                } else {
+                    0
+                };
                 let timing = frames
                     .and_then(|frames| {
-                        blocks::timing(
-                            samples,
-                            frames,
-                            scale,
-                            entry.default_ns,
-                            entry.delay_ns,
-                            picture,
-                        )
+                        blocks::timing(samples, frames, scale, entry.default_ns, delay_ns, picture)
                     })
                     .unwrap_or_default();
                 entry.track.length = entry.track.length.or_else(|| ns_time(timing.length_ns?));

@@ -326,6 +326,62 @@ impl Span {
         self.start
             .checked_add(i128::from(length.saturating_sub(self.padding_ns)))
     }
+
+    fn skip(&mut self, frames: u16) -> Option<()> {
+        let advance = self.step.checked_mul(u64::from(frames))?;
+        self.frames = self.frames.checked_sub(frames)?;
+        self.start = self.start.checked_add(i128::from(advance))?;
+        self.length = Some(self.length?.checked_sub(advance)?);
+        Some(())
+    }
+}
+
+fn clip_picture_preroll(spans: Vec<Span>) -> Option<Vec<Span>> {
+    let mut visible = Vec::with_capacity(spans.len());
+    let mut spans = spans.into_iter().peekable();
+    while let Some(mut span) = spans.next() {
+        if span.start >= 0 {
+            visible.push(span);
+            continue;
+        }
+
+        if span.length.is_none() {
+            // In the absence of a duration, the following picture replaces
+            // this one. At EOF there is no such boundary to use.
+            span.length = Some(distance(spans.peek()?.start, span.start)?);
+        }
+        let end = span.end(None)?;
+        if end <= 0 {
+            continue;
+        }
+        if span.frames > 1 {
+            let before_zero = span
+                .start
+                .checked_neg()?
+                .checked_div(i128::from(span.step))?;
+            span.skip(u16::try_from(before_zero.min(i128::from(span.frames - 1))).ok()?)?;
+        }
+        if span.start < 0 {
+            let first_end = if span.frames == 1 {
+                end
+            } else {
+                span.start.checked_add(i128::from(span.step))?.min(end)
+            };
+            visible.push(Span {
+                start: 0,
+                step: 0,
+                frames: 1,
+                length: Some(u64::try_from(first_end).ok()?),
+                padding_ns: 0,
+            });
+            if first_end == end {
+                continue;
+            }
+            span.skip(1)?;
+        }
+        visible.push(span);
+    }
+    Some(visible)
 }
 
 pub(super) fn totals(samples: &[Sample], check_visibility: bool) -> (Option<u64>, Option<u64>) {
@@ -355,10 +411,24 @@ pub(super) fn timing(
         samples.retain(|sample| sample.shown != Some(false));
     }
     samples.sort_by_key(|sample| sample.ticks);
-    let spans = samples
+    let mut spans = samples
         .iter()
         .map(|sample| Span::of(sample, scale, default_ns, delay))
         .collect::<Option<Vec<_>>>()?;
+    let trimmed = picture && spans.first().is_some_and(|span| span.start < 0);
+    let adjusted_frames = if trimmed {
+        spans = clip_picture_preroll(spans)?;
+        Some(spans.iter().map(|span| u64::from(span.frames)).sum())
+    } else {
+        None
+    };
+    let frames = adjusted_frames.unwrap_or(frames);
+    if adjusted_frames == Some(0) {
+        return Some(Timing {
+            shown: Some(Shown::counted(0)),
+            ..Timing::default()
+        });
+    }
     let first = spans.first()?.start;
     let last = spans.last()?.last()?;
     let width = distance(last, first)?;
@@ -458,5 +528,60 @@ mod tests {
         assert_eq!(shown.rate(), super::super::super::Rate::even(30, 1));
         assert_eq!(timing.end_ns, Some(233_333_333));
         assert!(shown.times_us().is_empty());
+    }
+    fn picture_from_starts(
+        timestamps_ms: &[i128],
+        codec_delay: u64,
+    ) -> crate::file_info::media::Picture {
+        use super::super::track::Entry;
+        use super::super::Segment;
+        use crate::file_info::media::{Codec, Kind, Media, Picture, Track};
+
+        let mut segment = Segment::default();
+        segment.tracks.push(Entry {
+            number: Some(1),
+            uid: None,
+            default_ns: Some(40_000_000),
+            delay_ns: codec_delay,
+            visibility: None,
+            track: Track::new(Kind::Video(Picture::default()), Codec::named("VP8")),
+        });
+        segment.walk.tracks.insert(
+            1,
+            timestamps_ms
+                .iter()
+                .map(|&ticks| Sample {
+                    track: 1,
+                    ticks,
+                    frames: 1,
+                    shown: Some(true),
+                    bytes: 12,
+                    duration: None,
+                    padding_ns: 0,
+                })
+                .collect(),
+        );
+        let mut media = Media::default();
+        segment.finish(&mut media, true);
+        let Kind::Video(picture) = media.tracks.pop().unwrap().kind else {
+            panic!("expected a picture track");
+        };
+        picture
+    }
+
+    #[test]
+    fn codec_delay_does_not_move_picture_starts() {
+        let picture = picture_from_starts(&[0, 40, 200], 500_000);
+        let shown = picture.shown.unwrap();
+        assert_eq!(shown.frames(), Some(3));
+        assert_eq!(shown.times_us(), &[0, 40_000, 200_000]);
+    }
+
+    #[test]
+    fn picture_preroll_keeps_only_the_frame_crossing_zero() {
+        let picture = picture_from_starts(&[-80, -20, 40, 200], 0);
+        let shown = picture.shown.unwrap();
+        assert_eq!(shown.frames(), Some(3));
+        assert_eq!(shown.times_us(), &[0, 40_000, 200_000]);
     }
 }
