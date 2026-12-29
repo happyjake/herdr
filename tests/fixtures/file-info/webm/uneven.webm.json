@@ -153,6 +153,7 @@
     }
   },
   "media": {
+    "codecs": "vp9",
     "duration_ms": 480,
     "frames": 9,
     "frame_rate": [

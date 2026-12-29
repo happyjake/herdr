@@ -1,6 +1,8 @@
 //! Track entries and their codec configuration records.
 
-use super::super::{codecs, xiph, Codec, Colour, Kind, Outline, Picture, Pixels, Sound, Track};
+use super::super::{
+    clip, codecs, xiph, Codec, Colour, Kind, Outline, Picture, Pixels, Sound, Track,
+};
 use super::ebml::{Element, Reader};
 
 #[derive(Debug)]
@@ -87,7 +89,8 @@ pub(super) fn read(
     let mut track = Track::new(kind, codec);
     track.language = bcp47
         .or(language)
-        .filter(|lang| !lang.eq_ignore_ascii_case("und"));
+        .filter(|lang| !lang.eq_ignore_ascii_case("und"))
+        .map(|lang| clip(&lang));
     Some(Entry {
         number,
         uid,
@@ -140,11 +143,18 @@ fn codec(id: &str, config: &[u8]) -> (Codec, Sound) {
                 "S_TEXT/SSA" => Codec::named("SSA"),
                 "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" => Codec::named("WebVTT"),
                 "S_HDMV/PGS" => Codec::named("PGS"),
-                _ => Codec::named(id),
+                _ => Codec::named(clip(id)),
             };
             (codec, Sound::default())
         }
     };
+    if config.is_empty() {
+        codec.rfc6381 = match id {
+            "V_VP8" => Some("vp8".into()),
+            "V_VP9" => Some("vp9".into()),
+            _ => codec.rfc6381,
+        };
+    }
     codec.tag = Some(id.to_owned());
     (codec, sound)
 }
@@ -243,12 +253,20 @@ fn picture(
     let raw = width.zip(height);
     let cropped_width = width.and_then(|width| crop(width, left, right));
     let cropped_height = height.and_then(|height| crop(height, top, bottom));
-    let size = if unit == 0 {
-        display_width
+    let size = match unit {
+        0 => display_width
             .or(cropped_width)
-            .zip(display_height.or(cropped_height))
-    } else {
-        cropped_width.zip(cropped_height)
+            .zip(display_height.or(cropped_height)),
+        3 => display_width
+            .zip(display_height)
+            .zip(height)
+            .and_then(|((wide, high), height)| {
+                let high = u64::from(high);
+                let width = (u64::from(wide) * u64::from(height) + high / 2) / high;
+                let width = u32::try_from(width).ok().filter(|&width| width > 0)?;
+                Some((width, height))
+            }),
+        _ => cropped_width.zip(cropped_height),
     };
     let turned = roll
         .and_then(|roll| {
@@ -393,5 +411,65 @@ fn sound(reader: &mut Reader<'_>, element: Element, codec: Sound, outline: &mut 
         bits: bits.or(codec.bits),
         surround: codec.surround
             && channels.is_none_or(|channels| Some(channels) == codec.channels),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_info::Source;
+    use std::io::Cursor;
+
+    fn element(data: &[u8], id: u32) -> Element {
+        let end = data.len() as u64;
+        Element {
+            id,
+            at: 0,
+            data: 0,
+            end,
+            declared: Some(end),
+        }
+    }
+
+    #[test]
+    fn aspect_ratio_uses_the_picture_height() {
+        let data = b"\xb0\x81\xa0\xba\x81\x60\x54\xb0\x81\x14\x54\xba\x81\x09\x54\xb2\x81\x03";
+        let mut source = Source::new(Cursor::new(data)).unwrap();
+        let mut reader = Reader::new(&mut source);
+        let picture = picture(
+            &mut reader,
+            element(data, 0xe0),
+            &mut Codec::default(),
+            &mut Outline::default(),
+        );
+        assert_eq!(picture.size, Some((213, 96)));
+        assert_eq!(picture.stored, Some((160, 96)));
+    }
+
+    #[test]
+    fn vp_tracks_name_the_codec_from_the_track_id_or_configuration() {
+        assert_eq!(codec("V_VP8", &[]).0.rfc6381.as_deref(), Some("vp8"));
+        assert_eq!(codec("V_VP9", &[]).0.rfc6381.as_deref(), Some("vp9"));
+        let configuration = [0, 10, 0x82, 1, 1, 1, 0, 0];
+        assert_eq!(
+            codec("V_VP9", &configuration).0.rfc6381.as_deref(),
+            Some("vp09.00.10.08.01.01.01.01.00")
+        );
+    }
+
+    #[test]
+    fn track_table_uses_clean_codec_and_language_text() {
+        let mut data = b"\x83\x81\x11\x86\x85S_X\nY\x22\xb5\x9c\x41\x2d".to_vec();
+        data.extend([b'a', b'\n']);
+        data.extend([b'b'; 299]);
+        let mut source = Source::new(Cursor::new(data.clone())).unwrap();
+        let mut reader = Reader::new(&mut source);
+        let entry = read(&mut reader, element(&data, 0xae), &mut Outline::default()).unwrap();
+        let mut media = super::super::super::Media::default();
+        media.tracks.push(entry.track);
+        let reply = serde_json::to_value(media.into_info(&mut source).unwrap()).unwrap();
+        let tracks = &reply["parts"][0]["rows"][0];
+        assert_eq!(tracks[1], "S_X�Y");
+        assert_eq!(tracks[3], format!("a�{}…", "b".repeat(298)));
     }
 }

@@ -209,6 +209,7 @@
     }
   },
   "media": {
+    "codecs": "vp9,opus",
     "duration_ms": 408,
     "frame_rate": [
       1000000000,

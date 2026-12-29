@@ -193,6 +193,7 @@
     }
   },
   "media": {
+    "codecs": "vp8,vorbis",
     "duration_ms": 523,
     "frames": 6,
     "frame_rate": [
