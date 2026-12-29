@@ -86,6 +86,20 @@ impl Observed {
         self.note(path, false)?.then_some(())
     }
 
+    fn metadata(&mut self, git: &Path) -> Option<()> {
+        super::super::inner_links::observe_unlinked(git, |path, facts| {
+            // The admin directory itself is already stamped before its records.
+            if path != git {
+                self.paths.push(Stamp {
+                    path: path.into(),
+                    directory: true,
+                    facts,
+                });
+            }
+        })
+        .ok()
+    }
+
     // Record both ends before judging the project. Be conservative about
     // spelling so a cached layout cannot depend on an unstamped alias.
     pub(super) fn observe(root: &Path, policy: &Policy) -> Option<Self> {
@@ -113,8 +127,6 @@ impl Observed {
         seen.members.push(main.to_owned());
         seen.file(&common.join("HEAD"))?;
         seen.file(&common.join("config"))?;
-        seen.dir(&common.join("objects"))?;
-        seen.note(&common.join("objects/info"), true)?;
         for name in ["commondir", "config.worktree", "objects/info/alternates"] {
             if present(&common.join(name)).ok()? {
                 return None;
@@ -154,6 +166,9 @@ impl Observed {
                 {
                     return None;
                 }
+                if !policy.in_area(side) {
+                    seen.metadata(&admin)?;
+                }
                 seen.members.push(side.to_owned());
             }
         }
@@ -161,10 +176,10 @@ impl Observed {
             return None;
         }
         if seen.members.iter().any(|path| !policy.in_area(path)) {
-            // Changes to entries under these levels can redirect Git.
-            for name in ["objects/pack", "refs"] {
-                seen.note(&common.join(name), true)?;
-            }
+            seen.metadata(&common)?;
+        } else {
+            seen.dir(&common.join("objects"))?;
+            seen.note(&common.join("objects/info"), true)?;
         }
         Some(seen)
     }

@@ -255,7 +255,7 @@ struct IdEntry {
     path: ChangedPath,
     used: u64,
     folder: bool,
-    untracked_folder: bool,
+    disk_folder: bool,
 }
 
 impl IdTable {
@@ -277,7 +277,7 @@ impl IdTable {
     fn folder(&mut self, id: &str) -> Option<(ChangedPath, bool)> {
         self.refresh(id)
             .filter(|entry| entry.folder)
-            .map(|entry| (entry.path.clone(), entry.untracked_folder))
+            .map(|entry| (entry.path.clone(), entry.disk_folder))
     }
 
     pub(super) fn named_file(&mut self, id: &str) -> Option<ListedFile> {
@@ -292,12 +292,12 @@ impl IdTable {
         &mut self,
         path: ChangedPath,
         folder: bool,
-        untracked_folder: bool,
+        disk_folder: bool,
     ) -> Option<String> {
         let key = path.key(folder);
         if let Some(id) = self.paths.get(&key).cloned() {
             if let Some(entry) = self.refresh(&id) {
-                entry.untracked_folder = untracked_folder;
+                entry.disk_folder = disk_folder;
                 // An independently issued file id may also use the ordinary
                 // checkout spelling. Opening an alias cannot grant that route.
                 if entry.path.spelling.is_some() {
@@ -322,7 +322,7 @@ impl IdTable {
                 path,
                 used: self.sequence,
                 folder,
-                untracked_folder,
+                disk_folder,
             },
         );
         self.paths.insert(key, id.clone());

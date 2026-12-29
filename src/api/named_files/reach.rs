@@ -200,7 +200,15 @@ impl PaneReach {
         };
         self.canonical.get_or_init(|| match self.live_folder() {
             Some(path) => visit(path, None),
-            None => fallback(self.cwd.as_deref()?),
+            // Keep the remembered location for the closed-folder
+            // description. Only a successful live probe calls visit.
+            None => self.cwd.as_deref().and_then(|cwd| {
+                if policy.in_area(cwd) {
+                    fallback(cwd)
+                } else {
+                    Some(cwd.to_owned())
+                }
+            }),
         });
         for pane in &self.family {
             pane.live.get_or_init(|| {

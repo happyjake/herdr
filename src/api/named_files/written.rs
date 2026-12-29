@@ -79,10 +79,58 @@ struct State {
     session: Option<Session>,
     hint_pending: bool,
     records: records::Records,
-    held: Option<Arc<Snapshot>>,
+    held: Option<Arc<Reading>>,
     running: Option<u64>,
     finished: Option<Instant>,
     settled: bool,
+}
+
+impl State {
+    fn fresh(&self) -> bool {
+        self.finished.is_some_and(|at| at.elapsed() < INTERVAL)
+    }
+}
+
+// Following the record belongs to the writer. Judging the paths it
+// mentions depends on which pane is asking.
+struct Reading {
+    facts: Arc<records::ReadFacts>,
+    views: Vec<Arc<Snapshot>>,
+}
+
+impl Reading {
+    fn has_view(&self, listing: &Arc<Listing>) -> bool {
+        let policy = listing.policy.get();
+        self.views
+            .iter()
+            .any(|view| view.matches(listing, policy.as_deref()))
+    }
+
+    fn judge(
+        facts: Arc<records::ReadFacts>,
+        previous: Option<&Self>,
+        listing: &Arc<Listing>,
+        audit: &mut Audit,
+        active: impl Fn() -> bool,
+    ) -> (Self, bool) {
+        let next = Snapshot::build(&facts, listing, audit, active);
+        let mut views = Vec::new();
+        if let Some(held) = previous.filter(|held| Arc::ptr_eq(&held.facts, &facts)) {
+            // Keep other readers' judgments only for this same record read.
+            views.extend(
+                held.views
+                    .iter()
+                    .filter(|view| {
+                        view.config.strong_count() > 0 && !view.config.ptr_eq(&next.config)
+                    })
+                    .cloned(),
+            );
+        }
+        let same = previous.and_then(|held| held.views.iter().find(|view| view.equivalent(&next)));
+        let changed = same.is_none();
+        views.push(same.cloned().unwrap_or_else(|| Arc::new(next)));
+        (Self { facts, views }, changed)
+    }
 }
 
 struct ReadCompletion<'a> {
@@ -179,9 +227,11 @@ impl PaneWritten {
     fn kick(owner: &Arc<PaneFiles>, listing: &Arc<Listing>) {
         let pane = &owner.written;
         let mut state = pane.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state
-            .finished
-            .is_some_and(|finished| finished.elapsed() < INTERVAL)
+        if state.fresh()
+            && state
+                .held
+                .as_ref()
+                .is_none_or(|held| held.has_view(listing))
         {
             return;
         }
@@ -213,10 +263,10 @@ impl PaneWritten {
 
     fn run(owner: Arc<PaneFiles>, mut listing: Option<Arc<Listing>>, generation: u64) {
         let pane = &owner.written;
-        let _completion = ReadCompletion {
+        let mut completion = ReadCompletion {
             owner: &owner,
             generation,
-            reading: listing.is_some(),
+            reading: false,
         };
         let active =
             || !owner.is_retired() && pane.generation.load(Ordering::Acquire) == generation;
@@ -265,25 +315,42 @@ impl PaneWritten {
             state.hint_pending = false;
             if let Some((listing, session)) = read {
                 let previous = state.held.clone();
+                let cached = previous
+                    .as_ref()
+                    .filter(|_| state.fresh())
+                    .map(|held| held.facts.clone());
                 drop(state);
                 let mut audit = Audit::new(home);
                 let start = Instant::now();
-                let held = match records.read(&session, home, &mut audit, active) {
-                    Ok(Some(facts)) if active() => Some(Arc::new(Snapshot::build(
-                        facts, &listing, &mut audit, active,
-                    ))),
-                    Err(_) => {
-                        records = records::Records::default();
-                        None
+                let facts = if let Some(facts) = cached {
+                    Some(facts)
+                } else {
+                    completion.reading = true;
+                    match records.read(&session, home, &mut audit, active) {
+                        Ok(Some(facts)) if active() => Some(Arc::new(facts)),
+                        Err(_) => {
+                            records = records::Records::default();
+                            None
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
-                audit.finish(start);
-                let changed = match (&previous, &held) {
-                    (Some(previous), Some(next)) => !previous.equivalent(next),
-                    (None, None) => false,
-                    _ => true,
+                let (held, changed) = match facts {
+                    Some(facts) => {
+                        let (reading, changed) = Reading::judge(
+                            facts,
+                            previous.as_deref(),
+                            &listing,
+                            &mut audit,
+                            active,
+                        );
+                        (Some(Arc::new(reading)), changed)
+                    }
+                    None => (None, previous.is_some()),
                 };
+                if completion.reading {
+                    audit.finish(start);
+                }
                 result = Some((held, changed));
                 // Accept the read only after checking the latest report again.
                 continue;
@@ -291,10 +358,10 @@ impl PaneWritten {
             state.records = records;
             if let Some((held, changed)) = result {
                 state.settled = true;
+                let old = std::mem::replace(&mut state.held, held);
+                drop(state);
+                drop(old);
                 if changed {
-                    let old = std::mem::replace(&mut state.held, held);
-                    drop(state);
-                    drop(old);
                     let watchers = pane
                         .outside_watchers
                         .lock()
@@ -315,7 +382,11 @@ impl PaneWritten {
             .unwrap_or_else(PoisonError::into_inner)
             .held
             .as_ref()
-            .is_some_and(|snapshot| snapshot.paths.contains(path))
+            .is_some_and(|held| {
+                held.views
+                    .iter()
+                    .any(|snapshot| snapshot.paths.contains(path))
+            })
     }
 
     pub(super) fn open(&self, id: &str) -> Option<ListedFile> {
@@ -351,6 +422,11 @@ impl PaneWritten {
 }
 
 impl Snapshot {
+    fn matches(&self, listing: &Arc<Listing>, policy: Option<&PolicySnapshot>) -> bool {
+        self.config.ptr_eq(&Arc::downgrade(listing))
+            && self.policy_generation() == policy.map(|snapshot| snapshot.generation)
+    }
+
     fn equivalent(&self, other: &Self) -> bool {
         self.config.ptr_eq(&other.config)
             && self.policy_generation() == other.policy_generation()
@@ -365,7 +441,7 @@ impl Snapshot {
     }
 
     fn build(
-        facts: records::ReadFacts,
+        facts: &records::ReadFacts,
         listing: &Arc<Listing>,
         audit: &mut Audit,
         active: impl Fn() -> bool,
@@ -376,7 +452,7 @@ impl Snapshot {
         let mut outside = HashMap::<PathBuf, Outside>::new();
         let mut repos = HashMap::<PathBuf, WrittenRepo>::new();
         let mut walk = policy.map(Walk::new);
-        for (index, (path, fact)) in facts.writes.into_iter().enumerate() {
+        for (index, (path, fact)) in facts.writes.iter().enumerate() {
             if !active() {
                 break;
             }
@@ -385,7 +461,7 @@ impl Snapshot {
                 continue;
             };
             audit.inspect();
-            let Ok(judged) = policy.judge_listing(&path) else {
+            let Ok(judged) = policy.judge_listing(path) else {
                 continue;
             };
             // A missing written path can still name a change in its checkout.
@@ -393,7 +469,7 @@ impl Snapshot {
             let place = if let Some(file) = &judged {
                 file.canonical.as_path()
             } else if path.components().any(|part| part == Component::ParentDir) {
-                let Some(canonical) = policy.canonical_missing_file(&path) else {
+                let Some(canonical) = policy.canonical_missing_file(path) else {
                     continue;
                 };
                 missing = canonical;
@@ -436,7 +512,7 @@ impl Snapshot {
                         size: file.facts.size,
                         file: ListedFile {
                             canonical: file.canonical,
-                            spelling: path,
+                            spelling: path.clone(),
                         },
                     });
             }
@@ -446,7 +522,7 @@ impl Snapshot {
         let mut outside: Vec<_> = outside.into_values().collect();
         sort_outside(&mut outside);
         Self {
-            records: facts.paths.into_iter().collect(),
+            records: facts.paths.iter().cloned().collect(),
             paths,
             repos,
             outside,
@@ -527,13 +603,8 @@ impl Family {
     }
 
     pub(super) fn view(&self, listing: &Arc<Listing>) -> View {
-        let config = Arc::downgrade(listing);
         let policy = listing.policy.get();
-        self.snapshot(|held| {
-            held.config.ptr_eq(&config)
-                && held.policy.as_ref().map(|snap| snap.generation)
-                    == policy.as_ref().map(|snap| snap.generation)
-        })
+        self.snapshot(|held| held.matches(listing, policy.as_deref()))
     }
 
     pub(super) fn view_for_policy(&self, policy: &Policy) -> View {
@@ -558,9 +629,13 @@ impl Family {
             if !state.settled && state.session.is_some() {
                 view.reading = true;
             }
-            view.found |= state.held.is_some();
-            if let Some(held) = state.held.as_ref().filter(|held| valid(held)) {
-                view.held.push((owner.clone(), held.clone()));
+            if let Some(held) = &state.held {
+                if let Some(snapshot) = held.views.iter().find(|snapshot| valid(snapshot)) {
+                    view.held.push((owner.clone(), snapshot.clone()));
+                } else {
+                    view.reading = true;
+                    view.pending_records.push(held.facts.clone());
+                }
             }
         }
         view
@@ -571,14 +646,14 @@ impl Family {
 pub(super) struct View {
     held: Vec<(Weak<PaneFiles>, Arc<Snapshot>)>,
     reading: bool,
-    found: bool,
+    pending_records: Vec<Arc<records::ReadFacts>>,
 }
 
 impl View {
     pub(super) fn status(&self) -> Option<WrittenState> {
         cfg!(unix).then_some(if self.reading {
             WrittenState::Reading
-        } else if self.found {
+        } else if !self.held.is_empty() {
             WrittenState::Ready
         } else {
             WrittenState::None
@@ -593,6 +668,10 @@ impl View {
         self.held
             .iter()
             .any(|(_, held)| held.records.contains(path))
+            || self
+                .pending_records
+                .iter()
+                .any(|facts| facts.paths.iter().any(|record| record == path))
     }
 
     pub(super) fn count(&self, root: &Path, paths: &[PathBuf]) -> usize {

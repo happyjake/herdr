@@ -157,10 +157,7 @@ impl PaneFiles {
         changed: Option<&HashMap<u64, Option<PathBuf>>>,
     ) -> Option<bool> {
         let table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        if table.by_id.is_empty() {
-            return Some(false);
-        }
-        if written.status() == Some(WrittenState::Reading) {
+        if !table.scanned || written.status() == Some(WrittenState::Reading) {
             return None;
         }
         let mut unknown = false;

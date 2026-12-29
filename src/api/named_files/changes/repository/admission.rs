@@ -193,6 +193,7 @@ pub(super) fn check_layout(
     policy: &Policy,
     config: &ExternalConfig,
 ) -> Result<(), Why> {
+    super::inner_links::check(root, dir, common, policy)?;
     if worktree(policy, config, dir)?.is_some_and(|path| path != root) {
         return Err(GitElsewhere);
     }

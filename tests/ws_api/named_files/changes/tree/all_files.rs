@@ -140,3 +140,110 @@ fn all_files_does_not_label_the_unread_tail_of_the_index_untracked() {
     assert_eq!(result["entries"][0]["untracked"], true);
     assert_eq!(result["entries"][2]["untracked"], true);
 }
+
+#[test]
+fn list_refresh_opens_index_leaves_that_are_directories_on_disk() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    let source = checkout(&fixture, "source");
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            source.to_str().unwrap(),
+            "module",
+        ],
+    );
+    let replaced = write(&root, "replaced", "file");
+    let gone = write(&root, "gone", "old");
+    symlink("module", root.join("pointer")).unwrap();
+    commit(&root);
+    fs::remove_file(replaced).unwrap();
+    fs::remove_file(gone).unwrap();
+    write(&root, "replaced/base.txt", "new");
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    write(&nested, "base.txt", "draft");
+    let pane = fixture.pane_at(&root);
+    let result = level(&fixture, json!({"pane_id":pane,"all_files":true}));
+    let find = |name: &str| {
+        result["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{result}"))
+    };
+    for name in ["pointer", "gone"] {
+        let row = find(name);
+        assert_eq!(row["kind"], "file", "{result}");
+        assert!(row.get("untracked").is_none(), "{row}");
+        assert!(file_open(&fixture, &pane, &row["id"])
+            .get("error")
+            .is_some());
+    }
+    assert_eq!(find("nested")["untracked"], true);
+    assert!(find("module").get("untracked").is_none());
+    for name in ["nested", "module", "replaced"] {
+        let row = find(name);
+        assert_eq!(row["kind"], "folder", "{row}");
+        for switch in [false, true] {
+            let child = level(
+                &fixture,
+                json!({"pane_id":pane,"folder_id":row["id"],"all_files":switch}),
+            );
+            assert_eq!(rows(&child, "entries"), ["base.txt"], "{name}: {child}");
+        }
+    }
+}
+
+#[test]
+fn list_refresh_matches_disk_spellings_only_for_absent_index_names() {
+    let _lock = test_lock();
+    let fixture = NamedFileServer::start();
+    let root = checkout(&fixture, "checkout");
+    git(&root, &["config", "core.precomposeunicode", "true"]);
+    for name in ["README.md", "café.md", "Docs/leaf"] {
+        write(&root, name, "content");
+    }
+    commit(&root);
+    let mut expected = vec!["Docs", "README.md", "base.txt", "café.md", "copy"];
+    let mut loose = vec!["copy"];
+    for (tracked, disk) in [
+        ("README.md", "readme.md"),
+        ("café.md", "cafe\u{301}.md"),
+        ("Docs", "docs"),
+    ] {
+        fs::rename(root.join(tracked), root.join("stage")).unwrap();
+        fs::rename(root.join("stage"), root.join(disk)).unwrap();
+        if !root.join(tracked).exists() {
+            if tracked == "Docs" {
+                write(&root, "Docs/leaf", "tracked");
+            } else {
+                write(&root, tracked, "tracked");
+            }
+            expected.push(disk);
+            loose.push(disk);
+        }
+    }
+    fs::hard_link(root.join("base.txt"), root.join("copy")).unwrap();
+    expected.sort_by_key(|name| (!matches!(*name, "Docs" | "docs"), *name));
+    let pane = fixture.pane_at(&root);
+    let result = level(&fixture, json!({"pane_id":pane,"all_files":true}));
+    assert_eq!(rows(&result, "entries"), expected, "{result}");
+    assert_eq!(result["total"], expected.len());
+    assert_eq!(result["hidden"], 0);
+    for row in result["entries"].as_array().unwrap() {
+        assert_eq!(
+            row["untracked"] == true,
+            loose.contains(&row["name"].as_str().unwrap()),
+            "{row}"
+        );
+    }
+}

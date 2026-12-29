@@ -1331,3 +1331,6 @@ fn pane_reach_shared_project_preserves_the_active_worktree() {
     );
     assert_eq!(work(&f, &first, true)["total"], 0);
 }
+
+#[path = "reach/lists.rs"]
+mod lists;

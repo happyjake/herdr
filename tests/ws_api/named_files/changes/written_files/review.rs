@@ -742,3 +742,95 @@ fn written_files_codex_finds_children_in_todays_local_rollout_folder() {
     report_session(&fixture, &pane, "codex", "parent", None, 1);
     assert_eq!(outside_names(&ready(&fixture, &pane, WORK)), ["child.txt"]);
 }
+
+fn scoped_fixture() -> NamedFileServer {
+    NamedFileServer::start_with(
+        unique_test_dir(),
+        "",
+        &[AUDIT, ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1")],
+    )
+}
+
+fn scoped_folder(fixture: &NamedFileServer, name: &str) -> PathBuf {
+    let path = fixture
+        .home
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join(name);
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+#[test]
+fn list_refresh_rejudges_writes_after_a_folder_change_without_reopening_the_record() {
+    let _lock = test_lock();
+    let fixture = scoped_fixture();
+    let first = scoped_folder(&fixture, "first");
+    let second = scoped_folder(&fixture, "second");
+    let pane = fixture.pane_at(&first);
+    let transcript = record(&fixture, "session");
+    let before = first.join("before.txt");
+    let after = second.join("after.txt");
+    fs::write(&before, "first").unwrap();
+    fs::write(&after, "second").unwrap();
+    write_record(
+        &transcript,
+        &(claude_write(&before, "first", 1) + &claude_write(&after, "second", 2)),
+    );
+    report_session(&fixture, &pane, "claude", "session", Some(&transcript), 1);
+    name_file(&fixture, &pane, &transcript);
+    let initial = ready(&fixture, &pane, WORK);
+    assert_eq!(outside_names(&initial), ["before.txt"]);
+    assert_eq!(initial["named"], false, "{initial}");
+    let opens = audit(&fixture).matches("open record worker").count();
+    super::super::checkouts::move_pane(&fixture, &pane, &second);
+    let next = ask(&fixture, &pane, WORK);
+    assert_ne!(next["named"], true, "{next}");
+    let complete = ready(&fixture, &pane, WORK);
+    assert_eq!(complete["named"], false, "{complete}");
+    assert_eq!(outside_names(&complete), ["after.txt"]);
+    assert_eq!(audit(&fixture).matches("open record worker").count(), opens);
+}
+
+#[test]
+fn list_refresh_keeps_distinct_views_of_a_childs_writes() {
+    let _lock = test_lock();
+    let fixture = scoped_fixture();
+    let first = scoped_folder(&fixture, "first");
+    let second = scoped_folder(&fixture, "second");
+    let parent = fixture.pane_at(&first);
+    let by = work::agent(&fixture, &parent);
+    let child = work::started(&by, &parent, &second);
+    by.stop();
+    let transcript = record(&fixture, "session");
+    let a = first.join("first.txt");
+    let b = second.join("second.txt");
+    fs::write(&a, "first").unwrap();
+    fs::write(&b, "second").unwrap();
+    write_record(
+        &transcript,
+        &(claude_write(&a, "first", 1) + &claude_write(&b, "second", 2)),
+    );
+    report_session(&fixture, &child, "claude", "session", Some(&transcript), 1);
+    let one = ready(&fixture, &parent, WORK);
+    assert_eq!(outside_names(&one), ["first.txt"], "{one}");
+    let two = ready(&fixture, &child, WORK);
+    assert_eq!(outside_names(&two), ["second.txt"], "{two}");
+    for pane in [&parent, &child, &parent, &child] {
+        let result = ask(&fixture, pane, WORK);
+        assert_eq!(state(&result), "ready", "{result}");
+        assert_eq!(
+            outside_names(&result),
+            if pane == &parent {
+                ["first.txt"]
+            } else {
+                ["second.txt"]
+            },
+            "{result}"
+        );
+    }
+    assert_eq!(audit(&fixture).matches("open record worker").count(), 1);
+    assert_eq!(audit(&fixture).matches("inspect file worker").count(), 2);
+}

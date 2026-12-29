@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
@@ -577,6 +577,24 @@ impl CheckedDirectory {
             } else {
                 Err(io::ErrorKind::NotADirectory.into())
             }
+        }
+    }
+
+    pub(crate) fn entry_identity(&self, name: &std::ffi::OsStr) -> io::Result<FileIdentity> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let stat = lstat_at(&self.file, &name)?;
+            Ok(FileIdentity {
+                device: i128::from(stat.st_dev) as u64,
+                inode: i128::from(stat.st_ino) as u64,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            Err(io::ErrorKind::Unsupported.into())
         }
     }
 

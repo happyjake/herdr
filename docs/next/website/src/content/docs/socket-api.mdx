@@ -2431,6 +2431,10 @@ A pane with no checkout and no qualifying sections gets
 With `capabilities.named_files.reach: true`, both full and count-only
 replies include `named` when known. It is true if the pane's Named list
 has a file other than a session record, false if it has none.
+The server omits `named` until it has scanned the pane's text for file
+marks at least once since startup. A work poll does not scan the text.
+While session records or their paths are being checked, `named` is
+omitted and even a count-only reply includes `retry_ms: 500`.
 
 A pane outside every checkout also gets `folder: {name, path, closed?}`.
 A blocked checkout of the asking pane excludes this field. A blocked
@@ -2471,6 +2475,8 @@ descendants. A write-tool outcome contributes a path and a timestamp.
 Two background jobs follow local records, including supported sub-agent
 records. They read complete new lines after the first pass and rescan a
 replaced or rewritten record. Each pane keeps up to 4,096 paths.
+The server shares the record read across panes and checks the paths
+separately for each pane's current access.
 
 List replies from `pane.work`, `pane.changes`, and `pane.files` give
 `written: "none"` without a local record, `"reading"` during an initial

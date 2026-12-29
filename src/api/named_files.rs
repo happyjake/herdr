@@ -438,7 +438,7 @@ impl Listing {
             })
         });
         let Some(mut answers) = answers else {
-            return (Vec::new(), Vec::new());
+            return table.publish_marks(Vec::new(), Vec::new(), &new_rows);
         };
         let mut found = found;
         if !roots.is_empty() && !answers.missing.is_empty() && !answers.budget.exhausted() {
@@ -1072,6 +1072,7 @@ impl PaneFiles {
             return (Vec::new(), Vec::new());
         }
         let mut table = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        table.scanned = true;
         let read_at = Instant::now();
         let marks: Vec<_> = found
             .into_iter()
@@ -1245,6 +1246,7 @@ struct IdEntry {
 
 #[derive(Debug, Default)]
 struct IdTable {
+    scanned: bool,
     by_id: HashMap<String, IdEntry>,
     by_path: HashMap<PathBuf, String>,
     oldest_first: VecDeque<String>,

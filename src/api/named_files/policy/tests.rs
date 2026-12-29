@@ -1045,3 +1045,29 @@ async fn a_pem_not_reached_in_time_is_left_out_until_a_later_listing() {
         ["c00.pem", "c02.pem", "c04.pem", "c06.pem", "c08.pem", "c10.pem"]
     );
 }
+
+#[test]
+fn scoped_library_uses_disk_case_beyond_the_home_store() {
+    let dir = TestDir::new();
+    let home = dir.path();
+    let policy = Policy::new(Some(home.to_owned()), [], &[], &[], []);
+    for path in [
+        "library/accounts/login.rb",
+        "library/calendars/month.js",
+        "library/containers/list.php",
+    ] {
+        let file = plant(home.join("app").as_path(), path);
+        assert!(policy.check_absolute(&file).is_ok(), "{path}");
+    }
+    let own = plant(home, "library/accounts/login.rb");
+    assert!(policy.check_absolute(&own).is_err());
+    let copy = plant(home, "src/Library/Sharing/Share.swift");
+    assert!(policy.check_absolute(&copy).is_err());
+    let lower = home.join("src/library/Sharing/Share.swift");
+    if lower.exists() {
+        assert!(policy.check_absolute(&lower).is_err());
+        assert!(policy.is_secret(&lower.canonicalize().unwrap()));
+        let upper = home.join("app/Library/accounts/login.rb");
+        assert!(policy.check_absolute(&upper).is_ok());
+    }
+}

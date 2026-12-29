@@ -8,6 +8,7 @@ use crate::platform::{git_job, named_file};
 use super::super::policy::{Policy, Refusal};
 
 mod admission;
+mod inner_links;
 pub(in crate::api::named_files) use admission::{project, Project, Projects, Why};
 
 const METADATA_LIMIT: u64 = 64 * 1024;
