@@ -202,39 +202,72 @@ fn stitch_recent_pages(
 
 /// A line without its escape sequences.
 pub(crate) fn strip_ansi(text: &str) -> String {
+    let mut stripper = AnsiStripper::default();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\u{1b}' {
-            out.push(character);
-            continue;
-        }
-        match chars.next() {
-            // A control sequence ends at its final byte.
-            Some('[') => {
-                for next in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            // An operating-system command ends at a bell or a string
-            // terminator.
-            Some(']') => {
-                while let Some(next) = chars.next() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    out.extend(text.chars().filter(|&ch| stripper.keep(ch)));
     out
+}
+
+/// Retains escape-sequence state when a stream splits a sequence across reads.
+#[derive(Default)]
+pub(crate) enum AnsiStripper {
+    #[default]
+    Text,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    ControlString {
+        osc: bool,
+        escaped: bool,
+    },
+}
+
+impl AnsiStripper {
+    pub(crate) fn keep(&mut self, ch: char) -> bool {
+        *self = match *self {
+            Self::Text => match ch {
+                '\u{1b}' => Self::Escape,
+                '\u{9b}' => Self::Csi,
+                '\u{9d}' => Self::ControlString {
+                    osc: true,
+                    escaped: false,
+                },
+                '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => Self::ControlString {
+                    osc: false,
+                    escaped: false,
+                },
+                _ => return true,
+            },
+            Self::Escape => match ch {
+                '[' => Self::Csi,
+                ']' => Self::ControlString {
+                    osc: true,
+                    escaped: false,
+                },
+                'P' | 'X' | '^' | '_' => Self::ControlString {
+                    osc: false,
+                    escaped: false,
+                },
+                ' '..='/' => Self::EscapeIntermediate,
+                _ => Self::Text,
+            },
+            Self::EscapeIntermediate if (' '..='/').contains(&ch) => Self::EscapeIntermediate,
+            Self::EscapeIntermediate => Self::Text,
+            Self::Csi if !('@'..='~').contains(&ch) => Self::Csi,
+            Self::Csi => Self::Text,
+            Self::ControlString { osc, escaped } => {
+                if ch == '\u{9c}' || (osc && ch == '\u{7}') || (escaped && ch == '\\') {
+                    Self::Text
+                } else {
+                    Self::ControlString {
+                        osc,
+                        escaped: ch == '\u{1b}',
+                    }
+                }
+            }
+        };
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

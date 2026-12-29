@@ -422,7 +422,7 @@ impl Drop for ReplyReader {
 
 fn ask(call: &Call, prompt: &str) -> Result<(), Failure> {
     let path = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
-    let params = PasswordRequestAskParams {
+    let params: PasswordRequestAskParams = PasswordRequestAskParams {
         prompt: prompt.into(),
         secret: None,
     };
@@ -515,7 +515,7 @@ pub(crate) struct PasswordRequest<'a> {
 pub(crate) fn open_password_request<'a>(
     call: &'a Call,
     path: &Path,
-    params: &PasswordRequestAskParams,
+    params: &PasswordRequestAskParams<impl Serialize>,
 ) -> Result<PasswordRequest<'a>, Failure> {
     let mut reader = open_request(call, path, "password_request.ask", params)?;
     let opened: Opened = reader.reply(call, Failure::Unavailable)?;
@@ -554,8 +554,6 @@ pub(crate) fn open_password_request<'a>(
 impl PasswordRequest<'_> {
     /// Read a complete ending if available. Drop the handle after an end or
     /// error to close the connection.
-    // Reserved for commands that also drive a child process.
-    #[allow(dead_code)]
     pub(crate) fn poll(&mut self) -> Result<Option<RequestEnd>, Failure> {
         if !self.reader.nonblocking {
             self.reader.stream.set_nonblocking(true)?;

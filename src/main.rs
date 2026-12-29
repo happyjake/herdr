@@ -74,6 +74,7 @@ mod thread_spawn;
 mod turn_index;
 mod ui;
 mod update;
+mod web_url;
 mod workspace;
 mod worktree;
 
@@ -718,7 +719,7 @@ fn main() -> io::Result<()> {
         println!("       herdr server reload-config");
         println!("       herdr api <subcommand> ...");
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        println!("       herdr secret <run|save> ...");
+        println!("       herdr secret <run|save|sign-in> ...");
         println!("       herdr file info <path> [--json]");
         println!("       herdr completion <shell>");
         println!("       herdr config <subcommand> ...");
@@ -764,7 +765,10 @@ fn main() -> io::Result<()> {
             ),
             ("herdr machine <subcommand>", "Manage saved SSH machines"),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            ("herdr secret <run|save>", "Request a value from a person"),
+            (
+                "herdr secret <run|save|sign-in>",
+                "Request a value or a sign-in from a person",
+            ),
             (
                 "herdr api <subcommand>",
                 "Inspect socket API metadata and live runtime state",

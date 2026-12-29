@@ -52,15 +52,22 @@ pub(super) mod local {
         PasswordRequestSecretParams, PasswordRequestSignInClaim, PasswordRequestSignInParams,
         SecretKind,
     };
-    use crate::app::actions::safe_web_url;
     use crate::password_request::{
         keep,
         requester::{escape_text, needs_escape},
         Judgment, RequestFacts, Requester,
     };
     use crate::platform::password_request::ProcessIdentity;
+    use crate::web_url::safe_web_url;
     use std::cell::Cell;
     use std::path::{Component, Path};
+
+    pub(crate) const SIGN_IN_WORD_CHARS: usize = 2000;
+    pub(crate) const SIGN_IN_WORD_LINES: usize = 20;
+
+    pub(crate) fn valid_sign_in_word_char(ch: char) -> bool {
+        ch == '\n' || !needs_escape(ch)
+    }
 
     pub(crate) struct Claim {
         asks: &'static str,
@@ -166,9 +173,9 @@ pub(super) mod local {
             let run = PasswordRequestRunParams { path, argv, cwd };
             if !valid_purpose(params.purpose.as_deref())
                 || !valid_run(&run)
-                || words.chars().count() > 2000
-                || words.split('\n').count() > 20
-                || words.chars().any(|ch| ch != '\n' && needs_escape(ch))
+                || words.chars().count() > SIGN_IN_WORD_CHARS
+                || words.split('\n').count() > SIGN_IN_WORD_LINES
+                || !words.chars().all(valid_sign_in_word_char)
             {
                 return None;
             }
@@ -294,7 +301,7 @@ pub(super) mod local {
         }
     }
 
-    fn sign_in_site(link: &str) -> Option<String> {
+    pub(crate) fn sign_in_site(link: &str) -> Option<String> {
         let authority = safe_web_url(link)?
             .strip_prefix("https://")?
             .split(['/', '?', '#'])

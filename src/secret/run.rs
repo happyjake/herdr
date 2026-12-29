@@ -80,7 +80,7 @@ pub(crate) fn run(
     }
 }
 
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STOP_GRACE: Duration = Duration::from_millis(250);
 const STOP_REAP_LIMIT: Duration = Duration::from_secs(1);
 
@@ -144,8 +144,6 @@ impl Process {
 
     /// Send TERM to the process group. Keep polling to escalate to KILL and
     /// reap the leader. Dropping the driver kills an unreaped group immediately.
-    // Reserved for callers that need to cancel a running command.
-    #[allow(dead_code)]
     pub(crate) fn stop(&mut self) {
         if self.status.is_none() && matches!(self.stop, Stop::Running) {
             // Still try KILL after the grace period if TERM was refused.
@@ -170,8 +168,6 @@ impl Process {
     /// Mask the value in output and queue one line for piped stdin. Polling
     /// writes the line and closes stdin. A line for a program that has ended
     /// is dropped and its value is still masked in any remaining output.
-    // Reserved for callers sending an answer to a running command.
-    #[allow(dead_code)]
     pub(crate) fn write_line(&mut self, value: &Password) -> io::Result<()> {
         if !self.line_available || (self.input.is_none() && !self.exited) {
             return Err(io::Error::new(

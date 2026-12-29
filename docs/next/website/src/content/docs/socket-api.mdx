@@ -1414,6 +1414,29 @@ value to the caller.
 
 #### Sign-in requests
 
+Run `herdr secret sign-in` from a local Herdr pane.
+
+```sh
+herdr secret sign-in [--for TEXT] [--code-back] -- PROGRAM [ARG…]
+herdr secret sign-in --for 'publish the build' -- gh auth login --web
+```
+
+The program runs without a terminal and streams its output to the caller.
+Herdr shares the first valid HTTPS link printed on either output stream and
+the surrounding text. Open the link in the connected device's browser and
+complete the sign-in there. Herdr allows 60 seconds for the program to print
+a link and up to 10 minutes for the open request.
+
+Use `--code-back` when the program expects one line of input from the person.
+Herdr sends the code to the program and masks exact copies in subsequent
+output. Otherwise the program inherits redirected input or receives EOF
+when the caller's input is a terminal.
+
+When the program exits on its own, Herdr returns its exit status. A declined,
+expired, or unavailable request stops the program and returns 3. The same
+applies when the program fails to print a link within 60 seconds. Usage errors,
+an older server, and callers the server cannot verify or place return 2.
+
 Check for `pong.capabilities.sign_in_requests: true` before sending a sign-in
 claim with `password_request.ask` on a dedicated local socket. It uses the
 same executable check, pane placement by process ancestry, and held replies

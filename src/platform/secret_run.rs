@@ -172,8 +172,7 @@ pub(crate) enum Input {
     // Available to callers starting a tool with no input from the terminal.
     #[allow(dead_code)]
     Null,
-    // Available to callers sending a line while the tool runs.
-    #[allow(dead_code)]
+    /// Give the program a private input pipe.
     Pipe,
 }
 

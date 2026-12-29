@@ -26,7 +26,9 @@ use crate::platform::password_request::{PasswordDestination, ProcessIdentity};
 use crate::terminal::TerminalId;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use claim::local::Claim;
+pub(crate) use claim::local::{
+    sign_in_site, valid_sign_in_word_char, Claim, SIGN_IN_WORD_CHARS, SIGN_IN_WORD_LINES,
+};
 pub use claim::SecretRequestInfo;
 use grace::Graces;
 pub use grace::PasswordGraceInfo;

@@ -1,5 +1,7 @@
 use super::*;
 
+mod sign_in;
+
 fn launch(fixture: &Fixture, pane: &str, args: &str) {
     let base = &fixture.server().base;
     for file in ["cli.out", "cli.err", "cli.status"] {
@@ -959,23 +961,28 @@ fn closing_the_pane_at_the_second_request_starts_nothing() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
-    let executable = std::env::current_exe().unwrap();
-    let executable = executable.to_str().unwrap().replace('\'', "'\"'\"'");
-    send(
-        &fixture,
-        &pane,
-        &format!(
-            "set +m; '{executable}' --ignored --exact \
-             password_requests::secret_cli::detached_cli_child \
-             </dev/null >detached.log 2>&1 &"
-        ),
-    );
+    launch_detached(&fixture, &pane, THREE);
     let mut ws = fixture.ws();
     answer_first(&fixture, &pane, &mut ws);
     let closed = fixture.local("pane.close", json!({"pane_id": pane}));
     assert_eq!(closed["result"]["type"], "ok", "{closed}");
     run_stopped(&fixture, "the pane was closed");
     assert_eq!(record_entries(&mut ws).len(), 2);
+}
+
+fn launch_detached(fixture: &Fixture, pane: &str, args: &str) {
+    let executable = std::env::current_exe().unwrap();
+    let executable = executable.to_str().unwrap().replace('\'', "'\"'\"'");
+    let args = args.replace('\'', "'\"'\"'");
+    send(
+        fixture,
+        pane,
+        &format!(
+            "set +m; SECRET_TEST_ARGS='{args}' '{executable}' --ignored --exact \
+             password_requests::secret_cli::detached_cli_child \
+             </dev/null >detached.log 2>&1 &"
+        ),
+    );
 }
 
 #[test]
@@ -985,9 +992,10 @@ fn detached_cli_child() {
 
     // Closing the terminal must leave the CLI alive to get the server's reply.
     assert!(unsafe { libc::setsid() } >= 0);
+    let args = std::env::var("SECRET_TEST_ARGS").unwrap();
     let error = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(command(THREE))
+        .arg(command(&args))
         .exec();
     panic!("{error}");
 }
@@ -1274,20 +1282,23 @@ fn run_help_lists_the_program_as_required() {
 }
 
 #[test]
-fn help_explains_both_forms_and_shell_completion_lists_their_options() {
-    assert!(cli(&["--help"]).contains("herdr secret <run|save>"));
+fn secret_help_explains_each_form_and_shell_completion_lists_its_options() {
+    assert!(cli(&["--help"]).contains("herdr secret <run|save|sign-in>"));
     assert!(cli(&["--session", "secret", "--help"]).contains("Usage: herdr [options]"));
     for args in [
         &["secret", "--help"][..],
         &["secret", "run", "--help"],
         &["secret", "save", "--help"],
+        &["secret", "sign-in", "--help"],
     ] {
         let help = cli(args);
         for text in [
             "herdr secret run (--key|--password|--code)",
             "herdr secret save (--key|--password)",
+            "herdr secret sign-in [--for TEXT] [--code-back] -- PROGRAM",
             "herdr secret run --key",
             "herdr secret save --key",
+            "herdr secret sign-in --for",
             "10 minutes per value",
             "1 to 5",
             "never prints the value",
@@ -1312,6 +1323,10 @@ fn help_explains_both_forms_and_shell_completion_lists_their_options() {
         && line.contains("--file")
         && !line.contains("--code")
         && !line.contains("--also")));
+    assert!(completion.lines().any(|line| line.contains("--code-back")
+        && line.contains("--for")
+        && !line.contains("--key")
+        && !line.contains("--file")));
     let zsh = cli(&["completion", "zsh"]);
     for flag in ["key", "password", "code", "for", "also"] {
         assert!(

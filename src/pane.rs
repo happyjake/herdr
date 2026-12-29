@@ -49,6 +49,8 @@ pub(crate) use self::state::{AgentStatusProjection, PaneDeliverySnapshot};
 pub(crate) use self::terminal::strip_ansi;
 #[cfg(test)]
 pub(crate) use self::terminal::test_encode_key_for_app;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use self::terminal::AnsiStripper;
 #[cfg(unix)]
 pub use self::terminal::InputState;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};

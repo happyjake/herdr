@@ -6,6 +6,7 @@ use crate::secret::{
     client::{self, Ask, Failure, Kind, Target},
     run,
     save::{self, Plan, Refusal, SaveError},
+    sign_in,
 };
 
 use super::CommandOutcome;
@@ -14,11 +15,14 @@ pub(super) const RUN_USAGE: &str =
     "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME]… … -- PROGRAM [ARG…]";
 pub(super) const SAVE_USAGE: &str =
     "herdr secret save (--key|--password) NAME [--for TEXT] --file FILE";
+pub(super) const SIGN_IN_USAGE: &str =
+    "herdr secret sign-in [--for TEXT] [--code-back] -- PROGRAM [ARG…]";
 
 pub(super) const HELP: &str = "Examples
   herdr secret run --key API_KEY --for 'service setup' -- setup-tool --check
   herdr secret run --password DB_PASSWORD --also PGPASSWORD -- migrate-tool
   herdr secret save --key API_KEY --for 'local development' --file .env
+  herdr secret sign-in --for 'publish the build' -- gh auth login --web
 
 Place secret immediately after herdr. Run it inside a pane on the local server.
 The person answers on a connected device. Allow 10 minutes per value plus time
@@ -47,13 +51,19 @@ are refused. In Git the file must be ignored and untracked. A changed file
 needs a new answer, with up to three requests in all. The saved value is
 readable by anyone who can read the file.
 
-Status lines go to stderr. Run returns the program's exit code (128 + signal
-number if signalled). Save returns 0 after writing. Herdr uses these exit codes
-on failure.
+Sign-in runs the program without a terminal and shares the first valid HTTPS
+link it prints with the person. Open the link on a connected device to sign in.
+Allow 60 seconds for the link and 10 minutes for the request. Use --code-back
+if the program needs a code pasted into its input. Herdr masks exact copies
+of that code in later output. A refusal or timeout stops the program.
+
+Status lines go to stderr. Run and sign-in return the program's exit code
+(128 + signal number if signalled) when the program ends on its own.
+Save returns 0 after writing. Herdr uses these exit codes on failure.
   2  Wrong use or a refusal before asking.
   3  Not every value was given, or the server could not be asked.
      Values already given are dropped. The program did not start or the file
-     was not written.
+     was not written. For sign-in, the sign-in was stopped.
   4  An answer was given and herdr could not run the program or save the file.
 Herdr's own failure line distinguishes these from a program exiting 2, 3 or 4.";
 
@@ -79,6 +89,11 @@ impl<'a> Request<'a> {
 enum Invocation<'a> {
     Run(Vec<Request<'a>>, &'a [String]),
     Save(Request<'a>, &'a str),
+    SignIn {
+        purpose: Option<&'a str>,
+        code_back: bool,
+        argv: &'a [String],
+    },
 }
 
 fn valid_name(name: &str) -> bool {
@@ -109,7 +124,8 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
     let saving = match args.first().map(String::as_str) {
         Some("run") => false,
         Some("save") => true,
-        _ => return Err("choose run or save"),
+        Some("sign-in") => return parse_sign_in(&args[1..]),
+        _ => return Err("choose run, save or sign-in"),
     };
     let mut args = args[1..].iter();
     let mut requests: Vec<Request<'_>> = Vec::new();
@@ -151,13 +167,9 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
                 if request.purpose.is_some() {
                     return Err("give --for only once per request");
                 }
-                let purpose = attached
-                    .or_else(|| args.next().map(String::as_str))
-                    .ok_or("give text after --for")?;
-                if !(1..=200).contains(&purpose.chars().count()) {
-                    return Err("--for text must be 1 to 200 characters");
-                }
-                request.purpose = Some(purpose);
+                request.purpose = Some(parse_purpose(
+                    attached.or_else(|| args.next().map(String::as_str)),
+                )?);
                 continue;
             }
             "--also" if saving => return Err("--also can only be used with run"),
@@ -206,10 +218,50 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
     Ok(Invocation::Save(request, file))
 }
 
+fn parse_purpose(text: Option<&str>) -> Result<&str, &'static str> {
+    let text = text.ok_or("give text after --for")?;
+    if !(1..=200).contains(&text.chars().count()) {
+        return Err("--for text must be 1 to 200 characters");
+    }
+    Ok(text)
+}
+
+fn parse_sign_in(args: &[String]) -> Result<Invocation<'_>, &'static str> {
+    let mut args = args.iter();
+    let mut purpose = None;
+    let mut code_back = false;
+    while let Some(arg) = args.next() {
+        let (flag, attached) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        match (flag, attached) {
+            ("--", None) if args.len() > 0 => {
+                return Ok(Invocation::SignIn {
+                    purpose,
+                    code_back,
+                    argv: args.as_slice(),
+                });
+            }
+            ("--", None) => return Err("give a program after --"),
+            ("--for", _) if purpose.is_none() => {
+                purpose = Some(parse_purpose(
+                    attached.or_else(|| args.next().map(String::as_str)),
+                )?);
+            }
+            ("--for", _) => return Err("give --for only once per request"),
+            ("--code-back", None) if !code_back => code_back = true,
+            ("--code-back", None) => return Err("give --code-back only once"),
+            _ => return Err("sign-in accepts --for and --code-back before --"),
+        }
+    }
+    Err("give -- followed by a program")
+}
+
 pub(crate) fn usage_error(message: &str) -> i32 {
     say(&format!("herdr: {message}"));
     say(&format!("herdr: usage: {RUN_USAGE}"));
     say(&format!("herdr:        {SAVE_USAGE}"));
+    say(&format!("herdr:        {SIGN_IN_USAGE}"));
     2
 }
 
@@ -260,6 +312,42 @@ fn execute(args: &[String]) -> i32 {
     match invocation {
         Invocation::Run(requests, argv) => run(requests, argv, &cwd),
         Invocation::Save(request, file) => save(request, file, &cwd),
+        Invocation::SignIn {
+            purpose,
+            code_back,
+            argv,
+        } => sign_in(argv, &cwd, purpose, code_back),
+    }
+}
+
+fn sign_in(argv: &[String], cwd: &Path, purpose: Option<&str>, code_back: bool) -> i32 {
+    let program = display(&argv[0]);
+    let path = match run::resolve(argv[0].as_ref(), cwd) {
+        Ok(path) => path,
+        Err(error) => return refuse(&format!("{program} could not be resolved: {error}")),
+    };
+    if path.to_str().is_none() {
+        return refuse("the resolved program path is not UTF-8");
+    }
+    match sign_in::run(&path, argv, cwd, purpose, code_back) {
+        Ok(status) => {
+            say(&format!(
+                "herdr: the sign-in program exited with status {status}"
+            ));
+            status
+        }
+        Err(sign_in::Stopped::NoLink) => {
+            say("herdr: the program printed no link in 60 seconds, so nobody was asked; it was stopped");
+            3
+        }
+        Err(sign_in::Stopped::Request(failure)) => ask_failed(failure, "the sign-in was stopped"),
+        Err(sign_in::Stopped::Start(error)) => refuse(&format!("could not run {program}: {error}")),
+        Err(sign_in::Stopped::Program(error)) => {
+            say(&format!(
+                "herdr: could not continue {program}: {error}; the sign-in was stopped"
+            ));
+            3
+        }
     }
 }
 
@@ -432,6 +520,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sign_in_accepts_a_purpose_and_code_back_before_the_program() {
+        let purpose = "é".repeat(200);
+        let args = words(&[
+            "sign-in",
+            "--code-back",
+            "--for",
+            &purpose,
+            "--",
+            "program",
+            "--key=ARG",
+        ]);
+        let Ok(Invocation::SignIn {
+            purpose: parsed,
+            code_back,
+            argv,
+        }) = parse(&args)
+        else {
+            panic!("valid sign-in options should parse");
+        };
+        assert_eq!(parsed, Some(purpose.as_str()));
+        assert!(code_back);
+        assert_eq!(argv, ["program", "--key=ARG"]);
+        assert!(parse(&words(&["sign-in", "--for=setup", "--", "program"])).is_ok());
+    }
+
+    #[test]
+    fn sign_in_refuses_extra_options_and_requires_a_program() {
+        let long = "é".repeat(201);
+        for args in [
+            &["sign-in"][..],
+            &["sign-in", "program"],
+            &["sign-in", "--"],
+            &["sign-in", "--code-back=true", "--", "program"],
+            &["sign-in", "--code-back", "--code-back", "--", "program"],
+            &["sign-in", "--key", "NAME", "--", "program"],
+            &["sign-in", "--for", "", "--", "program"],
+            &["sign-in", "--for", &long, "--", "program"],
+            &["sign-in", "--for=one", "--for=two", "--", "program"],
+        ] {
+            assert!(parse(&words(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn accepts_five_names_and_counts_purpose_in_characters() {
         let name = format!("_{}", "A".repeat(63));
         let purpose = "é".repeat(200);
@@ -519,7 +651,7 @@ mod tests {
                     )
                 })
                 .collect(),
-            Ok(Invocation::Save(..)) => panic!("{args:?} parsed as save"),
+            Ok(_) => panic!("{args:?} did not parse as run"),
             Err(message) => panic!("{args:?}: {message}"),
         }
     }

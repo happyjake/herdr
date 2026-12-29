@@ -1,16 +1,19 @@
 //! Asks the server for a value and waits for a person to give it.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::schema::{
     PasswordRequestAskParams, PasswordRequestRunParams, PasswordRequestSaveParams,
-    PasswordRequestSecretParams,
+    PasswordRequestSecretParams, PasswordRequestSignInClaim, PasswordRequestSignInParams,
+    SignInKind,
 };
-use crate::askpass::{open_request, request_password, Call};
+use crate::askpass::{
+    open_password_request, open_request, request_password, Call, PasswordRequest,
+};
 use crate::password_request::Password;
 
 pub(crate) use crate::api::schema::SecretKind as Kind;
@@ -41,7 +44,7 @@ pub(crate) enum Target<'a> {
 pub(crate) fn ask(ask: &Ask<'_>) -> Result<Password, Failure> {
     let socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
     let socket = Path::new(&socket);
-    require_capability(socket)?;
+    require_capability(socket, "secret_requests")?;
     let params = ask.params()?;
     let steps = ask
         .step
@@ -60,7 +63,31 @@ pub(crate) fn ask(ask: &Ask<'_>) -> Result<Password, Failure> {
     )
 }
 
-fn require_capability(socket: &Path) -> Result<(), Failure> {
+pub(super) fn sign_in_socket() -> Result<PathBuf, Failure> {
+    let socket = std::env::var_os(crate::api::SOCKET_PATH_ENV_VAR).ok_or(Failure::Unavailable)?;
+    let socket = PathBuf::from(socket);
+    require_capability(&socket, "sign_in_requests")?;
+    Ok(socket)
+}
+
+pub(super) fn open_sign_in<'a>(
+    call: &'a Call,
+    socket: &Path,
+    purpose: Option<&str>,
+    sign_in: PasswordRequestSignInParams,
+) -> Result<PasswordRequest<'a>, Failure> {
+    let params = PasswordRequestAskParams {
+        prompt: String::new(),
+        secret: Some(PasswordRequestSignInClaim {
+            kind: SignInKind::SignIn,
+            purpose: purpose.map(str::to_owned),
+            sign_in,
+        }),
+    };
+    open_password_request(call, socket, &params)
+}
+
+fn require_capability(socket: &Path, capability: &str) -> Result<(), Failure> {
     #[derive(Deserialize)]
     struct Pong {
         #[serde(rename = "type")]
@@ -75,7 +102,7 @@ fn require_capability(socket: &Path) -> Result<(), Failure> {
     if pong.kind != "pong" {
         return Err(Failure::Unavailable);
     }
-    if pong.capabilities["secret_requests"] != true {
+    if pong.capabilities[capability] != true {
         return Err(Failure::OldServer);
     }
     Ok(())
@@ -287,7 +314,7 @@ mod tests {
                 });
 
                 let call = Call::start(None).unwrap();
-                let params = PasswordRequestAskParams {
+                let params: PasswordRequestAskParams = PasswordRequestAskParams {
                     prompt: "fixture".into(),
                     secret: None,
                 };
@@ -334,7 +361,7 @@ mod tests {
                 assert_eq!(std::io::Read::read(&mut stream, &mut [0]).unwrap(), 0);
             });
             let call = Call::start(None).unwrap();
-            let params = PasswordRequestAskParams {
+            let params: PasswordRequestAskParams = PasswordRequestAskParams {
                 prompt: "fixture".into(),
                 secret: None,
             };

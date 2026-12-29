@@ -1528,9 +1528,7 @@ pub(super) fn url_from_link_target(target: crate::ghostty::LinkTarget) -> Option
     }
 }
 
-pub(crate) fn safe_web_url(url: &str) -> Option<&str> {
-    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
-}
+pub(crate) use crate::web_url::safe_web_url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TextCell {
@@ -1567,7 +1565,11 @@ pub(crate) fn word_bounds_at_column(row: &str, col: u16) -> Option<(u16, u16)> {
     let clicked_idx = cell_index_at_column(&cells, col)?;
 
     // Prefer spans that can legally include punctuation or spaces.
-    let span = url_span_at_column(&cells, clicked_idx)
+    let span = url_byte_range(row, byte_index_for_cell(row, clicked_idx))
+        .map(|range| CellSpan {
+            start: row[..range.start].chars().count(),
+            end: row[..range.end].chars().count() - 1,
+        })
         .or_else(|| quoted_path_span_at_column(&cells, clicked_idx))
         .or_else(|| token_span_at_column(&cells, clicked_idx))?;
 
@@ -1581,13 +1583,8 @@ fn url_at_byte(text: &str, clicked_byte: usize) -> Option<&str> {
 }
 
 pub(super) fn url_byte_range(text: &str, clicked_byte: usize) -> Option<std::ops::Range<usize>> {
-    let clicked_idx = text.get(..clicked_byte)?.chars().count();
-    let cells = text_cells(text);
-    let span = url_span_at_column(&cells, clicked_idx)?;
-    let start = byte_index_for_cell(text, span.start);
-    let end = byte_index_after_cell(text, span.end);
-    safe_web_url(text.get(start..end)?)?;
-    Some(start..end)
+    text.get(..clicked_byte)?;
+    crate::web_url::web_url_ranges(text).find(|range| range.contains(&clicked_byte))
 }
 
 fn token_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSpan> {
@@ -1643,75 +1640,6 @@ fn byte_index_for_cell(row: &str, cell_idx: usize) -> usize {
         .unwrap_or(row.len())
 }
 
-fn byte_index_after_cell(row: &str, cell_idx: usize) -> usize {
-    row.char_indices()
-        .nth(cell_idx.saturating_add(1))
-        .map(|(idx, _)| idx)
-        .unwrap_or(row.len())
-}
-
-fn url_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSpan> {
-    let mut start = 0;
-    while start < cells.len() {
-        if starts_with_chars(&cells[start..], "http://")
-            || starts_with_chars(&cells[start..], "https://")
-        {
-            let mut end = start;
-            while end + 1 < cells.len() && !cells[end + 1].ch.is_whitespace() {
-                end += 1;
-            }
-            if clicked_idx >= start && clicked_idx <= end {
-                let span = trim_url_edges(cells, CellSpan { start, end })?;
-                return span.contains(clicked_idx).then_some(span);
-            }
-            start = end + 1;
-        } else {
-            start += 1;
-        }
-    }
-    None
-}
-
-fn trim_url_edges(cells: &[TextCell], span: CellSpan) -> Option<CellSpan> {
-    let start = span.start;
-    let mut end = span.end;
-    while start <= end && should_trim_trailing_url_cell(cells, start, end) {
-        if end == 0 {
-            return None;
-        }
-        end -= 1;
-    }
-    (start <= end).then_some(CellSpan { start, end })
-}
-
-fn should_trim_trailing_url_cell(cells: &[TextCell], start: usize, end: usize) -> bool {
-    match cells[end].ch {
-        '"' | '\'' | '`' | '.' | ',' | ';' | ':' | '!' | '?' => true,
-        ')' => !trailing_url_closer_is_balanced(cells, start, end, '(', ')'),
-        ']' => !trailing_url_closer_is_balanced(cells, start, end, '[', ']'),
-        '}' => !trailing_url_closer_is_balanced(cells, start, end, '{', '}'),
-        _ => false,
-    }
-}
-
-fn trailing_url_closer_is_balanced(
-    cells: &[TextCell],
-    start: usize,
-    end: usize,
-    open: char,
-    close: char,
-) -> bool {
-    let mut balance = 0i32;
-    for cell in &cells[start..end] {
-        if cell.ch == open {
-            balance += 1;
-        } else if cell.ch == close {
-            balance -= 1;
-        }
-    }
-    balance > 0
-}
-
 fn quoted_path_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSpan> {
     let clicked = cells.get(clicked_idx)?.ch;
     if clicked == '"' || clicked == '\'' || clicked == '`' {
@@ -1752,13 +1680,6 @@ fn is_escaped(cells: &[TextCell], idx: usize) -> bool {
         cursor -= 1;
     }
     slashes % 2 == 1
-}
-
-fn starts_with_chars(cells: &[TextCell], prefix: &str) -> bool {
-    prefix
-        .chars()
-        .enumerate()
-        .all(|(idx, expected)| cells.get(idx).is_some_and(|cell| cell.ch == expected))
 }
 
 fn is_word_separator(ch: char) -> bool {

@@ -74,10 +74,20 @@ pub(super) fn command() -> Command {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn secret_command() -> Command {
-    use super::secret::{HELP, RUN_USAGE, SAVE_USAGE};
+    use super::secret::{HELP, RUN_USAGE, SAVE_USAGE, SIGN_IN_USAGE};
 
-    let run_usage = format!("{RUN_USAGE}\n       {SAVE_USAGE}");
-    let save_usage = format!("{SAVE_USAGE}\n       {RUN_USAGE}");
+    let run_usage = format!("{RUN_USAGE}\n       {SAVE_USAGE}\n       {SIGN_IN_USAGE}");
+    let save_usage = format!("{SAVE_USAGE}\n       {RUN_USAGE}\n       {SIGN_IN_USAGE}");
+    let sign_in_usage = format!("{SIGN_IN_USAGE}\n       {RUN_USAGE}\n       {SAVE_USAGE}");
+    let program = || {
+        Arg::new("program")
+            .value_name("PROGRAM")
+            .help("Program followed by its arguments")
+            .value_hint(ValueHint::CommandName)
+            .num_args(1..)
+            .required(true)
+            .last(true)
+    };
     let form = |name, about, usage: String, action: ArgAction| {
         Command::new(name)
             .about(about)
@@ -100,7 +110,7 @@ fn secret_command() -> Command {
             )
     };
     Command::new("secret")
-        .about("Request a value from a person for a command or settings file")
+        .about("Request a value or a sign-in from a person")
         .override_usage(run_usage.clone())
         .after_long_help(HELP)
         .subcommand(
@@ -120,15 +130,7 @@ fn secret_command() -> Command {
                     .action(ArgAction::Append)
                     .help("Set another environment variable to the preceding request's value"),
             )
-            .arg(
-                Arg::new("program")
-                    .value_name("PROGRAM")
-                    .help("Program followed by its arguments")
-                    .value_hint(ValueHint::CommandName)
-                    .num_args(1..)
-                    .required(true)
-                    .last(true),
-            ),
+            .arg(program()),
         )
         .subcommand(
             form(
@@ -142,6 +144,15 @@ fn secret_command() -> Command {
                     .required(true)
                     .help("Settings file to write"),
             ),
+        )
+        .subcommand(
+            Command::new("sign-in")
+                .about("Share a program's sign-in link with a connected device")
+                .override_usage(sign_in_usage)
+                .after_long_help(HELP)
+                .arg(option("for", "TEXT").help("Describe the sign-in request"))
+                .arg(flag("code-back").help("Let the person send a code to the program's input"))
+                .arg(program()),
         )
 }
 
