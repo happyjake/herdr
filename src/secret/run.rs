@@ -158,6 +158,23 @@ impl Process {
         self.exited
     }
 
+    /// Check the leader again before taking an action that requires it alive.
+    pub(super) fn leader_exited(&self) -> io::Result<bool> {
+        if self.has_exited() {
+            Ok(true)
+        } else {
+            self.session.exited()
+        }
+    }
+
+    pub(super) fn pending_stop_signal(&self) -> Option<i32> {
+        self.session.pending_stop_signal()
+    }
+
+    pub(super) fn stderr_needs_newline(&self) -> bool {
+        !self.streams[1].ends_with_newline
+    }
+
     /// Mask this value in both streams from their next unread byte.
     pub(crate) fn add_mask(&mut self, value: &Password) {
         for stream in &mut self.streams {
@@ -230,7 +247,26 @@ impl Process {
     pub(crate) fn poll(
         &mut self,
         timeout: Duration,
+        watch: impl FnMut(Output, &[u8]),
+    ) -> io::Result<Option<i32>> {
+        self.poll_inner(timeout, watch, true)
+    }
+
+    /// Leave the stop signal pending so the caller can close its request and
+    /// stop the whole group before reaping the leader.
+    pub(super) fn poll_cancellable(
+        &mut self,
+        timeout: Duration,
+        watch: impl FnMut(Output, &[u8]),
+    ) -> io::Result<Option<i32>> {
+        self.poll_inner(timeout, watch, false)
+    }
+
+    fn poll_inner(
+        &mut self,
+        timeout: Duration,
         mut watch: impl FnMut(Output, &[u8]),
+        forward_signals: bool,
     ) -> io::Result<Option<i32>> {
         if self.status.is_some() {
             return Ok(self.status);
@@ -238,7 +274,11 @@ impl Process {
         if let Stop::Failed(error) = &self.stop {
             return Err(stop_error(error));
         }
-        self.session.forward_signals();
+        if forward_signals {
+            self.session.forward_signals();
+        } else if matches!(self.stop, Stop::Running) && self.pending_stop_signal().is_some() {
+            return Ok(None);
+        }
         let mut timeout = timeout.min(POLL_INTERVAL);
         if let Stop::Terminating(deadline) = self.stop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -272,6 +312,9 @@ impl Process {
         }
         if matches!(self.stop, Stop::Running) {
             if self.exited && self.streams.iter().all(Stream::is_done) {
+                if !forward_signals && self.pending_stop_signal().is_some() {
+                    return Ok(None);
+                }
                 self.status = Some(self.session.wait()?);
                 return Ok(self.status);
             }
@@ -404,6 +447,7 @@ struct Stream {
     mask: Mask,
     output: Vec<u8>,
     written: usize,
+    ends_with_newline: bool,
 }
 
 impl Stream {
@@ -413,6 +457,7 @@ impl Stream {
             mask,
             output: Vec::new(),
             written: 0,
+            ends_with_newline: true,
         }
     }
 
@@ -453,6 +498,7 @@ impl Stream {
         match result {
             Ok(count) if count > 0 => {
                 self.written += count;
+                self.ends_with_newline = self.output[self.written - 1] == b'\n';
                 if self.written == self.output.len() {
                     self.output.clear();
                     self.written = 0;

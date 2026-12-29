@@ -340,6 +340,14 @@ fn sign_in(argv: &[String], cwd: &Path, purpose: Option<&str>, code_back: bool) 
             say("herdr: the program printed no link in 60 seconds, so nobody was asked; it was stopped");
             3
         }
+        Err(sign_in::Stopped::Signal(signal)) => {
+            say("herdr: stopped by a signal; the sign-in was stopped");
+            128 + signal
+        }
+        Err(sign_in::Stopped::ServerEnded) => {
+            say("herdr: the herdr server ended the request; the sign-in was stopped");
+            3
+        }
         Err(sign_in::Stopped::Request(failure)) => ask_failed(failure, "the sign-in was stopped"),
         Err(sign_in::Stopped::Start(error)) => refuse(&format!("could not run {program}: {error}")),
         Err(sign_in::Stopped::Program(error)) => {

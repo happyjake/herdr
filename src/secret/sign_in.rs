@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::PasswordRequestSignInParams;
-use crate::askpass::{Call, RequestEnd};
+use crate::askpass::{say, Call, RequestEnd};
 
 use super::client::{self, Failure};
 use super::run::{Input, Process, POLL_INTERVAL};
@@ -19,6 +19,8 @@ const MAX_SETTLE: Duration = Duration::from_secs(3);
 
 pub(crate) enum Stopped {
     NoLink,
+    Signal(i32),
+    ServerEnded,
     Request(Failure),
     Start(io::Error),
     Program(io::Error),
@@ -56,51 +58,68 @@ pub(crate) fn run(
     let mut request = None;
     let mut stopped = None;
 
-    loop {
-        let polled = process.poll(POLL_INTERVAL, |source, bytes| {
+    let result = loop {
+        let polled = process.poll_cancellable(POLL_INTERVAL, |source, bytes| {
             if let Some(transcript) = &mut transcript {
                 last_output = Instant::now();
                 transcript.push(source, bytes);
             }
         });
+        let signal = process.pending_stop_signal().map(Stopped::Signal);
         match polled {
-            Ok(Some(status)) => return stopped.map_or(Ok(status), Err),
+            Ok(Some(status)) => break stopped.or(signal).map_or(Ok(status), Err),
             Ok(None) => {}
-            Err(error) => return Err(stopped.unwrap_or(Stopped::Program(error))),
+            Err(error) => break Err(stopped.or(signal).unwrap_or(Stopped::Program(error))),
         }
-        if process.has_exited() {
+        if stopped.is_some() {
+            continue;
+        }
+        let outcome = if signal.is_some() {
+            signal
+        } else if process.has_exited() {
             // Release the held request as soon as the leader exits, even
             // when there is still output to forward from its pipes.
             request = None;
             transcript = None;
             continue;
-        }
-
-        let outcome = if let Some(capture) = &transcript {
+        } else if let Some(capture) = &transcript {
             let now = Instant::now();
-            if capture.has_link() {
+            let claim = if capture.has_link() {
                 let found = *first_link.get_or_insert(now);
-                if now.duration_since(last_output) < QUIET && now.duration_since(found) < MAX_SETTLE
-                {
+                if !ready_to_open(now, last_output, found) {
                     continue;
                 }
                 let Some((link, words)) = capture.request_text() else {
                     continue;
                 };
+                Some(PasswordRequestSignInParams {
+                    path: path_text.to_owned(),
+                    argv: argv.to_vec(),
+                    cwd: cwd_text.to_owned(),
+                    link: link.to_owned(),
+                    words,
+                    code_back,
+                })
+            } else {
+                first_link = None;
+                if now < link_deadline {
+                    continue;
+                }
+                None
+            };
+            // The output poll can finish after the tool has exited. Sample
+            // again before asking or stopping it for a missing link.
+            match process.leader_exited() {
+                Ok(true) => {
+                    transcript = None;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => break Err(Stopped::Program(error)),
+            }
+            if let Some(sign_in) = claim {
                 let opened = Call::start(None).map_err(Failure::from).and_then(|new| {
-                    client::open_sign_in(
-                        call.get_or_init(|| new),
-                        &socket,
-                        purpose,
-                        PasswordRequestSignInParams {
-                            path: path_text.to_owned(),
-                            argv: argv.to_vec(),
-                            cwd: cwd_text.to_owned(),
-                            link: link.to_owned(),
-                            words,
-                            code_back,
-                        },
-                    )
+                    client::open_sign_in(call.get_or_init(|| new), &socket, purpose, sign_in)
                 });
                 transcript = None;
                 match opened {
@@ -111,8 +130,7 @@ pub(crate) fn run(
                     Err(failure) => Some(Stopped::Request(failure)),
                 }
             } else {
-                first_link = None;
-                (now >= link_deadline).then_some(Stopped::NoLink)
+                Some(Stopped::NoLink)
             }
         } else if let Some(held) = &mut request {
             match held.poll() {
@@ -126,9 +144,8 @@ pub(crate) fn run(
                         RequestEnd::Declined => Some(Stopped::Request(Failure::Declined)),
                         RequestEnd::Expired => Some(Stopped::Request(Failure::Expired)),
                         RequestEnd::PaneClosed => Some(Stopped::Request(Failure::PaneClosed)),
-                        RequestEnd::ServerEnded | RequestEnd::Answered(_) => {
-                            Some(Stopped::Request(Failure::Unavailable))
-                        }
+                        RequestEnd::ServerEnded => Some(Stopped::ServerEnded),
+                        RequestEnd::Answered(_) => Some(Stopped::Request(Failure::Unavailable)),
                     }
                 }
                 Err(failure) => Some(Stopped::Request(failure)),
@@ -136,13 +153,27 @@ pub(crate) fn run(
         } else {
             None
         };
-        if let Some(reason) = outcome {
+        if let Some(reason) = process
+            .pending_stop_signal()
+            .map(Stopped::Signal)
+            .or(outcome)
+        {
             stopped = Some(reason);
             request = None;
             transcript = None;
             process.stop();
         }
+    };
+    let needs_newline = process.stderr_needs_newline();
+    drop(process);
+    if needs_newline {
+        say("");
     }
+    result
+}
+
+fn ready_to_open(now: Instant, last_output: Instant, link_first_seen: Instant) -> bool {
+    now.duration_since(last_output) >= QUIET || now.duration_since(link_first_seen) >= MAX_SETTLE
 }
 
 fn link_timeout() -> Duration {
@@ -155,4 +186,41 @@ fn link_timeout() -> Duration {
         }
     }
     LINK_TIMEOUT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_settlement_waits_for_one_full_second_of_quiet() {
+        let link = Instant::now();
+        let last_output = link + Duration::from_millis(500);
+        assert!(!ready_to_open(
+            last_output + Duration::from_millis(999),
+            last_output,
+            link,
+        ));
+        assert!(ready_to_open(
+            last_output + Duration::from_secs(1),
+            last_output,
+            link,
+        ));
+    }
+
+    #[test]
+    fn sign_in_settlement_opens_at_three_seconds_during_output() {
+        let link = Instant::now();
+        let last_output = link + Duration::from_millis(2900);
+        assert!(!ready_to_open(
+            link + Duration::from_millis(2999),
+            last_output,
+            link
+        ));
+        assert!(ready_to_open(
+            link + Duration::from_secs(3),
+            last_output,
+            link
+        ));
+    }
 }

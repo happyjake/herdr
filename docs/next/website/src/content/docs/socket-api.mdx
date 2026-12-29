@@ -1423,9 +1423,10 @@ herdr secret sign-in --for 'publish the build' -- gh auth login --web
 
 The program runs without a terminal and streams its output to the caller.
 Herdr shares the first valid HTTPS link printed on either output stream and
-the surrounding text. Open the link in the connected device's browser and
-complete the sign-in there. Herdr allows 60 seconds for the program to print
-a link and up to 10 minutes for the open request.
+the surrounding text. When both streams produce output at once, Herdr uses
+the order in which it reads them. Open the link in the connected device's
+browser and complete the sign-in there. Herdr allows 60 seconds for the program
+to print a link and up to 10 minutes for the open request.
 
 Use `--code-back` when the program expects one line of input from the person.
 Herdr sends the code to the program and masks exact copies in subsequent

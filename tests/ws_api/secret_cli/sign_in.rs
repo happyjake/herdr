@@ -122,7 +122,7 @@ fn sign_in_sends_a_code_once_and_masks_later_output() {
                 IFS= read -r code && [ "$code" = "fixture-code" ] || exit 92
                 if IFS= read -r extra; then exit 93; fi
                 printf 'stdout=%s-' "${{code%-*}}"
-                printf 'stderr=%s\n' "$code" >&2
+                printf 'stderr=%s' "$code" >&2
                 {WAIT_FOR_RELEASE}
                 printf '%s\n' "${{code##*-}}"
                 exit 17
@@ -230,7 +230,7 @@ fn sign_in_returns_the_tool_status_when_it_exits_before_printing_a_link() {
         r#"
             IFS= read -r input || exit 94
             printf 'got %s\n' "$input"
-            printf 'sign-in is unavailable\n' >&2
+            printf 'sign-in is unavailable' >&2
             exit 27
         "#,
     );
@@ -302,11 +302,7 @@ fn sign_in_decline_stops_even_a_child_that_ignores_term() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
-    let socket = fixture.server().base.join("descendant.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let test = std::env::current_exe().unwrap();
-    let test = test.to_str().unwrap().replace('\'', "'\"'\"'");
+    let (listener, start_descendant) = stubborn_descendant(&fixture);
     let _tool = run_tool(
         &fixture,
         &pane,
@@ -314,19 +310,13 @@ fn sign_in_decline_stops_even_a_child_that_ignores_term() {
         &format!(
             r#"
                 trap 'exit 0' TERM
-                (trap '' TERM; SIGN_IN_DESCENDANT=descendant.sock exec '{test}' --ignored --exact +                 password_requests::secret_cli::sign_in::hold_sign_in_descendant) >/dev/null 2>&1 &
+                {start_descendant}
                 printf 'https://example.com/\n'
                 {WAIT_FOR_RELEASE}
             "#
         ),
     );
-    let mut descendant = wait_for(ASK_TIMEOUT, || match listener.accept() {
-        Ok((stream, _)) => Some(stream),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
-        Err(err) => panic!("{err}"),
-    });
-    descendant.set_nonblocking(false).unwrap();
-    descendant.set_read_timeout(Some(ASK_TIMEOUT)).unwrap();
+    let mut descendant = accept_descendant(&listener);
     let opened = request(&fixture, &pane, "example.com");
     let mut ws = fixture.ws();
     let reply = ws.request(&call(
@@ -345,6 +335,30 @@ fn sign_in_decline_stops_even_a_child_that_ignores_term() {
     assert_eq!(record[0]["outcome"], "declined");
 }
 
+fn stubborn_descendant(fixture: &Fixture) -> (UnixListener, String) {
+    let socket = fixture.server().base.join("descendant.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let test = std::env::current_exe().unwrap();
+    let test = test.to_str().unwrap().replace('\'', "'\"'\"'");
+    let command = format!(
+        "(trap '' INT TERM HUP; SIGN_IN_DESCENDANT=descendant.sock exec '{test}' --ignored --exact \
+         password_requests::secret_cli::sign_in::hold_sign_in_descendant) >/dev/null 2>&1 &"
+    );
+    (listener, command)
+}
+
+fn accept_descendant(listener: &UnixListener) -> UnixStream {
+    let stream = wait_for(ASK_TIMEOUT, || match listener.accept() {
+        Ok((stream, _)) => Some(stream),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+        Err(err) => panic!("{err}"),
+    });
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(ASK_TIMEOUT)).unwrap();
+    stream
+}
+
 #[test]
 #[ignore = "run with the sign-in tool as parent"]
 fn hold_sign_in_descendant() {
@@ -357,35 +371,89 @@ fn hold_sign_in_descendant() {
 }
 
 #[test]
-fn sign_in_forwards_a_stop_signal_and_ends_the_request() {
+fn sign_in_stops_a_leader_and_its_descendant_and_ends_the_request() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
     let pane = fixture.pane();
+    let (listener, start_descendant) = stubborn_descendant(&fixture);
     let _tool = run_tool(
         &fixture,
         &pane,
         "",
         &format!(
             r#"
-                trap 'printf "stopped\n"; exit 31' TERM
+                trap 'printf "stopped\n"; printf "ending" >&2; exit 31' TERM
+                {start_descendant}
                 printf 'https://example.com/\n'
-                {WAIT_FOR_RELEASE}
+                wait "$!"
             "#
         ),
     );
+    let mut descendant = accept_descendant(&listener);
     let opened = request(&fixture, &pane, "example.com");
-    let pid = read(&fixture, "cli.pid")
+    signal_cli(&fixture, libc::SIGHUP);
+    finished(
+        &fixture,
+        128 + libc::SIGHUP,
+        "https://example.com/\nstopped\n",
+        "ending\nherdr: stopped by a signal; the sign-in was stopped\n",
+    );
+    assert_eq!(descendant.read(&mut [0]).expect("descendant survived"), 0);
+    assert_canceled_request(&fixture, &pane, &opened);
+}
+
+#[test]
+fn sign_in_cancels_on_each_stop_signal_even_when_the_tool_ignores_it() {
+    let _lock = test_lock();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let fixture = Fixture::start(&[]);
+        let pane = fixture.pane();
+        let _tool = run_tool(
+            &fixture,
+            &pane,
+            "",
+            &format!(
+                r#"
+                    trap '' INT TERM HUP
+                    printf 'https://example.com/\n'
+                    {WAIT_FOR_RELEASE}
+                "#
+            ),
+        );
+        let opened = request(&fixture, &pane, "example.com");
+        signal_cli(&fixture, signal);
+        finished(
+            &fixture,
+            128 + signal,
+            "https://example.com/\n",
+            "herdr: stopped by a signal; the sign-in was stopped\n",
+        );
+        let tool = read(&fixture, "tool.pid")
+            .trim()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        assert!(tool > 1);
+        // Herdr should have reaped this exact leader before returning.
+        assert_eq!(unsafe { libc::kill(tool, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert_canceled_request(&fixture, &pane, &opened);
+    }
+}
+
+fn signal_cli(fixture: &Fixture, signal: libc::c_int) {
+    let pid = read(fixture, "cli.pid")
         .trim()
         .parse::<libc::pid_t>()
         .unwrap();
     assert!(pid > 1);
     // The tool just reported the PID of its Herdr parent.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    assert_eq!(exit_code(&fixture), 31, "{}", read(&fixture, "cli.err"));
-    assert_eq!(read(&fixture, "cli.out"), "https://example.com/\nstopped\n");
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+fn assert_canceled_request(fixture: &Fixture, pane: &str, opened: &Value) {
     wait_for(ASK_TIMEOUT, || {
         fixture
-            .get(&pane)
+            .get(pane)
             .get("password_requests")
             .is_none()
             .then_some(())
@@ -401,7 +469,7 @@ fn sign_in_stops_when_the_pane_or_server_closes() {
     let _lock = test_lock();
     for (method, reason) in [
         ("pane.close", "the pane was closed"),
-        ("server.stop", "the herdr server could not be asked"),
+        ("server.stop", "the herdr server ended the request"),
     ] {
         let fixture = Fixture::start(&[]);
         let pane = fixture.pane();
@@ -485,9 +553,7 @@ fn sign_in_waits_for_the_tool_to_finish_its_lines() {
                     limit=$((limit+1))
                     sleep .05
                 done
-                printf '/example.com/activate).\n' >&2
-                sleep .35
-                printf 'Copy (ABCD-1234)\n'
+                printf '/example.com/activate).\nCopy (ABCD-1234)\n' >&2
                 {WAIT_FOR_RELEASE}
             "#
         ),
@@ -510,8 +576,8 @@ fn sign_in_waits_for_the_tool_to_finish_its_lines() {
     finished(
         &fixture,
         0,
-        "ignored https://user@example.com/\nCopy (ABCD-1234)\n",
-        "Open (https://example.com/activate).\nherdr: the sign-in program exited with status 0\n",
+        "ignored https://user@example.com/\n",
+        "Open (https://example.com/activate).\nCopy (ABCD-1234)\nherdr: the sign-in program exited with status 0\n",
     );
 }
 
@@ -525,8 +591,8 @@ fn sign_in_opens_once_while_the_tool_keeps_printing() {
         &pane,
         "",
         r#"
-            printf 'https://example.com/\n'
-            i=0
+            printf 'https://example.com/\nprogress 0\nprogress 1\nprogress 2\nprogress 3\n'
+            i=4
             while [ ! -e release ]; do
                 [ "$i" -lt 150 ] || exit 91
                 printf 'progress %s\n' "$i"

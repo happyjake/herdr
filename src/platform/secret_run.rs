@@ -245,6 +245,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn pending_stop_signal(&self) -> Option<i32> {
+        let pending = PENDING_SIGNALS.load(Ordering::Relaxed);
+        SIGNALS
+            .into_iter()
+            .find(|signal| pending & (1 << signal) != 0)
+    }
+
     pub(crate) fn terminate_group(&mut self) -> io::Result<()> {
         self.bounded_cleanup = true;
         self.signal_group(libc::SIGTERM)
