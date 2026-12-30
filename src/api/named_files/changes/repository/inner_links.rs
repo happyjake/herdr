@@ -115,8 +115,8 @@ fn links(path: &Path, stamp: Facts, limit: Instant) -> Result<Links, Why> {
     let dir = CheckedDirectory::open(path).map_err(observed)?;
     // Git creates and renames lock files during a commit. Take a complete
     // snapshot of the same directory, never a mixture of two versions.
-    let hold = super::WALK.get().map(|(end, _)| end);
-    let deadline = hold.map_or(limit, |end| limit.min(end));
+    // The hold bounds only further passes, so a slow drive can finish one.
+    let deadline = super::WALK.get().map_or(limit, |(end, _)| limit.min(end));
     loop {
         let current = dir.stamp()?;
         if current.identity != stamp.identity {
@@ -125,9 +125,6 @@ fn links(path: &Path, stamp: Facts, limit: Instant) -> Result<Links, Why> {
         let mut names = Vec::new();
         let mut vanished = false;
         for name in dir.names()? {
-            if hold.is_some_and(|end| Instant::now() >= end) {
-                return Err(Changing);
-            }
             match dir.entry(&name) {
                 Ok(DirectoryEntry::Link) => names.push(name),
                 Ok(_) => {}

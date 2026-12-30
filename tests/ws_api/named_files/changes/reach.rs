@@ -1639,3 +1639,41 @@ fn pane_reach_changing_git_is_busy_until_a_complete_scan() {
     assert_eq!(list["partial"], false, "{list}");
     assert_eq!(list["sections"][0]["checkout"]["id"], *checkout, "{list}");
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn pane_reach_a_local_checkout_answers_while_its_external_worktree_cannot_be_judged() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let flag = base.canonicalize().unwrap().join("home/project/.git/churn");
+    let f = NamedFileServer::start_with(
+        base.clone(),
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_GIT_CHURN", flag.to_str().unwrap()),
+        ],
+    );
+    let root = f.home.join("project");
+    repo(&root, "main");
+    fs::write(root.join("base.txt"), "edited\n").unwrap();
+    let side = base.canonicalize().unwrap().join("side");
+    git(
+        &root,
+        &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+    );
+    let pane = f.pane_at(&root);
+    let params = json!({"pane_id":pane});
+    let first = work(&f, &pane, true);
+    assert_eq!(first["sections"][0]["total"], 1, "{first}");
+    complete(&f, "pane.tree", params.clone());
+
+    fs::write(&flag, "").unwrap();
+    let list = f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    let tree = f.request("pane.tree", params.clone());
+    fs::remove_file(&flag).unwrap();
+    assert_eq!(list["result"]["sections"][0]["total"], 1, "{list}");
+    assert!(list["result"]["blocked"].is_null(), "{list}");
+    assert!(tree["result"]["entries"][0].is_object(), "{tree}");
+}

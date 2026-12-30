@@ -151,7 +151,9 @@ pub(super) fn lookup(
                     confirm,
                     flight,
                 )?;
-                if let Some(old) = &cached {
+                // An unfinished check says nothing about the previous answer.
+                let finished = !matches!(result.checkout, Some((_, Err(Why::Changing))));
+                if let Some(old) = cached.as_ref().filter(|_| finished) {
                     base.projects
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)

@@ -223,9 +223,12 @@ impl PaneReach {
                     }
                     Err(Why::Changing) => {
                         changing = true;
-                        if !policy.in_area(root) {
-                            grants.denied.insert(root.clone());
+                        // Only the outside part is in doubt. A folder in the
+                        // server area keeps the answers it has without it.
+                        if policy.in_area(root) {
+                            return Some(folder.path.clone());
                         }
+                        grants.denied.insert(root.clone());
                         return None;
                     }
                     Err(why) => grants.block(&mut blocked, policy, root, *why, member),
