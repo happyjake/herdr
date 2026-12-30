@@ -174,10 +174,15 @@ fn drive_key(path: &Path) -> PathBuf {
             return PathBuf::from(mounts).join(rest.iter().next().unwrap_or_default());
         }
     }
-    let parts = if ["/Volumes", "/mnt", "/media"]
-        .iter()
-        .any(|base| path.starts_with(base))
-    {
+    mount_prefix(path)
+}
+
+fn mount_prefix(path: &Path) -> PathBuf {
+    let parts = if path.starts_with("/run/media") {
+        5
+    } else if path.starts_with("/media") {
+        4
+    } else if path.starts_with("/Volumes") || path.starts_with("/mnt") {
         3
     } else {
         2
@@ -357,6 +362,18 @@ fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_prefix_groups_only_projects_on_the_same_drive() {
+        for parent in ["/run/media/user", "/media/user", "/Volumes", "/mnt", ""] {
+            for name in ["a", "b"] {
+                let mount = PathBuf::from(format!("{parent}/{name}"));
+                assert_eq!(mount_prefix(&mount.join("project/nested")), mount);
+                assert_eq!(mount_prefix(&mount.join("other")), mount);
+            }
+        }
+    }
 
     #[test]
     fn unwinding_folder_probe_releases_its_waiter_and_allows_the_next_lookup() {
