@@ -194,7 +194,14 @@ impl NamedDiscovery {
                         .upgrade()
                         .filter(|table| !table.is_retired())
                         .map_or_else(Found::default, |table| {
-                            collect_named(reach, &table, &listing)
+                            let checks = super::super::repository::Checks::until(
+                                Instant::now() + super::super::HOLD,
+                            );
+                            let mut found = collect_named(reach, &table, &listing);
+                            if checks.incomplete() {
+                                found.judged_at = None;
+                            }
+                            found
                         });
                     job.finish(candidates);
                 }))
@@ -204,7 +211,9 @@ impl NamedDiscovery {
             }
         }
         Discovered {
-            pending: state.flight.is_some() && held.is_none(),
+            pending: held.as_ref().map_or(state.flight.is_some(), |ready| {
+                ready.found.judged_at.is_none()
+            }),
             found: held.map(|ready| ready.found),
         }
     }

@@ -5,10 +5,11 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::{named_file, Policy, Why};
 use named_file::{CheckedDirectory, DirectoryEntry, Facts};
-use Why::GitElsewhere;
+use Why::{Changing, GitElsewhere};
 
 type Links = Arc<[OsString]>;
 type Cache = HashMap<PathBuf, (Facts, Links)>;
@@ -48,7 +49,8 @@ pub(super) fn observe_unlinked(
 ) -> Result<(), Why> {
     levels(git, |path| {
         let stamp = match named_file::directory_facts(path) {
-            Ok(stamp) if links(path, stamp)?.is_empty() => Some(stamp),
+            // An unstable cache observation falls through to full admission.
+            Ok(stamp) if links(path, stamp, Instant::now())?.is_empty() => Some(stamp),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             _ => return Err(GitElsewhere),
         };
@@ -86,29 +88,46 @@ impl Storage<'_> {
             }
             Err(error) => return Err(error.into()),
         };
-        for name in links(&path, stamp)?.iter() {
-            self.target(&path.join(name))?;
+        let limit = Instant::now() + Duration::from_millis(50);
+        for name in links(&path, stamp, limit)?.iter() {
+            let link = path.join(name);
+            if let Err(why) = self.target(&link) {
+                return Err(match link.symlink_metadata() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Changing,
+                    Ok(meta) if !meta.is_symlink() => Changing,
+                    _ => why,
+                });
+            }
         }
         Ok(Some(path))
     }
 }
 
-fn links(path: &Path, stamp: Facts) -> Result<Links, Why> {
+fn links(path: &Path, stamp: Facts, limit: Instant) -> Result<Links, Why> {
     let cache = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, names)) = cache().get(path).filter(|(held, _)| *held == stamp) {
         return Ok(names.clone());
     }
-    let dir = CheckedDirectory::open(path)?;
+    let observed = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Changing,
+        _ => error.into(),
+    };
+    let dir = CheckedDirectory::open(path).map_err(observed)?;
     // Git creates and renames lock files during a commit. Take a complete
     // snapshot of the same directory, never a mixture of two versions.
-    for _ in 0..3 {
+    let hold = super::WALK.get().map(|(end, _)| end);
+    let deadline = hold.map_or(limit, |end| limit.min(end));
+    loop {
         let current = dir.stamp()?;
         if current.identity != stamp.identity {
-            return Err(GitElsewhere);
+            return Err(Changing);
         }
         let mut names = Vec::new();
         let mut vanished = false;
         for name in dir.names()? {
+            if hold.is_some_and(|end| Instant::now() >= end) {
+                return Err(Changing);
+            }
             match dir.entry(&name) {
                 Ok(DirectoryEntry::Link) => names.push(name),
                 Ok(_) => {}
@@ -119,7 +138,22 @@ fn links(path: &Path, stamp: Facts) -> Result<Links, Why> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if vanished || dir.stamp()? != current || named_file::directory_facts(path)? != current {
+        #[cfg(debug_assertions)]
+        if let Some(flag) = std::env::var_os("HERDR_TEST_GIT_CHURN").map(PathBuf::from) {
+            if flag.parent() == Some(path) && flag.exists() {
+                let lock = flag.with_extension("lock");
+                if std::fs::create_dir(&lock).is_ok() {
+                    let _ = std::fs::remove_dir(lock);
+                }
+            }
+        }
+        if vanished
+            || dir.stamp()? != current
+            || named_file::directory_facts(path).map_err(observed)? != current
+        {
+            if Instant::now() >= deadline {
+                return Err(Changing);
+            }
             continue;
         }
         let names: Links = names.into();
@@ -132,7 +166,6 @@ fn links(path: &Path, stamp: Facts) -> Result<Links, Why> {
         }
         return Ok(names);
     }
-    Err(GitElsewhere)
 }
 
 #[cfg(all(test, unix))]
@@ -153,7 +186,7 @@ mod tests {
         let stamp = named_file::directory_facts(&dir).unwrap();
         fs::write(dir.join("index.lock"), "").unwrap();
         symlink("HEAD", dir.join("alias")).unwrap();
-        let names = links(&dir, stamp);
+        let names = links(&dir, stamp, Instant::now());
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(&*names.unwrap(), &[OsString::from("alias")]);
     }

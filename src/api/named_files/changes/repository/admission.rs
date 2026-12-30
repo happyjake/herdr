@@ -23,6 +23,7 @@ pub(in crate::api::named_files) enum Why {
     OtherOwner,
     Private,
     Unreadable,
+    Changing,
 }
 
 use Why::*;
@@ -35,16 +36,17 @@ impl Why {
             OtherOwner => "other_owner",
             Private => "private",
             Unreadable => "unreadable",
+            Changing => unreachable!("unfinished checks have no blocked row"),
         }
     }
 }
 
 impl From<io::Error> for Why {
     fn from(error: io::Error) -> Self {
-        if error.kind() == io::ErrorKind::NotFound {
-            GitElsewhere
-        } else {
-            Unreadable
+        match error.kind() {
+            io::ErrorKind::NotFound => GitElsewhere,
+            io::ErrorKind::WouldBlock => Changing,
+            _ => Unreadable,
         }
     }
 }
@@ -53,6 +55,7 @@ impl From<DiscoveryError> for Why {
     fn from(error: DiscoveryError) -> Self {
         match error {
             DiscoveryError::Invalid => Unreadable,
+            DiscoveryError::Changing => Changing,
             _ => GitElsewhere,
         }
     }
@@ -62,7 +65,10 @@ mod cache;
 pub(in crate::api::named_files) use cache::Projects;
 
 fn owner(paths: &[&Path]) -> Result<(), Why> {
-    git_job::owns_paths(paths)?.then_some(()).ok_or(OtherOwner)
+    git_job::owns_paths(paths)
+        .map_err(DiscoveryError::observed)?
+        .then_some(())
+        .ok_or(OtherOwner)
 }
 
 fn eligible(root: &Path, policy: &Policy) -> Result<(), Why> {
@@ -84,7 +90,9 @@ fn present(path: &Path) -> Result<bool, Why> {
 }
 
 fn pointer(policy: &Policy, path: &Path, marker: bool) -> Result<PathBuf, Why> {
-    let text = read_metadata(path)?;
+    // A forward marker has already been seen. A missing back pointer on
+    // the first look can instead be a permanently broken layout.
+    let text = super::read_record(path, marker)?;
     let value = trim_line_end(&text);
     let target = if marker {
         value.strip_prefix(b"gitdir: ").ok_or(GitElsewhere)?
@@ -107,7 +115,10 @@ fn reverse(policy: &Policy, admin: &Path) -> Result<PathBuf, Why> {
 
 fn verify_backlink(policy: &Policy, admin: &Path, file: &Path) -> Result<PathBuf, Why> {
     if !file.ends_with(".git")
-        || !file.symlink_metadata()?.is_file()
+        || !file
+            .symlink_metadata()
+            .map_err(DiscoveryError::observed)?
+            .is_file()
         || pointer(policy, file, true)? != admin
     {
         return Err(GitElsewhere);
@@ -131,7 +142,10 @@ fn worktree(policy: &Policy, config: &ExternalConfig, dir: &Path) -> Result<Opti
 fn check_common(root: &Path, common: &Path, policy: &Policy) -> Result<(), Why> {
     eligible(root, policy)?;
     if common != root.join(".git")
-        || !common.symlink_metadata()?.is_dir()
+        || !common
+            .symlink_metadata()
+            .map_err(DiscoveryError::observed)?
+            .is_dir()
         || present(&common.join("commondir"))?
     {
         return Err(GitElsewhere);
@@ -177,7 +191,11 @@ fn module_parent(policy: &Policy, root: &Path, dir: &Path) -> Result<PathBuf, Wh
             break (parent, marker);
         }
     };
-    let storage = if marker.symlink_metadata()?.is_file() {
+    let storage = if marker
+        .symlink_metadata()
+        .map_err(DiscoveryError::observed)?
+        .is_file()
+    {
         pointer(policy, &marker, true)?
     } else {
         marker
@@ -186,7 +204,7 @@ fn module_parent(policy: &Policy, root: &Path, dir: &Path) -> Result<PathBuf, Wh
         return Err(GitElsewhere);
     }
     owner(&[dir])?;
-    let config = external_config(root, dir, dir).map_err(|_| GitElsewhere)?;
+    let config = external_config(root, dir, dir).map_err(DiscoveryError::config_error)?;
     if config.bare || worktree(policy, &config, dir)?.as_deref() != Some(root) {
         return Err(GitElsewhere);
     }
@@ -268,7 +286,9 @@ fn project_roots(
         eligible(&top, policy)?;
         let marker = top.join(".git");
         owner(&[&marker])?;
-        let meta = marker.symlink_metadata()?;
+        let meta = marker
+            .symlink_metadata()
+            .map_err(DiscoveryError::observed)?;
         if meta.is_dir() {
             if !policy.in_area(&top) && present(&marker.join("commondir"))? {
                 return Err(GitElsewhere);
@@ -295,7 +315,7 @@ fn project_roots(
                 bare_storage(&common)?
             } else {
                 external_config(&top, &dir, &common)
-                    .map_err(|_| GitElsewhere)?
+                    .map_err(DiscoveryError::config_error)?
                     .bare
             };
             if bare {
@@ -353,7 +373,7 @@ fn project_roots(
     if !present(&entries)? {
         return Ok(project);
     }
-    let folder = named_file::CheckedDirectory::open(&entries)?;
+    let folder = named_file::CheckedDirectory::open(&entries).map_err(DiscoveryError::observed)?;
     for name in folder.names()?.take(256) {
         let admin = entries.join(name);
         if members.contains_key(&admin) {
@@ -367,11 +387,11 @@ fn project_roots(
                 continue;
             }
         }
-        let Ok(marker) = pointer(policy, &admin.join("gitdir"), false) else {
+        let Some(marker) = sibling(pointer(policy, &admin.join("gitdir"), false))? else {
             continue;
         };
         project.external_sibling |= !policy.in_area(&marker);
-        let Ok(side) = verify_backlink(policy, &admin, &marker) else {
+        let Some(side) = sibling(verify_backlink(policy, &admin, &marker))? else {
             continue;
         };
         if side == top {
@@ -381,17 +401,26 @@ fn project_roots(
             members.insert(admin, side);
             continue;
         }
-        if eligible(&side, policy).is_err() || linked(policy, &side, &admin, &common).is_err() {
+        if sibling(eligible(&side, policy))?.is_none()
+            || sibling(linked(policy, &side, &admin, &common))?.is_none()
+        {
             continue;
         }
         project.roots.push(side.clone());
-        if !checked(&side, policy, &mut project)
-            .is_ok_and(|sibling| sibling.git_dir == admin && sibling.common_dir == common)
+        if !sibling(checked(&side, policy, &mut project))?
+            .is_some_and(|sibling| sibling.git_dir == admin && sibling.common_dir == common)
         {
             project.roots.pop();
         }
     }
     Ok(project)
+}
+
+fn sibling<T>(result: Result<T, Why>) -> Result<Option<T>, Why> {
+    match result {
+        Err(Changing) => Err(Changing),
+        other => Ok(other.ok()),
+    }
 }
 
 pub(in crate::api::named_files) fn project(
@@ -416,8 +445,15 @@ pub(in crate::api::named_files) fn project(
     let mut before = cache::Observed::observe(root, policy, common, &mut members);
     let mut project = match project_roots(root, policy, &mut members) {
         Ok(project) => project,
+        Err(Changing) => return Err(Changing),
         // Broken backlinks cannot add roots or override configured discovery.
-        Err(_) if policy.in_area(root) && Repository::at(root, policy).is_ok() => {
+        Err(why) if policy.in_area(root) => {
+            if let Err(error) = Repository::at(root, policy) {
+                return Err(match error {
+                    DiscoveryError::Changing => Changing,
+                    _ => why,
+                });
+            }
             members.clear();
             before = None;
             Project::default()

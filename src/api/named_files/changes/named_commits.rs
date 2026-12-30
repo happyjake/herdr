@@ -383,6 +383,10 @@ impl Job {
         let begun = Instant::now();
         let context = lookup_pane(String::new(), self.pane.clone(), &self.api_tx).ok()?;
         let listing = context.listing(&self.listing);
+        if context.reach.changing() {
+            return None;
+        }
+        let checks = super::repository::Checks::until(begun + JOB_LIMIT);
         if !context.table.ptr_eq(&self.owner) || table.is_retired() {
             return None;
         }
@@ -437,6 +441,9 @@ impl Job {
                 })
             })
             .collect();
+        if checks.incomplete() {
+            return None;
+        }
         Some(Arc::new(Judgment {
             begun,
             finished: Instant::now(),
@@ -901,7 +908,7 @@ pub(in crate::api) fn handle_named_commits(
                 (
                     state.reach.clone(),
                     state.named.clone(),
-                    state.pending(),
+                    state.pending() + usize::from(context.reach.changing()),
                     state.confirmed,
                 )
             };
@@ -1032,6 +1039,17 @@ pub(in crate::api) fn handle_named_commits(
     };
     let (table, groups, granted) = match resolved.recv_timeout(remaining(deadline)) {
         Ok(Ok(answer)) => answer,
+        Ok(Err(PrepareError::Pending)) => {
+            return reply(
+                id,
+                ResponseResult::PaneNamedCommits(PaneNamedCommits {
+                    groups: Vec::new(),
+                    pending: 1,
+                    retry_ms: Some(RETRY_MS),
+                    age_ms: 0,
+                }),
+            );
+        }
         Ok(Err(PrepareError::Api(response))) => return response,
         Ok(Err(PrepareError::Error(code))) => return failure(id, code),
         _ => return failure(id, "changes_busy"),

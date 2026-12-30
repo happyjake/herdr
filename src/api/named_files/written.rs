@@ -103,7 +103,7 @@ impl Reading {
         let policy = listing.policy.get();
         self.views
             .iter()
-            .any(|view| view.matches(listing, policy.as_deref()))
+            .any(|view| !view.incomplete && view.matches(listing, policy.as_deref()))
     }
 
     fn judge(
@@ -166,6 +166,7 @@ impl Drop for ReadCompletion<'_> {
 }
 
 struct Snapshot {
+    incomplete: bool,
     config: Weak<Listing>,
     policy: Option<Arc<PolicySnapshot>>,
     records: HashSet<PathBuf>,
@@ -428,7 +429,8 @@ impl Snapshot {
     }
 
     fn equivalent(&self, other: &Self) -> bool {
-        self.config.ptr_eq(&other.config)
+        self.incomplete == other.incomplete
+            && self.config.ptr_eq(&other.config)
             && self.policy_generation() == other.policy_generation()
             && self.records == other.records
             && self.paths == other.paths
@@ -452,6 +454,7 @@ impl Snapshot {
         let mut outside = HashMap::<PathBuf, Outside>::new();
         let mut repos = HashMap::<PathBuf, WrittenRepo>::new();
         let mut walk = policy.map(Walk::new);
+        let checks = super::changes::repository::Checks::until(Instant::now() + INTERVAL);
         for (index, (path, fact)) in facts.writes.iter().enumerate() {
             if !active() {
                 break;
@@ -522,6 +525,7 @@ impl Snapshot {
         let mut outside: Vec<_> = outside.into_values().collect();
         sort_outside(&mut outside);
         Self {
+            incomplete: checks.incomplete(),
             records: facts.paths.iter().cloned().collect(),
             paths,
             repos,
@@ -631,6 +635,7 @@ impl Family {
             }
             if let Some(held) = &state.held {
                 if let Some(snapshot) = held.views.iter().find(|snapshot| valid(snapshot)) {
+                    view.incomplete |= snapshot.incomplete;
                     view.held.push((owner.clone(), snapshot.clone()));
                 } else {
                     view.reading = true;
@@ -644,6 +649,7 @@ impl Family {
 
 #[derive(Default)]
 pub(super) struct View {
+    pub(super) incomplete: bool,
     held: Vec<(Weak<PaneFiles>, Arc<Snapshot>)>,
     reading: bool,
     pending_records: Vec<Arc<records::ReadFacts>>,
@@ -651,7 +657,7 @@ pub(super) struct View {
 
 impl View {
     pub(super) fn status(&self) -> Option<WrittenState> {
-        cfg!(unix).then_some(if self.reading {
+        cfg!(unix).then_some(if self.reading || self.incomplete {
             WrittenState::Reading
         } else if !self.held.is_empty() {
             WrittenState::Ready

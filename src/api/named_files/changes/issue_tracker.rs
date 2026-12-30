@@ -53,7 +53,7 @@ impl CheckoutStamp {
                 Some(Some(Self { repo, config }))
             }
             Err(DiscoveryError::Missing | DiscoveryError::Refused) => Some(None),
-            Err(DiscoveryError::Invalid) => None,
+            Err(DiscoveryError::Invalid | DiscoveryError::Changing) => None,
         }
     }
 }

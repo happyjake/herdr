@@ -635,6 +635,7 @@ impl OpenState {
         if !current.config.enabled {
             return Err(Failure::Off);
         }
+        let deadline = Instant::now() + super::reach::FILE_HOLD;
         let (current, external) = listed.listing(&current)?;
         let snapshot = current.policy.get();
         // Resolve the pane before spending a file slot on a sleeping mount.
@@ -667,8 +668,12 @@ impl OpenState {
                 .filter(|pane| !pane.is_retired())
                 .ok_or(Failure::Unknown)?;
             let context = listed.context.as_ref().ok_or(Failure::Unknown)?;
-            super::changes::reached_link(&pane, context, &listed.file.canonical, policy)
-                .ok_or(Failure::Refused)?;
+            let checks = super::changes::repository::Checks::until(deadline);
+            let link = super::changes::reached_link(&pane, context, &listed.file.canonical, policy);
+            if checks.incomplete() {
+                return Err(Failure::Busy);
+            }
+            link.ok_or(Failure::Refused)?;
             super::links::judge_file(&listed.file, policy)?
         } else {
             Self::judge_file(&listed, policy, trace)?

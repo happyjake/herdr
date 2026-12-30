@@ -42,6 +42,7 @@ struct Resolved {
     blocked: Vec<BlockedCheckout>,
     main: Option<Arc<Project>>,
     partial: bool,
+    changing: bool,
 }
 
 impl PaneReach {
@@ -94,6 +95,10 @@ impl PaneReach {
 
     pub(super) fn partial(&self) -> bool {
         self.resolved.get().is_some_and(|answer| answer.partial)
+    }
+
+    pub(super) fn changing(&self) -> bool {
+        self.resolved.get().is_some_and(|answer| answer.changing)
     }
 
     pub(super) fn local_to(&self, policy: &Policy) -> bool {
@@ -171,6 +176,7 @@ impl PaneReach {
         let mut grants = Grants::default();
         let mut blocked = Vec::new();
         let mut partial = false;
+        let mut changing = false;
         let mut seen = HashMap::new();
         let since = Instant::now();
         let deadline = match request {
@@ -214,6 +220,13 @@ impl PaneReach {
                         }
                         grants.roots.extend(project.roots.iter().cloned());
                         grants.storage.extend(project.bare.iter().cloned());
+                    }
+                    Err(Why::Changing) => {
+                        changing = true;
+                        if !policy.in_area(root) {
+                            grants.denied.insert(root.clone());
+                        }
+                        return None;
                     }
                     Err(why) => grants.block(&mut blocked, policy, root, *why, member),
                 }
@@ -275,7 +288,8 @@ impl PaneReach {
             generation: snapshot.generation,
             listing: Scoped(listing),
             blocked,
-            partial,
+            partial: partial || changing,
+            changing,
             main,
         }
     }

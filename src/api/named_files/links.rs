@@ -208,11 +208,14 @@ pub(in crate::api) fn handle(
     };
     let (scoped, external) = match source.listing(&listing) {
         Ok(scope) => scope,
+        Err(Failure::Busy) if source.context.as_ref().is_some_and(|c| c.reach.changing()) => {
+            return pending(&id, params.version);
+        }
         Err(failure) => return failure.response(id),
     };
     let deadline = if external { Instant::now() } else { start } + REPLY_HOLD;
     let queue = &shared.link_reads.0;
-    let Some(job) = queue.submit(&params, len, source, shared, &scoped) else {
+    let Some(job) = queue.submit(&params, len, source, shared, &scoped, deadline) else {
         return pending(&id, params.version);
     };
     let Some(answer) = job.wait(deadline) else {
@@ -239,6 +242,7 @@ impl ReadQueue {
         source: super::FileLookup,
         shared: &SharedNamedFiles,
         listing: &Arc<Listing>,
+        deadline: Instant,
     ) -> Option<Arc<Job>> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         jobs.retain(|job| job.held(listing, params));
@@ -260,7 +264,13 @@ impl ReadQueue {
             let shared = shared.clone();
             let listing = listing.clone();
             move || {
+                let checks = changes::repository::Checks::until(deadline);
                 let answer = prepare(&job.params, len, source, &shared, &listing);
+                let answer = if checks.incomplete() {
+                    Err(Failure::Busy)
+                } else {
+                    answer
+                };
                 *job.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
                 drop(permit);
                 job.ready.notify_all();
@@ -293,7 +303,7 @@ fn prepare(
         source: file,
         generation: listing.server_generation.unwrap_or(snapshot.generation),
         found,
-        partial,
+        partial: partial || context.reach.changing(),
     })
 }
 

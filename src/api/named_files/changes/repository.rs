@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::platform::{git_job, named_file};
 
@@ -18,6 +19,78 @@ pub(super) enum DiscoveryError {
     Missing,
     Refused,
     Invalid,
+    Changing,
+}
+
+// A synchronous walk can visit several checkouts through optional witnesses.
+// Remember an unfinished check even when the witness itself is skipped.
+thread_local! {
+    static WALK: std::cell::Cell<Option<(Instant, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn interrupted() -> bool {
+    WALK.get().is_some_and(|(_, changed)| changed)
+}
+
+pub(in crate::api::named_files) struct Checks(Option<(Instant, bool)>);
+
+impl Checks {
+    pub(in crate::api::named_files) fn until(deadline: Instant) -> Self {
+        let outer = WALK.get();
+        let end = outer.map_or(deadline, |(end, _)| end.min(deadline));
+        WALK.set(Some((end, false)));
+        Self(outer)
+    }
+
+    pub(in crate::api::named_files) fn incomplete(&self) -> bool {
+        interrupted()
+    }
+}
+
+impl Drop for Checks {
+    fn drop(&mut self) {
+        WALK.set(self.0);
+    }
+}
+
+impl DiscoveryError {
+    fn changing() -> Self {
+        if let Some((deadline, _)) = WALK.get() {
+            WALK.set(Some((deadline, true)));
+        }
+        Self::Changing
+    }
+
+    pub(super) fn metadata_error(self) -> io::Error {
+        match self {
+            Self::Changing => io::ErrorKind::WouldBlock,
+            _ => io::ErrorKind::InvalidData,
+        }
+        .into()
+    }
+
+    pub(super) fn config_error(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::WouldBlock => Self::changing(),
+            _ => Self::Refused,
+        }
+    }
+
+    fn observed(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::changing()
+        } else {
+            Self::Invalid
+        }
+    }
+
+    fn after_lookup(self, path: &Path) -> Self {
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            Self::changing()
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +177,7 @@ impl Repository {
             let marker = root.join(".git");
             match marker.symlink_metadata() {
                 Ok(_) => {
-                    let repo = Self::resolve(root, policy)?;
+                    let repo = Self::resolve(root, policy).map_err(|e| e.after_lookup(&marker))?;
                     let inside_metadata = |path: &Path| {
                         [&repo.git_dir, &repo.common_dir].into_iter().any(|dir| {
                             let inside_nested_checkout = |checkout: &Path| {
@@ -142,6 +215,7 @@ impl Repository {
     pub(super) fn recheck(&self, policy: &Policy) -> io::Result<()> {
         match Self::resolve(&self.root, policy) {
             Ok(current) if current == *self => Ok(()),
+            Err(DiscoveryError::Changing) => Err(io::ErrorKind::WouldBlock.into()),
             Err(DiscoveryError::Invalid) => Err(io::ErrorKind::InvalidData.into()),
             _ => Err(io::ErrorKind::PermissionDenied.into()),
         }
@@ -179,7 +253,7 @@ impl Repository {
         let marker = policy.judge_place(&marker_path).map_err(place_error)?;
         let metadata = marker
             .symlink_metadata()
-            .map_err(|_| DiscoveryError::Invalid)?;
+            .map_err(DiscoveryError::observed)?;
         let git_dir = if metadata.is_dir() {
             marker
         } else {
@@ -198,7 +272,7 @@ impl Repository {
         }
         // Git skips discovery's ownership check when given an explicit Git directory.
         if !git_job::owns_paths(&[root, &marker_path, &git_dir])
-            .map_err(|_| DiscoveryError::Invalid)?
+            .map_err(DiscoveryError::observed)?
         {
             return Err(DiscoveryError::Invalid);
         }
@@ -224,7 +298,12 @@ impl Repository {
                 }
                 let path = alternate_path(line)?;
                 match policy.judge_place(&store.join(path)) {
-                    Ok(path) if path.symlink_metadata().is_ok_and(|stat| stat.is_dir()) => {
+                    Ok(path)
+                        if path
+                            .symlink_metadata()
+                            .map_err(DiscoveryError::observed)?
+                            .is_dir() =>
+                    {
                         remaining.push(path);
                     }
                     Err(Refusal::Gone) => {}
@@ -235,9 +314,13 @@ impl Repository {
         }
         let external = if !admission::layout_in_area(policy, root, &git_dir, &common_dir) {
             let config = super::git_lane::external_config(root, &git_dir, &common_dir)
-                .map_err(|_| DiscoveryError::Refused)?;
-            admission::check_layout(root, &git_dir, &common_dir, policy, &config)
-                .map_err(|_| DiscoveryError::Refused)?;
+                .map_err(DiscoveryError::config_error)?;
+            admission::check_layout(root, &git_dir, &common_dir, policy, &config).map_err(
+                |why| match why {
+                    Why::Changing => DiscoveryError::changing(),
+                    _ => DiscoveryError::Refused,
+                },
+            )?;
             Some(config)
         } else {
             None
@@ -269,33 +352,63 @@ fn directory(policy: &Policy, spelling: &Path) -> Result<PathBuf, DiscoveryError
     let resolved = place(policy, spelling)?;
     match resolved.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => Ok(resolved),
+        Err(error) => Err(DiscoveryError::observed(error)),
         _ => Err(DiscoveryError::Invalid),
     }
 }
 
 fn optional_metadata(policy: &Policy, spelling: &Path) -> Result<Option<Vec<u8>>, DiscoveryError> {
     match spelling.symlink_metadata() {
-        Ok(_) => read_metadata(&place(policy, spelling)?).map(Some),
+        Ok(_) => {
+            let path = place(policy, spelling).map_err(|e| e.after_lookup(spelling))?;
+            read_metadata(&path).map(Some)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(DiscoveryError::Invalid),
     }
 }
 
 pub(super) fn read_metadata(path: &Path) -> Result<Vec<u8>, DiscoveryError> {
-    let expected = named_file::inspect(path).map_err(|_| DiscoveryError::Invalid)?;
-    let file = named_file::open_read(path).map_err(|_| DiscoveryError::Invalid)?;
+    read_record(path, true)
+}
+
+fn read_record(path: &Path, observed: bool) -> Result<Vec<u8>, DiscoveryError> {
+    let expected = named_file::inspect(path).map_err(|error| {
+        if observed {
+            DiscoveryError::observed(error)
+        } else {
+            DiscoveryError::Invalid
+        }
+    })?;
+    let changed = |_| match named_file::record_facts(path) {
+        Ok(now) if now != expected => DiscoveryError::changing(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            DiscoveryError::changing()
+        }
+        _ => DiscoveryError::Invalid,
+    };
+    let file = named_file::open_read(path).map_err(changed)?;
     if named_file::descriptor_facts(&file).map_err(|_| DiscoveryError::Invalid)? != expected {
-        return Err(DiscoveryError::Invalid);
+        return Err(DiscoveryError::changing());
     }
     let mut bytes = Vec::new();
     (&file)
         .take(METADATA_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| DiscoveryError::Invalid)?;
-    if bytes.len() as u64 > METADATA_LIMIT
-        || named_file::descriptor_facts(&file).map_err(|_| DiscoveryError::Invalid)? != expected
-        || named_file::inspect(path).map_err(|_| DiscoveryError::Invalid)? != expected
+        .map_err(changed)?;
+    if named_file::descriptor_facts(&file).map_err(|_| DiscoveryError::Invalid)? != expected
+        || named_file::inspect(path).map_err(changed)? != expected
     {
+        return Err(DiscoveryError::changing());
+    }
+    if bytes.len() as u64 > METADATA_LIMIT {
         return Err(DiscoveryError::Invalid);
     }
     Ok(bytes)

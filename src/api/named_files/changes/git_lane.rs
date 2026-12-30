@@ -608,7 +608,13 @@ impl PaneRequest {
                         Some(deadline),
                     )
                     .ok_or(PrepareError::Pending)?;
-                prepare(context, scoped, selected, deadline)
+                let changing = context.reach.changing();
+                let checks = super::repository::Checks::until(deadline);
+                let result = prepare(context, scoped, selected, deadline);
+                if checks.incomplete() || (changing && result.is_err()) {
+                    return Err(PrepareError::Pending);
+                }
+                result
             })();
             drop(pending);
             let _ = send.send(result);
@@ -1425,6 +1431,7 @@ impl CheckoutSlot {
                 known: facts.and_then(|facts| facts.valid(&flight.work.repo)),
                 learned: RefCell::new(None),
             };
+            let checks = super::repository::Checks::until(git.deadline);
             let mut fetched = None;
             let answer = if !flight.wanted() {
                 Arc::new(Answer::Superseded)
@@ -1456,6 +1463,12 @@ impl CheckoutSlot {
                     }
                     _ => Arc::new(flight.work.run(&git)),
                 }
+            };
+            let answer = if checks.incomplete() {
+                fetched = None;
+                Arc::new(Answer::Superseded)
+            } else {
+                answer
             };
             let learned = git.learned.take();
             // A card's parts are kept as the job ends, whether or not a

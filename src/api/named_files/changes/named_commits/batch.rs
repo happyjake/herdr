@@ -203,7 +203,7 @@ pub(super) fn settings_at<const N: usize>(
         Ok(metadata) if metadata.is_file() => {}
         _ => return Err(invalid()),
     }
-    let bytes = super::super::repository::read_metadata(path).map_err(|_| invalid())?;
+    let bytes = super::super::repository::read_metadata(path).map_err(|e| e.metadata_error())?;
     let config = String::from_utf8_lossy(&bytes);
     let mut in_section = false;
     let mut continued = String::new();

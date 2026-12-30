@@ -67,7 +67,7 @@ pub(crate) struct PaneChangesCapture(Arc<OnceLock<Context>>, Option<super::Looku
 
 #[derive(Debug, Clone)]
 pub(super) struct Context {
-    reach: super::PaneReach,
+    pub(super) reach: super::PaneReach,
     table: Weak<PaneFiles>,
     written: super::WrittenFamily,
 }
@@ -188,6 +188,7 @@ fn chosen_checkout(
     let repo = Repository::discover(&cwd, policy).map_err(|error| match error {
         DiscoveryError::Missing => PrepareError::NoCheckout(ChangeListReason::NoCheckout),
         DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Changing => PrepareError::Pending,
         DiscoveryError::Refused => PrepareError::RepositoryRefused,
     })?;
     Ok((repo, cwd))

@@ -522,7 +522,7 @@ pub(super) fn main_checkout(
     if repo.git_dir == repo.common_dir {
         return Ok(Some(repo.clone()));
     }
-    if super::named_commits::bare(repo).map_err(|_| DiscoveryError::Refused)? {
+    if super::named_commits::bare(repo).map_err(DiscoveryError::config_error)? {
         return policy
             .judge_git_place(&repo.common_dir)
             .map(|_| None)
@@ -544,7 +544,10 @@ pub(super) fn main_checkout(
     } else {
         Repository::at(&root, policy)
     }
-    .map_err(|_| DiscoveryError::Refused)?;
+    .map_err(|error| match error {
+        DiscoveryError::Changing => error,
+        _ => DiscoveryError::Refused,
+    })?;
     if checked.common_dir != repo.common_dir || checked.git_dir != repo.common_dir {
         return Err(DiscoveryError::Refused);
     }
@@ -621,28 +624,30 @@ pub(super) struct Grant {
 
 impl Grant {
     pub(super) fn check(repo: &Repository, policy: &Policy) -> Option<Self> {
-        Self::recheck(repo, policy, None)
+        Self::recheck(repo, policy, None).ok()
     }
 
     pub(super) fn recheck(
         repo: &Repository,
         policy: &Policy,
         project: Option<&super::repository::Project>,
-    ) -> Option<Self> {
-        let place = policy.judge_place(&repo.root).ok()?;
+    ) -> Result<Self, DiscoveryError> {
+        let place = policy
+            .judge_place(&repo.root)
+            .map_err(|_| DiscoveryError::Refused)?;
         if place != repo.root {
-            return None;
+            return Err(DiscoveryError::Refused);
         }
         // For a single external checkout the same complete set of
         // stamps can confirm it again after waiting for Git.
         let confirmed = project.is_some_and(|held| {
             held.roots.len() == 1 && held.main.as_ref() == Some(repo) && held.current()
         });
-        if !confirmed && Repository::at(&place, policy).ok().as_ref() != Some(repo) {
-            return None;
+        if !confirmed && Repository::at(&place, policy)? != *repo {
+            return Err(DiscoveryError::Refused);
         }
-        let main = main_checkout(repo, policy).ok()?.map(|main| main.root);
-        Some(Self {
+        let main = main_checkout(repo, policy)?.map(|main| main.root);
+        Ok(Self {
             main,
             ..Self::given(repo)
         })
@@ -1154,6 +1159,9 @@ fn prepare(
     listing: Arc<Listing>,
     access: Arc<OpenState>,
 ) -> Result<Prepared, PrepareError> {
+    if context.reach.changing() {
+        return Err(PrepareError::Pending);
+    }
     let table = context
         .table
         .upgrade()
@@ -1164,6 +1172,9 @@ fn prepare(
     let cwd = context.working_folder();
     let family = resolve_family(&context, &policy.policy);
     let written = context.written.view(&listing);
+    if written.incomplete {
+        return Err(PrepareError::Pending);
+    }
     let mut reach = independent_reach(
         cwd.as_deref(),
         &family,
@@ -1271,6 +1282,7 @@ pub(in crate::api) fn handle_checkouts(
     };
     let mut age = 0;
     let mut took = 0;
+    let checks = super::repository::Checks::until(deadline);
     let mut rows = Vec::new();
     for (job, list) in prepared.jobs.iter().zip(&lists) {
         let Some((ready, cached)) = list else {
@@ -1402,7 +1414,7 @@ pub(in crate::api) fn handle_checkouts(
         }
     }
     wanted.sort_unstable();
-    let partial = !wanted.is_empty();
+    let partial = checks.incomplete() || !wanted.is_empty();
     // The pass ends with the reply that finds nothing to count.
     prepared
         .table

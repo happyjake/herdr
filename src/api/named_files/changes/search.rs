@@ -800,6 +800,7 @@ fn lies_in(
     let folder = source.parent().ok_or_else(no_checkout)?;
     let nearest = Repository::discover(folder, policy).map_err(|error| match error {
         DiscoveryError::Invalid => PrepareError::NoCheckout(ChangeListReason::GitFailed),
+        DiscoveryError::Changing => PrepareError::Pending,
         DiscoveryError::Missing | DiscoveryError::Refused => no_checkout(),
     })?;
     let cwd = context.working_folder();

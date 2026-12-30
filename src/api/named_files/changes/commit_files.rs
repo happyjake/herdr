@@ -584,7 +584,7 @@ fn handle(
                 let _ = extended.set(Instant::now() + super::super::reach::FILE_HOLD + WAIT);
                 let listing = context
                     .external_file_listing(base)
-                    .ok_or(PrepareError::Error("file_busy"))?;
+                    .ok_or(PrepareError::Pending)?;
                 (listing, Instant::now() + WAIT)
             } else {
                 let listing = context.listing(base);

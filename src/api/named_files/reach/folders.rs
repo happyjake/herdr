@@ -344,6 +344,7 @@ fn inspect(
         Some(held) if held.fresh(since, confirm) || held.current() => Ok(held),
         _ => {
             let common = flight.claim(generation, Projects::common_key(root, policy))?;
+            let _checks = super::super::changes::repository::Checks::until(flight.deadline);
             project(root, policy, generation, &base.projects, common)
         }
     };

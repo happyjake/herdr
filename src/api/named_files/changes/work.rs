@@ -196,7 +196,7 @@ fn candidates(
         cwd,
         table,
         candidates,
-        resolving: resolving || context.reach.partial(),
+        resolving: resolving || context.reach.partial() || written.incomplete,
         discovery_pending: discovered.pending,
         written,
         reach,
@@ -389,13 +389,16 @@ fn resolve_family(
             if Instant::now() >= limit {
                 return;
             }
+            let checks = super::repository::Checks::until(limit);
             let resolved = (|| {
                 let policy = &listing.policy.get()?.policy;
                 let cwd = pane.working_folder()?;
                 let repo = checkouts::discover_for_pane(&cwd, policy)?;
                 Some((repo, pane))
             })();
-            let _ = send.send(resolved);
+            if !checks.incomplete() {
+                let _ = send.send(resolved);
+            }
         });
         if folders().try_send(task).is_ok() {
             incomplete += 1;
@@ -1056,9 +1059,14 @@ fn render(
             }
             continue;
         };
-        let Some(grant) = checkouts::Grant::recheck(&candidate.repo, policy, main.as_deref())
-        else {
-            continue;
+        // An unfinished grant affects this section alone.
+        let _checks = super::repository::Checks::until(deadline);
+        let grant = match checkouts::Grant::recheck(&candidate.repo, policy, main.as_deref()) {
+            Ok(grant) => grant,
+            Err(error) => {
+                partial |= matches!(error, super::DiscoveryError::Changing);
+                continue;
+            }
         };
         if !candidate.definite()
             && !agent_wrote

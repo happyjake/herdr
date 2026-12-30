@@ -132,6 +132,9 @@ pub(super) fn remember_reach(
         .into_iter()
         .filter(|root| headers.contains_key(root) || reached(root))
         .collect();
+    if super::repository::interrupted() {
+        return;
+    }
     table.tree.replace_reach(
         state::Memory {
             generation: policy.generation,
@@ -235,6 +238,9 @@ fn reached(
         policy,
     )
     .ok_or_else(|| {
+        if context.reach.changing() || super::repository::interrupted() {
+            return PrepareError::Pending;
+        }
         table.tree.forget_checkout(root, judged_at);
         PrepareError::Error("checkout_unknown")
     })

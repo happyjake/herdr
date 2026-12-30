@@ -27,8 +27,8 @@ impl Key {
         for file in [common.join("config"), git_dir.join("config.worktree")] {
             match file.symlink_metadata() {
                 Ok(_) => {
-                    let bytes =
-                        repository::read_metadata(&file).map_err(|_| io::ErrorKind::InvalidData)?;
+                    let bytes = repository::read_metadata(&file)
+                        .map_err(repository::DiscoveryError::metadata_error)?;
                     contents.update((bytes.len() as u64).to_le_bytes());
                     contents.update(bytes);
                 }
@@ -152,7 +152,7 @@ pub(in crate::api::named_files::changes) fn external_config(
         None
     };
     if key != Key::read(root, git_dir, common)? {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     let config = Arc::new(ExternalConfig {
         bare,

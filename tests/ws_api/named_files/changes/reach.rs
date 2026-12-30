@@ -1556,5 +1556,86 @@ fn pane_reach_first_open_confirms_an_expired_absence() {
         taps.push(opened(&f, &pane, &file));
         fs::remove_file(&expire).unwrap();
     }
-    assert!(taps.iter().all(|tap| tap["result"].is_object()), "{taps:?}");
+    assert!(
+        taps.iter()
+            .all(|tap| tap["result"]["text"]["content"] == "original\n"),
+        "{taps:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pane_reach_changing_git_is_busy_until_a_complete_scan() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let flag = base.canonicalize().unwrap().join("project/.git/churn");
+    let f = NamedFileServer::start_with(
+        base,
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_GIT_CHURN", flag.to_str().unwrap()),
+        ],
+    );
+    let root = external(&f, "project");
+    let pane = f.pane_at(&root);
+    name_files(&f, &pane, &["base.txt".into()]);
+    let file = id(&f, &pane, "base.txt");
+    let first = work(&f, &pane, true);
+    let checkout = &first["sections"][0]["checkout"]["id"];
+    assert!(checkout.is_string(), "{first}");
+    let source = opened(&f, &pane, &file);
+    let version = &source["result"]["file"]["version"];
+    assert!(version.is_string(), "{source}");
+    let commits = complete(&f, "pane.commits", json!({"pane_id":pane}));
+    let commit = &commits["result"]["landed"][0]["id"];
+    assert!(commit.is_string(), "{commits}");
+
+    fs::write(&flag, "").unwrap();
+    let open = opened(&f, &pane, &file);
+    let list = f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+    assert_eq!(open["error"]["code"], "file_busy", "{open} {list}");
+    assert_eq!(list["result"]["partial"], true, "{list}");
+    assert!(list["result"]["blocked"].is_null(), "{list}");
+    let files = f.request("pane.commit.files", json!({"pane_id":pane,"id":commit}));
+    assert_eq!(files["result"]["pending"], true, "{files}");
+    let named = f.request("pane.commits.named", json!({"pane_id":pane}));
+    for method in [
+        "pane.tree",
+        "pane.changes",
+        "pane.commits",
+        "pane.checkouts",
+        "pane.file.search",
+        "pane.file.history",
+        "pane.work.search",
+        "pane.file.links",
+    ] {
+        let mut params = json!({"pane_id":pane});
+        match method {
+            "pane.file.history" => params["file_id"] = file.clone(),
+            "pane.work.search" => params["query"] = json!("base"),
+            "pane.file.links" => {
+                params = json!({"pane_id":pane,"file_id":file,"version":version,"start_byte":0,"end_byte":9});
+            }
+            "pane.checkouts" => {}
+            _ => params["checkout_id"] = checkout.clone(),
+        }
+        if method == "pane.file.search" {
+            params["query"] = json!("base");
+        }
+        let reply = f.request(method, params);
+        assert_eq!(reply["result"]["partial"], true, "{method} {reply} {named}");
+    }
+    assert!(
+        named["result"]["pending"].as_u64().is_some_and(|n| n > 0),
+        "{named}"
+    );
+
+    fs::remove_file(flag).unwrap();
+    let open = opened(&f, &pane, &file);
+    assert_eq!(open["result"]["text"]["content"], "original\n", "{open}");
+    let list = work(&f, &pane, true);
+    assert_eq!(list["partial"], false, "{list}");
+    assert_eq!(list["sections"][0]["checkout"]["id"], *checkout, "{list}");
 }

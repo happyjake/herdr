@@ -475,6 +475,7 @@ impl Work {
     ) -> Answer {
         match result.and_then(|answer| self.repo.recheck(policy).map(|()| answer)) {
             Ok(answer) => answer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Answer::Superseded,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Answer::RepositoryRefused
             }
@@ -830,7 +831,7 @@ pub(super) fn index_branch(repo: &Repository) -> io::Result<Option<String>> {
     let contents = if path.symlink_metadata()?.is_symlink() {
         named_file::read_link(&path)?
     } else {
-        super::repository::read_metadata(&path).map_err(|_| invalid())?
+        super::repository::read_metadata(&path).map_err(|e| e.metadata_error())?
     };
     let reference = trim(&contents);
     Ok(reference
