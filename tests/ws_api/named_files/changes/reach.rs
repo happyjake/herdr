@@ -1513,3 +1513,48 @@ fn pane_reach_a_local_checkout_rechecks_its_external_admin_directory() {
     assert_eq!(marks(&f, &pane).as_array().unwrap().len(), 1);
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 2);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn pane_reach_first_open_confirms_an_expired_absence() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let expire = base.join("expire");
+    let f = NamedFileServer::start_with(
+        base.clone(),
+        "",
+        &[
+            ("HERDR_TEST_NAMED_FILES_NO_TEMP_ROOTS", "1"),
+            ("HERDR_TEST_EXPIRE_PROJECTS", expire.to_str().unwrap()),
+        ],
+    );
+    let mut taps = Vec::new();
+    for layout in ["stamped", "leftover"] {
+        let main = f.home.join(layout);
+        repo(&main, "main");
+        let side = base.canonicalize().unwrap().join(layout);
+        git(
+            &main,
+            &["worktree", "add", "-qb", "side", side.to_str().unwrap()],
+        );
+        if layout == "leftover" {
+            git(&main, &["worktree", "add", "-qb", "old", "old"]);
+            fs::remove_file(main.join("old/.git")).unwrap();
+        }
+        let pane = f.pane_at(&main);
+        name_files(&f, &pane, &[side.join("base.txt").display().to_string()]);
+        let file = id(&f, &pane, "base.txt");
+        assert!(opened(&f, &pane, &file)["result"].is_object());
+        let away = side.with_file_name("away");
+        fs::rename(&side, &away).unwrap();
+        assert_eq!(opened(&f, &pane, &file)["error"]["code"], "file_refused");
+        for _ in 0..3 {
+            f.request("pane.work", json!({"pane_id":pane,"count_only":true}));
+        }
+        fs::rename(&away, &side).unwrap();
+        fs::write(&expire, "").unwrap();
+        taps.push(opened(&f, &pane, &file));
+        fs::remove_file(&expire).unwrap();
+    }
+    assert!(taps.iter().all(|tap| tap["result"].is_object()), "{taps:?}");
+}

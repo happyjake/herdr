@@ -65,9 +65,10 @@ pub(super) fn lookup(
     snapshot: &Arc<super::super::policy_cache::PolicySnapshot>,
     path: &Path,
     since: Instant,
-    confirm: bool,
+    request: &Request,
     deadline: Instant,
 ) -> Option<Arc<Folder>> {
+    let confirm = !matches!(request, Request::Poll { confirm: false });
     loop {
         let (cached, below, drive) = {
             let projects = base.projects.lock().unwrap_or_else(PoisonError::into_inner);
@@ -104,9 +105,10 @@ pub(super) fn lookup(
                 return Some(Arc::new(Folder::checked(path, project.clone())));
             }
         }
-        // Serve the old local answer while one worker checks the project.
-        // A fresh explicit name can request an early confirmation.
-        let local = known.filter(|p| p.local_root().is_some()).cloned();
+        // Only polls may use an old absence, even if the probe times out.
+        let local = known
+            .filter(|p| matches!(request, Request::Poll { .. }) && p.local_root().is_some())
+            .cloned();
         let background = local.as_ref().and_then(|p| {
             if confirm && p.fresh(since, false) {
                 None
@@ -401,7 +403,15 @@ mod tests {
         assert!(!JOBS.lock().unwrap().contains_key(&path));
         let now = Instant::now();
         assert!(now < deadline, "waiter stayed asleep until the deadline");
-        let answer = lookup(&base, &snapshot, &path, now, false, deadline).unwrap();
+        let answer = lookup(
+            &base,
+            &snapshot,
+            &path,
+            now,
+            &Request::Poll { confirm: false },
+            deadline,
+        )
+        .unwrap();
         assert_eq!(answer.path, path);
         assert!(!JOBS.lock().unwrap().contains_key(&path));
     }

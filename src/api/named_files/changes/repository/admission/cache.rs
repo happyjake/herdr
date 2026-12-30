@@ -335,6 +335,10 @@ impl Project {
         if self.local_root().is_none() {
             return false;
         }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("HERDR_TEST_EXPIRE_PROJECTS").is_some_and(|p| Path::new(&p).exists()) {
+            return false;
+        }
         // An explicit name can pick up a repaired external sibling.
         // Purely local, unstamped layouts have no cheap early check.
         let ttl = if seen.paths.is_empty() {

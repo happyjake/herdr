@@ -173,12 +173,12 @@ impl PaneReach {
         let mut partial = false;
         let mut seen = HashMap::new();
         let since = Instant::now();
-        let (deadline, confirm) = match request {
-            Request::Poll { confirm } => {
+        let deadline = match request {
+            Request::Poll { .. } => {
                 let hold = since + super::changes::HOLD - Duration::from_millis(30);
-                (self.deadline.map_or(hold, |end| hold.min(end)), confirm)
+                self.deadline.map_or(hold, |end| hold.min(end))
             }
-            Request::ExternalFile => (since + FILE_HOLD, true),
+            Request::ExternalFile => since + FILE_HOLD,
         };
         let family_deadline = OnceLock::new();
         let mut visit = |path: &Path, member: Option<&WorkPane>| {
@@ -188,7 +188,7 @@ impl PaneReach {
                     snapshot,
                     path,
                     since,
-                    confirm,
+                    &request,
                     if member.is_none() || matches!(request, Request::ExternalFile) {
                         deadline
                     } else {
