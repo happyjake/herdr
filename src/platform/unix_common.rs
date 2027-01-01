@@ -579,6 +579,13 @@ pub(crate) fn local_stream_peer_description(stream: &crate::ipc::LocalStream) ->
     Some(description)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn shell_command(command: &str) -> std::process::Command {
+    let mut process = std::process::Command::new("/bin/sh");
+    process.arg("-c").arg(command);
+    process
+}
+
 pub(crate) fn begin_cli_output() {
     set_sigpipe_disposition(libc::SIG_DFL);
 }

@@ -130,6 +130,10 @@ fn secret_command() -> Command {
                     .action(ArgAction::Append)
                     .help("Set another environment variable to the preceding request's value"),
             )
+            .arg(
+                option("preflight", "COMMAND")
+                    .help("Run a shell command first and ask only if it succeeds"),
+            )
             .arg(program()),
         )
         .subcommand(

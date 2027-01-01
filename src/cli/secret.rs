@@ -12,7 +12,7 @@ use crate::secret::{
 use super::CommandOutcome;
 
 pub(super) const RUN_USAGE: &str =
-    "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME]… … -- PROGRAM [ARG…]";
+    "herdr secret run (--key|--password|--code) NAME [--for TEXT] [--also NAME]… … [--preflight COMMAND] -- PROGRAM [ARG…]";
 pub(super) const SAVE_USAGE: &str =
     "herdr secret save (--key|--password) NAME [--for TEXT] --file FILE";
 pub(super) const SIGN_IN_USAGE: &str =
@@ -21,6 +21,7 @@ pub(super) const SIGN_IN_USAGE: &str =
 pub(super) const HELP: &str = "Examples
   herdr secret run --key API_KEY --for 'service setup' -- setup-tool --check
   herdr secret run --password DB_PASSWORD --also PGPASSWORD -- migrate-tool
+  herdr secret run --key API_KEY --preflight 'test -f config.json' -- setup-tool
   herdr secret save --key API_KEY --for 'local development' --file .env
   herdr secret sign-in --for 'publish the build' -- gh auth login --web
 
@@ -41,6 +42,9 @@ after --for. All names must differ, with at most 16 in all. The person sees
 only the requested name.
 The program gets the values as environment variables and runs without a
 terminal. Standard input from a terminal is replaced by empty input.
+--preflight COMMAND runs a shell command before anyone is asked, with empty
+input, its output shown as is and none of the requested values. If it fails,
+nobody is asked and herdr exits 2.
 Herdr never prints the value and masks exact copies of it in both output
 streams. The program can store or transmit it.
 
@@ -70,6 +74,7 @@ Herdr's own failure line distinguishes these from a program exiting 2, 3 or 4.";
 const MAX_REQUESTS: usize = 5;
 /// Counts the requested names and their `--also` names together.
 const MAX_NAMES: usize = 16;
+const PREFLIGHT_RUN_ONLY: &str = "--preflight can only be used with run";
 const INVALID_NAME: &str = "a name must start with an ASCII letter or underscore and contain up to 64 ASCII letters, digits or underscores";
 
 struct Request<'a> {
@@ -87,7 +92,11 @@ impl<'a> Request<'a> {
 }
 
 enum Invocation<'a> {
-    Run(Vec<Request<'a>>, &'a [String]),
+    Run {
+        requests: Vec<Request<'a>>,
+        preflight: Option<&'a str>,
+        argv: &'a [String],
+    },
     Save(Request<'a>, &'a str),
     SignIn {
         purpose: Option<&'a str>,
@@ -130,6 +139,7 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
     let mut args = args[1..].iter();
     let mut requests: Vec<Request<'_>> = Vec::new();
     let mut file = None;
+    let mut preflight = None;
     while let Some(arg) = args.next() {
         if !saving && arg == "--" {
             if args.len() == 0 {
@@ -138,7 +148,11 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
             if requests.is_empty() {
                 return Err("give at least one name to run");
             }
-            return Ok(Invocation::Run(requests, args.as_slice()));
+            return Ok(Invocation::Run {
+                requests,
+                preflight,
+                argv: args.as_slice(),
+            });
         }
         let (flag, attached) = arg
             .split_once('=')
@@ -186,10 +200,23 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
                 }
                 continue;
             }
+            "--preflight" if saving => return Err(PREFLIGHT_RUN_ONLY),
+            "--preflight" => {
+                if preflight.is_some() {
+                    return Err("give --preflight only once");
+                }
+                preflight = Some(
+                    attached
+                        .or_else(|| args.next().map(String::as_str))
+                        .filter(|command| !command.trim().is_empty())
+                        .ok_or("give a command after --preflight")?,
+                );
+                continue;
+            }
             _ if saving => return Err("save accepts --key, --password, --for and --file"),
             _ => {
                 return Err(
-                    "run accepts --key, --password and --code with --for and --also before --",
+                    "run accepts --key, --password and --code with --for and --also, and --preflight, before --",
                 )
             }
         };
@@ -251,6 +278,7 @@ fn parse_sign_in(args: &[String]) -> Result<Invocation<'_>, &'static str> {
             ("--for", _) => return Err("give --for only once per request"),
             ("--code-back", None) if !code_back => code_back = true,
             ("--code-back", None) => return Err("give --code-back only once"),
+            ("--preflight", _) => return Err(PREFLIGHT_RUN_ONLY),
             _ => return Err("sign-in accepts --for and --code-back before --"),
         }
     }
@@ -310,7 +338,11 @@ fn execute(args: &[String]) -> i32 {
         return refuse("the current folder is not UTF-8");
     }
     match invocation {
-        Invocation::Run(requests, argv) => run(requests, argv, &cwd),
+        Invocation::Run {
+            requests,
+            preflight,
+            argv,
+        } => run(requests, preflight, argv, &cwd),
         Invocation::Save(request, file) => save(request, file, &cwd),
         Invocation::SignIn {
             purpose,
@@ -364,7 +396,7 @@ fn refuse(message: &str) -> i32 {
     2
 }
 
-fn run(requests: Vec<Request<'_>>, argv: &[String], cwd: &Path) -> i32 {
+fn run(requests: Vec<Request<'_>>, preflight: Option<&str>, argv: &[String], cwd: &Path) -> i32 {
     let program = display(&argv[0]);
     let argv: Vec<_> = argv.iter().map(OsString::from).collect();
     let path = match run::resolve(&argv[0], cwd) {
@@ -373,6 +405,21 @@ fn run(requests: Vec<Request<'_>>, argv: &[String], cwd: &Path) -> i32 {
     };
     if path.to_str().is_none() {
         return refuse("the resolved program path is not UTF-8");
+    }
+    if let Some(command) = preflight {
+        match run::preflight(command, cwd) {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                return refuse(&format!(
+                    "the preflight command failed ({status}), so nobody was asked"
+                ))
+            }
+            Err(error) => {
+                return refuse(&format!(
+                    "could not run the preflight command: {error}; nobody was asked"
+                ))
+            }
+        }
     }
     let steps = requests.len() as u8;
     let mut values = Vec::with_capacity(requests.len());
@@ -594,7 +641,7 @@ mod tests {
             "--key=ARG",
         ]
         .map(str::to_owned);
-        let Ok(Invocation::Run(requests, argv)) = parse(&args) else {
+        let Ok(Invocation::Run { requests, argv, .. }) = parse(&args) else {
             panic!("the boundary values should parse");
         };
         assert_eq!(requests.len(), 5);
@@ -649,7 +696,7 @@ mod tests {
 
     fn names(args: &[&str]) -> Vec<(String, Vec<String>, Option<String>)> {
         match parse(&words(args)) {
-            Ok(Invocation::Run(requests, _)) => requests
+            Ok(Invocation::Run { requests, .. }) => requests
                 .into_iter()
                 .map(|request| {
                     (
@@ -775,5 +822,79 @@ mod tests {
         ] {
             assert_eq!(refusal(args), "each name can be used only once");
         }
+    }
+
+    #[test]
+    fn run_accepts_one_preflight_command_anywhere_before_the_program() {
+        for args in [
+            &[
+                "run",
+                "--preflight",
+                "test A = A",
+                "--key",
+                "A",
+                "--",
+                "program",
+            ][..],
+            &["run", "--key=A", "--preflight=test A = A", "--", "program"],
+        ] {
+            let args = words(args);
+            let Ok(Invocation::Run {
+                requests,
+                preflight,
+                argv,
+            }) = parse(&args)
+            else {
+                panic!("{args:?} should parse");
+            };
+            assert_eq!(requests.len(), 1);
+            assert_eq!(preflight, Some("test A = A"));
+            assert_eq!(argv, ["program"]);
+        }
+        let args = words(&["run", "--key=A", "--", "program", "--preflight", ""]);
+        let Ok(Invocation::Run {
+            preflight, argv, ..
+        }) = parse(&args)
+        else {
+            panic!("program arguments should not be parsed");
+        };
+        assert_eq!(preflight, None);
+        assert_eq!(argv, ["program", "--preflight", ""]);
+    }
+
+    #[test]
+    fn refuses_empty_repeated_and_misplaced_preflight_commands() {
+        for args in [
+            &["run", "--key=A", "--preflight", "", "--", "program"][..],
+            &["run", "--key=A", "--preflight=", "--", "program"],
+            &["run", "--key=A", "--preflight", " \t\n", "--", "program"],
+            &["run", "--key=A", "--preflight"],
+        ] {
+            assert_eq!(refusal(args), "give a command after --preflight");
+        }
+        assert_eq!(
+            refusal(&[
+                "run",
+                "--key=A",
+                "--preflight=true",
+                "--preflight",
+                "true",
+                "--",
+                "program",
+            ]),
+            "give --preflight only once"
+        );
+        for args in [
+            &["save", "--key=A", "--preflight", "true", "--file", ".env"][..],
+            &["save", "--preflight=true", "--key=A", "--file", ".env"],
+            &["sign-in", "--preflight", "true", "--", "program"],
+            &["sign-in", "--preflight=true", "--", "program"],
+        ] {
+            assert_eq!(refusal(args), PREFLIGHT_RUN_ONLY);
+        }
+        assert_eq!(
+            refusal(&["ask", "--preflight", "true"]),
+            "choose run, save or sign-in"
+        );
     }
 }

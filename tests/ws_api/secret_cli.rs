@@ -1209,6 +1209,113 @@ fn usage_errors_and_preflight_refusals_ask_nobody() {
 }
 
 #[test]
+fn a_passing_preflight_runs_before_the_request_without_input_or_the_value() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    // cat ends only if its input is at the end. The command also records
+    // whether a requested variable is set, without depending on its value.
+    launch(
+        &fixture,
+        &pane,
+        r#"run --key APP_KEY --also OTHER_KEY --preflight 'cat >input; echo "${APP_KEY-unset}/${OTHER_KEY-unset}" >seen; echo checked; echo detail >&2' -- /bin/sh -c 'test -n "$APP_KEY" && echo started'"#,
+    );
+    let request = request(&fixture, &pane, "APP_KEY");
+    let base = &fixture.server().base;
+    // The request is still open, so these were written before any answer.
+    assert_eq!(fs::read(base.join("input")).unwrap(), b"");
+    assert_eq!(read(&fixture, "seen"), "unset/unset\n");
+    assert_eq!(read(&fixture, "cli.out"), "checked\n");
+    let marker = secret_marker(request["id"].as_str().unwrap());
+    answer(&mut fixture.ws(), &request, &marker);
+    finished(
+        &fixture,
+        0,
+        "checked\nstarted\n",
+        concat!(
+            "detail\n",
+            "herdr: waiting for a person to enter APP_KEY (up to 10 minutes)\n",
+            "herdr: APP_KEY was received\n",
+        ),
+    );
+    assert_eq!(read(&fixture, "seen"), "unset/unset\n");
+}
+
+#[test]
+fn a_failing_preflight_asks_nobody_and_starts_nothing() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    for (command, status) in [
+        ("echo checked; echo detail >&2; exit 7", "exit status: 7"),
+        (
+            "echo checked; echo detail >&2; kill -KILL $$",
+            "signal: 9 (SIGKILL)",
+        ),
+    ] {
+        launch(
+            &fixture,
+            &pane,
+            &format!("run --key APP_KEY --preflight '{command}' -- /bin/sh -c ': >started'"),
+        );
+        finished(
+            &fixture,
+            2,
+            "checked\n",
+            &format!(
+                "detail\nherdr: the preflight command failed ({status}), so nobody was asked\n"
+            ),
+        );
+        assert!(fixture.get(&pane).get("password_requests").is_none());
+    }
+    assert!(!fixture.server().base.join("started").exists());
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+}
+
+#[test]
+fn refused_preflight_options_and_programs_run_no_command_and_ask_nobody() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    for (args, message) in [
+        (
+            "run --key APP_KEY --preflight '' -- /usr/bin/true",
+            "give a command after --preflight",
+        ),
+        (
+            "run --key APP_KEY --preflight '  ' -- /usr/bin/true",
+            "give a command after --preflight",
+        ),
+        (
+            "run --key APP_KEY --preflight ': >ran' --preflight ': >ran' -- /usr/bin/true",
+            "give --preflight only once",
+        ),
+        (
+            "save --key APP_KEY --preflight ': >ran' --file .env",
+            "--preflight can only be used with run",
+        ),
+        (
+            "sign-in --preflight ': >ran' -- /usr/bin/true",
+            "--preflight can only be used with run",
+        ),
+        ("ask --preflight ': >ran'", "choose run, save or sign-in"),
+        (
+            "run --key APP_KEY --preflight ': >ran' -- ./missing-command",
+            "./missing-command could not be resolved",
+        ),
+    ] {
+        launch(&fixture, &pane, args);
+        assert_eq!(exit_code(&fixture), 2, "{args}");
+        let stderr = read(&fixture, "cli.err");
+        assert!(stderr.contains(message), "{args}: {stderr}");
+        assert_eq!(read(&fixture, "cli.out"), "");
+        assert!(fixture.get(&pane).get("password_requests").is_none());
+        assert!(!fixture.server().base.join("ran").exists(), "{args}");
+    }
+    assert!(record_entries(&mut fixture.ws()).is_empty());
+}
+
+#[test]
 fn a_save_refuses_a_non_utf8_resolved_path_before_requesting_a_value() {
     let _lock = test_lock();
     let fixture = Fixture::start(&[]);
@@ -1325,13 +1432,15 @@ fn secret_help_explains_each_form_and_shell_completion_lists_its_options() {
         && line.contains("--code")
         && line.contains("--for")
         && line.contains("--also")
+        && line.contains("--preflight")
         && !line.contains("--file")));
     assert!(completion.lines().any(|line| line.contains("--key")
         && line.contains("--password")
         && line.contains("--for")
         && line.contains("--file")
         && !line.contains("--code")
-        && !line.contains("--also")));
+        && !line.contains("--also")
+        && !line.contains("--preflight")));
     assert!(completion.lines().any(|line| line.contains("--code-back")
         && line.contains("--for")
         && !line.contains("--key")

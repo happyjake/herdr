@@ -1308,6 +1308,9 @@ pub(crate) use unix_common::{
     watch_deferred_server_stop, ChildPipe, RemoteBridgeWake,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use unix_common::shell_command;
+
 mod client_state;
 pub(crate) use client_state::{create_private_state_file, replace_file, sync_parent_directory};
 

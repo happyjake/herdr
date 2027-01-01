@@ -10,6 +10,7 @@ use std::{
     fs::File,
     io::{self, Read as _, Write as _},
     path::{Component, Path, PathBuf},
+    process::{ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -62,6 +63,15 @@ pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(error)
+}
+
+/// Runs a shell command with empty input and the caller's output streams. It
+/// runs before any value is requested, so it gets only the caller's environment.
+pub(crate) fn preflight(command: &str, cwd: &Path) -> io::Result<ExitStatus> {
+    crate::platform::shell_command(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .status()
 }
 
 /// argv includes the command name as the first word. The program gets each

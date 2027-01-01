@@ -1375,6 +1375,19 @@ pub(crate) fn detached_custom_command_process_platform(command: &str) -> std::pr
     detached_custom_command_process_with_comspec(command, std::env::var_os("ComSpec"))
 }
 
+// Secret requests, the only caller, are not yet compiled on Windows.
+#[allow(dead_code)]
+pub(crate) fn shell_command(command: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut process = std::process::Command::new(raw_command_shell(std::env::var_os("ComSpec")));
+    // With /s, cmd removes only these outer quotes and keeps the rest as typed.
+    process
+        .args(["/d", "/s", "/c"])
+        .raw_arg(format!("\"{command}\""));
+    process
+}
+
 pub(crate) fn status_commands_supported() -> bool {
     true
 }
