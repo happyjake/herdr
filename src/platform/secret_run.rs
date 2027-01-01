@@ -351,14 +351,14 @@ extern "C" fn record_signal(signal: libc::c_int) {
     PENDING_SIGNALS.fetch_or(1 << signal, Ordering::Relaxed);
 }
 
-struct Signals(Vec<(libc::c_int, libc::sigaction)>);
+/// Process-wide signal dispositions, restored on drop.
+pub(crate) struct Signals(Vec<(libc::c_int, libc::sigaction)>);
 
 impl Signals {
-    fn install() -> io::Result<Self> {
-        PENDING_SIGNALS.store(0, Ordering::Relaxed);
+    /// Keep an ended child until it is waited for. An inherited SIG_IGN or
+    /// SA_NOCLDWAIT can discard its exit status and free its PID early.
+    pub(crate) fn keep_ended_children() -> io::Result<Self> {
         let mut installed = Self(Vec::with_capacity(SIGNALS.len() + 1));
-        // An inherited SIG_IGN or SA_NOCLDWAIT can auto-reap the leader. Keep
-        // its PID reserved until wait so a delayed group signal stays safe.
         // SAFETY: Both action structures are valid for sigaction.
         unsafe {
             let mut previous: libc::sigaction = std::mem::zeroed();
@@ -370,6 +370,14 @@ impl Signals {
             }
             installed.0.push((libc::SIGCHLD, previous));
         }
+        Ok(installed)
+    }
+
+    fn install() -> io::Result<Self> {
+        PENDING_SIGNALS.store(0, Ordering::Relaxed);
+        // The leader's PID must stay reserved until wait so a delayed group
+        // signal stays safe.
+        let mut installed = Self::keep_ended_children()?;
         for signal in SIGNALS {
             // SAFETY: Both action structures are initialized, with a handler
             // that only sets a bit in a lock-free atomic.

@@ -1218,7 +1218,7 @@ fn a_passing_preflight_runs_before_the_request_without_input_or_the_value() {
     launch(
         &fixture,
         &pane,
-        r#"run --key APP_KEY --also OTHER_KEY --preflight 'cat >input; echo "${APP_KEY-unset}/${OTHER_KEY-unset}" >seen; echo checked; echo detail >&2' -- /bin/sh -c 'test -n "$APP_KEY" && echo started'"#,
+        r#"run --key APP_KEY --also OTHER_KEY --preflight 'test "$0" = /bin/sh || exit 9; cat >input; echo "${APP_KEY-unset}/${OTHER_KEY-unset}" >seen; echo checked; echo detail >&2' -- /bin/sh -c 'test -n "$APP_KEY" && echo started'"#,
     );
     let request = request(&fixture, &pane, "APP_KEY");
     let base = &fixture.server().base;
@@ -1239,6 +1239,28 @@ fn a_passing_preflight_runs_before_the_request_without_input_or_the_value() {
         ),
     );
     assert_eq!(read(&fixture, "seen"), "unset/unset\n");
+}
+
+#[test]
+fn a_preflight_runs_once_for_several_requested_values() {
+    let _lock = test_lock();
+    let fixture = Fixture::start(&[]);
+    let pane = fixture.pane();
+    launch(
+        &fixture,
+        &pane,
+        "run --key FIRST --key SECOND --preflight 'echo ran >>runs' -- /usr/bin/true",
+    );
+    let mut ws = fixture.ws();
+    let second = answer_first(&fixture, &pane, &mut ws);
+    assert_eq!(read(&fixture, "runs"), "ran\n");
+    answer(
+        &mut ws,
+        &second,
+        &secret_marker(second["id"].as_str().unwrap()),
+    );
+    assert_eq!(exit_code(&fixture), 0);
+    assert_eq!(read(&fixture, "runs"), "ran\n");
 }
 
 #[test]

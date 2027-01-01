@@ -4387,6 +4387,45 @@ mod tests {
     }
 
     #[test]
+    fn shell_command_uses_cmd_and_quotes_the_whole_command() {
+        let expected_shell = std::env::var_os("ComSpec")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
+            .to_string_lossy()
+            .into_owned();
+
+        let process = super::shell_command("echo hello");
+
+        assert_eq!(process.get_program().to_string_lossy(), expected_shell);
+        assert_eq!(
+            process
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["/d", "/s", "/c", "\"echo hello\""]
+        );
+    }
+
+    #[test]
+    fn shell_command_preserves_quoted_command_tail() {
+        let path = std::env::temp_dir().join(format!(
+            "herdr-shell-command-quotes-{}.txt",
+            std::process::id()
+        ));
+        let command = format!(r#"echo "hi" > "{}""#, path.display());
+
+        let status = super::shell_command(&command)
+            .status()
+            .expect("spawn shell command");
+
+        assert!(status.success(), "{status:?}");
+        let content = std::fs::read_to_string(&path).expect("read command output");
+        let _ = std::fs::remove_file(&path);
+        assert!(content.contains(r#""hi""#), "{content:?}");
+        assert!(!content.contains(r#"\"hi\""#), "{content:?}");
+    }
+
+    #[test]
     fn custom_command_falls_back_when_comspec_is_empty() {
         let builder =
             super::pane_custom_command_pty_builder_with_comspec("echo hello", Some("".into()));

@@ -68,6 +68,7 @@ pub(crate) fn resolve(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
 /// Runs a shell command with empty input and the caller's output streams. It
 /// runs before any value is requested, so it gets only the caller's environment.
 pub(crate) fn preflight(command: &str, cwd: &Path) -> io::Result<ExitStatus> {
+    let _signals = secret_run::Signals::keep_ended_children()?;
     crate::platform::shell_command(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -1022,6 +1023,47 @@ mod tests {
         }
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(37), "{output:?}");
+    }
+
+    #[test]
+    fn preflight_keeps_its_exit_status_when_sigchld_is_ignored() {
+        const CHILD: &str = "SECRET_PREFLIGHT_SIGCHLD_TEST";
+        if env::var_os(CHILD).is_some() {
+            // Set it here because macOS does not keep the automatic reaping
+            // of an inherited disposition across exec.
+            // SAFETY: Only this child test process changes its disposition.
+            assert_ne!(
+                unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) },
+                libc::SIG_ERR
+            );
+            for code in [0, 7] {
+                let status = preflight(&format!("exit {code}"), Path::new("/")).unwrap();
+                assert_eq!(status.code(), Some(code));
+            }
+            // SAFETY: Reads this process's disposition into a valid structure.
+            let restored = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                assert_eq!(
+                    libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action),
+                    0
+                );
+                action.sa_sigaction
+            };
+            assert_eq!(restored, libc::SIG_IGN);
+            return;
+        }
+        // Signal dispositions are process-wide, so change them in a child.
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "secret::run::tests::preflight_keeps_its_exit_status_when_sigchld_is_ignored",
+            ])
+            .env(CHILD, "1");
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     #[test]

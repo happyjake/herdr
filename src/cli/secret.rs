@@ -208,7 +208,11 @@ fn parse(args: &[String]) -> Result<Invocation<'_>, &'static str> {
                 preflight = Some(
                     attached
                         .or_else(|| args.next().map(String::as_str))
-                        .filter(|command| !command.trim().is_empty())
+                        .filter(|command| {
+                            // A leading dash is a misplaced option, which the
+                            // shell would also read as its own.
+                            !command.trim().is_empty() && !command.starts_with('-')
+                        })
                         .ok_or("give a command after --preflight")?,
                 );
                 continue;
@@ -869,6 +873,18 @@ mod tests {
             &["run", "--key=A", "--preflight=", "--", "program"],
             &["run", "--key=A", "--preflight", " \t\n", "--", "program"],
             &["run", "--key=A", "--preflight"],
+            &["run", "--key=A", "--preflight", "--", "program"],
+            &["run", "--preflight", "--key=A", "--", "program"],
+            &["run", "--preflight", "--key", "A", "--", "program"],
+            &[
+                "run",
+                "--key=A",
+                "--preflight",
+                "--password=B",
+                "--",
+                "program",
+            ],
+            &["run", "--key=A", "--preflight=-x", "--", "program"],
         ] {
             assert_eq!(refusal(args), "give a command after --preflight");
         }
@@ -896,5 +912,46 @@ mod tests {
             refusal(&["ask", "--preflight", "true"]),
             "choose run, save or sign-in"
         );
+    }
+
+    #[test]
+    fn a_preflight_that_cannot_start_exits_two_before_asking() {
+        const CHILD: &str = "SECRET_PREFLIGHT_SPAWN_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let request = Request {
+                kind: Kind::Key,
+                name: "A",
+                purpose: None,
+                also: Vec::new(),
+            };
+            let status = run(
+                vec![request],
+                Some("true"),
+                &words(&["/bin/sh"]),
+                Path::new("/missing"),
+            );
+            std::process::exit(status);
+        }
+        // Running the command changes process-wide signals, so use a child.
+        // Its message tells this refusal from other refusals that exit 2.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "cli::secret::tests::a_preflight_that_cannot_start_exits_two_before_asking",
+            ])
+            .env(CHILD, "1")
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_CLIENT_SOCKET_PATH")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("herdr: could not run the preflight command: "),
+            "{stderr}"
+        );
+        assert!(stderr.ends_with("; nobody was asked\n"), "{stderr}");
+        assert!(!stderr.contains("waiting for a person"), "{stderr}");
     }
 }
