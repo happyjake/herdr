@@ -902,10 +902,18 @@ fn a_pem_is_judged_by_its_content_only_where_a_pane_named_it() {
     assert!(policy.judge_listing(&certificate).is_err());
     assert!(!policy.allows_spelling(&certificate));
     assert!(!policy.allows_canonical(&certificate));
+    // Joining `..` to a canonical Windows path resolves it at once, so the
+    // second name there is one in another case.
+    let alias = if cfg!(windows) {
+        "CERTS/chain.pem"
+    } else {
+        "certs/../certs/chain.pem"
+    };
     let file = ListedFile {
         canonical: certificate.clone(),
-        spelling: home.join("certs/../certs/chain.pem"),
+        spelling: home.join(alias),
     };
+    assert_ne!(file.spelling, file.canonical);
     assert!(!policy.allows_file_alias(&file));
 }
 

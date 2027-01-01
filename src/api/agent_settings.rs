@@ -444,6 +444,7 @@ fn read_file(path: Option<&Path>, max_bytes: u64) -> Result<String, AgentSetting
 fn read_reason(error: std::io::Error) -> AgentSettingsReason {
     match error.kind() {
         std::io::ErrorKind::NotFound => AgentSettingsReason::NoSettings,
+        _ if crate::platform::path_cannot_exist(&error) => AgentSettingsReason::NoSettings,
         _ => AgentSettingsReason::Unreadable,
     }
 }

@@ -70,7 +70,10 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 /// is a real shape, and waiting on it forever would keep the proof — the part
 /// the report rests on — from ever running.
 const CONTROL_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Windows tries a refused connection again before it reports the refusal, which
+/// takes about two seconds even on loopback. A shorter wait there would call a
+/// port with no listener a stalled one.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 5 } else { 2 });
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How many frames to skip while waiting for the answer to the identifying

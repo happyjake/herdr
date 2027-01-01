@@ -536,9 +536,11 @@ fn wait_for_connection(listener: &TcpListener, timeout: Duration) {
     unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
 }
 
-#[cfg(not(unix))]
-fn wait_for_connection(_listener: &TcpListener, timeout: Duration) {
-    std::thread::sleep(timeout);
+#[cfg(windows)]
+fn wait_for_connection(listener: &TcpListener, timeout: Duration) {
+    if crate::platform::wait_tcp_acceptable(listener, timeout).is_err() {
+        std::thread::sleep(timeout);
+    }
 }
 
 fn bind_with_addr_in_use_retry(addr: SocketAddr) -> io::Result<TcpListener> {

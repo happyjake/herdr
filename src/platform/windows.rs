@@ -304,14 +304,35 @@ pub(crate) fn wait_tcp_writable(
     stream: &std::net::TcpStream,
     timeout: Duration,
 ) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawSocket as _;
-    use windows_sys::Win32::Networking::WinSock::{
-        WSAGetLastError, WSAPoll, POLLWRNORM, WSAEINTR, WSAPOLLFD,
-    };
+    wait_socket(
+        stream,
+        windows_sys::Win32::Networking::WinSock::POLLWRNORM,
+        timeout,
+    )
+}
+
+/// Wait until a client is there to accept.
+pub(crate) fn wait_tcp_acceptable(
+    listener: &std::net::TcpListener,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    wait_socket(
+        listener,
+        windows_sys::Win32::Networking::WinSock::POLLRDNORM,
+        timeout,
+    )
+}
+
+fn wait_socket(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    events: i16,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, WSAPoll, WSAEINTR, WSAPOLLFD};
 
     let mut descriptor = WSAPOLLFD {
-        fd: stream.as_raw_socket() as usize,
-        events: POLLWRNORM,
+        fd: socket.as_raw_socket() as usize,
+        events,
         revents: 0,
     };
     let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
@@ -723,6 +744,16 @@ pub(crate) fn normalize_pi_settings_shell_path(path: &std::path::Path) -> PathBu
         "{}:\\{suffix}",
         char::from(*drive).to_ascii_uppercase()
     ))
+}
+
+/// Whether a file could not be opened because no file can have that path, such
+/// as one with a colon inside a name. Node reports these as missing files too.
+pub(crate) fn path_cannot_exist(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_BAD_PATHNAME, ERROR_INVALID_NAME};
+
+    error
+        .raw_os_error()
+        .is_some_and(|code| matches!(code as u32, ERROR_BAD_PATHNAME | ERROR_INVALID_NAME))
 }
 
 pub(crate) fn pi_settings_file_url_path(host: Option<&str>, path: String) -> Option<PathBuf> {

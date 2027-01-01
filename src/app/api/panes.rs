@@ -6243,17 +6243,35 @@ mod tests {
             line.map_or_else(|| "none".to_string(), |line| line.to_string())
         ));
         let _ = std::fs::remove_file(&recorded);
+        #[cfg(unix)]
+        let editor = format!(
+            "sh -c 'printf \"%s\\n\" \"$@\" > {}.tmp && mv {}.tmp {}' sh",
+            recorded.display(),
+            recorded.display(),
+            recorded.display()
+        );
+        #[cfg(windows)]
+        let script = recorded.with_extension("cmd");
+        #[cfg(windows)]
+        let editor = {
+            let recorded = recorded.display();
+            let lines = [
+                "@echo off".to_string(),
+                format!("type nul > \"{recorded}.tmp\""),
+                ":next".to_string(),
+                "if \"%~1\"==\"\" goto done".to_string(),
+                format!(">> \"{recorded}.tmp\" echo(%~1"),
+                "shift".to_string(),
+                "goto next".to_string(),
+                ":done".to_string(),
+                format!("move /y \"{recorded}.tmp\" \"{recorded}\" > nul"),
+            ];
+            std::fs::write(&script, lines.join("\r\n") + "\r\n").unwrap();
+            format!("cmd.exe /d /c call \"{}\"", script.display())
+        };
         // Each nextest test runs in its own process, so the editor variable is
         // this test's alone.
-        std::env::set_var(
-            "EDITOR",
-            format!(
-                "sh -c 'printf \"%s\\n\" \"$@\" > {}.tmp && mv {}.tmp {}' sh",
-                recorded.display(),
-                recorded.display(),
-                recorded.display()
-            ),
-        );
+        std::env::set_var("EDITOR", editor);
 
         let response = app.handle_pane_edit_scrollback(
             "req".into(),
@@ -6267,6 +6285,8 @@ mod tests {
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(&recorded) {
                 let _ = std::fs::remove_file(&recorded);
+                #[cfg(windows)]
+                let _ = std::fs::remove_file(&script);
                 return (text.lines().map(str::to_string).collect(), dump_lines);
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -6274,18 +6294,28 @@ mod tests {
         panic!("the editor never ran");
     }
 
+    /// Windows editors share no way to open at a line, so there the editor
+    /// gets the dump alone.
+    fn assert_opened_at(argv: &[String], line: usize) {
+        if cfg!(windows) {
+            assert_eq!(argv.len(), 1, "{argv:?}");
+            assert!(!argv[0].starts_with('+'), "{argv:?}");
+        } else {
+            assert_eq!(argv.len(), 2, "{argv:?}");
+            assert_eq!(argv[0], format!("+{line}"));
+        }
+    }
+
     #[tokio::test]
     async fn api_edit_scrollback_opens_the_editor_at_the_requested_line() {
         let (argv, _) = edit_scrollback_editor_argv(Some(3)).await;
-        assert_eq!(argv.len(), 2, "{argv:?}");
-        assert_eq!(argv[0], "+3");
+        assert_opened_at(&argv, 3);
     }
 
     #[tokio::test]
     async fn api_edit_scrollback_clamps_a_line_past_the_dump_to_its_last_line() {
         let (argv, dump_lines) = edit_scrollback_editor_argv(Some(10_000)).await;
-        assert_eq!(argv.len(), 2, "{argv:?}");
-        assert_eq!(argv[0], format!("+{dump_lines}"));
+        assert_opened_at(&argv, dump_lines);
     }
 
     #[tokio::test]
@@ -6908,7 +6938,13 @@ mod tests {
         });
 
         assert_ok_response(&response, "req");
-        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"\x1b"));
+        // ConPTY gets Escape as a win32-input-mode key press and release.
+        let escape: &[u8] = if cfg!(windows) {
+            b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+        } else {
+            b"\x1b"
+        };
+        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(escape));
         assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"\r"));
         assert!(rx.try_recv().is_err());
     }

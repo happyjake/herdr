@@ -1030,10 +1030,13 @@ mod tests {
         let raw = run_deferred_agent_prompt(&mut app, "req", prompt_params("reviewer", "$debrief"));
         let raw: SuccessResponse = serde_json::from_str(&raw).unwrap();
         assert!(matches!(raw.result, ResponseResult::AgentPrompted { .. }));
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            Bytes::from_static(b"\x1b[200~$debrief \x1b[201~")
-        );
+        // On Windows a key that ends Codex's paste burst follows the text.
+        let expected: &[u8] = if cfg!(windows) {
+            b"\x1b[200~$debrief \x1b[201~\x1b[C"
+        } else {
+            b"\x1b[200~$debrief \x1b[201~"
+        };
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(expected));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
     }
 

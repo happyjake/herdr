@@ -59,11 +59,46 @@ fn upload_path(record: &Path, uri: &str) -> Option<PathBuf> {
         return None;
     }
     let directory = crate::prompt_trail::agy_upload_dir(record)?;
-    let name = uri.strip_prefix(directory.to_str()?)?.strip_prefix('/')?;
+    let spelling = directory.to_str()?;
+    // A canonical record path on Windows starts with `\\?\`, and agy's may not.
+    let name = uri
+        .strip_prefix(spelling)
+        .or_else(|| uri.strip_prefix(spelling.strip_prefix(r"\\?\")?))?
+        .strip_prefix(std::path::is_separator)?;
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', ':', '\0']) {
         return None;
     }
     Some(directory.join(name))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_a_file_directly_under_the_records_uploads() {
+        let record =
+            Path::new(r"\\?\C:\records\alpha\.system_generated\logs\transcript_full.jsonl");
+        let own = PathBuf::from(r"\\?\C:\records\alpha\.user_uploaded\chart.png");
+        for uri in [
+            r"\\?\C:\records\alpha\.user_uploaded\chart.png",
+            r"C:\records\alpha\.user_uploaded\chart.png",
+            r"C:\records\alpha\.user_uploaded/chart.png",
+        ] {
+            assert_eq!(upload_path(record, uri).as_ref(), Some(&own), "{uri}");
+        }
+        for uri in [
+            r"C:\records\beta\.user_uploaded\chart.png",
+            r"C:\records\alpha\.user_uploaded-more\chart.png",
+            r"C:\records\alpha\.user_uploaded\..\other.png",
+            r"C:\records\alpha\.user_uploaded\sub\file.png",
+            r"C:\records\alpha\.user_uploaded\chart.png:stream",
+            r"C:\records\alpha\.user_uploaded\..",
+            r"C:\records\alpha\.user_uploaded\",
+        ] {
+            assert_eq!(upload_path(record, uri), None, "{uri}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

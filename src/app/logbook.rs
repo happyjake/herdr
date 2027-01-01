@@ -683,6 +683,9 @@ mod tests {
         let root = ConfigRoot::new();
         let before = crate::pane::unix_now_secs() * 1000;
         let mut app = app();
+        // On Windows a PowerShell pane whose agent just ended gets a new shell
+        // instead of closing, and this test closes the pane.
+        app.state.default_shell = "cmd.exe".into();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
         let pane = app.public_pane_id(0, pane_id).unwrap();
         let terminal = app.state.terminal_id_for_pane(0, pane_id).unwrap();

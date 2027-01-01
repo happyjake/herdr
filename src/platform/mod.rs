@@ -795,6 +795,11 @@ pub(crate) fn normalize_pi_settings_shell_path(path: &std::path::Path) -> std::p
 }
 
 #[cfg(not(windows))]
+pub(crate) fn path_cannot_exist(_error: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub(crate) fn pi_settings_file_url_path(
     host: Option<&str>,
     path: String,

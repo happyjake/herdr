@@ -28,6 +28,10 @@ use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoPart, TreeContents}
 pub(crate) const COMMAND: &str = "file-helper";
 /// How long a whole request may take, the wait for a turn included.
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(5);
+/// The stack a child reads a file on. The TOML parser recurses to its own limit
+/// before it refuses a deep file, and the 1 MiB main thread of a Windows
+/// program ends sooner than that.
+const READER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// How many helpers one process runs at once.
 const HELPERS: usize = 2;
 /// The most one entry's path takes with its facts: the longest, with each byte
@@ -410,6 +414,17 @@ pub(crate) fn run_child(args: &[String]) -> io::Result<()> {
         std::thread::sleep(TIME_LIMIT * 2);
         std::process::exit(1);
     })?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("herdr-file-helper-reader".into())
+            .stack_size(READER_STACK_BYTES)
+            .spawn_scoped(scope, || answer_call(args))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn answer_call(args: &[String]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     stdout.write_all(protocol_line(spoken_protocol()).as_bytes())?;
     stdout.flush()?;
