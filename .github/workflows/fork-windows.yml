@@ -43,7 +43,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Install Rust tools
-        uses: taiki-e/install-action@83ac0ad63c0167e6f06796fab0fce28db1bf3db0 # v2.87.22
+        uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
           tool: just,cargo-nextest
 
@@ -105,6 +105,7 @@ jobs:
       # A target that does not compile fails here by name, before any test runs.
       # A damaged Zig cache also fails the compile, so clear it and try once more.
       - name: Compile every target
+        id: compile
         shell: pwsh
         run: |
           cargo nextest run --locked --workspace --no-run
@@ -125,7 +126,7 @@ jobs:
       # pwsh reports only the last command's exit code, so the steps below check
       # each one and still run the rest.
       - name: Run the maintenance tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           $failed = $false
@@ -136,7 +137,7 @@ jobs:
           if ($failed) { exit 1 }
 
       - name: Smoke ConPTY pane
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -148,7 +149,7 @@ jobs:
       # `just lint`'s two checks, with --keep-going so one crate's warning
       # does not hide the next crate's.
       - name: Lint
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: |
           $failed = $false
