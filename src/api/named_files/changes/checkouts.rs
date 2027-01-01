@@ -1482,15 +1482,17 @@ mod tests {
     fn worktree_records_keep_paths_heads_branches_and_skip_bare_ones() {
         let head = "1".repeat(40);
         let zero = "0".repeat(40);
+        // Git for Windows prints a drive and forward slashes.
+        let drive = if cfg!(windows) { "C:" } else { "" };
         let bytes = format!(
-            "worktree /repo\0bare\0\0worktree /a b\0HEAD {head}\0branch refs/heads/feat/x\0\0\
-             worktree /c\0HEAD {head}\0detached\0locked because\0\0\
-             worktree /d\0HEAD {zero}\0branch refs/heads/new\0prunable gitdir file points nowhere\0\0"
+            "worktree {drive}/repo\0bare\0\0worktree {drive}/a b\0HEAD {head}\0branch refs/heads/feat/x\0\0\
+             worktree {drive}/c\0HEAD {head}\0detached\0locked because\0\0\
+             worktree {drive}/d\0HEAD {zero}\0branch refs/heads/new\0prunable gitdir file points nowhere\0\0"
         );
         let listed = parse_worktrees(bytes.as_bytes()).unwrap();
         assert_eq!(listed.len(), 4);
         assert!(listed[0].bare);
-        assert_eq!(listed[1].path, Path::new("/a b"));
+        assert_eq!(listed[1].path, PathBuf::from(format!("{drive}/a b")));
         assert_eq!(listed[1].head.as_deref(), Some(head.as_str()));
         assert_eq!(listed[1].branch.as_deref(), Some("feat/x"));
         assert_eq!(listed[2].branch, None);

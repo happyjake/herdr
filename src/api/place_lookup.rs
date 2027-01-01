@@ -598,10 +598,11 @@ mod tests {
             fixture.sources(vec![PathBuf::from(&live)]),
         );
 
+        let live = serde_json::to_string(&live).unwrap();
         assert_eq!(
             response,
             format!(
-                r#"{{"id":"req_place","result":{{"type":"server_lookup_place","places":[{{"path":"{live}","source":"workspace"}}]}}}}"#
+                r#"{{"id":"req_place","result":{{"type":"server_lookup_place","places":[{{"path":{live},"source":"workspace"}}]}}}}"#
             )
         );
     }
@@ -639,10 +640,11 @@ mod tests {
             fixture.sources(vec![]),
         );
 
+        let project = serde_json::to_string(&project).unwrap();
         assert_eq!(
             response,
             format!(
-                r#"{{"id":"req_gone","result":{{"type":"server_lookup_place","places":[{{"path":"{project}","source":"project"}}]}}}}"#
+                r#"{{"id":"req_gone","result":{{"type":"server_lookup_place","places":[{{"path":{project},"source":"project"}}]}}}}"#
             )
         );
     }

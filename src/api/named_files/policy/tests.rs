@@ -425,7 +425,8 @@ fn named_files_secret_globs_match_the_backup_stripped_name_and_path() {
     let safe = plant(home, "project/custom-example.json.bak");
     let globs = [
         "custom.json".into(),
-        format!("{}/vault/archive.json", home.display()),
+        // A backslash in a glob is an escape, so Windows paths use `/` there.
+        format!("{}/vault/archive.json", home.display()).replace('\\', "/"),
     ];
     let policy = Policy::new(Some(home.to_path_buf()), [], &[], &globs, []);
     assert!(matches!(

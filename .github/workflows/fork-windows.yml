@@ -25,7 +25,9 @@ concurrency:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    # windows-latest has a newer MSVC whose C++ headers reject the Clang in
+    # Zig 0.16.0, so the vendored terminal library does not compile there.
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - name: Checkout

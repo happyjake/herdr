@@ -108,6 +108,9 @@ impl Catalog {
                 (".codex/sessions", 3, FileKind::Codex),
                 (".pi/agent/sessions", 1, FileKind::Pi),
             ] {
+                // A pi session's key is its path, so build it with the
+                // platform's separators, as pi reports it.
+                let root: PathBuf = Path::new(root).components().collect();
                 walk(&home.join(root), depth, kind, &mut files, &mut complete);
             }
             let gemini_dir = home.join(".gemini");

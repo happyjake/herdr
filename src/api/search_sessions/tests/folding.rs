@@ -456,11 +456,11 @@ fn claude_subagent_transcripts_have_no_standalone_resume() {
     assert_eq!(child["resume_blocked"], "subagent");
     assert_eq!(
         by_key(&all, "parent")["resume"]["command"],
-        "claude --resume parent"
+        resume_command(&["claude", "--resume", "parent"])
     );
     assert_eq!(
         by_key(&all, "fork")["resume"]["command"],
-        "claude --resume fork"
+        resume_command(&["claude", "--resume", "fork"])
     );
 }
 
@@ -687,7 +687,7 @@ fn search_sessions_reports_latest_close_for_non_live_sessions_and_omits_when_liv
         .is_none());
     assert_eq!(
         closed_row["resume"],
-        json!({"command": "claude --resume closed-session", "cwd": cwd})
+        json!({"command": resume_command(&["claude", "--resume", "closed-session"]), "cwd": cwd})
     );
     assert!(by_key(&ended, "legacy-close").get("closed").is_none());
     assert!(by_key(&ended, "never-closed").get("closed").is_none());

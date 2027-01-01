@@ -2717,8 +2717,11 @@ pub(super) fn path_from_git(bytes: &[u8]) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    // Windows has no ownership check yet, so every checkout is refused there.
+    #[cfg(unix)]
     struct TestRepository(PathBuf);
 
+    #[cfg(unix)]
     impl TestRepository {
         fn new() -> Self {
             let mut nonce = [0; 8];
@@ -2749,10 +2752,7 @@ mod tests {
                 .args(args)
                 .env("GIT_EDITOR", "true")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env(
-                    "GIT_CONFIG_GLOBAL",
-                    if cfg!(windows) { "NUL" } else { "/dev/null" },
-                )
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{args:?}: {output:?}");
@@ -2777,12 +2777,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestRepository {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn history_spends_its_commit_limit_only_on_non_merges() {
         let repo = TestRepository::new();
@@ -2808,6 +2810,7 @@ mod tests {
             .any(|window| window == b"second.txt"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn blame_distinguishes_missing_paths_from_git_failures() {
         let repo = TestRepository::new();
@@ -2869,6 +2872,7 @@ mod tests {
         assert!(!missing("[ab].txt"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_card_command_asks_whether_the_commit_is_missing() {
         let repo = TestRepository::new();
@@ -2887,6 +2891,7 @@ mod tests {
         assert!(!missing(Command::IsAncestor, &[head, head]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn commit_patch_failure_does_not_hide_an_existing_commit() {
         let repo = TestRepository::new();
@@ -2907,6 +2912,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn both_commit_patch_commands_classify_an_unknown_revision_as_missing() {
         let repo = TestRepository::new();
@@ -2922,6 +2928,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_commit_file_command_asks_whether_the_commit_is_missing() {
         let repo = TestRepository::new();

@@ -165,7 +165,10 @@ fn a_persistently_torn_registry_without_an_argv_identity_leaves_resume_available
     let response = home.search_all(json!({}), vec![]);
     let row = by_key(&response, "session-a");
     assert_eq!(row["state"], "ended");
-    assert_eq!(row["resume"]["command"], "claude --resume session-a");
+    assert_eq!(
+        row["resume"]["command"],
+        resume_command(&["claude", "--resume", "session-a"])
+    );
     assert!(row.get("outside").is_none());
     assert_eq!(sleeps.load(Ordering::SeqCst), 2);
 }
@@ -225,7 +228,10 @@ fn a_dead_claude_pid_leaves_a_resumable_ended_session() {
     let response = home.search_all(json!({}), vec![]);
     let row = by_key(&response, "session-a");
     assert_eq!(row["state"], "ended");
-    assert_eq!(row["resume"]["command"], "claude --resume session-a");
+    assert_eq!(
+        row["resume"]["command"],
+        resume_command(&["claude", "--resume", "session-a"])
+    );
     assert!(row.get("outside").is_none());
     assert!(row.get("resume_blocked").is_none());
 }
@@ -242,7 +248,10 @@ fn a_reused_claude_pid_does_not_claim_the_old_session() {
         let response = home.search_all(json!({}), vec![]);
         let row = by_key(&response, "session-a");
         assert_eq!(row["state"], "ended", "{started_at:?}");
-        assert_eq!(row["resume"]["command"], "claude --resume session-a");
+        assert_eq!(
+            row["resume"]["command"],
+            resume_command(&["claude", "--resume", "session-a"])
+        );
         assert!(row.get("outside").is_none());
     }
 }

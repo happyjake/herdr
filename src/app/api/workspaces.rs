@@ -1299,6 +1299,12 @@ mod tests {
         assert!(event_hub.events_after(last_seq).is_empty());
     }
 
+    /// A folder that is absolute on every platform; a reported one must be.
+    fn test_cwd(name: &str) -> String {
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        format!("{drive}/tmp/{name}")
+    }
+
     #[test]
     fn debounced_pane_cwd_updates_coalesce_burst_and_emit_workspace_updated_on_default_label_drift()
     {
@@ -1313,8 +1319,8 @@ mod tests {
         );
         let mut ws = Workspace::test_new("alpha");
         ws.custom_name = None;
-        ws.identity_cwd = PathBuf::from("/tmp/alpha");
-        ws.cached_identity_cwd = PathBuf::from("/tmp/alpha");
+        ws.identity_cwd = PathBuf::from(test_cwd("alpha"));
+        ws.cached_identity_cwd = PathBuf::from(test_cwd("alpha"));
         ws.cached_auto_label = "alpha".into();
         let root_pane = ws.tabs[0].root_pane;
         app.state.workspaces = vec![ws];
@@ -1323,7 +1329,7 @@ mod tests {
             .terminal_id(root_pane)
             .unwrap()
             .clone();
-        app.state.terminals.get_mut(&terminal_id).unwrap().cwd = PathBuf::from("/tmp/alpha");
+        app.state.terminals.get_mut(&terminal_id).unwrap().cwd = PathBuf::from(test_cwd("alpha"));
         app.seed_emitted_pane_and_workspace_facts();
 
         let workspace_id = app.public_workspace_id(0);
@@ -1332,7 +1338,7 @@ mod tests {
         // Same cwd reports nothing.
         app.handle_internal_event(crate::events::AppEvent::TerminalCwdReported {
             pane_id: root_pane,
-            cwd: PathBuf::from("/tmp/alpha"),
+            cwd: PathBuf::from(test_cwd("alpha")),
         });
         assert!(app.pending_pane_cwd_updates.is_empty());
         assert!(!app.flush_due_pane_cwd_updates(
@@ -1344,11 +1350,11 @@ mod tests {
         // pane.updated and one workspace.updated for the final directory.
         app.handle_internal_event(crate::events::AppEvent::TerminalCwdReported {
             pane_id: root_pane,
-            cwd: PathBuf::from("/tmp/beta"),
+            cwd: PathBuf::from(test_cwd("beta")),
         });
         app.handle_internal_event(crate::events::AppEvent::TerminalCwdReported {
             pane_id: root_pane,
-            cwd: PathBuf::from("/tmp/gamma"),
+            cwd: PathBuf::from(test_cwd("gamma")),
         });
         assert!(event_hub.events_after(0).is_empty());
 
@@ -1362,7 +1368,7 @@ mod tests {
         assert!(matches!(
             &events[0].1.data,
             EventData::PaneUpdated { pane }
-                if pane.pane_id == public_pane_id && pane.cwd.as_deref() == Some("/tmp/gamma")
+                if pane.pane_id == public_pane_id && pane.cwd.as_deref() == Some(test_cwd("gamma").as_str())
         ));
         assert!(matches!(
             &events[1].1.data,
@@ -1383,7 +1389,7 @@ mod tests {
         );
         let mut ws = Workspace::test_new("alpha");
         ws.custom_name = None;
-        ws.identity_cwd = PathBuf::from("/tmp/alpha");
+        ws.identity_cwd = PathBuf::from(test_cwd("alpha"));
         ws.cached_identity_cwd = ws.identity_cwd.clone();
         ws.cached_auto_label = "alpha".into();
         let pane = ws.tabs[0].root_pane;
@@ -1394,7 +1400,7 @@ mod tests {
             .terminal_id(pane)
             .unwrap()
             .clone();
-        app.state.terminals.get_mut(&terminal).unwrap().cwd = PathBuf::from("/tmp/alpha");
+        app.state.terminals.get_mut(&terminal).unwrap().cwd = PathBuf::from(test_cwd("alpha"));
         app.seed_emitted_pane_and_workspace_facts();
         (app, pane, hub)
     }
@@ -1409,9 +1415,9 @@ mod tests {
     #[test]
     fn pane_cwd_corrects_an_intervening_presentation_publication() {
         let (mut app, pane, hub) = cwd_event_app();
-        report_cwd(&mut app, pane, "/tmp/beta");
+        report_cwd(&mut app, pane, &test_cwd("beta"));
         app.emit_pane_updated(0, pane);
-        report_cwd(&mut app, pane, "/tmp/alpha");
+        report_cwd(&mut app, pane, &test_cwd("alpha"));
         app.flush_due_pane_cwd_updates(
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
@@ -1423,7 +1429,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(cwds, ["/tmp/beta", "/tmp/alpha"]);
+        assert_eq!(cwds, [test_cwd("beta"), test_cwd("alpha")]);
     }
 
     #[test]
@@ -1431,8 +1437,8 @@ mod tests {
         let (mut app, pane, hub) = cwd_event_app();
         // The snapshot has sampled the live shell while restored terminal state is older.
         app.last_emitted_pane_cwds
-            .insert(pane, PathBuf::from("/tmp/beta"));
-        report_cwd(&mut app, pane, "/tmp/alpha");
+            .insert(pane, PathBuf::from(test_cwd("beta")));
+        report_cwd(&mut app, pane, &test_cwd("alpha"));
         app.flush_due_pane_cwd_updates(
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
@@ -1440,7 +1446,7 @@ mod tests {
             .events_after(0)
             .iter()
             .any(|(_, event)| matches!(&event.data,
-            EventData::PaneUpdated { pane } if pane.cwd.as_deref() == Some("/tmp/alpha"))));
+            EventData::PaneUpdated { pane } if pane.cwd.as_deref() == Some(test_cwd("alpha").as_str()))));
     }
 
     #[test]
@@ -1448,7 +1454,7 @@ mod tests {
         let (mut app, pane, _) = cwd_event_app();
         let start = std::time::Instant::now();
         for index in 0..12 {
-            report_cwd(&mut app, pane, &format!("/tmp/dir-{index}"));
+            report_cwd(&mut app, pane, &test_cwd(&format!("dir-{index}")));
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let deadline = app.next_pane_cwd_update_deadline().unwrap();
@@ -1470,8 +1476,8 @@ mod tests {
         let other_id = app.public_workspace_id(1);
         let other = &app.state.workspaces[1].tabs[0];
         let terminal = other.terminal_id(other.root_pane).unwrap().clone();
-        app.state.terminals.get_mut(&terminal).unwrap().cwd = "/tmp/unobserved".into();
-        report_cwd(&mut app, pane, "/tmp/beta");
+        app.state.terminals.get_mut(&terminal).unwrap().cwd = test_cwd("unobserved").into();
+        report_cwd(&mut app, pane, &test_cwd("beta"));
         app.flush_due_pane_cwd_updates(
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
@@ -1497,7 +1503,7 @@ mod tests {
             .terminal_id(second_pane)
             .unwrap()
             .clone();
-        app.state.terminals.get_mut(&terminal).unwrap().cwd = "/tmp/beta".into();
+        app.state.terminals.get_mut(&terminal).unwrap().cwd = test_cwd("beta").into();
         app.seed_emitted_pane_and_workspace_facts();
         let tab_id = app.public_tab_id(0, 1).unwrap();
         app.handle_tab_move(
@@ -1538,7 +1544,7 @@ mod tests {
                 .terminal_id(survivor)
                 .unwrap()
                 .clone();
-            app.state.terminals.get_mut(&terminal).unwrap().cwd = "/tmp/beta".into();
+            app.state.terminals.get_mut(&terminal).unwrap().cwd = test_cwd("beta").into();
             app.seed_emitted_pane_and_workspace_facts();
             if exit {
                 app.handle_internal_event(crate::events::AppEvent::PaneDied {
@@ -1585,7 +1591,7 @@ mod tests {
                 .terminal_id(second)
                 .unwrap()
                 .clone();
-            app.state.terminals.get_mut(&terminal).unwrap().cwd = "/tmp/beta".into();
+            app.state.terminals.get_mut(&terminal).unwrap().cwd = test_cwd("beta").into();
             app.seed_emitted_pane_and_workspace_facts();
             if exit {
                 app.handle_internal_event(crate::events::AppEvent::PaneDied {
@@ -1630,7 +1636,7 @@ mod tests {
             app.seed_emitted_pane_and_workspace_facts();
             let root = &app.state.workspaces[0].tabs[0];
             let terminal = root.terminal_id(root.root_pane).unwrap().clone();
-            app.state.terminals.get_mut(&terminal).unwrap().cwd = "/tmp/beta".into();
+            app.state.terminals.get_mut(&terminal).unwrap().cwd = test_cwd("beta").into();
             let id = app.public_workspace_id(0);
             app.mark_workspace_label_dirty(&id, std::time::Instant::now());
             // The real projection must exercise the counter before trusting its zero.

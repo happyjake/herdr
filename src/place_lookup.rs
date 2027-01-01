@@ -75,11 +75,11 @@ struct Candidate {
 
 /// Answer up to `limit` directories for `query`.
 ///
-/// A query starting with `/` or `~` is a literal path: it is answered as
-/// itself when it exists, and otherwise its folder name is run through the
-/// matcher so a near miss still comes back as a candidate. Anything else is
-/// a place name, matched case-insensitively against the remembered
-/// directories.
+/// An absolute path, or a query starting with `/` or `~`, is a literal path:
+/// it is answered as itself when it exists, and otherwise its folder name is
+/// run through the matcher so a near miss still comes back as a candidate.
+/// Anything else is a place name, matched case-insensitively against the
+/// remembered directories.
 pub(crate) fn lookup(desk: &Desk, query: &str, limit: usize) -> Vec<Place> {
     let candidates = collect(desk);
 
@@ -247,7 +247,7 @@ fn path_string(path: &Path) -> Option<String> {
 /// reported in, or drop it when it could never name a place.
 fn normalize(path: &str) -> Option<String> {
     let trimmed = path.trim();
-    let trimmed = trimmed.trim_end_matches('/');
+    let trimmed = trimmed.trim_end_matches(std::path::is_separator);
     if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
         return None;
     }
@@ -255,12 +255,15 @@ fn normalize(path: &str) -> Option<String> {
 }
 
 fn literal_path(query: &str, home: Option<&Path>) -> Option<String> {
-    if !(query.starts_with('/') || query.starts_with('~')) {
+    if !(query.starts_with('/') || query.starts_with('~') || Path::new(query).is_absolute()) {
         return None;
     }
     let expanded = expand_tilde(query, home);
-    let trimmed = expanded.trim_end_matches('/');
-    if trimmed.is_empty() {
+    let trimmed = expanded.trim_end_matches(std::path::is_separator);
+    // A root keeps its separator: `C:` alone names a drive's current directory.
+    if trimmed.is_empty()
+        || (Path::new(&expanded).is_absolute() && !Path::new(trimmed).is_absolute())
+    {
         return Some(expanded);
     }
     Some(trimmed.to_string())
@@ -1107,13 +1110,32 @@ mod tests {
 
     #[test]
     fn a_relative_or_empty_remembered_path_is_dropped() {
-        assert_eq!(normalize("  /code/rho  "), Some("/code/rho".to_string()));
-        assert_eq!(normalize("/code/rho/"), Some("/code/rho".to_string()));
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        let rho = format!("{drive}/code/rho");
+        assert_eq!(normalize(&format!("  {rho}  ")), Some(rho.clone()));
+        assert_eq!(normalize(&format!("{rho}/")), Some(rho));
         assert_eq!(normalize("code/rho"), None);
         assert_eq!(normalize(""), None);
-        assert_eq!(normalize("/"), None);
+        assert_eq!(normalize(&format!("{drive}/")), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_literal_and_its_root_keeps_the_separator() {
+        for (query, expected) in [
+            (r"C:\code\rho", Some(r"C:\code\rho")),
+            (r"C:\code\rho\", Some(r"C:\code\rho")),
+            ("C:/code/rho/", Some("C:/code/rho")),
+            (r"C:\", Some(r"C:\")),
+            ("C:rho", None),
+            (r"code\rho", None),
+        ] {
+            assert_eq!(literal_path(query, None).as_deref(), expected, "{query}");
+        }
+    }
+
+    // Windows allows no `|` in a folder name.
+    #[cfg(unix)]
     #[test]
     fn the_z_rank_is_read_off_the_end_so_a_separator_in_a_path_survives() {
         let home = FixtureHome::new();

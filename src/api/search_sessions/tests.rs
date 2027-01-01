@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod folding;
 mod headless;
@@ -44,7 +44,10 @@ impl FixtureHome {
     }
 
     fn write(&self, relative: &str, lines: &[Value]) -> PathBuf {
-        let path = self.root.join(relative);
+        // Use the platform's separators, as the catalog does in its keys.
+        let path = self
+            .root
+            .join(Path::new(relative).components().collect::<PathBuf>());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
         std::fs::write(&path, text).unwrap();
@@ -112,6 +115,12 @@ impl Drop for FixtureHome {
     }
 }
 
+/// A resume command as this platform's shell takes it.
+fn resume_command(argv: &[&str]) -> String {
+    let argv: Vec<String> = argv.iter().map(|arg| (*arg).into()).collect();
+    crate::platform::interactive_shell_command(&argv, "sh").unwrap()
+}
+
 fn claude_prompt(id: &str, cwd: &str, text: &str, timestamp: &str) -> Value {
     json!({"type": "user", "sessionId": id, "cwd": cwd, "gitBranch": "feature/search",
         "timestamp": timestamp, "message": {"role": "user", "content": text}})
@@ -147,7 +156,7 @@ fn browse_reads_a_claude_session_and_offers_resume() {
                 "branch": "feature/search", "title": "Keyboard focus",
                 "first_prompt": "Fix the keyboard", "recent_prompts": ["Fix the keyboard", "Check focus"],
                 "started_at_ms": 1790985600123_u64, "last_active_at_ms": 1790989200456_u64,
-                "labels": [], "state": "ended", "resume": {"command": "claude --resume session-a", "cwd": cwd},
+                "labels": [], "state": "ended", "resume": {"command": resume_command(&["claude", "--resume", "session-a"]), "cwd": cwd},
                 "headless": false, "subagent_count": 0, "why": null, "score": 0.0
             }]
         })
@@ -213,15 +222,15 @@ fn browse_covers_codex_pi_and_both_prompt_histories() {
     assert_eq!(codex["recent_prompts"], json!(["Review the keyboard"]));
     assert_eq!(
         codex["resume"],
-        json!({"command": "codex resume codex-a", "cwd": cwd})
+        json!({"command": resume_command(&["codex", "resume", "codex-a"]), "cwd": cwd})
     );
     let pi = by_key(&response, pi_path.to_str().unwrap());
     assert_eq!(pi["key"]["kind"], "path");
     assert_eq!(pi["first_prompt"], "Check layout");
-    assert!(pi["resume"]["command"]
-        .as_str()
-        .unwrap()
-        .contains(pi_path.to_str().unwrap()));
+    assert_eq!(
+        pi["resume"]["command"],
+        resume_command(&["pi", "--session", pi_path.to_str().unwrap()])
+    );
     assert!(pi.get("title").is_none());
     for key in ["claude-gone", "codex-gone"] {
         let row = by_key(&response, key);
@@ -329,7 +338,7 @@ fn moved_claude_session_keeps_its_key_and_live_state_blocks_resume() {
     assert_eq!(row["nearest_existing"], ancestor);
     assert_eq!(
         row["resume"],
-        json!({"command": "claude --resume session-a", "cwd": ancestor})
+        json!({"command": resume_command(&["claude", "--resume", "session-a"]), "cwd": ancestor})
     );
     assert!(row.get("resume_blocked").is_none());
 
@@ -579,7 +588,10 @@ fn older_zstd_rollouts_are_searchable_and_resumable_by_id() {
             "Read the second frame too"
         ])
     );
-    assert_eq!(row["resume"]["command"], "codex resume compressed-a");
+    assert_eq!(
+        row["resume"]["command"],
+        resume_command(&["codex", "resume", "compressed-a"])
+    );
 }
 
 #[test]
