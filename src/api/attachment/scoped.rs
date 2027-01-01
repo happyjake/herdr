@@ -17,6 +17,7 @@ impl Scope {
     pub(crate) fn lease(&self) -> std::sync::MutexGuard<'_, bool> {
         self.closed.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    #[cfg(unix)]
     pub(crate) fn new(instance: &str) -> Self {
         Self {
             instance: instance.into(),
@@ -25,6 +26,7 @@ impl Scope {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn close(&self) {
         *self.lease() = true;
     }
@@ -67,6 +69,7 @@ fn dir(instance: &str) -> io::Result<PathBuf> {
     Ok(root.join(format!("pane-{instance}")))
 }
 
+#[cfg(unix)]
 pub(crate) fn remove(instance: &str) {
     if let Ok(root) = scratch_dir() {
         if fs::symlink_metadata(&root)

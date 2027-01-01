@@ -250,7 +250,7 @@ impl App {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(crate) fn drain_logbook(&mut self) {
         self.flush_logbook();
         if let Some(writer) = &self.logbook_writer {

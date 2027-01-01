@@ -25,7 +25,7 @@ macro_rules! define_operations {
     (
         $( $variant:ident($params:ty) => $name:literal, $changes_ui:literal, $client_shell:literal, $privacy:ident; )*
         $(@internal {
-            $( $internal_variant:ident { $( $field:ident: $field_type:ty ),* $(,)? }
+            $( $(#[$attribute:meta])* $internal_variant:ident { $( $field:ident: $field_type:ty ),* $(,)? }
                 => $internal_name:literal, $internal_privacy:ident; )*
         })?
     ) => {
@@ -39,6 +39,7 @@ macro_rules! define_operations {
             $($(
                 #[serde(skip)]
                 #[schemars(skip)]
+                $(#[$attribute])*
                 $internal_variant { $( $field: $field_type ),* },
             )*)?
         }

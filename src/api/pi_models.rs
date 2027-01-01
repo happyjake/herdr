@@ -540,6 +540,7 @@ fn glob_class(chars: &[char], open: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Duration;
 
     fn models(rows: &[(&str, &str)]) -> Vec<PiModel> {

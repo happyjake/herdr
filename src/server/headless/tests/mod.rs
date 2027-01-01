@@ -135,7 +135,6 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         host_shutdown_intent: Default::default(),
         host_shutdown_probe: crate::platform::host_shutdown_in_progress,
         handoff_in_progress: false,
-        #[cfg(unix)]
         should_quit,
         server_stop,
         server_event_rx,

@@ -14,6 +14,7 @@ pub(crate) struct OutputPosition {
     offset: u64,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct OutputCapture {
     position: OutputPosition,
@@ -80,6 +81,7 @@ impl OutputJournal {
         self.0.lock().unwrap_or_else(|error| error.into_inner()).1 = None;
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn snapshot(&self) -> Option<OutputCapture> {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         Some(OutputCapture {
@@ -88,6 +90,7 @@ impl OutputJournal {
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn restore(&self, mut capture: OutputCapture) {
         let remove = capture.bytes.len().saturating_sub(CAPTURE_BYTES);
         capture.bytes.drain(..remove);

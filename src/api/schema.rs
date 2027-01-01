@@ -216,6 +216,8 @@ operations::define_operations! {
     PasswordGraceEnd(PasswordGraceTarget) => "password_grace.end", false, false, Resources;
     PasswordEntryType(PasswordEntryTypeParams) => "password_entry.type", false, false, Resources;
     @internal {
+        // Only the Linux and macOS requester check builds this one.
+        #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
         InternalPasswordRequestAsk {
             ask: crate::password_request::Transfer<crate::password_request::Ask>,
         } => "internal.password_request_ask", Resources;

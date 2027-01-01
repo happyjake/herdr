@@ -39,7 +39,7 @@ impl Seen {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn len(&self) -> usize {
         self.records.len()
     }

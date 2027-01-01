@@ -137,7 +137,7 @@ impl App {
         let Ok(mut env) = super::env::normalize_launch_env(plan.env) else {
             return unavailable(id);
         };
-        let Ok(mut folder) = crate::platform::private_folder::Folder::create() else {
+        let Ok(folder) = crate::platform::private_folder::Folder::create() else {
             return unavailable(id);
         };
         let private = PrivatePane::new(
@@ -174,9 +174,11 @@ impl App {
             return unavailable(id);
         };
         #[cfg(unix)]
-        {
+        let folder = {
+            let mut folder = folder;
             folder.child = runtime.private_group().cloned();
-        }
+            folder
+        };
         self.private_folders.insert(ws.tabs[0].root_pane, folder);
         self.named_file_panes.insert(
             ws.tabs[0].root_pane,

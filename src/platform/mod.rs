@@ -1539,6 +1539,7 @@ pub struct ProcessPlacement {
 /// app-server (`codex app-server …`, the managed daemon and its
 /// `pid-update-loop` keeper alike). An app-server embedded in a TUI runs in
 /// the TUI's own process and never shows up as a separate process.
+#[cfg(unix)]
 pub fn is_shared_agent_daemon_argv(argv: &[String]) -> bool {
     let Some(program) = argv.first() else {
         return false;

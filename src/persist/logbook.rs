@@ -19,7 +19,7 @@ pub use crate::api::schema::{DebriefOutcome, PaneCloseBy as CloseBy};
 
 mod background;
 pub(crate) use background::BackgroundWriter;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 pub(crate) use background::DRAIN_TIMEOUT;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

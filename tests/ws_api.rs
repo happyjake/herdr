@@ -7,6 +7,7 @@
 //! is framing-independent. Handshake rejection and the off-by-default
 //! behavior are covered here too; token validation unit tests live in
 //! `src/api/websocket.rs`.
+#![cfg(unix)]
 
 pub mod support;
 

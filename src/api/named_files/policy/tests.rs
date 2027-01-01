@@ -559,10 +559,6 @@ fn named_files_checks_area_file_type_and_configured_shapes() {
     let database = plant(base, "home/project/DATA.SQLITE");
     let protected = plant(base, "home/server-data/settings.toml");
     let template = plant(base, "home/project/.env.local.example");
-    let folders = Folders {
-        foreground: None,
-        pane: Some(home.clone()),
-    };
     let extras = vec![
         base.join("outside").display().to_string(),
         "~/project".to_owned(),
@@ -596,6 +592,10 @@ fn named_files_checks_area_file_type_and_configured_shapes() {
     {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::net::UnixListener;
+        let folders = Folders {
+            foreground: None,
+            pane: Some(home.clone()),
+        };
         std::os::unix::fs::symlink(&outside, home.join("outside.md")).unwrap();
         std::os::unix::fs::symlink(&scratch, home.join("scratch.md")).unwrap();
         let fifo_path = home.join("pipe");

@@ -334,25 +334,33 @@ mod tests {
         cache.refresh(None, &sequence, || {
             super::super::finish_detection_text(&mut core, String::new(), 3)
         });
-        assert!(cache.text.contains("prompt"));
+        assert!(cache.text().contains("prompt"));
         drop(core);
         pane.resize(2, 40, 8, 16);
         pane.process_pty_bytes(pane_id, 0, b"\rupdated", &tx);
         let mut core = pane.core.lock().unwrap();
         assert!(core.recent_fallback.needs_refresh);
-        assert!(cache.refresh(None, &sequence, || {
-            super::super::finish_detection_text(&mut core, String::new(), 10)
-        }));
+        assert!(
+            cache
+                .refresh(None, &sequence, || {
+                    super::super::finish_detection_text(&mut core, String::new(), 10)
+                })
+                .content_changed
+        );
         assert!(!core.recent_fallback.needs_refresh);
-        assert_eq!(cache.text, "older\nold\nupdated\n");
+        assert_eq!(cache.text(), "older\nold\nupdated\n");
         drop(core);
         pane.process_pty_bytes(pane_id, 0, b"\x1b[2J\x1b[H", &tx);
         pane.process_pty_bytes(pane_id, 0, b"updated", &tx);
         let mut core = pane.core.lock().unwrap();
-        assert!(cache.refresh(None, &sequence, || {
-            super::super::finish_detection_text(&mut core, String::new(), 10)
-        }));
-        assert_eq!(cache.text, "older\nupdated\n");
+        assert!(
+            cache
+                .refresh(None, &sequence, || {
+                    super::super::finish_detection_text(&mut core, String::new(), 10)
+                })
+                .content_changed
+        );
+        assert_eq!(cache.text(), "older\nupdated\n");
     }
 
     #[test]

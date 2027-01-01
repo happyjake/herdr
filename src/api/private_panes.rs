@@ -321,6 +321,8 @@ impl Drop for Live {
 #[derive(Clone)]
 pub(crate) struct PrivatePane {
     pub(crate) rig: PrivateRig,
+    // Read only when a live handoff exports the pane, which is Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) instance: String,
     pub(crate) public_instance: String,
     _live: std::sync::Arc<Live>,

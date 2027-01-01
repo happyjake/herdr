@@ -8,7 +8,7 @@
 
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A listing older than this is read again on the next ask.
@@ -347,7 +347,9 @@ impl Drop for InFlight {
 
 #[cfg(unix)]
 fn in_flight() -> MutexGuard<'static, Vec<libc::pid_t>> {
-    IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner)
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Kills every listing still running. It runs as the server process exits.
@@ -649,7 +651,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn a_running_listing_is_held_for_the_exit_and_released_when_it_returns() {
         let pid_file = scratch_file("in-flight.pid");
@@ -685,6 +686,7 @@ mod tests {
         assert!(!in_flight().contains(&group));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_past_its_deadline_is_killed_with_the_jobs_it_started() {
         let pid_file = scratch_file("deadline-job.pid");

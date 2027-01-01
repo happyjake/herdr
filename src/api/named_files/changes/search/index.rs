@@ -490,7 +490,6 @@ fn path_limit() -> usize {
 #[cfg(test)]
 mod level_tests {
     use super::*;
-    use std::ffi::OsStr;
 
     fn cut(
         index: &Index,
@@ -550,6 +549,7 @@ mod level_tests {
     #[cfg(unix)]
     #[test]
     fn tree_slice_range_preserves_non_utf8_name_bytes() {
+        use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let paths = [b"a/\x80.txt".as_slice(), b"a/\xff.txt", b"ab/file"];
         let paths = paths.map(|path| Path::new(OsStr::from_bytes(path)));
