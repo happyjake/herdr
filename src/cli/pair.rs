@@ -184,7 +184,8 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
 
     if let Some(token) = show_token {
         let mut check = plan_token_check(&endpoint, false, local_listener);
-        check.scope.unexercised_printed_url = advertised_was_declared.then(|| endpoint.clone());
+        check.scope.unexercised_printed_url =
+            (advertised_was_declared && endpoint != check.scope.dialed).then(|| endpoint.clone());
         let payload = PairingPayload {
             endpoint,
             token: token.to_owned(),
@@ -1484,6 +1485,13 @@ mod tests {
         assert!(stdout.contains(&format!("  endpoint  {url}")));
         assert!(stdout.contains(&format!("on ws://{addr} answered as herdr and accepted")));
         assert!(stdout.contains(&format!("advertised URL {url} was not dialed")));
+        let local_url = format!("ws://{addr}");
+        std::fs::write(&path, format!("[websocket_api]\nbind = '{addr}'\nadvertised_endpoint = '{local_url}'\ntoken = 'stored-token'\n")).unwrap();
+        let output = show();
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("on {local_url} answered as herdr and accepted")));
+        assert!(!stdout.contains("was not dialed"));
         #[cfg(unix)]
         {
             control.set_nonblocking(true).unwrap();

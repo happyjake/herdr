@@ -18,8 +18,9 @@ use crate::api::{ApiRequestSender, EventHub};
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
-/// Text snapshots have no row identity: scrolling a saturated window of identical
-/// lines can produce exactly the same text as an unchanged window.
+/// Text snapshots have no row identity. Scrolling a window full of identical
+/// lines can leave its text unchanged. Clipping a soft-wrapped line at the top
+/// of the window can make its visible tail appear as a distinct line.
 struct OutputBaseline {
     lines: Vec<String>,
 }
@@ -49,34 +50,46 @@ impl OutputBaseline {
             .count();
         let old_end = self.lines.len() - suffix;
         let middle = &current[prefix..current.len() - suffix];
-        let mut aligned = align_output_lines(&self.lines[prefix..old_end], middle);
-
-        // A row limit can cut the first visible line partway through a soft wrap.
-        if prefix == 0 && aligned.first() == Some(&None) && !middle[0].is_empty() {
-            let first_anchor = aligned
+        let old = &self.lines[prefix..old_end];
+        let overlap = longest_suffix_prefix_overlap(old, middle);
+        let candidates = if overlap > 0 {
+            middle[overlap..].to_vec()
+        } else {
+            middle
                 .iter()
-                .copied()
-                .flatten()
-                .next()
-                .or((suffix > 0).then_some(old_end));
-            if let Some(previous) = first_anchor.and_then(|i| i.checked_sub(1)) {
-                let dropped = &self.lines[previous];
-                if middle[0].len() < dropped.len() && dropped.ends_with(middle[0]) {
-                    aligned[0] = Some(previous);
-                }
-            }
-        }
-
+                .zip(align_output_lines(old, middle))
+                .filter_map(|(&line, old)| old.is_none().then_some(line))
+                .collect()
+        };
         self.lines.splice(
             prefix..old_end,
             middle.iter().map(|line| (*line).to_owned()),
         );
-        middle
-            .iter()
-            .zip(aligned)
-            .filter_map(|(&line, old)| old.is_none().then_some(line))
-            .collect()
+        candidates
     }
+}
+
+/// The KMP prefix table lets a partial match resume at its longest matching
+/// border. After scanning the old lines, the match ends at their last row.
+fn longest_suffix_prefix_overlap(old: &[String], current: &[&str]) -> usize {
+    if old.is_empty() || current.is_empty() {
+        return 0;
+    }
+    let advance = |mut matched: usize, line: &str, prefixes: &[usize]| {
+        while current.get(matched) != Some(&line) {
+            if matched == 0 {
+                return 0;
+            }
+            matched = prefixes[matched - 1];
+        }
+        matched + 1
+    };
+    let mut prefixes = vec![0; current.len()];
+    for i in 1..current.len() {
+        prefixes[i] = advance(prefixes[i - 1], current[i], &prefixes);
+    }
+    old.iter()
+        .fold(0, |matched, line| advance(matched, line, &prefixes))
 }
 
 /// For each current line, return the index of its aligned baseline line.
@@ -994,8 +1007,15 @@ mod tests {
             ("old\r\n\r\n", "old\n\n", vec![]),
             ("old\n", "old\n\n", vec![""]),
             ("MARKER\n$ ", "MARKER\n$ sleep 60", vec!["$ sleep 60"]),
-            ("0123456789MARKER\nbusy", "MARKER\nbusy\nnext", vec!["next"]),
-            ("0123456789MARKER\nbusy", "MARKER\nbusy", vec![]),
+            ("NOT READY\nstatus", "READY\nstatus", vec!["READY"]),
+            (
+                "0123456789MARKER\nbusy",
+                "MARKER\nbusy\nnext",
+                vec!["MARKER", "next"],
+            ),
+            ("0123456789MARKER\nbusy", "MARKER\nbusy", vec!["MARKER"]),
+            ("MARKER\nok\ntick", "tick\nMARKER\nok", vec!["MARKER", "ok"]),
+            ("Q\nA\nB\nA\nB\nA", "A\nB\nA\nC", vec!["C"]),
             ("MARKER\nbusy", "MARKER\nbusy\nMARKER", vec!["MARKER"]),
             ("A\nB", "A\nB\nC", vec!["C"]),
             ("A\nB\nC", "B\nC", vec![]),
@@ -1032,8 +1052,16 @@ mod tests {
         let mut baseline = OutputBaseline::new(&format!("longMARKER\n{common}"));
         assert_eq!(
             baseline.new_lines(&format!("MARKER\n{common}\nnew")),
-            ["new"]
+            ["MARKER", "new"]
         );
+    }
+
+    #[test]
+    fn wait_output_detects_a_repeated_line_after_a_large_window_scrolls() {
+        let mut rows: Vec<_> = (0..501).map(|n| format!("R{n}")).collect();
+        let mut baseline = OutputBaseline::new(&rows.join("\n"));
+        rows.rotate_left(1);
+        assert_eq!(baseline.new_lines(&rows.join("\n")), ["R0"]);
     }
 
     #[test]

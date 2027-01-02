@@ -432,7 +432,13 @@ impl Leaf {
             "move" => command.group(clap::ArgGroup::new("destination").args(["tab", "new-tab", "new-workspace"]).required(true)),
             "send-text" => command.after_help("next: herdr pane run <PANE_ID> <COMMAND> sends text and Enter in one call"),
             "send-keys" => command.after_help("Use esc as the canonical Escape key name; escape is also accepted."),
-            "wait-output" => command.after_help("By default the selected snapshot is searched immediately, including existing output, then polled. With --new, the initial snapshot is skipped and each poll searches newly added or edited lines. Use --regex '^MARKER$' to match a marker on its own line and avoid matching an echoed command containing MARKER. Without --timeout, this waits indefinitely."),
+            "wait-output" => command.after_help(concat!(
+                "By default the selected snapshot is searched immediately, including existing output, then polled. ",
+                "--new skips the initial snapshot and compares successive snapshots line by line. ",
+                "Scrolling identical rows can leave the text unchanged. A soft-wrapped line clipped at the top of a --lines window can match as new. ",
+                "Use --regex '^MARKER$' to match a marker on its own line and avoid matching an echoed command containing MARKER. ",
+                "Without --timeout, this waits indefinitely."
+            )),
             _ => command,
         }
     }
