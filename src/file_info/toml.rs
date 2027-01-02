@@ -1,6 +1,6 @@
 //! TOML files as one tree.
 
-use serde_json::{Number, Value};
+use serde_json::Number;
 use toml_edit::{ImDocument, Item, Table, Value as Toml};
 
 use super::tree::{self, Encoding, Node};
@@ -105,13 +105,7 @@ fn value(toml: &Toml, text: &str, encoding: Encoding) -> Node {
         Toml::String(text) => Node::string(text.value().clone()),
         Toml::Boolean(value) => Node::Scalar((*value.value()).into()),
         Toml::Datetime(date) => Node::string(date.value().to_string()),
-        Toml::Integer(number) => {
-            let number = *number.value();
-            match tree::integer(number.into()) {
-                Some(Value::Number(number)) => encoding.number(number, spelling()),
-                _ => Node::string(number.to_string()),
-            }
-        }
+        Toml::Integer(number) => encoding.integer((*number.value()).into(), spelling()),
         Toml::Float(value) => {
             let value = *value.value();
             Number::from_f64(value).map_or_else(
@@ -119,5 +113,29 @@ fn value(toml: &Toml, text: &str, encoding: Encoding) -> Node {
                 |number| encoding.number(number, spelling()),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_integers_use_decimal_without_toml_separators() {
+        let input = br"
+values = [
+    +9_007_199_254_740_993,
+    -9_007_199_254_740_993,
+    0x20_0000_0000_0001,
+    0o40_0000_0000_0000_0001,
+    0b10_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0001,
+    9223372036854775807,
+]";
+        tree::tests::assert_tree_encodings(
+            read,
+            input,
+            r#"{"values":[9007199254740993,-9007199254740993,9007199254740993,9007199254740993,9007199254740993,9223372036854775807]}"#,
+            r#"{"values":["9007199254740993","-9007199254740993","9007199254740993","9007199254740993","9007199254740993","9223372036854775807"]}"#,
+        );
     }
 }

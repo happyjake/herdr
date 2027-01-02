@@ -10,8 +10,6 @@ use super::tree::{self, Encoding, Node, MAX_DEPTH, MAX_TREE_BYTES};
 use super::{Malformed, Source, MAX_READ_BYTES};
 use crate::api::schema::FormatInfo;
 
-/// The largest integer every JSON client holds exactly.
-const MAX_EXACT_INTEGER: u64 = 1 << 53;
 /// Property lists count time from the start of 2001.
 const EPOCH: i64 = 978_307_200;
 
@@ -39,8 +37,8 @@ pub(super) fn read(source: &mut Source) -> Result<FormatInfo, Malformed> {
     tree::info(source, title.into(), node, Some(cut))
 }
 
-/// A property list as JSON. Dates are ISO text, data is `<data, N bytes>`, and
-/// a number JSON cannot hold exactly is text.
+/// A property list as legacy JSON. Dates are ISO text, data is `<data, N bytes>`,
+/// and large integers are strings.
 #[derive(Debug, PartialEq)]
 pub(super) struct Tree {
     pub(super) value: Value,
@@ -138,12 +136,7 @@ impl Room {
     }
 
     fn integer(&mut self, value: i128, spelling: &str) -> Option<Node> {
-        self.value(match i64::try_from(value) {
-            Ok(number) if number.unsigned_abs() <= MAX_EXACT_INTEGER => {
-                self.encoding.number(number.into(), spelling)
-            }
-            _ => Node::string(value.to_string()),
-        })
+        self.value(self.encoding.integer(value, spelling))
     }
 
     /// A keyed archive's reference to an object, as the XML form spells it.
@@ -439,6 +432,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xml_large_integers_use_canonical_decimal() {
+        let bytes = xml(concat!(
+            "<array>",
+            "<integer>+0009007199254740993</integer>",
+            "<integer>-9007199254740993</integer>",
+            "<integer>0X8000000000000000</integer>",
+            "<integer>18446744073709551615</integer>",
+            "</array>",
+        ));
+        tree::tests::assert_tree_encodings(
+            read,
+            &bytes,
+            r#"[9007199254740993,-9007199254740993,9223372036854775808,18446744073709551615]"#,
+            r#"["9007199254740993","-9007199254740993","9223372036854775808","18446744073709551615"]"#,
+        );
+    }
+
+    #[test]
+    fn binary_large_integers_keep_their_signed_and_unsigned_ranges() {
+        let narrow = |value: i64| [&[0x13][..], &value.to_be_bytes()].concat();
+        let wide = |value: i128| [&[0x14][..], &value.to_be_bytes()].concat();
+        let bytes = binary(&[
+            vec![0xa7, 1, 2, 3, 4, 5, 6, 7],
+            narrow(9_007_199_254_740_993),
+            narrow(-9_007_199_254_740_993),
+            wide(i128::from(i64::MAX) + 1),
+            wide(i128::from(u64::MAX)),
+            wide(i128::from(u64::MAX) + 1),
+            wide(i128::MIN),
+            wide(i128::MAX),
+        ]);
+        tree::tests::assert_tree_encodings(
+            read,
+            &bytes,
+            r#"[9007199254740993,-9007199254740993,9223372036854775808,18446744073709551615,18446744073709551616,-170141183460469231731687303715884105728,170141183460469231731687303715884105727]"#,
+            r#"["9007199254740993","-9007199254740993","9223372036854775808","18446744073709551615","18446744073709551616","-170141183460469231731687303715884105728","170141183460469231731687303715884105727"]"#,
+        );
     }
 
     #[test]

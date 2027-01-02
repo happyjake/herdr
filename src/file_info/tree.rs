@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{value::RawValue, Number, Value};
+use serde_json::{
+    value::{to_raw_value, RawValue},
+    Number, Value,
+};
 
 use super::{Malformed, Source, MAX_INFO_BYTES, MAX_PARSED_BYTES};
 use crate::api::schema::{FileInfoDiagnostic, FormatInfo, InfoPart, TreeContents};
@@ -87,6 +90,7 @@ pub(super) enum Node {
     Clippable(String),
     // YAML aliases can share a long spelling for a short normalized number.
     Spelled(Number, Arc<RawValue>),
+    ExactInteger(Arc<RawValue>),
     Array(Vec<Node>),
     Object(Vec<(String, Node)>),
 }
@@ -102,6 +106,18 @@ impl Node {
         Self::Scalar(Value::String(value.into()))
     }
 
+    /// Store a decimal integer that may be wider than any machine integer.
+    pub(super) fn exact_integer(digits: String) -> Option<Self> {
+        let unsigned = digits.strip_prefix('-').unwrap_or(&digits);
+        if !matches!(unsigned.as_bytes(), [b'0'] | [b'1'..=b'9', ..])
+            || !unsigned.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let raw = RawValue::from_string(digits).ok()?;
+        Some(Self::ExactInteger(raw.into()))
+    }
+
     /// JSON for a complete YAML key. A truncated document cannot name a key.
     pub(super) fn key_text(&self) -> Option<String> {
         let mut writer = Writer::new(Encoding::Raw);
@@ -114,6 +130,7 @@ impl Node {
             Self::Scalar(value) => value.clone(),
             Self::Clippable(value) => Value::String(value.clone()),
             Self::Spelled(value, _) => Value::Number(value.clone()),
+            Self::ExactInteger(raw) => Value::String(raw.get().to_owned()),
             Self::Array(items) => Value::Array(items.iter().map(Self::legacy).collect()),
             Self::Object(entries) => Value::Object(
                 entries
@@ -133,6 +150,9 @@ impl Node {
                 Encoding::Legacy => value.to_string().len(),
                 _ => raw.get().len(),
             },
+            Self::ExactInteger(raw) => {
+                raw.get().len() + 2 * usize::from(encoding == Encoding::Legacy)
+            }
             Self::Array(items) => len(
                 items.len(),
                 items.iter().map(|item| item.len(encoding)).sum(),
@@ -174,6 +194,18 @@ impl Encoding {
             }
         }
         Node::Scalar(Value::Number(value))
+    }
+
+    pub(super) fn integer(self, value: i128, spelling: &str) -> Node {
+        if let Some(Value::Number(number)) = integer(value) {
+            return self.number(number, spelling);
+        }
+        if self != Self::Legacy {
+            if let Ok(raw) = to_raw_value(&value) {
+                return Node::ExactInteger(raw.into());
+            }
+        }
+        Node::string(value.to_string())
     }
 
     fn json_len(self, json: &str) -> usize {
@@ -256,7 +288,7 @@ impl Writer {
         }
         match node {
             Node::Scalar(value) => self.scalar(&value.to_string()),
-            Node::Spelled(_, raw) => self.scalar(raw.get()),
+            Node::Spelled(_, raw) | Node::ExactInteger(raw) => self.scalar(raw.get()),
             Node::Clippable(text) => {
                 let encoding = self.room.encoding;
                 let value = if !self.room.fits(encoding.string_len(text)) {
@@ -464,8 +496,39 @@ pub(super) fn integer(value: i128) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::file_info) mod tests {
     use super::*;
+
+    pub(in crate::file_info) fn assert_tree_encodings(
+        read: fn(&mut Source) -> Result<FormatInfo, Malformed>,
+        bytes: &[u8],
+        expected_text: &str,
+        expected_legacy: &str,
+    ) {
+        for encoding in [Encoding::Legacy, Encoding::Text, Encoding::Raw] {
+            let mut source = Source::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+            source.tree_encoding = encoding;
+            let info = read(&mut source).unwrap();
+            let [InfoPart::Tree {
+                contents,
+                cut: false,
+                ..
+            }] = info.parts.as_slice()
+            else {
+                panic!("expected a complete tree");
+            };
+            match (encoding, contents) {
+                (Encoding::Legacy, TreeContents::Value { value }) => {
+                    assert_eq!(value.to_string(), expected_legacy);
+                }
+                (Encoding::Text | Encoding::Raw, TreeContents::Text { text }) => {
+                    let raw: Box<RawValue> = serde_json::from_str(text).unwrap();
+                    assert_eq!(raw.get(), expected_text, "{encoding:?}");
+                }
+                _ => panic!("unexpected tree contents for {encoding:?}"),
+            }
+        }
+    }
 
     #[test]
     fn a_text_is_recognized_by_a_start_that_may_end_inside_a_character() {
@@ -492,6 +555,37 @@ mod tests {
         assert!(!room.take(MAX_TREE_BYTES));
         assert!(room.cut);
         assert_eq!(room.value(1.into()), None);
+    }
+
+    #[test]
+    fn exact_integers_require_decimal_syntax() {
+        for text in [
+            "", "-", "+1", "01", "-01", "1_000", "0x10", "1.0", "1e2", "1 ", "١",
+        ] {
+            assert!(Node::exact_integer(text.into()).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn exact_integers_spend_only_the_bytes_they_write() {
+        let digits = format!("-{}", "1234567890".repeat(40));
+        let node = Node::exact_integer(digits.clone()).unwrap();
+        assert_eq!(node.legacy(), digits);
+        assert_eq!(node.len(Encoding::Legacy), digits.len() + 2);
+        for encoding in [Encoding::Text, Encoding::Raw] {
+            assert_eq!(node.len(encoding), digits.len());
+            let mut writer = Writer::new(encoding);
+            writer.room.left = digits.len();
+            assert!(writer.write(&node, 0));
+            assert_eq!(writer.room.left, 0);
+            assert_eq!(writer.text, digits);
+
+            let mut writer = Writer::new(encoding);
+            writer.room.left = digits.len() - 1;
+            assert!(!writer.write(&node, 0));
+            assert!(writer.room.cut);
+            assert!(writer.text.is_empty());
+        }
     }
 
     #[test]

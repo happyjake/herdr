@@ -479,17 +479,13 @@ fn scalar(text: Cow<str>, style: ScalarStyle, tag: Option<&Tag>, encoding: Encod
         _ => None,
     };
     let value = match (core, tag, style) {
-        (Some("binary"), ..) => data(&text),
+        (Some("binary"), ..) => data(&text).map(Node::Scalar),
         (Some("null" | "bool" | "int" | "float"), ..) | (None, None, ScalarStyle::Plain { .. }) => {
-            plain(&text)
+            plain(&text, encoding)
         }
         _ => None,
     };
-    match value {
-        Some(Value::Number(number)) => encoding.number(number, &text),
-        Some(value) => Node::Scalar(value),
-        None => Node::string(text.into_owned()),
-    }
+    value.unwrap_or_else(|| Node::string(text.into_owned()))
 }
 
 fn data(text: &str) -> Option<Value> {
@@ -498,31 +494,40 @@ fn data(text: &str) -> Option<Value> {
     Some(format!("<data, {} bytes>", bytes.len()).into())
 }
 
-/// What a scalar without quotes says, or none when it is text or a number that
-/// JSON cannot hold: that one stays as it is written.
-fn plain(text: &str) -> Option<Value> {
+/// What a scalar without quotes says, or none when it stays as written.
+fn plain(text: &str, encoding: Encoding) -> Option<Node> {
     match text {
-        "" | "~" | "null" | "Null" | "NULL" => return Some(Value::Null),
-        "true" | "True" | "TRUE" => return Some(true.into()),
-        "false" | "False" | "FALSE" => return Some(false.into()),
+        "" | "~" | "null" | "Null" | "NULL" => return Some(Node::default()),
+        "true" | "True" | "TRUE" => return Some(Node::Scalar(true.into())),
+        "false" | "False" | "FALSE" => return Some(Node::Scalar(false.into())),
         _ => {}
     }
-    let digits = |text: &str, radix| {
-        text.chars()
-            .all(|ch| ch.is_digit(radix))
-            .then(|| i128::from_str_radix(text, radix).ok())
-            .flatten()
-            .and_then(tree::integer)
+    let integer = |value| match encoding {
+        // Legacy YAML keeps an oversized integer's original spelling as text.
+        Encoding::Legacy => tree::integer(value).map(Node::Scalar),
+        _ => Some(encoding.integer(value, text)),
     };
-    if let Some(hex) = text.strip_prefix("0x") {
-        return digits(hex, 16);
-    }
-    if let Some(octal) = text.strip_prefix("0o") {
-        return digits(octal, 8);
+    let radix = text
+        .strip_prefix("0x")
+        .map(|digits| (digits, 16))
+        .or_else(|| text.strip_prefix("0o").map(|digits| (digits, 8)));
+    if let Some((digits, radix)) = radix {
+        if digits.starts_with(['+', '-']) {
+            return None;
+        }
+        return integer(i128::from_str_radix(digits, radix).ok()?);
     }
     let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
     if unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-        return text.parse().ok().and_then(tree::integer);
+        if let Ok(value) = text.parse() {
+            return integer(value);
+        }
+        if encoding != Encoding::Legacy {
+            let sign = if text.starts_with('-') { "-" } else { "" };
+            let digits = unsigned.trim_start_matches('0');
+            return Node::exact_integer(format!("{sign}{digits}"));
+        }
+        return None;
     }
     // Rust also reads words such as `inf`, which YAML spells otherwise.
     if !unsigned.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
@@ -532,13 +537,26 @@ fn plain(text: &str) -> Option<Value> {
     {
         return None;
     }
-    Number::from_f64(text.parse().ok()?).map(Value::Number)
+    Number::from_f64(text.parse().ok()?).map(|number| encoding.number(number, text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn large_integers_are_bare_decimal_in_ordered_trees() {
+        let input = b"[+0009007199254740993, -9007199254740993, 0x8000000000000000, \
+                      0o2000000000000000000000, 170141183460469231731687303715884105728, \
+                      -000170141183460469231731687303715884105729, 9_007_199_254_740_993]";
+        tree::tests::assert_tree_encodings(
+            read,
+            input,
+            r#"[9007199254740993,-9007199254740993,9223372036854775808,18446744073709551616,170141183460469231731687303715884105728,-170141183460469231731687303715884105729,"9_007_199_254_740_993"]"#,
+            r#"["+0009007199254740993","-9007199254740993","0x8000000000000000","0o2000000000000000000000","170141183460469231731687303715884105728","-000170141183460469231731687303715884105729","9_007_199_254_740_993"]"#,
+        );
+    }
 
     #[test]
     fn plain_scalars_follow_the_core_schema() {
@@ -555,7 +573,11 @@ mod tests {
             (".5", json!(0.5)),
             ("-2e3", json!(-2000.0)),
         ] {
-            assert_eq!(plain(text), Some(value), "{text}");
+            assert_eq!(
+                plain(text, Encoding::Legacy).map(|node| node.legacy()),
+                Some(value),
+                "{text}"
+            );
         }
         for text in [
             "yes",
@@ -578,7 +600,7 @@ mod tests {
             "9007199254740993",
             "123456789012345678901234567890123456789012345",
         ] {
-            assert_eq!(plain(text), None, "{text}");
+            assert!(plain(text, Encoding::Legacy).is_none(), "{text}");
         }
     }
 }
