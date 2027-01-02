@@ -1162,8 +1162,8 @@ mod tests {
             ("\"in /a/My Files/b.md now\"", &["/a/My Files/b.md"]),
             ("/a/b and c/d.md", &["/a/b and c/d.md"]),
             (
-                "/a/My Files/b c/d.md",
-                &["/a/My Files/b c/d.md", "/a/My Files/b"],
+                "~/a/My Files/b c/d.md",
+                &["~/a/My Files/b c/d.md", "~/a/My Files/b"],
             ),
             // A new path, a URL, punctuation, a column gap or a quote ends it.
             ("/a/b /c/d.md ~/e f.md", &["~/e f.md"]),

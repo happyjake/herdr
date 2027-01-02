@@ -2396,7 +2396,7 @@ mod tests {
     fn named_files_marks_unquoted_paths_with_spaces() {
         let store = "~/Library/Application Support/dejavu/store/";
         let note = "/Users/jake/Library/Application Support/dejavu/store/global/a.md";
-        let files = [store, note, "/a/b", "c/d.md", "/a/My Files/x.md", "/a/My"];
+        let files = [store, note, "~/a/b", "c/d.md", "/a/My Files/x.md", "/a/My"];
         let parts = |rows: &str, cols| {
             list_fixture(rows, cols, &files)
                 .iter()
@@ -2417,7 +2417,10 @@ mod tests {
             (format!("⏺ Read({note})"), vec![vec![note]]),
             (format!("  ⎿  {note}\n     {note}"), vec![vec![note]; 2]),
             // A longer spelling that is not on disk gives way to its words.
-            ("/a/b and c/d.md".into(), vec![vec!["/a/b"], vec!["c/d.md"]]),
+            (
+                "~/a/b and c/d.md".into(),
+                vec![vec!["~/a/b"], vec!["c/d.md"]],
+            ),
             // Both are on disk, and the longer one is what the row says.
             ("/a/My Files/x.md".into(), vec![vec!["/a/My Files/x.md"]]),
         ] {
@@ -2477,7 +2480,7 @@ mod tests {
         };
         let words = "/a/b c/d ".to_owned() + &"e/f ".repeat(200);
         assert!(count(&words) <= 8, "{}", count(&words));
-        assert_eq!(count("ran /a/b and then it stopped for a while"), 1);
+        assert_eq!(count("ran ~/a/b and then it stopped for a while"), 1);
     }
 
     #[test]
