@@ -51,7 +51,11 @@ impl OutputBaseline {
         let old_end = self.lines.len() - suffix;
         let middle = &current[prefix..current.len() - suffix];
         let old = &self.lines[prefix..old_end];
-        let overlap = longest_suffix_prefix_overlap(old, middle);
+        let overlap = if prefix == 0 && suffix == 0 {
+            longest_suffix_prefix_overlap(old, middle)
+        } else {
+            0
+        };
         let candidates = if overlap > 0 {
             middle[overlap..].to_vec()
         } else {
@@ -1030,6 +1034,15 @@ mod tests {
             let tail = baseline.new_lines(current);
             assert_eq!(tail, expected, "{initial:?} -> {current:?}");
         }
+    }
+
+    #[test]
+    fn wait_output_preserves_unchanged_lines_between_interior_edits() {
+        let mut baseline = OutputBaseline::new("header\n0%\nMARKER\nok\n50%\nfooter");
+        assert_eq!(
+            baseline.new_lines("header\n50%\nMARKER\nok\n100%\nfooter"),
+            ["50%", "100%"]
+        );
     }
 
     #[test]
