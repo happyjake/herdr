@@ -89,6 +89,7 @@ pub fn server_capabilities() -> crate::api::schema::ServerCapabilities {
         preface: true,
         read_continuity: true,
         read_alternate_screen: true,
+        wait_for_output_new_only: true,
         pane_pictures: true,
     }
 }

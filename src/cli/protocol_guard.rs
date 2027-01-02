@@ -47,21 +47,33 @@ pub(super) fn missing_capability_response(
     capabilities: Option<&ServerCapabilities>,
     restart_guidance: &str,
 ) -> Option<ErrorResponse> {
-    if matches!(&request.method, Method::AgentPrompt(params) if params.has_expectations())
-        && !capabilities.is_some_and(|caps| caps.agent_prompt_expectations)
-    {
-        return Some(ErrorResponse {
-            id: request.id.clone(),
-            error: ErrorBody {
-                code: "protocol_mismatch".into(),
-                message: format!(
-                    "server does not support conditional agent prompt expectations (missing capability agent_prompt_expectations); restart the Herdr server before using this command. {restart_guidance}"
-                ),
-            },
-        });
-    }
-
-    None
+    let (feature, capability) = match &request.method {
+        Method::AgentPrompt(params)
+            if params.has_expectations()
+                && !capabilities.is_some_and(|caps| caps.agent_prompt_expectations) =>
+        {
+            (
+                "conditional agent prompt expectations",
+                "agent_prompt_expectations",
+            )
+        }
+        Method::PaneWaitForOutput(params)
+            if params.new_only
+                && !capabilities.is_some_and(|caps| caps.wait_for_output_new_only) =>
+        {
+            ("pane wait-output --new", "wait_for_output_new_only")
+        }
+        _ => return None,
+    };
+    Some(ErrorResponse {
+        id: request.id.clone(),
+        error: ErrorBody {
+            code: "protocol_mismatch".into(),
+            message: format!(
+                "server does not support {feature} (missing capability {capability}); restart the Herdr server before using this command. {restart_guidance}"
+            ),
+        },
+    })
 }
 
 pub(super) fn reported_error() -> std::io::Error {
@@ -120,6 +132,33 @@ mod tests {
             .contains("older than server protocol"));
         assert!(response.error.message.contains("upgrade the Herdr client"));
         assert!(!response.error.message.contains("unused restart guidance"));
+    }
+
+    #[test]
+    fn only_new_output_waits_require_an_advertised_capability() {
+        let older: ServerCapabilities = serde_json::from_str(r#"{"live_handoff":true}"#).unwrap();
+        let current = crate::api::server_capabilities();
+        for new_only in [false, true] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "id":"wait", "method":"pane.wait_for_output", "params":{
+                    "pane_id":"pane", "source":"recent", "new_only":new_only,
+                    "match":{"type":"substring","value":"done"}
+                }
+            }))
+            .unwrap();
+            for capabilities in [None, Some(&older)] {
+                let error = missing_capability_response(&request, capabilities, "restart");
+                if new_only {
+                    let error = error.unwrap();
+                    assert_eq!(error.id, "wait");
+                    assert_eq!(error.error.code, "protocol_mismatch");
+                    assert!(error.error.message.contains("wait_for_output_new_only"));
+                } else {
+                    assert!(error.is_none());
+                }
+            }
+            assert!(missing_capability_response(&request, Some(&current), "restart").is_none());
+        }
     }
 
     #[test]

@@ -2781,6 +2781,7 @@ mod tests {
             preface: false,
             read_continuity: false,
             read_alternate_screen: false,
+            wait_for_output_new_only: false,
             pane_pictures: false,
         }));
         let mut websocket = connect_authorized(&server);
@@ -3143,6 +3144,49 @@ mod tests {
         let event = read_json(&mut websocket);
         assert_eq!(event["event"], "workspace_focused");
         assert_eq!(event["data"]["workspace_id"], "w1");
+    }
+
+    #[test]
+    fn new_output_wait_reads_before_dispatching_queued_pane_input() {
+        let mut server = start_test_server();
+        let mut websocket = connect_authorized(&server);
+        // Hold the first read at the app until both following requests are queued.
+        for request in [
+            r#"{"id":"gate","method":"pane.read","params":{"pane_id":"p1","source":"recent","format":"text"}}"#,
+            r#"{"id":"wait","method":"pane.wait_for_output","params":{"pane_id":"p1","source":"recent","match":{"type":"substring","value":"MARKER"},"new_only":true,"timeout_ms":3000}}"#,
+            r#"{"id":"input","method":"pane.send_input","params":{"pane_id":"p1","text":"MARKER"}}"#,
+        ] {
+            websocket.write(Message::text(request)).unwrap();
+        }
+        websocket.flush().unwrap();
+        let app = std::thread::spawn(move || {
+            for (id, text) in [
+                ("gate", Some("")),
+                ("wait:read", Some("")),
+                ("input", None),
+                ("wait:read", Some("MARKER")),
+            ] {
+                let msg = server.api_rx.blocking_recv().unwrap();
+                assert_eq!(msg.request.id, id);
+                let result = match text {
+                    None => serde_json::json!({"type":"ok"}),
+                    Some(text) => serde_json::json!({"type":"pane_read","read":{
+                        "pane_id":"p1","workspace_id":"w1","tab_id":"t1","source":"recent",
+                        "format":"text","text":text,"revision":0,"truncated":false
+                    }}),
+                };
+                msg.respond_to
+                    .send(serde_json::json!({"id":id,"result":result}).to_string())
+                    .unwrap();
+            }
+        });
+        assert_eq!(read_json(&mut websocket)["id"], "gate");
+        assert_eq!(read_json(&mut websocket)["id"], "input");
+        assert_eq!(
+            read_json(&mut websocket)["result"]["matched_line"],
+            "MARKER"
+        );
+        app.join().unwrap();
     }
 
     /// The phone keeps one websocket open: it subscribes once and then issues

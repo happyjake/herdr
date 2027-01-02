@@ -18,43 +18,114 @@ use crate::api::{ApiRequestSender, EventHub};
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
-/// Reading both snapshots backwards turns a suffix of the baseline into a
-/// prefix. The prefix table keeps each poll linear even for repeated lines.
+/// Text snapshots have no row identity: scrolling a saturated window of identical
+/// lines can produce exactly the same text as an unchanged window.
 struct OutputBaseline {
-    reversed: Vec<String>,
-    prefix_lengths: Vec<usize>,
+    lines: Vec<String>,
 }
 
 impl OutputBaseline {
     fn new(text: &str) -> Self {
-        let reversed: Vec<_> = text.lines().rev().map(str::to_owned).collect();
-        let mut baseline = Self {
-            prefix_lengths: vec![0; reversed.len()],
-            reversed,
-        };
-        for i in 1..baseline.reversed.len() {
-            baseline.prefix_lengths[i] =
-                baseline.extend(baseline.prefix_lengths[i - 1], &baseline.reversed[i]);
+        Self {
+            lines: text.lines().map(str::to_owned).collect(),
         }
-        baseline
     }
 
-    fn extend(&self, mut matched: usize, line: &str) -> usize {
-        while self.reversed.get(matched).map(String::as_str) != Some(line) {
-            if matched == 0 {
-                return 0;
-            }
-            matched = self.prefix_lengths[matched - 1];
-        }
-        matched + 1
-    }
-
-    fn overlap(&self, current: &str) -> usize {
-        current
-            .lines()
+    fn new_lines<'a>(&mut self, text: &'a str) -> Vec<&'a str> {
+        let current: Vec<_> = text.lines().collect();
+        let prefix = self
+            .lines
+            .iter()
+            .map(String::as_str)
+            .zip(current.iter().copied())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = self.lines[prefix..]
+            .iter()
             .rev()
-            .fold(0, |matched, line| self.extend(matched, line))
+            .map(String::as_str)
+            .zip(current[prefix..].iter().rev().copied())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let old_end = self.lines.len() - suffix;
+        let middle = &current[prefix..current.len() - suffix];
+        let mut aligned = align_output_lines(&self.lines[prefix..old_end], middle);
+
+        // A row limit can cut the first visible line partway through a soft wrap.
+        if prefix == 0 && aligned.first() == Some(&None) && !middle[0].is_empty() {
+            let first_anchor = aligned
+                .iter()
+                .copied()
+                .flatten()
+                .next()
+                .or((suffix > 0).then_some(old_end));
+            if let Some(previous) = first_anchor.and_then(|i| i.checked_sub(1)) {
+                let dropped = &self.lines[previous];
+                if middle[0].len() < dropped.len() && dropped.ends_with(middle[0]) {
+                    aligned[0] = Some(previous);
+                }
+            }
+        }
+
+        self.lines.splice(
+            prefix..old_end,
+            middle.iter().map(|line| (*line).to_owned()),
+        );
+        middle
+            .iter()
+            .zip(aligned)
+            .filter_map(|(&line, old)| old.is_none().then_some(line))
+            .collect()
     }
+}
+
+/// For each current line, return the index of its aligned baseline line.
+fn align_output_lines(old: &[String], current: &[&str]) -> Vec<Option<usize>> {
+    const MAX_LCS_CELLS: usize = 250_000;
+    let mut aligned = vec![None; current.len()];
+    if old.is_empty() || current.is_empty() {
+        return aligned;
+    }
+    if old.len().saturating_mul(current.len()) > MAX_LCS_CELLS {
+        // For large changes, consume one old occurrence per equal line. This
+        // conservatively treats reordered lines as existing output in linear time.
+        let mut positions = std::collections::HashMap::<&str, Vec<usize>>::new();
+        for (i, line) in old.iter().enumerate().rev() {
+            positions.entry(line.as_str()).or_default().push(i);
+        }
+        for (aligned, line) in aligned.iter_mut().zip(current) {
+            *aligned = positions.get_mut(line).and_then(Vec::pop);
+        }
+        return aligned;
+    }
+
+    // lengths[i, j] is the longest common subsequence of the two suffixes.
+    let stride = current.len() + 1;
+    let mut lengths = vec![0u32; (old.len() + 1) * stride];
+    for i in (0..old.len()).rev() {
+        for j in (0..current.len()).rev() {
+            let cell = i * stride + j;
+            lengths[cell] = if old[i] == current[j] {
+                1 + lengths[cell + stride + 1]
+            } else {
+                lengths[cell + stride].max(lengths[cell + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < current.len() {
+        let cell = i * stride + j;
+        if old[i] == current[j] {
+            aligned[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if lengths[cell + stride] >= lengths[cell + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    aligned
 }
 
 pub(super) fn wait_for_output<T: ApiTransport>(
@@ -90,9 +161,15 @@ pub(super) fn wait_for_output<T: ApiTransport>(
 
     let mut baseline: Option<OutputBaseline> = None;
     loop {
-        if should_stop_connection(transport, running)? {
-            crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
-            return Ok(None);
+        // Pumping a WebSocket can dispatch queued pane input. Take the first
+        // new-only snapshot before allowing that input to change the pane.
+        let stop = if params.new_only && baseline.is_none() {
+            !running.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            should_stop_connection(transport, running)?
+        };
+        if stop {
+            break;
         }
 
         let read_request = Request {
@@ -143,11 +220,17 @@ pub(super) fn wait_for_output<T: ApiTransport>(
 
         let matched_line = if !params.new_only {
             match_output(read.text.lines(), &params.r#match, regex.as_ref())
-        } else if let Some(initial) = &baseline {
-            let new_lines = read.text.lines().skip(initial.overlap(&read.text));
-            match_output(new_lines, &params.r#match, regex.as_ref())
+        } else if let Some(previous) = &mut baseline {
+            match_output(
+                previous.new_lines(&read.text).into_iter(),
+                &params.r#match,
+                regex.as_ref(),
+            )
         } else {
             baseline = Some(OutputBaseline::new(&read.text));
+            if should_stop_connection(transport, running)? {
+                break;
+            }
             None
         };
         if matched_line.is_some() {
@@ -183,6 +266,8 @@ pub(super) fn wait_for_output<T: ApiTransport>(
 
         std::thread::sleep(CONNECTION_POLL_INTERVAL);
     }
+    crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
+    Ok(None)
 }
 
 pub(super) fn wait_for_agent<T: ApiTransport>(
@@ -901,25 +986,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wait_output_searches_lines_after_the_longest_initial_overlap() {
+    fn wait_output_returns_only_unaligned_lines() {
         for (initial, current, expected) in [
             ("", "", vec![]),
             ("", "new\n", vec!["new"]),
             ("old\n", "", vec![]),
             ("old\r\n\r\n", "old\n\n", vec![]),
             ("old\n", "old\n\n", vec![""]),
+            ("MARKER\n$ ", "MARKER\n$ sleep 60", vec!["$ sleep 60"]),
+            ("0123456789MARKER\nbusy", "MARKER\nbusy\nnext", vec!["next"]),
+            ("0123456789MARKER\nbusy", "MARKER\nbusy", vec![]),
+            ("MARKER\nbusy", "MARKER\nbusy\nMARKER", vec!["MARKER"]),
             ("A\nB", "A\nB\nC", vec!["C"]),
             ("A\nB\nC", "B\nC", vec![]),
             ("A\nB\nC", "B\nC\nD", vec!["D"]),
             ("A\nB", "X\nY", vec!["X", "Y"]),
             ("A\nB\nA\nB", "A\nB\nA\nB\nA", vec!["A"]),
             ("A\nB\nA\nB", "A\nB\nC", vec!["C"]),
-            ("same\nsame", "same\nsame\nsame", vec!["same"]),
+            ("A\nA", "A\nA\nA", vec!["A"]),
+            ("A\nA\nA", "A\nA\nA", vec![]),
         ] {
-            let baseline = OutputBaseline::new(initial);
-            let tail: Vec<_> = current.lines().skip(baseline.overlap(current)).collect();
+            let mut baseline = OutputBaseline::new(initial);
+            let tail = baseline.new_lines(current);
             assert_eq!(tail, expected, "{initial:?} -> {current:?}");
         }
+    }
+
+    #[test]
+    fn wait_output_matches_a_marker_that_disappeared_and_returned() {
+        let mut baseline = OutputBaseline::new("MARKER");
+        let marker = crate::api::schema::OutputMatch::Substring {
+            value: "MARKER".into(),
+        };
+        assert_eq!(
+            match_output(baseline.new_lines("busy").into_iter(), &marker, None),
+            None
+        );
+        assert_eq!(baseline.new_lines("MARKER"), ["MARKER"]);
+    }
+
+    #[test]
+    fn wait_output_bounds_alignment_on_large_scrolled_snapshots() {
+        let common: Vec<_> = (0..1000).map(|n| format!("row {n}")).collect();
+        let common = common.join("\n");
+        let mut baseline = OutputBaseline::new(&format!("longMARKER\n{common}"));
+        assert_eq!(
+            baseline.new_lines(&format!("MARKER\n{common}\nnew")),
+            ["new"]
+        );
     }
 
     #[test]

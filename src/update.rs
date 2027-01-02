@@ -3075,6 +3075,7 @@ mod tests {
                 preface: false,
                 read_continuity: false,
                 read_alternate_screen: false,
+                wait_for_output_new_only: false,
                 pane_pictures: false,
             }),
         };
@@ -3172,6 +3173,7 @@ mod tests {
                     preface: false,
                     read_continuity: false,
                     read_alternate_screen: false,
+                    wait_for_output_new_only: false,
                     pane_pictures: false,
                 }),
             },
@@ -3452,6 +3454,7 @@ mod tests {
                     preface: false,
                     read_continuity: false,
                     read_alternate_screen: false,
+                    wait_for_output_new_only: false,
                     pane_pictures: false,
                 }),
             },

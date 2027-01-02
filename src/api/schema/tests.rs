@@ -2487,6 +2487,14 @@ fn server_advertises_name_keep_verdicts() {
 }
 
 #[test]
+fn server_advertises_new_only_output_waits() {
+    let current = serde_json::to_value(crate::api::server_capabilities()).unwrap();
+    assert_eq!(current["wait_for_output_new_only"], true);
+    let older: ServerCapabilities = serde_json::from_str(r#"{"live_handoff":true}"#).unwrap();
+    assert!(!older.wait_for_output_new_only);
+}
+
+#[test]
 fn server_advertises_agent_prompt_expectations() {
     assert!(crate::api::server_capabilities().agent_prompt_expectations);
     let predating: ServerCapabilities = serde_json::from_str(r#"{"live_handoff":true}"#).unwrap();
@@ -2556,6 +2564,7 @@ fn success_response_round_trips() {
                 preface: true,
                 read_continuity: true,
                 read_alternate_screen: true,
+                wait_for_output_new_only: true,
                 pane_pictures: true,
             }),
             name: Some("test-server".into()),

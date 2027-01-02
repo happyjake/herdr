@@ -2,7 +2,8 @@
 //! payload (endpoint URL + token + server name) as a terminal QR code and as
 //! plaintext.
 //!
-//! With `--show`, the command prints and verifies the stored token without reloading.
+//! With `--show`, the command prints the stored token and verifies it only
+//! against the configured listener, without reloading.
 //!
 //! The token is stored in `[websocket_api].token` in config.toml, so the
 //! server honors it across restarts. Re-running the command mints a fresh
@@ -86,6 +87,12 @@ const PING_FRAME_BUDGET: usize = 8;
 pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     let show = match args.first().map(String::as_str) {
         None => false,
+        Some("--show")
+            if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h" | "help") =>
+        {
+            print_pair_help();
+            return Ok(0);
+        }
         Some("--show") if args.len() == 1 => true,
         Some("--show") => {
             eprintln!("unexpected argument: {}", args[1]);
@@ -175,8 +182,9 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
 
     let name = crate::api::resolve_server_name(&config.websocket_api);
 
-    let check = plan_token_check(&endpoint, advertised_was_declared, local_listener);
     if let Some(token) = show_token {
+        let mut check = plan_token_check(&endpoint, false, local_listener);
+        check.scope.unexercised_printed_url = advertised_was_declared.then(|| endpoint.clone());
         let payload = PairingPayload {
             endpoint,
             token: token.to_owned(),
@@ -209,6 +217,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     }
     std::fs::write(&config_path, updated)?;
 
+    let check = plan_token_check(&endpoint, advertised_was_declared, local_listener);
     let activation = apply_token_to_running_server(&config_path, &check, &token, previous_token);
 
     let payload = PairingPayload {
@@ -800,7 +809,7 @@ fn stored_token_report(proof: TokenProof, scope: &ProofScope) -> (String, i32) {
     };
     if let Some(url) = &scope.unexercised_printed_url {
         report.push_str(&format!(
-            "\nOnly the backend listener was checked. The printed TLS URL {url} was not dialed."
+            "\nOnly the configured listener was checked. The printed advertised URL {url} was not dialed."
         ));
     }
     (report, exit_code)
@@ -1388,6 +1397,16 @@ mod tests {
     }
 
     #[test]
+    fn pair_show_accepts_trailing_help() {
+        for help in ["--help", "-h", "help"] {
+            assert_eq!(
+                run_pair_command(&["--show".into(), help.into()]).unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn pair_show_proves_only_the_stored_token_and_preserves_the_config() {
         const CHILD: &str = "HERDR_TEST_PAIR_SHOW";
         if std::env::var_os(CHILD).is_some() {
@@ -1451,6 +1470,20 @@ mod tests {
             }
             assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
         }
+        let advertised = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", advertised.local_addr().unwrap());
+        std::fs::write(&path, format!("[websocket_api]\nbind = '{addr}'\nadvertised_endpoint = '{url}'\ntoken = 'stored-token'\n")).unwrap();
+        let output = show();
+        advertised.set_nonblocking(true).unwrap();
+        assert_eq!(
+            advertised.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("  endpoint  {url}")));
+        assert!(stdout.contains(&format!("on ws://{addr} answered as herdr and accepted")));
+        assert!(stdout.contains(&format!("advertised URL {url} was not dialed")));
         #[cfg(unix)]
         {
             control.set_nonblocking(true).unwrap();

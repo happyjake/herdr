@@ -21429,6 +21429,11 @@
               "default": false,
               "description": "Supports `pane.turn_index` for pi session records, and for agy\nconversation transcripts on servers that read them.",
               "type": "boolean"
+            },
+            "wait_for_output_new_only": {
+              "default": false,
+              "description": "Supports matching newly observed lines with `pane.wait_for_output` and `new_only`.",
+              "type": "boolean"
             }
           },
           "required": [
