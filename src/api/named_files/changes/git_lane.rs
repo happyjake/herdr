@@ -1774,6 +1774,19 @@ pub(super) enum Command {
 }
 
 impl Command {
+    fn reads_worktree_changes(self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::Raw { .. }
+                | Self::CachedRaw
+                | Self::Patch
+                | Self::CheckedPatch
+                | Self::Hunks
+                | Self::ContentIds
+        )
+    }
+
     fn args(self) -> &'static [&'static str] {
         match self {
             Self::Layout => &[
@@ -1874,7 +1887,6 @@ impl Command {
                 "--get",
                 "land.default",
             ],
-            // The only invocation that loads global configuration asks for a path value.
             Self::Excludes => &[
                 "config",
                 "--includes",
@@ -2475,6 +2487,11 @@ impl PinnedGit<'_> {
         });
         if let Some(config) = &repo.external {
             config.pin(&mut command);
+        } else if operation.reads_worktree_changes() {
+            let filters =
+                config::local_filters(&repo.root, &repo.git_dir, &repo.common_dir, self.check)?;
+            config::pin_filters(&mut command, &filters);
+            use_user_config(&mut command);
         }
         if matches!(
             operation,
@@ -2540,13 +2557,27 @@ impl PinnedGit<'_> {
                 .env("GIT_OBJECT_DIRECTORY", &repo.objects);
         }
         if matches!(operation, Command::Excludes) {
-            if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-                command.env("GIT_CONFIG_GLOBAL", global);
-            } else {
-                command.env_remove("GIT_CONFIG_GLOBAL");
-            }
+            inherit_config_env(&mut command, "GIT_CONFIG_GLOBAL");
         }
         run_child(command, operation, self.check, read)
+    }
+}
+
+fn use_user_config(command: &mut std::process::Command) {
+    for name in [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+    ] {
+        inherit_config_env(command, name);
+    }
+}
+
+fn inherit_config_env(command: &mut std::process::Command, name: &str) {
+    if let Some(value) = std::env::var_os(name) {
+        command.env(name, value);
+    } else {
+        command.env_remove(name);
     }
 }
 
@@ -2759,6 +2790,43 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         }
 
+        fn prepare_filter(&self) {
+            std::fs::write(self.0.join(".gitattributes"), "first.txt filter=demo\n").unwrap();
+            self.git(&["add", ".gitattributes"]);
+            self.git(&["commit", "-qm", "add attributes"]);
+            // A different size ensures Git reads the file even on a coarse clock.
+            std::fs::write(self.0.join("first.txt"), "modified content\n").unwrap();
+        }
+
+        fn count(root: &Path, external: bool) -> usize {
+            let root = root.canonicalize().unwrap();
+            let roots = (!external).then(|| root.clone());
+            let mut policy = Policy::new(None, roots, &[], &[], []);
+            if external {
+                policy = policy.with_roots(std::slice::from_ref(&root));
+            }
+            let repo = Repository::at(&root, &policy).unwrap();
+            assert_eq!(repo.external.is_some(), external);
+            let listing = Arc::new(Listing::default());
+            listing.policy.publish(policy);
+            let pane = Arc::new(PaneFiles::default());
+            let flight = Lane::default()
+                .queue_work(Work {
+                    repo,
+                    query: Query::WorkList { count_only: true },
+                    listing,
+                    checkout_id: "1".into(),
+                    owner: Arc::downgrade(&pane),
+                    access: Arc::default(),
+                })
+                .unwrap();
+            let ready = flight.wait(Duration::from_secs(5)).expect("change count");
+            let Answer::Listed(report) = ready.answer.as_ref() else {
+                panic!("expected a change report");
+            };
+            report.total
+        }
+
         fn run(&self, command: Command, args: &[&OsStr]) -> io::Result<Option<Vec<u8>>> {
             let config = crate::config::NamedFilesConfig {
                 extra_roots: vec![self.0.to_str().unwrap().to_owned()],
@@ -2781,6 +2849,143 @@ mod tests {
     impl Drop for TestRepository {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_repository_filters_are_skipped(external: bool) {
+        let repo = TestRepository::new();
+        repo.prepare_filter();
+        assert_eq!(TestRepository::count(&repo.0, external), 1);
+        repo.git(&[
+            "config",
+            "--local",
+            "filter.demo.clean",
+            "touch .git/clean-ran; cat",
+        ]);
+        repo.git(&[
+            "config",
+            "--local",
+            "filter.demo.process",
+            "touch .git/process-ran",
+        ]);
+        for (key, marker) in [("process", "process-ran"), ("clean", "clean-ran")] {
+            let marker = repo.0.join(".git").join(marker);
+            repo.git(&["status", "--porcelain"]);
+            std::fs::remove_file(&marker).expect("ordinary Git ran the filter");
+            let count = TestRepository::count(&repo.0, external);
+            assert!(!marker.exists(), "change counting ran the {key} filter");
+            assert_eq!(count, 1);
+            repo.git(&[
+                "config",
+                "--local",
+                "--unset",
+                &format!("filter.demo.{key}"),
+            ]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_change_count_skips_repository_filters() {
+        check_repository_filters_are_skipped(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_change_count_skips_repository_filters() {
+        check_repository_filters_are_skipped(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_change_count_refreshes_filters_from_worktree_includes() {
+        let repo = TestRepository::new();
+        repo.prepare_filter();
+        repo.git(&["config", "--local", "extensions.worktreeConfig", "true"]);
+        repo.git(&["config", "--worktree", "include.path", "filters.cfg"]);
+        let included = repo.0.join(".git/filters.cfg");
+        std::fs::write(&included, "").unwrap();
+        assert_eq!(TestRepository::count(&repo.0, false), 1);
+
+        std::fs::write(
+            included,
+            "[filter \"demo\"]\n    clean = \"touch .git/included-ran; cat\"\n",
+        )
+        .unwrap();
+        let marker = repo.0.join(".git/included-ran");
+        repo.git(&["status", "--porcelain"]);
+        std::fs::remove_file(&marker).expect("ordinary Git ran the included filter");
+        assert_eq!(TestRepository::count(&repo.0, false), 1);
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_change_count_preserves_user_filters() {
+        const FIXTURE: &str = "HERDR_TEST_CHANGE_COUNT_FILTER_FIXTURE";
+        // Give Git an isolated user config without changing the test process's environment.
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            use std::io::Write as _;
+
+            let root = Path::new(&root);
+            let marker = root.join(".git/user-filter-ran");
+            assert_eq!(TestRepository::count(root, false), 0);
+            std::fs::remove_file(&marker).expect("the user filter ran on an internal checkout");
+            assert_eq!(TestRepository::count(root, true), 1);
+            assert!(!marker.exists());
+
+            // The repository owns this include even though its condition reads user config.
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join(".git/config"))
+                .unwrap();
+            writeln!(
+                config,
+                "[includeIf \"hasconfig:remote.*.url:example:*\"]\n    path = filters.cfg"
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(".git/filters.cfg"),
+                "[filter \"demo\"]\n    clean = \"touch .git/included-ran; cat\"\n",
+            )
+            .unwrap();
+            assert_eq!(TestRepository::count(root, false), 1);
+            assert!(!marker.exists());
+            assert!(!root.join(".git/included-ran").exists());
+            return;
+        }
+
+        for setting in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            let repo = TestRepository::new();
+            repo.prepare_filter();
+            let config = repo.0.join(".git/user.cfg");
+            std::fs::write(
+                &config,
+                "[remote \"example\"]\n    url = example:repo\n\
+                 [filter \"demo\"]\n    clean = \"touch .git/user-filter-ran; sed 's/.*/first/'\"\n",
+            )
+            .unwrap();
+            let name = concat!(
+                module_path!(),
+                "::internal_change_count_preserves_user_filters"
+            );
+            let (_, name) = name.split_once("::").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(FIXTURE, &repo.0)
+                .env("GIT_CONFIG_NOSYSTEM", "0")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env(setting, &config)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{setting}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 

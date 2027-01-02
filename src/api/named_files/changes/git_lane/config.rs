@@ -72,44 +72,14 @@ pub(in crate::api::named_files::changes) fn external_config(
         return Ok(value.clone());
     }
     let deadline = Instant::now() + JOB_LIMIT;
-    let ask = |options: &[&str]| -> io::Result<Vec<u8>> {
-        let mut command = git_command();
-        command
-            .arg("-C")
-            .arg(root)
-            .arg("--git-dir")
-            .arg(git_dir)
-            .arg("--work-tree")
-            .arg(root)
-            .args(["config", "--includes", "--null"])
-            .args(options)
-            .env("GIT_COMMON_DIR", common)
-            .env("GIT_OBJECT_DIRECTORY", common.join("objects"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let check = || {
-            if Instant::now() < deadline {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::TimedOut.into())
-            }
-        };
-        check()?;
-        let mut output = run_child(command, Command::Layout, &check, |_, pipe| {
-            let mut data = Vec::new();
-            pipe.take(256 * 1024 + 1).read_to_end(&mut data)?;
-            if data.len() > 256 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok((data, false))
-        })?
-        .ok_or(io::ErrorKind::InvalidData)?;
-        if output.pop() != Some(0) {
-            return Err(io::ErrorKind::InvalidData.into());
+    let check = || {
+        if Instant::now() < deadline {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
         }
-        Ok(output)
     };
+    let ask = |options| ask_config(config_command(&key), options, &check);
     let fields = ask(&["--list"])?;
     let mut includes = false;
     let mut bare_value = None;
@@ -124,15 +94,7 @@ pub(in crate::api::named_files::changes) fn external_config(
             bare_value = Some(parts.next().unwrap_or_default());
         }
         has_worktree |= name == "core.worktree";
-        if let Some((driver, _)) = name
-            .strip_prefix("filter.")
-            .and_then(|s| s.rsplit_once('.'))
-        {
-            if driver.is_empty() || driver.contains(['=', '\r', '\n']) || filters.len() >= 256 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            filters.insert(driver.to_owned());
-        }
+        record_filter(name, &mut filters)?;
     }
     // Git writes literal true/false for a normal checkout. Unusual
     // boolean spellings still need Git's conversion.
@@ -170,13 +132,132 @@ pub(in crate::api::named_files::changes) fn external_config(
     Ok(config)
 }
 
-impl ExternalConfig {
-    pub(super) fn pin(&self, command: &mut std::process::Command) {
-        for driver in &self.filters {
-            for setting in ["clean=", "smudge=", "process=", "required=false"] {
-                command.arg("-c").arg(format!("filter.{driver}.{setting}"));
+type FilterCache = VecDeque<(Key, Arc<HashSet<String>>)>;
+static LOCAL_FILTERS: Mutex<FilterCache> = Mutex::new(VecDeque::new());
+
+pub(super) fn local_filters(
+    root: &Path,
+    git_dir: &Path,
+    common: &Path,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Arc<HashSet<String>>> {
+    let key = Key::read(root, git_dir, common)?;
+    if let Some((_, filters)) = LOCAL_FILTERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(cached, _)| cached == &key)
+    {
+        return Ok(filters.clone());
+    }
+
+    let fields = ask_config(config_command(&key), &["--name-only", "--list"], check)?;
+    let mut filters = HashSet::new();
+    let mut includes = false;
+    let mut scans_remote_urls = false;
+    for field in fields.split(|&byte| byte == 0) {
+        let name = std::str::from_utf8(field).map_err(|_| io::ErrorKind::InvalidData)?;
+        includes |= name.starts_with("include.") || name.starts_with("includeif.");
+        scans_remote_urls |= name.starts_with("includeif.hasconfig:");
+        record_filter(name, &mut filters)?;
+    }
+    if scans_remote_urls {
+        // Git can activate a repository include using a URL from user config.
+        // Ask for names and scopes so only repository drivers are collected.
+        let mut command = config_command(&key);
+        use_user_config(&mut command);
+        let scoped = ask_config(command, &["--show-scope", "--name-only", "--list"], check)?;
+        let mut fields = scoped.split(|&byte| byte == 0);
+        while let Some(scope) = fields.next() {
+            let field = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+            if matches!(scope, b"local" | b"worktree") {
+                let name = std::str::from_utf8(field).map_err(|_| io::ErrorKind::InvalidData)?;
+                record_filter(name, &mut filters)?;
             }
         }
+    }
+
+    if key != Key::read(root, git_dir, common)? {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let filters = Arc::new(filters);
+    if !includes {
+        let mut cache = LOCAL_FILTERS.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() == CHECKOUTS {
+            cache.pop_front();
+        }
+        cache.push_back((key, filters.clone()));
+    }
+    Ok(filters)
+}
+
+fn config_command(key: &Key) -> std::process::Command {
+    let mut command = git_command();
+    command
+        .arg("-C")
+        .arg(&key.root)
+        .arg("--git-dir")
+        .arg(&key.git_dir)
+        .arg("--work-tree")
+        .arg(&key.root)
+        .args(["config", "--includes", "--null"])
+        .env("GIT_COMMON_DIR", &key.common)
+        .env("GIT_OBJECT_DIRECTORY", key.common.join("objects"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+fn ask_config(
+    mut command: std::process::Command,
+    options: &[&str],
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    command.args(options);
+    check()?;
+    let mut output = run_child(command, Command::Layout, check, |_, pipe| {
+        let mut data = Vec::new();
+        pipe.take(256 * 1024 + 1).read_to_end(&mut data)?;
+        if data.len() > 256 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((data, false))
+    })?
+    .ok_or(io::ErrorKind::InvalidData)?;
+    if output.pop() != Some(0) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(output)
+}
+
+fn record_filter(name: &str, filters: &mut HashSet<String>) -> io::Result<()> {
+    if let Some((driver, _)) = name
+        .strip_prefix("filter.")
+        .and_then(|s| s.rsplit_once('.'))
+    {
+        if driver.is_empty() || driver.contains(['=', '\r', '\n']) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        filters.insert(driver.to_owned());
+        if filters.len() > 256 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn pin_filters(command: &mut std::process::Command, filters: &HashSet<String>) {
+    for driver in filters {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            command.arg("-c").arg(format!("filter.{driver}.{setting}"));
+        }
+    }
+}
+
+impl ExternalConfig {
+    pub(super) fn pin(&self, command: &mut std::process::Command) {
+        pin_filters(command, &self.filters);
         command.args([
             "-c",
             "submodule.recurse=false",
