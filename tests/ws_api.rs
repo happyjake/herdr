@@ -967,6 +967,10 @@ fn ping_response_is_identical_over_unix_socket_and_websocket() {
     let ws_response: serde_json::Value = serde_json::from_str(&ws_raw).unwrap();
     assert_eq!(ws_response["result"]["type"], "pong");
     assert_eq!(ws_response["result"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        ws_response["result"]["capabilities"]["claimed_starters"],
+        true
+    );
     // The server's declared and live facts ride the same pong on both
     // transports (the raw equality above already proves they match).
     assert_eq!(ws_response["result"]["name"], TEST_SERVER_NAME);

@@ -130,6 +130,62 @@ impl Drop for Session {
 }
 
 #[test]
+fn create_sends_a_claim_only_to_a_server_advertising_claimed_starters() {
+    let base = unique_test_dir();
+    fs::create_dir_all(&base).unwrap();
+    let socket_path = base.join("herdr.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let server = thread::spawn(move || {
+        for family in ["tab", "workspace", "worktree"] {
+            for supported in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let ping: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(ping["method"], "ping");
+                if !supported {
+                    write_fake_pong(&mut stream, &ping, "older", CURRENT_PROTOCOL);
+                    continue;
+                }
+                writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({
+                        "id": ping["id"],
+                        "result": {
+                            "type": "pong", "version": "supported", "protocol": CURRENT_PROTOCOL,
+                            "capabilities": {"live_handoff": true, "claimed_starters": true}
+                        }
+                    })
+                )
+                .unwrap();
+                let (mut stream, line) = accept_fake_cli_operation(&listener);
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], format!("{family}.create"));
+                assert_eq!(request["params"]["claimed_starter"], "alpha/w1:p1");
+                writeln!(
+                    stream,
+                    r#"{{"id":{},"result":{{"type":"ok"}}}}"#,
+                    request["id"]
+                )
+                .unwrap();
+            }
+        }
+    });
+    for family in ["tab", "workspace", "worktree"] {
+        let args = [family, "create", "--started-by", "alpha/w1:p1"];
+        let refused = run_cli(&socket_path, &args);
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("running Herdr server is older"), "{stderr}");
+        let accepted = run_cli(&socket_path, &args);
+        assert!(accepted.status.success(), "{:?}", accepted);
+    }
+    server.join().unwrap();
+    cleanup_test_base(&base);
+}
+
+#[test]
 fn started_by_tab_create_from_agent_pane() {
     Session::new().create(&["tab", "create"], "root_pane");
 }
@@ -985,6 +1041,48 @@ fn started_by_closed_starter_leaves_a_marker_that_keeps_the_chain() {
     let handed = session.pane(&leaf);
     session.stop();
     assert_eq!(handed["started_by"], after_starter);
+}
+
+#[test]
+fn claimed_starter_passes_through_two_closed_local_starters() {
+    let session = Session::new();
+    let claim = json!({"pane_ref": "alpha/w1:p1"});
+    let launcher = send_request(
+        &session.socket,
+        r#"{"id":"launcher","method":"tab.create","params":{"label":"launcher","claimed_starter":"alpha/w1:p1"}}"#,
+    );
+    let launcher_pane = &launcher["result"]["root_pane"];
+    let launcher = launcher_pane["pane_id"].as_str().unwrap();
+    assert_eq!(launcher_pane["claimed_starter"], claim);
+    let launcher_agent = session.agent_in(launcher, "launcher");
+
+    let middle: Value =
+        serde_json::from_str(&launcher_agent.ok(&["tab", "create", "--label", "middle"])).unwrap();
+    let middle = middle["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let middle_agent = session.agent_in(middle, "middle");
+    let leaf: Value = serde_json::from_str(&middle_agent.ok(&["tab", "create"])).unwrap();
+    let leaf = &leaf["result"]["root_pane"];
+    let leaf_id = leaf["pane_id"].as_str().unwrap();
+    assert_eq!(leaf["started_by"], json!({"pane_id": middle}));
+    assert_eq!(leaf.get("claimed_starter"), Some(&Value::Null));
+
+    run_cli_json(&session.socket, &["pane", "close", launcher]);
+    let bridged_middle = session.pane(middle);
+    let closed_launcher = json!({"closed": {"label": "launcher"}});
+    assert_eq!(bridged_middle["started_by"], closed_launcher);
+    assert_eq!(bridged_middle["claimed_starter"], claim);
+    assert_eq!(
+        session.pane(leaf_id)["started_by"],
+        json!({"pane_id": middle})
+    );
+
+    run_cli_json(&session.socket, &["pane", "close", middle]);
+    let bridged_leaf = session.pane(leaf_id);
+    assert_eq!(
+        bridged_leaf["started_by"],
+        json!({"closed": {"label": "middle", "started_by": closed_launcher}})
+    );
+    assert_eq!(bridged_leaf["claimed_starter"], claim);
 }
 
 #[test]

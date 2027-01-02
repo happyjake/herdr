@@ -1,62 +1,6 @@
 use super::harness::*;
 
 #[test]
-fn create_sends_a_claim_only_to_a_server_advertising_claimed_starters() {
-    let base = unique_test_dir();
-    fs::create_dir_all(&base).unwrap();
-    let socket_path = base.join("herdr.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    let server = thread::spawn(move || {
-        for family in ["tab", "workspace", "worktree"] {
-            for supported in [false, true] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let ping: serde_json::Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(ping["method"], "ping");
-                if !supported {
-                    write_fake_pong(&mut stream, &ping, "older", CURRENT_PROTOCOL);
-                    continue;
-                }
-                writeln!(
-                    stream,
-                    "{}",
-                    serde_json::json!({
-                        "id": ping["id"],
-                        "result": {
-                            "type": "pong", "version": "supported", "protocol": CURRENT_PROTOCOL,
-                            "capabilities": {"live_handoff": true, "claimed_starters": true}
-                        }
-                    })
-                )
-                .unwrap();
-                let (mut stream, line) = accept_fake_cli_operation(&listener);
-                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], format!("{family}.create"));
-                assert_eq!(request["params"]["claimed_starter"], "alpha/w1:p1");
-                writeln!(
-                    stream,
-                    r#"{{"id":{},"result":{{"type":"ok"}}}}"#,
-                    request["id"]
-                )
-                .unwrap();
-            }
-        }
-    });
-    for family in ["tab", "workspace", "worktree"] {
-        let args = [family, "create", "--started-by", "alpha/w1:p1"];
-        let refused = run_cli(&socket_path, &args);
-        assert!(!refused.status.success());
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains("running Herdr server is older"), "{stderr}");
-        let accepted = run_cli(&socket_path, &args);
-        assert!(accepted.status.success(), "{:?}", accepted);
-    }
-    server.join().unwrap();
-    cleanup_test_base(&base);
-}
-
-#[test]
 fn pane_run_sends_one_send_input_request_with_enter_key() {
     let base = unique_test_dir();
     fs::create_dir_all(&base).unwrap();
