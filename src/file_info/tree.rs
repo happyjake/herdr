@@ -119,8 +119,8 @@ impl Node {
     }
 
     /// JSON for a complete YAML key. A truncated document cannot name a key.
-    pub(super) fn key_text(&self) -> Option<String> {
-        let mut writer = Writer::new(Encoding::Raw);
+    pub(super) fn key_text(&self, encoding: Encoding) -> Option<String> {
+        let mut writer = Writer::new(encoding);
         writer.write(self, 0);
         (!writer.room.cut).then_some(writer.text)
     }
@@ -151,7 +151,7 @@ impl Node {
                 _ => raw.get().len(),
             },
             Self::ExactInteger(raw) => {
-                raw.get().len() + 2 * usize::from(encoding == Encoding::Legacy)
+                raw.get().len() + 2 * usize::from(encoding != Encoding::Text)
             }
             Self::Array(items) => len(
                 items.len(),
@@ -288,6 +288,9 @@ impl Writer {
         }
         match node {
             Node::Scalar(value) => self.scalar(&value.to_string()),
+            Node::ExactInteger(_) if self.room.encoding != Encoding::Text => {
+                self.scalar(&node.legacy().to_string())
+            }
             Node::Spelled(_, raw) | Node::ExactInteger(raw) => self.scalar(raw.get()),
             Node::Clippable(text) => {
                 let encoding = self.room.encoding;
@@ -503,7 +506,7 @@ pub(in crate::file_info) mod tests {
         read: fn(&mut Source) -> Result<FormatInfo, Malformed>,
         bytes: &[u8],
         expected_text: &str,
-        expected_legacy: &str,
+        expected_quoted: &str,
     ) {
         for encoding in [Encoding::Legacy, Encoding::Text, Encoding::Raw] {
             let mut source = Source::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
@@ -519,11 +522,15 @@ pub(in crate::file_info) mod tests {
             };
             match (encoding, contents) {
                 (Encoding::Legacy, TreeContents::Value { value }) => {
-                    assert_eq!(value.to_string(), expected_legacy);
+                    assert_eq!(value.to_string(), expected_quoted);
                 }
                 (Encoding::Text | Encoding::Raw, TreeContents::Text { text }) => {
                     let raw: Box<RawValue> = serde_json::from_str(text).unwrap();
-                    assert_eq!(raw.get(), expected_text, "{encoding:?}");
+                    let expected = match encoding {
+                        Encoding::Text => expected_text,
+                        _ => expected_quoted,
+                    };
+                    assert_eq!(raw.get(), expected, "{encoding:?}");
                 }
                 _ => panic!("unexpected tree contents for {encoding:?}"),
             }
@@ -572,16 +579,17 @@ pub(in crate::file_info) mod tests {
         let node = Node::exact_integer(digits.clone()).unwrap();
         assert_eq!(node.legacy(), digits);
         assert_eq!(node.len(Encoding::Legacy), digits.len() + 2);
-        for encoding in [Encoding::Text, Encoding::Raw] {
-            assert_eq!(node.len(encoding), digits.len());
+        let quoted = format!(r#""{digits}""#);
+        for (encoding, expected) in [(Encoding::Text, &digits), (Encoding::Raw, &quoted)] {
+            assert_eq!(node.len(encoding), expected.len());
             let mut writer = Writer::new(encoding);
-            writer.room.left = digits.len();
+            writer.room.left = expected.len();
             assert!(writer.write(&node, 0));
             assert_eq!(writer.room.left, 0);
-            assert_eq!(writer.text, digits);
+            assert_eq!(&writer.text, expected);
 
             let mut writer = Writer::new(encoding);
-            writer.room.left = digits.len() - 1;
+            writer.room.left = expected.len() - 1;
             assert!(!writer.write(&node, 0));
             assert!(writer.room.cut);
             assert!(writer.text.is_empty());

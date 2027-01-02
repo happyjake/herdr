@@ -388,7 +388,10 @@ impl Tree {
                         let ordered = self.room.encoding != Encoding::Legacy;
                         let (name, canonical) = match value {
                             Node::Scalar(Value::String(text)) => (Some(text), None),
-                            node if ordered => (node.key_text(), Some(node.legacy().to_string())),
+                            node if ordered => (
+                                node.key_text(self.room.encoding),
+                                Some(node.legacy().to_string()),
+                            ),
                             node => (Some(node.legacy().to_string()), None),
                         };
                         let Some(name) = name else {
@@ -503,9 +506,12 @@ fn plain(text: &str, encoding: Encoding) -> Option<Node> {
         _ => {}
     }
     let integer = |value| match encoding {
-        // Legacy YAML keeps an oversized integer's original spelling as text.
-        Encoding::Legacy => tree::integer(value).map(Node::Scalar),
-        _ => Some(encoding.integer(value, text)),
+        Encoding::Text => Some(encoding.integer(value, text)),
+        // YAML keeps oversized integers' original spelling in older replies.
+        _ => match tree::integer(value) {
+            Some(Value::Number(number)) => Some(encoding.number(number, text)),
+            _ => None,
+        },
     };
     let radix = text
         .strip_prefix("0x")
@@ -522,7 +528,7 @@ fn plain(text: &str, encoding: Encoding) -> Option<Node> {
         if let Ok(value) = text.parse() {
             return integer(value);
         }
-        if encoding != Encoding::Legacy {
+        if encoding == Encoding::Text {
             let sign = if text.starts_with('-') { "-" } else { "" };
             let digits = unsigned.trim_start_matches('0');
             return Node::exact_integer(format!("{sign}{digits}"));
@@ -555,6 +561,16 @@ mod tests {
             input,
             r#"[9007199254740993,-9007199254740993,9223372036854775808,18446744073709551616,170141183460469231731687303715884105728,-170141183460469231731687303715884105729,"9_007_199_254_740_993"]"#,
             r#"["+0009007199254740993","-9007199254740993","0x8000000000000000","0o2000000000000000000000","170141183460469231731687303715884105728","-000170141183460469231731687303715884105729","9_007_199_254_740_993"]"#,
+        );
+    }
+
+    #[test]
+    fn large_integer_alias_keys_follow_the_tree_encoding() {
+        tree::tests::assert_tree_encodings(
+            read,
+            b"[&id +0009007199254740993, {*id : value}]",
+            r#"[9007199254740993,{"9007199254740993":"value"}]"#,
+            r#"["+0009007199254740993",{"+0009007199254740993":"value"}]"#,
         );
     }
 
