@@ -32,6 +32,10 @@ cli_params! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(skip)]
         pub caller_pane_id: Option<String> => Field::new(None::<String>),
+        /// Send only when the server advertises claimed_starters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        pub claimed_starter: Option<String> => Field::new(None).input(bindings::started_by().order(9)),
         #[serde(skip)]
         #[schemars(skip)]
         pub peer: Option<crate::api::RequestPeer> => Field::new(None::<crate::api::RequestPeer>),

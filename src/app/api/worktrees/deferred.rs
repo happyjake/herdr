@@ -100,8 +100,17 @@ impl App {
         params: WorktreeCreateParams,
         respond_to: std::sync::mpsc::Sender<String>,
     ) {
-        let started_by =
-            self.verified_pane_starter(params.caller_pane_id.as_deref(), params.peer.as_ref());
+        let starter = match self.starter_for_create(
+            params.claimed_starter,
+            params.caller_pane_id.as_deref(),
+            params.peer.as_ref(),
+        ) {
+            Ok(link) => link,
+            Err(err) => {
+                Self::send_api_response(respond_to, encode_error(id, &err.code, err.message));
+                return;
+            }
+        };
         let branch = params
             .branch
             .unwrap_or_else(|| {
@@ -163,7 +172,7 @@ impl App {
         let operation_id = self.next_api_worktree_operation_id();
         self.pending_api_worktree_creates
             .insert(checkout_key.clone(), operation_id);
-        if let Some(link) = started_by {
+        if let Some(link) = starter {
             self.state.pending_starter_links.insert(operation_id, link);
         }
 
@@ -426,7 +435,7 @@ impl App {
         api: ApiWorktreeAddRequest,
     ) {
         // Taken on every outcome; moves and closes kept it current meanwhile.
-        let started_by = self.state.pending_starter_links.remove(&api.operation_id);
+        let starter = self.state.pending_starter_links.remove(&api.operation_id);
         let checkout_key = api.checkout_key.clone();
         let operation_matches = self
             .pending_api_worktree_creates
@@ -514,7 +523,7 @@ impl App {
         }
         self.state.mark_session_dirty();
         if created_workspace {
-            self.set_workspace_root_starter(ws_idx, started_by);
+            self.set_workspace_root_starter(ws_idx, starter);
             self.emit_workspace_open_events(ws_idx);
         }
         let Some(worktree) = self.worktree_info_for_workspace(ws_idx) else {

@@ -750,6 +750,9 @@ pub struct PaneInfo {
     /// Always serialized: null means no starter; absence means an older server.
     #[serde(default)]
     pub started_by: Option<PaneStartedBy>,
+    /// Always serialized: a launcher-supplied starter on another server, or null.
+    #[serde(default)]
+    pub claimed_starter: Option<ClaimedPaneStarter>,
     pub pane_id: String,
     /// Copyable <reach>/<pane_id> accepted wherever a pane ID is accepted.
     /// Omitted for private panes and servers without a usable websocket_api.reach.
@@ -899,6 +902,11 @@ pub struct ClosedPaneStarter {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<PaneStartedBy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ClaimedPaneStarter {
+    pub pane_ref: String,
 }
 
 /// What a pane's session record says was asked of it.

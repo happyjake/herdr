@@ -819,7 +819,7 @@ pub struct AppState {
     pub pending_agent_notifications: std::collections::HashMap<PaneId, PendingAgentNotification>,
     /// Restore settlements observed by global reconciliation, awaiting API events.
     pub pending_agent_status_resolutions: Vec<super::actions::PaneStateUpdate>,
-    /// Terminals whose started-by link was rewritten, awaiting pane updates.
+    /// Terminals whose starter metadata changed, awaiting pane updates.
     pub(crate) pending_started_by_updates: Vec<crate::terminal::TerminalId>,
     /// Starter links of creates still in flight, by operation id, kept here so
     /// a starter that moves or closes meanwhile rewrites them too.

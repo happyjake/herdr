@@ -297,6 +297,7 @@ mod tests {
             ended_agent: None,
             input_or_command_at: None,
             started_by: None,
+            claimed_starter: None,
             pane_ref: None,
             pane_id: "w1:p1".into(),
             terminal_id: "t1".into(),

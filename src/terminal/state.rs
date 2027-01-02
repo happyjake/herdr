@@ -205,6 +205,7 @@ pub struct TerminalState {
     /// nothing about the label, the agent, or anything the terminal does.
     pub pinned: bool,
     pub started_by: Option<crate::api::schema::PaneStartedBy>,
+    pub claimed_starter: Option<crate::api::schema::ClaimedPaneStarter>,
     /// Whether an agent session report has reached this terminal. Only the
     /// first one can re-root a started pane, so a restored agent resuming its
     /// own conversation keeps its link.
@@ -283,6 +284,7 @@ impl TerminalState {
             name_kept_through: None,
             pinned: false,
             started_by: None,
+            claimed_starter: None,
             session_reported: false,
             starter_label: None,
             flag: None,

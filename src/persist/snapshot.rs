@@ -177,6 +177,8 @@ pub struct PaneSnapshot {
     // Keep legacy layout fingerprints stable when the pane has no starter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<crate::api::schema::PaneStartedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_starter: Option<crate::api::schema::ClaimedPaneStarter>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_reported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,6 +560,7 @@ fn capture_tab(
                 ended_agent: terminal.and_then(|terminal| terminal.ended_agent.clone()),
                 ended_at: terminal.and_then(|terminal| terminal.ended_at),
                 started_by: terminal.and_then(|terminal| terminal.started_by.clone()),
+                claimed_starter: terminal.and_then(|terminal| terminal.claimed_starter.clone()),
                 session_reported: terminal.is_some_and(|terminal| terminal.session_reported),
                 starter_label: terminal.and_then(|terminal| terminal.starter_label.clone()),
                 flag: terminal.and_then(|terminal| terminal.flag.clone()),
@@ -1339,6 +1342,7 @@ mod tests {
                 ended_at: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 session_reported: false,
                 starter_label: None,
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
@@ -1371,6 +1375,7 @@ mod tests {
                 ended_at: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 session_reported: false,
                 starter_label: None,
                 cwd: PathBuf::from("/home/can/Projects/website"),
@@ -2143,6 +2148,7 @@ mod tests {
                 ended_at: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 session_reported: false,
                 starter_label: None,
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
@@ -2175,6 +2181,7 @@ mod tests {
                 ended_at: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 session_reported: false,
                 starter_label: None,
                 cwd: std::env::var("HOME")

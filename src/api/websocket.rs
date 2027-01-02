@@ -2782,6 +2782,7 @@ mod tests {
             read_continuity: false,
             read_alternate_screen: false,
             wait_for_output_new_only: false,
+            claimed_starters: false,
             pane_pictures: false,
         }));
         let mut websocket = connect_authorized(&server);

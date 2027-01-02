@@ -20,6 +20,11 @@ fn pane_id(id: &str) -> bool {
     digits(workspace) && digits(pane)
 }
 
+pub(crate) fn parse_qualified(reference: &str) -> Option<(&str, &str)> {
+    let (reach, id) = reference.split_once('/')?;
+    (usable_reach(reach) && pane_id(id)).then_some((reach, id))
+}
+
 pub(crate) fn resolve_target(
     target: &mut String,
     reach: Option<&SharedServerReach>,
@@ -33,12 +38,9 @@ fn resolver(
 ) -> impl Fn(&mut String) -> Result<(), ErrorBody> + '_ {
     let current = OnceCell::new();
     move |target| {
-        let Some((name, id)) = target.split_once('/') else {
+        let Some((name, id)) = parse_qualified(target) else {
             return Ok(());
         };
-        if !usable_reach(name) || !pane_id(id) {
-            return Ok(());
-        }
         let here = current
             .get_or_init(|| reach.and_then(|r| r.with_pane_reach(str::to_owned)))
             .as_deref();
@@ -252,5 +254,29 @@ pub(crate) fn resolve(
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_qualified;
+
+    #[test]
+    fn qualified_pane_refs_require_a_reach_and_public_pane_id() {
+        assert_eq!(
+            parse_qualified("alpha.dev-2/w1:pAZ"),
+            Some(("alpha.dev-2", "w1:pAZ"))
+        );
+        for invalid in [
+            "w1:p1",
+            "/w1:p1",
+            "alpha//w1:p1",
+            " alpha/w1:p1",
+            "alpha-/w1:p1",
+            "alpha/w1:pI",
+            "alpha/w1:t1",
+        ] {
+            assert_eq!(parse_qualified(invalid), None, "{invalid}");
+        }
     }
 }

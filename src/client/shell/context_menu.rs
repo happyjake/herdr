@@ -322,6 +322,7 @@ impl ClientShellState {
                     self.push_endpoint_method(
                         Method::TabCreate(crate::api::schema::TabCreateParams {
                             caller_pane_id: None,
+                            claimed_starter: None,
                             peer: None,
                             workspace_id: Some(workspace_id),
                             cwd: None,

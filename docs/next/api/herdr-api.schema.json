@@ -141,6 +141,17 @@
           ],
           "type": "string"
         },
+        "ClaimedPaneStarter": {
+          "properties": {
+            "pane_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_ref"
+          ],
+          "type": "object"
+        },
         "ClosedPaneStarter": {
           "properties": {
             "label": {
@@ -1175,6 +1186,18 @@
               "default": false,
               "description": "Whether the pane's live terminal state currently uses the alternate screen.\nAdditive: payloads from older servers omit this and deserialize false.",
               "type": "boolean"
+            },
+            "claimed_starter": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/ClaimedPaneStarter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Always serialized: a launcher-supplied starter on another server, or null."
             },
             "completion_seq": {
               "default": null,
@@ -11643,6 +11666,17 @@
           ],
           "type": "object"
         },
+        "ClaimedPaneStarter": {
+          "properties": {
+            "pane_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_ref"
+          ],
+          "type": "object"
+        },
         "ClaudeAgentSettings": {
           "description": "Exactly one of `default` and `reason` is non-null.",
           "properties": {
@@ -15585,6 +15619,18 @@
               "default": false,
               "description": "Whether the pane's live terminal state currently uses the alternate screen.\nAdditive: payloads from older servers omit this and deserialize false.",
               "type": "boolean"
+            },
+            "claimed_starter": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/ClaimedPaneStarter"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Always serialized: a launcher-supplied starter on another server, or null."
             },
             "completion_seq": {
               "default": null,
@@ -21302,6 +21348,11 @@
             "agent_settings": {
               "default": false,
               "description": "Supports `server.agent_settings` for user-level agent defaults.",
+              "type": "boolean"
+            },
+            "claimed_starters": {
+              "default": false,
+              "description": "Accepts claimed_starter on tab.create, workspace.create, and worktree.create.",
               "type": "boolean"
             },
             "credential_registry": {

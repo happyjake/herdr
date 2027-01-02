@@ -13,6 +13,10 @@ use super::projection::{cli_projection, Field, Input, ParseError};
 
 pub(crate) use super::projection::{boolean, optional_text};
 
+pub(crate) fn started_by() -> Input<Option<String>> {
+    optional_text("started-by", "PANE_REF").help("Claim a starter pane on another server")
+}
+
 pub(crate) fn workspace_id() -> Input<String> {
     Input::positional("workspace_id", 0, |slot, value| {
         *slot = super::normalize_workspace_id(value);

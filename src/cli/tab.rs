@@ -52,6 +52,7 @@ mod tests {
             create,
             TabCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: None,
                 cwd: None,

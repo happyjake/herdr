@@ -74,7 +74,7 @@ enum ServerRuntimeStatus {
     Running {
         version: Option<String>,
         protocol: Option<u32>,
-        capabilities: Option<crate::api::schema::ServerCapabilities>,
+        capabilities: Option<ServerCapabilitiesJson>,
     },
     NotRunning,
 }
@@ -178,7 +178,7 @@ fn read_server_runtime_status() -> std::io::Result<ServerRuntimeStatus> {
         Ok(status) => Ok(ServerRuntimeStatus::Running {
             version: status.version,
             protocol: status.protocol,
-            capabilities: status.capabilities,
+            capabilities: status.capabilities.map(ServerCapabilitiesJson::from),
         }),
         Err(err) if super::target::is_remote() => Err(super::target::remote_error(
             super::api_client_error_to_io(err),
@@ -208,9 +208,7 @@ fn compatibility_label(protocol: Option<u32>) -> &'static str {
     }
 }
 
-fn endpoint_compatibility_label(
-    capabilities: Option<&crate::api::schema::ServerCapabilities>,
-) -> &'static str {
+fn endpoint_compatibility_label(capabilities: Option<&ServerCapabilitiesJson>) -> &'static str {
     match capabilities.and_then(|value| value.endpoint_protocol_generation) {
         Some(generation)
             if generation == crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION =>
@@ -273,7 +271,7 @@ struct ServerStatusJson {
     server_binary_stale: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct ServerCapabilitiesJson {
     live_handoff: bool,
     detached_server_daemon: bool,
@@ -281,6 +279,21 @@ struct ServerCapabilitiesJson {
     surface_interest: bool,
     health_check: bool,
     ssh_agent_registration: bool,
+    claimed_starters: bool,
+}
+
+impl From<crate::api::schema::ServerCapabilities> for ServerCapabilitiesJson {
+    fn from(capabilities: crate::api::schema::ServerCapabilities) -> Self {
+        Self {
+            live_handoff: capabilities.live_handoff,
+            detached_server_daemon: capabilities.detached_server_daemon,
+            endpoint_protocol_generation: capabilities.endpoint_protocol_generation,
+            surface_interest: capabilities.surface_interest,
+            health_check: capabilities.health_check,
+            ssh_agent_registration: capabilities.ssh_agent_registration,
+            claimed_starters: capabilities.claimed_starters,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -318,16 +331,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
             running: true,
             version: version.clone(),
             protocol: *protocol,
-            capabilities: capabilities
-                .as_ref()
-                .map(|capabilities| ServerCapabilitiesJson {
-                    live_handoff: capabilities.live_handoff,
-                    detached_server_daemon: capabilities.detached_server_daemon,
-                    endpoint_protocol_generation: capabilities.endpoint_protocol_generation,
-                    surface_interest: capabilities.surface_interest,
-                    health_check: capabilities.health_check,
-                    ssh_agent_registration: capabilities.ssh_agent_registration,
-                }),
+            capabilities: *capabilities,
             compatible: protocol.map(|value| value == crate::protocol::PROTOCOL_VERSION),
             endpoint_compatible: capabilities.as_ref().and_then(|capabilities| {
                 capabilities.endpoint_protocol_generation.map(|generation| {
@@ -418,35 +422,14 @@ mod tests {
         ServerRuntimeStatus::Running {
             version: version.map(str::to_owned),
             protocol: Some(crate::protocol::PROTOCOL_VERSION),
-            capabilities: Some(crate::api::schema::ServerCapabilities {
-                password_requests: false,
-                secret_requests: false,
-                sign_in_requests: false,
-                password_keep: false,
-                password_prompts: false,
-                input_activity: false,
+            capabilities: Some(ServerCapabilitiesJson {
                 live_handoff: true,
                 detached_server_daemon: true,
                 endpoint_protocol_generation: endpoint_generation,
                 surface_interest: true,
                 health_check: true,
                 ssh_agent_registration: false,
-                send_affirm: false,
-                stream_multiplex: false,
-                credential_registry: false,
-                named_files: None,
-                private_panes: false,
-                file_attachments: None,
-                agent_report_cancelled: false,
-                agent_prompt_expectations: false,
-                pane_name_keep_verdicts: false,
-                turn_index: false,
-                agent_settings: false,
-                preface: false,
-                read_continuity: false,
-                read_alternate_screen: false,
-                wait_for_output_new_only: false,
-                pane_pictures: false,
+                claimed_starters: false,
             }),
         }
     }

@@ -943,6 +943,7 @@ impl ClientShellState {
             } => Some(crate::api::schema::Method::WorkspaceCreate(
                 crate::api::schema::WorkspaceCreateParams {
                     caller_pane_id: None,
+                    claimed_starter: None,
                     peer: None,
                     source_workspace_id,
                     cwd,
@@ -966,6 +967,7 @@ impl ClientShellState {
             } => Some(crate::api::schema::Method::TabCreate(
                 crate::api::schema::TabCreateParams {
                     caller_pane_id: None,
+                    claimed_starter: None,
                     peer: None,
                     workspace_id: Some(workspace_id),
                     cwd: None,

@@ -439,6 +439,7 @@ impl App {
             agent_status_changed_at,
             pinned: terminal.pinned,
             started_by: terminal.started_by.clone(),
+            claimed_starter: terminal.claimed_starter.clone(),
             flag: terminal.flag.clone(),
             password_requests: Vec::new(),
             password_graces: Vec::new(),

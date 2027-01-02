@@ -5,25 +5,28 @@
 //! pane reference. Every holder also keeps the label its live starter had when
 //! the link was made, which becomes that starter's closed-marker label.
 
-use crate::api::schema::{ClosedPaneStarter, PaneStartedBy};
+use crate::api::schema::{ClaimedPaneStarter, ClosedPaneStarter, PaneStartedBy};
 use crate::layout::PaneId;
 use crate::terminal::{TerminalId, TerminalState};
 
 use super::state::AppState;
 
-/// A verified starter link with its starter's label at start.
+/// A new pane's starter metadata, including while its create is in flight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StarterLink {
-    pub(crate) started_by: PaneStartedBy,
+    pub(crate) started_by: Option<PaneStartedBy>,
     pub(crate) label: Option<String>,
+    pub(crate) claimed_starter: Option<ClaimedPaneStarter>,
 }
 
 impl StarterLink {
     pub(crate) fn attach(link: Option<Self>, terminal: &mut TerminalState) {
-        let (started_by, label) =
-            link.map_or((None, None), |link| (Some(link.started_by), link.label));
+        let (started_by, label, claimed_starter) = link.map_or((None, None, None), |link| {
+            (link.started_by, link.label, link.claimed_starter)
+        });
         terminal.started_by = started_by;
         terminal.starter_label = label;
+        terminal.claimed_starter = claimed_starter;
     }
 }
 
@@ -76,12 +79,20 @@ impl AppState {
     /// that close together still leave an unbroken chain.
     pub(crate) fn retire_starters(&mut self, closing: Vec<ClosingStarter>) {
         for starter in closing {
-            let (started_by, starter_label) = self
+            let (started_by, starter_label, claimed_starter) = self
                 .terminals
                 .get(&starter.terminal_id)
-                .map(|terminal| (terminal.started_by.clone(), terminal.starter_label.clone()))
+                .map(|terminal| {
+                    (
+                        terminal.started_by.clone(),
+                        terminal.starter_label.clone(),
+                        terminal.claimed_starter.clone(),
+                    )
+                })
                 .unwrap_or_default();
-            self.rewrite_live_references(&starter.pane_id, |reference, label| {
+            let bridge =
+                claimed_starter.filter(|_| started_by.as_ref().and_then(live_starter).is_none());
+            self.rewrite_live_references(&starter.pane_id, |reference, label, claim| {
                 *reference = PaneStartedBy::Closed {
                     closed: Box::new(ClosedPaneStarter {
                         label: label
@@ -93,6 +104,9 @@ impl AppState {
                 };
                 // The holder's live starter is now the closed one's starter.
                 *label = starter_label.clone();
+                if claim.is_none() {
+                    claim.clone_from(&bridge);
+                }
             });
         }
     }
@@ -105,7 +119,7 @@ impl AppState {
     /// Points every live reference to a moved starter at its new public id.
     pub(crate) fn retarget_starter(&mut self, from: &str, to: String) {
         if from != to {
-            self.rewrite_live_references(from, |reference, _| {
+            self.rewrite_live_references(from, |reference, _, _| {
                 *reference = PaneStartedBy::Pane {
                     pane_id: to.clone(),
                 };
@@ -139,9 +153,13 @@ impl AppState {
         if std::mem::replace(&mut terminal.session_reported, true) {
             return;
         }
-        if session_start_source == "resume" && terminal.started_by.take().is_some() {
+        if session_start_source == "resume" {
+            let had_verified = terminal.started_by.take().is_some();
+            let had_claim = terminal.claimed_starter.take().is_some();
             terminal.starter_label = None;
-            self.pending_started_by_updates.push(terminal_id);
+            if had_verified || had_claim {
+                self.pending_started_by_updates.push(terminal_id);
+            }
         }
         self.mark_session_dirty();
     }
@@ -159,7 +177,11 @@ impl AppState {
     fn rewrite_live_references(
         &mut self,
         pane_id: &str,
-        mut rewrite: impl FnMut(&mut PaneStartedBy, &mut Option<String>),
+        mut rewrite: impl FnMut(
+            &mut PaneStartedBy,
+            &mut Option<String>,
+            &mut Option<ClaimedPaneStarter>,
+        ),
     ) {
         let mut changed = false;
         for (terminal_id, terminal) in &mut self.terminals {
@@ -168,19 +190,34 @@ impl AppState {
                 .as_mut()
                 .and_then(|link| live_reference_to(link, pane_id))
             {
-                rewrite(reference, &mut terminal.starter_label);
+                rewrite(
+                    reference,
+                    &mut terminal.starter_label,
+                    &mut terminal.claimed_starter,
+                );
                 self.pending_started_by_updates.push(terminal_id.clone());
                 changed = true;
             }
         }
         for link in self.pending_starter_links.values_mut() {
-            if let Some(reference) = live_reference_to(&mut link.started_by, pane_id) {
-                rewrite(reference, &mut link.label);
+            if let Some(reference) = link
+                .started_by
+                .as_mut()
+                .and_then(|starter| live_reference_to(starter, pane_id))
+            {
+                rewrite(reference, &mut link.label, &mut link.claimed_starter);
             }
         }
         if changed {
             self.mark_session_dirty();
         }
+    }
+}
+
+pub(super) fn live_starter(link: &PaneStartedBy) -> Option<&str> {
+    match link {
+        PaneStartedBy::Pane { pane_id } => Some(pane_id),
+        PaneStartedBy::Closed { closed } => closed.started_by.as_ref().and_then(live_starter),
     }
 }
 

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::App;
-use crate::api::schema::{AgentStatus, PaneStartedBy};
+use super::{started_by::live_starter, App};
+use crate::api::schema::AgentStatus;
 use crate::persist::logbook::{self, CloseBy, CloseSession, Event};
 
 use crate::config::{
@@ -781,13 +781,6 @@ fn next_pass_delay(panes: &[PaneSnapshot], config: &Config, now: u64) -> u64 {
 fn pane_ended(terminal: &crate::terminal::TerminalState, live: bool) -> bool {
     terminal.ended_agent.is_some()
         || (!live && terminal.restore_error.is_some() && terminal.ended_at.is_some())
-}
-
-pub(super) fn live_starter(link: &PaneStartedBy) -> Option<&str> {
-    match link {
-        PaneStartedBy::Pane { pane_id } => Some(pane_id),
-        PaneStartedBy::Closed { closed } => closed.started_by.as_ref().and_then(live_starter),
-    }
 }
 
 fn record_group_refusal(

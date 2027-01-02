@@ -470,6 +470,7 @@ fn unavailable_restored_terminal(
             .input_or_command_at
             .unwrap_or(terminal.input_or_command_at);
         terminal.started_by = pane.started_by.clone();
+        terminal.claimed_starter = pane.claimed_starter.clone();
         terminal.session_reported = pane.session_reported;
         terminal.starter_label = pane.starter_label.clone();
         terminal.restore_launch(pane.launch_argv.clone(), pane.launched_as_command);
@@ -710,6 +711,7 @@ fn restore_tab(
                 .and_then(|pane| pane.input_or_command_at)
                 .unwrap_or(terminal.input_or_command_at);
             terminal.started_by = saved_pane.and_then(|pane| pane.started_by.clone());
+            terminal.claimed_starter = saved_pane.and_then(|pane| pane.claimed_starter.clone());
             terminal.session_reported = saved_pane.is_some_and(|pane| pane.session_reported);
             terminal.starter_label = saved_pane.and_then(|pane| pane.starter_label.clone());
             if let Some(session) = restored_agent_session {
@@ -840,6 +842,7 @@ fn restore_tab(
                     .and_then(|pane| pane.input_or_command_at)
                     .unwrap_or(terminal.input_or_command_at);
                 terminal.started_by = saved_pane.and_then(|pane| pane.started_by.clone());
+                terminal.claimed_starter = saved_pane.and_then(|pane| pane.claimed_starter.clone());
                 terminal.session_reported = saved_pane.is_some_and(|pane| pane.session_reported);
                 terminal.starter_label = saved_pane.and_then(|pane| pane.starter_label.clone());
                 if let Some(session) = restored_agent_session {
@@ -1789,6 +1792,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -1962,6 +1966,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2221,6 +2226,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2353,6 +2359,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2453,6 +2460,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2728,6 +2736,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2869,6 +2878,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -2976,6 +2986,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3071,6 +3082,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3177,6 +3189,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3265,6 +3278,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3367,6 +3381,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3491,6 +3506,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -3590,6 +3606,7 @@ mod tests {
                                 ended_at: None,
                                 input_or_command_at: None,
                                 started_by: None,
+                                claimed_starter: None,
                                 session_reported: false,
                                 starter_label: None,
                                 cwd: cwd.clone(),
@@ -3622,6 +3639,7 @@ mod tests {
                                 ended_at: None,
                                 input_or_command_at: None,
                                 started_by: None,
+                                claimed_starter: None,
                                 session_reported: false,
                                 starter_label: None,
                                 cwd: cwd.clone(),
@@ -3696,6 +3714,7 @@ mod tests {
                     ended_at: None,
                     input_or_command_at: None,
                     started_by: None,
+                    claimed_starter: None,
                     session_reported: false,
                     starter_label: None,
                     cwd: cwd.clone(),
@@ -3727,6 +3746,7 @@ mod tests {
             ended_at: None,
             input_or_command_at: None,
             started_by: None,
+            claimed_starter: None,
             session_reported: false,
             starter_label: None,
             cwd: cwd.clone(),
@@ -3900,6 +3920,7 @@ mod tests {
                             ended_at: None,
                             input_or_command_at: None,
                             started_by: None,
+                            claimed_starter: None,
                             session_reported: false,
                             starter_label: None,
                             cwd,
@@ -4568,6 +4589,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_restores_a_claimed_starter_from_serialized_snapshot() {
+        let (snapshot, _) = snapshot_with_saved_pane_history();
+        let mut saved = serde_json::to_value(snapshot).unwrap();
+        saved["workspaces"][0]["tabs"][0]["panes"]["0"]["claimed_starter"] =
+            serde_json::json!({"pane_ref": "alpha/w1:p1"});
+        let snapshot = super::super::snapshot::parse_snapshot(&saved.to_string()).unwrap();
+        let (events, _events_rx) = mpsc::channel(8);
+        let (_, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            5,
+            40,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        for (_, runtime) in runtimes {
+            runtime.shutdown();
+        }
+        let terminal = terminals.values().next().unwrap();
+        assert_eq!(
+            terminal.claimed_starter.as_ref().unwrap().pane_ref,
+            "alpha/w1:p1"
+        );
+        assert!(terminal.started_by.is_none());
+    }
+
+    #[tokio::test]
     async fn restore_keeps_history_from_snapshot_without_started_by() {
         use sha2::{Digest, Sha256};
 
@@ -4697,6 +4750,7 @@ mod tests {
                 ended_at: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 session_reported: false,
                 starter_label: None,
                 cwd: cwd.clone(),

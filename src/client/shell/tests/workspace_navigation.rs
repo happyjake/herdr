@@ -945,6 +945,7 @@ fn navigation_highlight_ends_for_noop_focus_and_focused_creation() {
             crate::api::schema::Method::WorkspaceCreate(
                 crate::api::schema::WorkspaceCreateParams {
                     caller_pane_id: None,
+                    claimed_starter: None,
                     peer: None,
                     source_workspace_id: None,
                     cwd: None,
@@ -955,6 +956,7 @@ fn navigation_highlight_ends_for_noop_focus_and_focused_creation() {
             ),
             crate::api::schema::Method::TabCreate(crate::api::schema::TabCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: Some("ws_1".into()),
                 cwd: None,

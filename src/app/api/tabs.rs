@@ -45,17 +45,24 @@ impl App {
     }
 
     pub(super) fn handle_tab_create(&mut self, id: String, params: TabCreateParams) -> String {
-        let started_by =
-            self.verified_pane_starter(params.caller_pane_id.as_deref(), params.peer.as_ref());
         let TabCreateParams {
-            caller_pane_id: _,
-            peer: _,
+            caller_pane_id,
+            claimed_starter,
+            peer,
             workspace_id,
             cwd,
             focus,
             label,
             env,
         } = params;
+        let starter = match self.starter_for_create(
+            claimed_starter,
+            caller_pane_id.as_deref(),
+            peer.as_ref(),
+        ) {
+            Ok(link) => link,
+            Err(err) => return encode_error(id, &err.code, err.message),
+        };
         let ws_idx = if let Some(workspace_id) = workspace_id {
             let Some(ws_idx) = self.parse_workspace_id(&workspace_id) else {
                 return workspace_not_found(id, &workspace_id);
@@ -100,7 +107,7 @@ impl App {
             });
         match result {
             Ok((tab_idx, mut terminal, runtime)) => {
-                crate::app::started_by::StarterLink::attach(started_by, &mut terminal);
+                crate::app::started_by::StarterLink::attach(starter, &mut terminal);
                 self.terminal_runtimes.insert(terminal.id.clone(), runtime);
                 self.state.terminals.insert(terminal.id.clone(), terminal);
                 self.state.remove_alias_shadowed_by_new_pane(
@@ -477,6 +484,7 @@ mod tests {
             "req".into(),
             TabCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: None,
                 cwd: None,

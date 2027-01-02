@@ -1307,7 +1307,7 @@ impl App {
         }
     }
 
-    /// Publishes panes whose started-by link was rewritten, after the move,
+    /// Publishes panes whose starter metadata changed, after the move,
     /// close or report that rewrote them.
     pub(crate) fn flush_started_by_updates(&mut self) {
         let terminal_ids = std::mem::take(&mut self.state.pending_started_by_updates);

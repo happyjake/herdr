@@ -2132,7 +2132,7 @@ impl App {
             let Some(parent) = terminal
                 .started_by
                 .as_ref()
-                .and_then(crate::app::auto_close::live_starter)
+                .and_then(crate::app::started_by::live_starter)
             else {
                 continue;
             };

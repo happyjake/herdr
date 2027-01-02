@@ -52,6 +52,7 @@ fn request_uses_dot_method_names() {
         id: "req_1".into(),
         method: Method::WorkspaceCreate(WorkspaceCreateParams {
             caller_pane_id: None,
+            claimed_starter: None,
             peer: None,
             source_workspace_id: None,
             cwd: Some("/tmp".into()),
@@ -225,6 +226,26 @@ fn pane_info_started_by_is_explicit_and_round_trips_closed_chains() {
             started_by
         );
     }
+}
+
+#[test]
+fn pane_info_claimed_starter_is_explicit_and_independent_of_started_by() {
+    let mut input = serde_json::json!({
+        "pane_id": "w1:p1", "terminal_id": "term_1", "workspace_id": "w1",
+        "tab_id": "w1:t1", "focused": false, "agent_status": "unknown", "revision": 0,
+        "started_by": {"closed": {"label": "launcher"}}
+    });
+    let pane: PaneInfo = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(pane).unwrap().get("claimed_starter"),
+        Some(&serde_json::Value::Null)
+    );
+
+    input["claimed_starter"] = serde_json::json!({"pane_ref": "alpha/w2:p3"});
+    let pane: PaneInfo = serde_json::from_value(input.clone()).unwrap();
+    let output = serde_json::to_value(pane).unwrap();
+    assert_eq!(output["claimed_starter"], input["claimed_starter"]);
+    assert_eq!(output["started_by"], input["started_by"]);
 }
 
 #[test]
@@ -2565,6 +2586,7 @@ fn success_response_round_trips() {
                 read_continuity: true,
                 read_alternate_screen: true,
                 wait_for_output_new_only: true,
+                claimed_starters: false,
                 pane_pictures: true,
             }),
             name: Some("test-server".into()),
@@ -2703,6 +2725,7 @@ fn worktree_request_and_response_round_trip() {
                 ended_agent: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 pane_ref: None,
                 pane_id: "w_1-1".into(),
                 terminal_id: "term_1".into(),
@@ -3157,6 +3180,7 @@ fn create_response_round_trips_with_root_pane() {
                 ended_agent: None,
                 input_or_command_at: None,
                 started_by: None,
+                claimed_starter: None,
                 pane_ref: None,
                 pane_id: "w_1-3".into(),
                 terminal_id: "term_example".into(),

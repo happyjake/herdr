@@ -88,6 +88,7 @@ impl ClientShellState {
                             crate::api::schema::Method::WorkspaceCreate(
                                 crate::api::schema::WorkspaceCreateParams {
                                     caller_pane_id: None,
+                                    claimed_starter: None,
                                     peer: None,
                                     source_workspace_id: self.workspace_action_id(),
                                     cwd: None,
@@ -1023,6 +1024,7 @@ impl ClientShellState {
             KeybindAction::NewTab if !self.config.prompt_new_tab_name => {
                 Some(Method::TabCreate(TabCreateParams {
                     caller_pane_id: None,
+                    claimed_starter: None,
                     peer: None,
                     workspace_id: Some(focused_workspace),
                     cwd: None,

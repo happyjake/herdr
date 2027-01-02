@@ -1,9 +1,46 @@
-use crate::api::schema::PaneStartedBy;
+use crate::api::schema::{ClaimedPaneStarter, ErrorBody, PaneStartedBy};
 use crate::api::{PeerInPane, RequestPeer};
 use crate::app::started_by::StarterLink;
 use crate::app::App;
 
 impl App {
+    pub(super) fn starter_for_create(
+        &self,
+        claimed_starter: Option<String>,
+        caller_pane_id: Option<&str>,
+        peer: Option<&RequestPeer>,
+    ) -> Result<Option<StarterLink>, ErrorBody> {
+        let verified = || self.verified_pane_starter(caller_pane_id, peer);
+        let Some(pane_ref) = claimed_starter else {
+            return Ok(verified());
+        };
+        let Some((reach, _)) = crate::api::pane_refs::parse_qualified(&pane_ref) else {
+            return Err(ErrorBody {
+                code: "invalid_pane_ref".into(),
+                message: "claimed starter must be a pane reference such as alpha/w1:p1".into(),
+            });
+        };
+        if let Some(link) = verified() {
+            return Ok(Some(link));
+        }
+        if self
+            .server_reach
+            .as_ref()
+            .and_then(|server| server.with_pane_reach(|local| local == reach))
+            == Some(true)
+        {
+            return Err(ErrorBody {
+                code: "starter_on_this_server".into(),
+                message: "claimed starter names a pane on this server".into(),
+            });
+        }
+        Ok(Some(StarterLink {
+            started_by: None,
+            label: None,
+            claimed_starter: Some(ClaimedPaneStarter { pane_ref }),
+        }))
+    }
+
     pub(super) fn set_workspace_root_starter(&mut self, ws_idx: usize, link: Option<StarterLink>) {
         let ws = &self.state.workspaces[ws_idx];
         let root = ws.tabs[ws.active_tab].root_pane;
@@ -32,10 +69,11 @@ impl App {
         let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
         terminal.effective_agent_label()?;
         Some(StarterLink {
-            started_by: PaneStartedBy::Pane {
+            started_by: Some(PaneStartedBy::Pane {
                 pane_id: self.public_pane_id(ws_idx, pane_id)?,
-            },
+            }),
             label: self.state.starter_label(ws_idx, pane_id),
+            claimed_starter: None,
         })
     }
 
@@ -100,7 +138,9 @@ impl App {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use crate::api::schema::PaneStartedBy;
+    use serde_json::{json, Value};
+
+    use crate::api::schema::{EventData, Method, PaneStartedBy, Request};
     use crate::api::RequestPeer;
     use crate::app::started_by::StarterLink;
     use crate::app::{App, AppPolicy};
@@ -159,6 +199,105 @@ mod tests {
         let mut peer = peer_descending_from(500);
         peer.placement.shared_daemon = Some(8000);
         (app, claim, peer)
+    }
+
+    #[tokio::test]
+    async fn tab_and_workspace_create_validate_claims_before_attributing_a_starter() {
+        for method in ["tab.create", "workspace.create"] {
+            let (mut app, caller, mut peer) = caller_under_agent_daemon();
+            peer.placement.shared_daemon = None;
+            let config = crate::config::WebSocketApiConfig {
+                reach: Some("beta".into()),
+                ..Default::default()
+            };
+            app.set_server_reach(Some(crate::api::SharedServerReach::from_config(&config)));
+            let workspace_id = app.state.workspaces[0].id.clone();
+            let mut create = |claim: &str, verified: bool| -> Value {
+                let mut params = json!({
+                    "cwd": std::env::temp_dir(), "caller_pane_id": caller, "claimed_starter": claim
+                });
+                if method == "tab.create" {
+                    params["workspace_id"] = json!(workspace_id);
+                }
+                let mut req: Request = serde_json::from_value(json!({
+                    "id": "create", "method": method, "params": params
+                }))
+                .unwrap();
+                match &mut req.method {
+                    Method::TabCreate(params) => params.peer = verified.then(|| peer.clone()),
+                    Method::WorkspaceCreate(params) => params.peer = verified.then(|| peer.clone()),
+                    _ => unreachable!(),
+                }
+                serde_json::from_str(&app.handle_api_request(req)).unwrap()
+            };
+
+            assert_eq!(create("w1:p1", true)["error"]["code"], "invalid_pane_ref");
+            assert_eq!(
+                create("beta/w1:p1", false)["error"]["code"],
+                "starter_on_this_server"
+            );
+            let verified = create("beta/w1:p1", true);
+            let pane = &verified["result"]["root_pane"];
+            assert_eq!(pane["started_by"], json!({"pane_id": caller}));
+            assert_eq!(pane.get("claimed_starter"), Some(&Value::Null));
+
+            let claimed = create("alpha/w1:p1", false);
+            let pane = &claimed["result"]["root_pane"];
+            assert_eq!(pane["claimed_starter"], json!({"pane_ref": "alpha/w1:p1"}));
+            assert_eq!(pane.get("started_by"), Some(&Value::Null));
+            assert_eq!(app.state.terminals.len(), 3);
+            let snapshot = crate::persist::capture(
+                &app.state.workspaces,
+                &app.state.terminals,
+                &app.terminal_runtimes,
+                app.state.active,
+                app.state.selected,
+            );
+            assert!(snapshot.workspaces.iter().any(|workspace| {
+                workspace.tabs.iter().any(|tab| {
+                    tab.panes.values().any(|pane| {
+                        pane.claimed_starter
+                            .as_ref()
+                            .is_some_and(|claim| claim.pane_ref == "alpha/w1:p1")
+                    })
+                })
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_resume_publishes_the_cleared_claim_even_without_a_verified_starter() {
+        // The receiving server has no reach declaration.
+        let (mut app, _, _) = caller_under_agent_daemon();
+        let mut request = |method: &str, params: Value| -> Value {
+            let req = serde_json::from_value(
+                json!({"id": "request", "method": method, "params": params}),
+            )
+            .unwrap();
+            serde_json::from_str(&app.handle_api_request(req)).unwrap()
+        };
+        let response = request(
+            "workspace.create",
+            json!({
+                "cwd": std::env::temp_dir(), "claimed_starter": "alpha/w1:p1"
+            }),
+        );
+        let pane = &response["result"]["root_pane"];
+        let pane_id = pane["pane_id"].as_str().unwrap();
+        assert_eq!(pane["claimed_starter"], json!({"pane_ref": "alpha/w1:p1"}));
+        assert_eq!(pane.get("started_by"), Some(&Value::Null));
+        let response = request(
+            "pane.report_agent_session",
+            json!({
+                "pane_id": pane_id, "source": "herdr:codex", "agent": "codex", "seq": 1,
+                "agent_session_id": "01a167f0-50cf-7711-b047-9a9bd2ff73f7", "session_start_source": "resume"
+            }),
+        );
+        assert_eq!(response["result"]["type"], "ok");
+        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+            matches!(&event.data, EventData::PaneUpdated { pane }
+                if pane.pane_id == pane_id && pane.claimed_starter.is_none())
+        }));
     }
 
     fn current_placement(app: &mut App, claim: &str, peer: &RequestPeer) -> (String, bool) {
@@ -270,7 +409,10 @@ mod tests {
             (actual.clone(), true)
         );
         let starter = app.verified_pane_starter(Some(&host), Some(&peer)).unwrap();
-        assert_eq!(starter.started_by, PaneStartedBy::Pane { pane_id: actual });
+        assert_eq!(
+            starter.started_by,
+            Some(PaneStartedBy::Pane { pane_id: actual })
+        );
     }
 
     #[tokio::test]
@@ -305,7 +447,7 @@ mod tests {
         let starters = |caller: &RequestPeer| {
             [&private_id, &ordinary_id].map(|claim| {
                 app.verified_pane_starter(Some(claim), Some(caller))
-                    .map(|link| link.started_by)
+                    .and_then(|link| link.started_by)
             })
         };
         let ordinary_starter = Some(PaneStartedBy::Pane {
@@ -355,10 +497,11 @@ mod tests {
         let public_b = app.public_pane_id(0, pane_b).unwrap();
         let public_a = app.public_pane_id(0, pane_a).unwrap();
         let expected_a = Some(StarterLink {
-            started_by: PaneStartedBy::Pane {
+            started_by: Some(PaneStartedBy::Pane {
                 pane_id: public_a.clone(),
-            },
+            }),
             label: Some("caller".into()),
+            claimed_starter: None,
         });
 
         // Claim matches peer inside agent pane A.

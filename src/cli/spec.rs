@@ -742,6 +742,23 @@ mod tests {
     }
 
     #[test]
+    fn started_by_is_documented_on_create_commands() {
+        let cmd = super::command();
+        for family in ["tab", "workspace", "worktree"] {
+            let create = command_path(&cmd, &[family, "create"]);
+            assert!(create
+                .clone()
+                .render_long_help()
+                .to_string()
+                .contains("--started-by <PANE_REF>"));
+        }
+        assert!(!has_option(
+            command_path(&cmd, &["pane", "split"]),
+            "started-by"
+        ));
+    }
+
+    #[test]
     fn worktree_json_compatibility_flag_stays_out_of_public_help() {
         let cmd = super::command();
         for subcommand in ["list", "create", "open", "remove"] {

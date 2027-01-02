@@ -47,6 +47,23 @@ pub(super) fn missing_capability_response(
     capabilities: Option<&ServerCapabilities>,
     restart_guidance: &str,
 ) -> Option<ErrorResponse> {
+    let claims_starter = match &request.method {
+        Method::TabCreate(params) => params.claimed_starter.is_some(),
+        Method::WorkspaceCreate(params) => params.claimed_starter.is_some(),
+        Method::WorktreeCreate(params) => params.claimed_starter.is_some(),
+        _ => false,
+    };
+    if claims_starter && !capabilities.is_some_and(|caps| caps.claimed_starters) {
+        return Some(ErrorResponse {
+            id: request.id.clone(),
+            error: ErrorBody {
+                code: "protocol_mismatch".into(),
+                message: format!(
+                    "the running Herdr server is older and does not support --started-by (missing capability claimed_starters). {restart_guidance}"
+                ),
+            },
+        });
+    }
     let (feature, capability) = match &request.method {
         Method::AgentPrompt(params)
             if params.has_expectations()

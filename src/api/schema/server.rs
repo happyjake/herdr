@@ -391,6 +391,9 @@ pub struct ServerCapabilities {
     /// Supports matching newly observed lines with `pane.wait_for_output` and `new_only`.
     #[serde(default)]
     pub wait_for_output_new_only: bool,
+    /// Accepts claimed_starter on tab.create, workspace.create, and worktree.create.
+    #[serde(default)]
+    pub claimed_starters: bool,
     /// ANSI pane reads include Kitty picture placements and support fetching their payloads.
     #[serde(default)]
     pub pane_pictures: bool,

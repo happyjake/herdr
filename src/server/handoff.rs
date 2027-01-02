@@ -1232,6 +1232,36 @@ mod tests {
     }
 
     #[test]
+    fn handoff_manifest_carries_the_claimed_starter_in_its_snapshot() {
+        let mut snapshot = snapshot_with_agent_flags(&[(1, false)]);
+        snapshot.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&1)
+            .unwrap()
+            .claimed_starter = Some(crate::api::schema::ClaimedPaneStarter {
+            pane_ref: "alpha/w1:p1".into(),
+        });
+        let manifest = manifest_for(
+            snapshot,
+            vec![manifest_pane(1, false, None)],
+            None,
+            None,
+            None,
+            None,
+        );
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        let received: HandoffManifest = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            received.snapshot.workspaces[0].tabs[0].panes[&1]
+                .claimed_starter
+                .as_ref()
+                .unwrap()
+                .pane_ref,
+            "alpha/w1:p1"
+        );
+    }
+
+    #[test]
     fn handoff_sequence_fields_round_trip_and_legacy_manifests_default_to_empty() {
         let manifest = manifest_for(
             empty_snapshot(),
@@ -1392,6 +1422,7 @@ mod tests {
                         ended_at: None,
                         input_or_command_at: None,
                         started_by: None,
+                        claimed_starter: None,
                         session_reported: false,
                         starter_label: None,
                         cwd: "/tmp".into(),

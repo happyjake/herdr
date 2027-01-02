@@ -265,6 +265,7 @@ impl ClientShellState {
         if !self.push_endpoint_method_with_kind(
             crate::api::schema::Method::WorktreeCreate(crate::api::schema::WorktreeCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: Some(workspace_id),
                 cwd: None,

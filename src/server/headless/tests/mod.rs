@@ -2633,6 +2633,7 @@ async fn public_background_tab_create_preserves_client_locations() {
             id: "create-background-tab".into(),
             method: crate::api::schema::Method::TabCreate(crate::api::schema::TabCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: Some(workspace_id),
                 cwd: None,

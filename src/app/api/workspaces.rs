@@ -41,8 +41,14 @@ impl App {
         id: String,
         params: WorkspaceCreateParams,
     ) -> String {
-        let started_by =
-            self.verified_pane_starter(params.caller_pane_id.as_deref(), params.peer.as_ref());
+        let starter = match self.starter_for_create(
+            params.claimed_starter,
+            params.caller_pane_id.as_deref(),
+            params.peer.as_ref(),
+        ) {
+            Ok(link) => link,
+            Err(err) => return encode_error(id, &err.code, err.message),
+        };
         let source_workspace_index = if params.cwd.is_some() {
             None
         } else {
@@ -69,7 +75,7 @@ impl App {
         };
         match self.create_workspace_with_launch_env(cwd, params.focus, extra_env) {
             Ok(index) => {
-                self.set_workspace_root_starter(index, started_by);
+                self.set_workspace_root_starter(index, starter);
                 if let Some(label) = params.label {
                     if let Some(workspace) = self.state.workspaces.get_mut(index) {
                         workspace.set_custom_name(label);
@@ -495,6 +501,7 @@ mod tests {
             "tab".into(),
             crate::api::schema::TabCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 workspace_id: None,
                 cwd: None,
@@ -527,6 +534,7 @@ mod tests {
             "req".into(),
             WorkspaceCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 source_workspace_id: None,
                 cwd: None,
@@ -590,6 +598,7 @@ mod tests {
             "req".into(),
             WorkspaceCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 source_workspace_id: Some(source_workspace_id),
                 cwd: None,
@@ -612,6 +621,7 @@ mod tests {
             "invalid".into(),
             WorkspaceCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 source_workspace_id: Some("w_999".into()),
                 cwd: None,
@@ -627,6 +637,7 @@ mod tests {
             "captured".into(),
             WorkspaceCreateParams {
                 caller_pane_id: None,
+                claimed_starter: None,
                 peer: None,
                 source_workspace_id: Some("w_999".into()),
                 cwd: Some(source_cwd.display().to_string()),

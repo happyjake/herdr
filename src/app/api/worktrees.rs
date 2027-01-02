@@ -886,6 +886,7 @@ mod tests {
                 method: crate::api::schema::Method::WorktreeCreate(WorktreeCreateParams {
                     workspace_id: Some(app.state.workspaces[0].id.clone()),
                     branch: Some("worktree/api-create-deferred".into()),
+                    claimed_starter: Some("alpha/w1:p1".into()),
                     ..WorktreeCreateParams::default()
                 }),
             },
@@ -903,11 +904,13 @@ mod tests {
         let ResponseResult::WorktreeCreated {
             workspace,
             worktree,
+            root_pane,
             ..
         } = success.result
         else {
             panic!("expected worktree_created response");
         };
+        assert_eq!(root_pane.claimed_starter.unwrap().pane_ref, "alpha/w1:p1");
         let event_kinds = event_hub
             .events_after(0)
             .into_iter()
@@ -2523,6 +2526,159 @@ mod tests {
     }
 
     #[test]
+    fn worktree_create_refuses_bad_claims_before_creating_a_branch_or_checkout() {
+        let repo = create_committed_repo("worktree-refused-claim-repo");
+        let checkout = unique_temp_path("worktree-refused-claim-checkout");
+        let mut app = app_with_parent(&repo);
+        let config = crate::config::WebSocketApiConfig {
+            reach: Some("beta".into()),
+            ..Default::default()
+        };
+        app.set_server_reach(Some(crate::api::SharedServerReach::from_config(&config)));
+        for (claim, error_code) in [
+            ("w1:p1", "invalid_pane_ref"),
+            ("beta/w1:p1", "starter_on_this_server"),
+        ] {
+            let response = run_deferred_api_request(
+                &mut app,
+                Request {
+                    id: "create".into(),
+                    method: crate::api::schema::Method::WorktreeCreate(WorktreeCreateParams {
+                        cwd: Some(repo.display().to_string()),
+                        branch: Some("worker".into()),
+                        path: Some(checkout.display().to_string()),
+                        claimed_starter: Some(claim.into()),
+                        ..WorktreeCreateParams::default()
+                    }),
+                },
+            );
+            let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, error_code);
+            assert_eq!(app.state.workspaces.len(), 1);
+            assert_eq!(app.state.terminals.len(), 1);
+            assert!(!checkout.exists());
+            let branch = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/worker"])
+                .status()
+                .unwrap();
+            assert_eq!(branch.code(), Some(1));
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_starter_bridges_its_claim_to_a_pane_and_a_deferred_worktree_create() {
+        use crate::api::schema::{Method, PaneStartedBy};
+        use serde_json::{json, Value};
+
+        let repo = create_committed_repo("worktree-bridge-claim-repo");
+        let checkout = unique_temp_path("worktree-bridge-claim-checkout");
+        let mut app = app_with_parent(&repo);
+        app.state.default_shell = "/bin/sh".into();
+        app.state.shell_mode = crate::config::ShellModeConfig::NonLogin;
+        let req = |method: &str, params: Value| -> Request {
+            serde_json::from_value(json!({"id": "request", "method": method, "params": params}))
+                .unwrap()
+        };
+        let launcher: Value = serde_json::from_str(&app.handle_api_request(req(
+            "tab.create",
+            json!({
+                "cwd": repo, "claimed_starter": "alpha/w1:p1"
+            }),
+        )))
+        .unwrap();
+        let launcher = launcher["result"]["root_pane"]["pane_id"].as_str().unwrap();
+        let (ws, pane) = app.parse_pane_id(launcher).unwrap();
+        let terminal = app.state.workspaces[ws].terminal_id(pane).unwrap();
+        app.state
+            .terminals
+            .get_mut(terminal)
+            .unwrap()
+            .detected_agent = Some(crate::detect::Agent::Codex);
+        let shell = app
+            .terminal_runtimes
+            .get(terminal)
+            .unwrap()
+            .child_pid()
+            .unwrap();
+        let peer = crate::api::RequestPeer {
+            pid: shell + 1,
+            placement: crate::platform::ProcessPlacement {
+                tty: None,
+                ancestry: Some(vec![shell + 1, shell]),
+                shared_daemon: None,
+            },
+        };
+        let mut tab = req(
+            "tab.create",
+            json!({"cwd": repo, "caller_pane_id": launcher}),
+        );
+        let Method::TabCreate(params) = &mut tab.method else {
+            unreachable!()
+        };
+        params.peer = Some(peer.clone());
+        let child: Value = serde_json::from_str(&app.handle_api_request(tab)).unwrap();
+        let child = &child["result"]["root_pane"];
+        let child_id = child["pane_id"].as_str().unwrap();
+        assert_eq!(child["started_by"], json!({"pane_id": launcher}));
+        assert_eq!(child.get("claimed_starter"), Some(&Value::Null));
+
+        let (respond_to, response_rx) = response_channel();
+        assert!(app.handle_deferred_worktree_api_request(
+            Request {
+                id: "create".into(),
+                method: Method::WorktreeCreate(WorktreeCreateParams {
+                    cwd: Some(repo.display().to_string()),
+                    branch: Some("worker".into()),
+                    path: Some(checkout.display().to_string()),
+                    caller_pane_id: Some(launcher.into()),
+                    peer: Some(peer),
+                    ..WorktreeCreateParams::default()
+                }),
+            },
+            respond_to,
+            false,
+        ));
+        // Close before delivering the queued completion to the app.
+        let closed: Value =
+            serde_json::from_str(&app.handle_api_request_after_internal_events_drained(req(
+                "pane.close",
+                json!({"pane_id": launcher}),
+            )))
+            .unwrap();
+        assert_eq!(closed["result"]["type"], "ok");
+        assert!(app.event_hub.events_after(0).iter().any(|(_, event)| {
+            matches!(&event.data, EventData::PaneUpdated { pane }
+                if pane.pane_id == child_id
+                    && matches!(pane.started_by, Some(PaneStartedBy::Closed { .. }))
+                    && pane.claimed_starter.as_ref().is_some_and(|claim| claim.pane_ref == "alpha/w1:p1"))
+        }));
+        let response = loop {
+            match response_rx.try_recv() {
+                Ok(response) => break response,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let event = wait_for_app_event(&mut app);
+                    app.handle_internal_event(event);
+                }
+                Err(err) => panic!("worktree create did not respond: {err}"),
+            }
+        };
+        let result: Value = serde_json::from_str(&response).unwrap();
+        let pane = &result["result"]["root_pane"];
+        assert!(pane["started_by"]["closed"].is_object(), "{response}");
+        assert_eq!(pane["claimed_starter"], json!({"pane_ref": "alpha/w1:p1"}));
+
+        for (_, runtime) in app.terminal_runtimes.drain() {
+            runtime.shutdown();
+        }
+        std::fs::remove_dir_all(checkout).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn deferred_api_worktree_create_rejects_checkout_with_remove_in_flight() {
         let repo = create_committed_repo("api-worktree-create-remove-in-flight-repo");
         let checkout = unique_temp_path("api-worktree-create-remove-in-flight-checkout");
@@ -2536,6 +2692,7 @@ mod tests {
                 id: "req".into(),
                 method: crate::api::schema::Method::WorktreeCreate(WorktreeCreateParams {
                     caller_pane_id: None,
+                    claimed_starter: None,
                     peer: None,
                     workspace_id: None,
                     cwd: Some(repo.display().to_string()),
