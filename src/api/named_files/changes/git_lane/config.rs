@@ -154,15 +154,15 @@ pub(super) fn local_filters(
     let fields = ask_config(config_command(&key), &["--name-only", "--list"], check)?;
     let mut filters = HashSet::new();
     let mut includes = false;
-    let mut scans_remote_urls = false;
+    let mut has_config_includes = false;
     for field in fields.split(|&byte| byte == 0) {
         let name = std::str::from_utf8(field).map_err(|_| io::ErrorKind::InvalidData)?;
         includes |= name.starts_with("include.") || name.starts_with("includeif.");
-        scans_remote_urls |= name.starts_with("includeif.hasconfig:");
+        has_config_includes |= name.starts_with("includeif.hasconfig:");
         record_filter(name, &mut filters)?;
     }
-    if scans_remote_urls {
-        // Git can activate a repository include using a URL from user config.
+    if has_config_includes {
+        // Git can activate a repository include using a setting from user config.
         // Ask for names and scopes so only repository drivers are collected.
         let mut command = config_command(&key);
         use_user_config(&mut command);

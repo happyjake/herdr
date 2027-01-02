@@ -2487,20 +2487,33 @@ impl PinnedGit<'_> {
         });
         if let Some(config) = &repo.external {
             config.pin(&mut command);
-        } else if operation.reads_worktree_changes() {
+        } else if operation.reads_worktree_changes() || matches!(operation, Command::Blame) {
             let filters =
                 config::local_filters(&repo.root, &repo.git_dir, &repo.common_dir, self.check)?;
             config::pin_filters(&mut command, &filters);
-            use_user_config(&mut command);
+            if operation.reads_worktree_changes() {
+                use_user_config(&mut command);
+            }
         }
         if matches!(
             operation,
-            Command::ContentIds
+            Command::Patch
+                | Command::CheckedPatch
+                | Command::Hunks
+                | Command::ContentIds
                 | Command::CommitPatch
                 | Command::CommitPatchAlone
                 | Command::CommitFilePatch { .. }
         ) {
             command.args(["-c", "core.quotePath=true"]);
+        }
+        if matches!(
+            operation,
+            Command::Patch | Command::CheckedPatch | Command::Hunks
+        ) {
+            command
+                .args(["-c", "diff.interHunkContext=0", "-c"])
+                .arg(format!("diff.orderFile={}", null_device()));
         }
         if let Some(excludes) = excludes {
             let mut setting = OsString::from("core.excludesFile=");
@@ -2581,6 +2594,14 @@ fn inherit_config_env(command: &mut std::process::Command, name: &str) {
     }
 }
 
+fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
 fn git_command() -> std::process::Command {
     let mut command = crate::noninteractive_process::command("git");
     for (key, _) in std::env::vars_os() {
@@ -2588,7 +2609,7 @@ fn git_command() -> std::process::Command {
             command.env_remove(key);
         }
     }
-    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let null = null_device();
     command
         .args([
             "--no-optional-locks",
@@ -2827,13 +2848,20 @@ mod tests {
             report.total
         }
 
-        fn run(&self, command: Command, args: &[&OsStr]) -> io::Result<Option<Vec<u8>>> {
-            let config = crate::config::NamedFilesConfig {
-                extra_roots: vec![self.0.to_str().unwrap().to_owned()],
-                ..Default::default()
-            };
-            let policy = Policy::for_server(&config);
-            let repo = Repository::at(&self.0.canonicalize().unwrap(), &policy).unwrap();
+        fn run_with(
+            &self,
+            command: Command,
+            args: &[&OsStr],
+            external: bool,
+        ) -> io::Result<Option<Vec<u8>>> {
+            let root = self.0.canonicalize().unwrap();
+            let roots = (!external).then(|| root.clone());
+            let mut policy = Policy::new(None, roots, &[], &[], []);
+            if external {
+                policy = policy.with_roots(std::slice::from_ref(&root));
+            }
+            let repo = Repository::at(&root, &policy).unwrap();
+            assert_eq!(repo.external.is_some(), external);
             PinnedGit {
                 repo: &repo,
                 policy: &policy,
@@ -2842,6 +2870,10 @@ mod tests {
             .run(command, args, None, |_, stdout| {
                 read_metadata(stdout).map(|out| (out, false))
             })
+        }
+
+        fn run(&self, command: Command, args: &[&OsStr]) -> io::Result<Option<Vec<u8>>> {
+            self.run_with(command, args, true)
         }
     }
 
@@ -2883,6 +2915,181 @@ mod tests {
                 &format!("filter.demo.{key}"),
             ]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_blame_skips_repository_filters() {
+        let repo = TestRepository::new();
+        repo.prepare_filter();
+        let args = [
+            OsStr::new("-L"),
+            OsStr::new("1,1"),
+            OsStr::new("--"),
+            OsStr::new("first.txt"),
+        ];
+        for (key, marker) in [("process", "process-ran"), ("clean", "clean-ran")] {
+            repo.git(&[
+                "config",
+                "--local",
+                &format!("filter.demo.{key}"),
+                &format!(
+                    "touch .git/{marker}{}",
+                    if key == "clean" { "; cat" } else { "" }
+                ),
+            ]);
+            let marker_path = repo.0.join(".git").join(marker);
+            repo.git(&["blame", "--porcelain", "-L", "1,1", "--", "first.txt"]);
+            std::fs::remove_file(&marker_path).expect("ordinary Git blame ran the filter");
+            let output = repo.run_with(Command::Blame, &args, false).unwrap();
+            assert!(output.is_some());
+            assert!(
+                !marker_path.exists(),
+                "internal blame ran the {key} filter"
+            );
+            repo.git(&[
+                "config",
+                "--local",
+                "--unset",
+                &format!("filter.demo.{key}"),
+            ]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_diff_commands_pin_format_against_user_config() {
+        const FIXTURE: &str = "HERDR_TEST_DIFF_FORMAT_PIN_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let repo = std::mem::ManuallyDrop::new(TestRepository(PathBuf::from(root)));
+            let patch_args = [OsStr::new("HEAD"), OsStr::new("--"), OsStr::new("café.txt")];
+            let hunk_args = [OsStr::new("HEAD"), OsStr::new("--"), OsStr::new("gap.txt")];
+            let count_hunks = |bytes: &[u8]| {
+                bytes
+                    .split(|&byte| byte == b'\n')
+                    .filter(|line| line.starts_with(b"@@ "))
+                    .count()
+            };
+            for (label, operation) in [("Patch", Command::Patch), ("CheckedPatch", Command::CheckedPatch)] {
+                let output = repo.run_with(operation, &patch_args, false).unwrap().unwrap();
+                assert!(
+                    output
+                        .windows(br"\303\251".len())
+                        .any(|window| window == br"\303\251"),
+                    "{label} did not quote path: {}",
+                    String::from_utf8_lossy(&output)
+                );
+                assert!(
+                    !output
+                        .windows("café.txt".len())
+                        .any(|window| window == "café.txt".as_bytes()),
+                    "{label} leaked unquoted path"
+                );
+                assert_eq!(count_hunks(&output), 2, "{label} merged hunks");
+            }
+            let hunks = repo.run_with(Command::Hunks, &hunk_args, false).unwrap().unwrap();
+            assert_eq!(count_hunks(&hunks), 2, "Hunks merged hunks");
+            let quoted_hunks = repo
+                .run_with(Command::Hunks, &patch_args, false)
+                .unwrap()
+                .unwrap();
+            assert!(
+                quoted_hunks
+                    .windows(br"\303\251".len())
+                    .any(|window| window == br"\303\251"),
+                "Hunks did not quote path"
+            );
+            return;
+        }
+
+        let repo = TestRepository::new();
+        let initial: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(repo.0.join("café.txt"), &initial).unwrap();
+        std::fs::write(repo.0.join("gap.txt"), &initial).unwrap();
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "add format fixtures"]);
+        let edited_patch = initial
+            .replace("line 1\n", "changed 1\n")
+            .replace("line 10\n", "changed 10\n");
+        let edited_gap = initial
+            .replace("line 1\n", "changed 1\n")
+            .replace("line 5\n", "changed 5\n");
+        std::fs::write(repo.0.join("café.txt"), edited_patch).unwrap();
+        std::fs::write(repo.0.join("gap.txt"), edited_gap).unwrap();
+
+        let config = repo.0.join(".git/global.cfg");
+        std::fs::write(
+            &config,
+            "[core]\n    quotePath = false\n\
+             [diff]\n    interHunkContext = 5\n    orderFile = absent-order-file\n",
+        )
+        .unwrap();
+        // Prove ordinary Git picks up the global overrides.
+        let ordinary = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&repo.0)
+            .args(["diff", "--patch", "-U3", "HEAD", "--", "café.txt"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        assert!(
+            !ordinary.status.success(),
+            "expected global diff.orderFile to fail ordinary git diff"
+        );
+        let ordinary_fmt = std::process::Command::new("git")
+            .args(["-C"])
+            .arg(&repo.0)
+            .args([
+                "-c",
+                &format!("diff.orderFile={}", null_device()),
+                "diff",
+                "--patch",
+                "-U3",
+                "HEAD",
+                "--",
+                "café.txt",
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        assert!(ordinary_fmt.status.success());
+        assert!(
+            ordinary_fmt
+                .stdout
+                .windows("café.txt".len())
+                .any(|window| window == "café.txt".as_bytes()),
+            "expected global core.quotePath=false to leave path unquoted"
+        );
+        assert_eq!(
+            ordinary_fmt
+                .stdout
+                .split(|&byte| byte == b'\n')
+                .filter(|line| line.starts_with(b"@@ "))
+                .count(),
+            1,
+            "expected global diff.interHunkContext=5 to merge hunks"
+        );
+
+        let name = concat!(
+            module_path!(),
+            "::internal_diff_commands_pin_format_against_user_config"
+        );
+        let (_, name) = name.split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(FIXTURE, &repo.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(unix)]
