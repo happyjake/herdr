@@ -2987,6 +2987,71 @@ mod tests {
     }
 
     #[test]
+    fn wait_for_output_new_matches_after_existing_lines_scroll() {
+        let (mut client, server, path) = local_stream_pair("wait-new");
+        let (api_tx, mut api_rx) = crate::api::request_channel();
+        let responder = std::thread::spawn(move || {
+            for (revision, text) in [
+                "first\nMARKER\nlast",
+                "first\nMARKER\nlast",
+                "MARKER\nlast\necho MARKER",
+                "last\necho MARKER\nMARKER",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let msg = api_rx.blocking_recv().expect("wait should keep polling");
+                let Method::PaneRead(params) = msg.request.method else {
+                    panic!("expected a pane read")
+                };
+                assert_eq!(params.lines, Some(3));
+                let read = serde_json::json!({
+                    "pane_id": params.pane_id, "workspace_id": "w1", "tab_id": "t1",
+                    "source": params.source, "format": params.format, "text": text,
+                    "revision": revision, "truncated": true
+                });
+                msg.respond_to
+                    .send(
+                        serde_json::json!({
+                            "id": msg.request.id, "result": {"type": "pane_read", "read": read}
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+            }
+        });
+        writeln!(
+            client,
+            "{}",
+            serde_json::json!({
+                "id": "wait", "method": "pane.wait_for_output", "params": {
+                    "pane_id": "p1", "source": "recent", "lines": 3, "new_only": true,
+                    "match": {"type": "regex", "value": "^MARKER$"}, "timeout_ms": 5000
+                }
+            })
+        )
+        .unwrap();
+        handle_connection(
+            server,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .unwrap();
+        drop(api_tx);
+        responder.join().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&read_line(&mut client)).unwrap();
+        assert_eq!(response["result"]["matched_line"], "MARKER");
+        assert_eq!(response["result"]["revision"], 3);
+        assert_eq!(
+            response["result"]["read"]["text"],
+            "last\necho MARKER\nMARKER"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn wait_for_output_stops_when_client_disconnects() {
         let (api_tx, mut api_rx) = crate::api::request_channel();
         let (first_read_tx, first_read_rx) = std::sync::mpsc::channel();

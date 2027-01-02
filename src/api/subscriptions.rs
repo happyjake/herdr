@@ -18,18 +18,17 @@ pub(super) fn output_match_read_source(
     }
 }
 
-pub(super) fn match_output(
-    text: &str,
+pub(super) fn match_output<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
     matcher: &crate::api::schema::OutputMatch,
     regex: Option<&Regex>,
 ) -> Option<String> {
     match matcher {
-        crate::api::schema::OutputMatch::Substring { value } => text
-            .lines()
+        crate::api::schema::OutputMatch::Substring { value } => lines
             .find(|line| line.contains(value))
             .map(|line| line.to_string()),
         crate::api::schema::OutputMatch::Regex { .. } => regex.and_then(|re| {
-            text.lines()
+            lines
                 .find(|line| re.is_match(line))
                 .map(|line| line.to_string())
         }),
@@ -435,7 +434,7 @@ impl ActiveOutputMatchedSubscription {
         )
         .ok()?;
 
-        let matched_line = match_output(&read.text, &self.matcher, self.regex.as_ref());
+        let matched_line = match_output(read.text.lines(), &self.matcher, self.regex.as_ref());
         match matched_line {
             Some(matched_line) => {
                 if self.currently_matching {

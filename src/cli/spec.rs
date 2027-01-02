@@ -224,7 +224,13 @@ fn write_requested_help(
 }
 
 fn pair_command() -> Command {
-    Command::new("pair").about("Mint the websocket api bearer token and print a QR pairing payload")
+    Command::new("pair")
+        .about("Mint the websocket api bearer token and print a QR pairing payload")
+        .arg(
+            flag("show").help(
+                "Print and verify the stored token without rotating it or reloading the server",
+            ),
+        )
 }
 
 fn update_command() -> Command {

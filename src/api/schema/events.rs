@@ -109,6 +109,8 @@ pub struct EventsWaitParams {
 pub struct PaneWaitForOutputParams {
     pub pane_id: String,
     pub source: ReadSource,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<u32>,
     pub r#match: OutputMatch,

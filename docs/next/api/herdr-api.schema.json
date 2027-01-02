@@ -5397,6 +5397,9 @@
             "match": {
               "$ref": "#/schemas/request/$defs/OutputMatch"
             },
+            "new_only": {
+              "type": "boolean"
+            },
             "pane_id": {
               "type": "string"
             },

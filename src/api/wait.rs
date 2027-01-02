@@ -18,6 +18,45 @@ use crate::api::{ApiRequestSender, EventHub};
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
+/// Reading both snapshots backwards turns a suffix of the baseline into a
+/// prefix. The prefix table keeps each poll linear even for repeated lines.
+struct OutputBaseline {
+    reversed: Vec<String>,
+    prefix_lengths: Vec<usize>,
+}
+
+impl OutputBaseline {
+    fn new(text: &str) -> Self {
+        let reversed: Vec<_> = text.lines().rev().map(str::to_owned).collect();
+        let mut baseline = Self {
+            prefix_lengths: vec![0; reversed.len()],
+            reversed,
+        };
+        for i in 1..baseline.reversed.len() {
+            baseline.prefix_lengths[i] =
+                baseline.extend(baseline.prefix_lengths[i - 1], &baseline.reversed[i]);
+        }
+        baseline
+    }
+
+    fn extend(&self, mut matched: usize, line: &str) -> usize {
+        while self.reversed.get(matched).map(String::as_str) != Some(line) {
+            if matched == 0 {
+                return 0;
+            }
+            matched = self.prefix_lengths[matched - 1];
+        }
+        matched + 1
+    }
+
+    fn overlap(&self, current: &str) -> usize {
+        current
+            .lines()
+            .rev()
+            .fold(0, |matched, line| self.extend(matched, line))
+    }
+}
+
 pub(super) fn wait_for_output<T: ApiTransport>(
     request_id: String,
     params: crate::api::schema::PaneWaitForOutputParams,
@@ -49,6 +88,7 @@ pub(super) fn wait_for_output<T: ApiTransport>(
         crate::api::schema::OutputMatch::Substring { .. } => None,
     };
 
+    let mut baseline: Option<OutputBaseline> = None;
     loop {
         if should_stop_connection(transport, running)? {
             crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
@@ -101,7 +141,15 @@ pub(super) fn wait_for_output<T: ApiTransport>(
             ));
         };
 
-        let matched_line = match_output(&read.text, &params.r#match, regex.as_ref());
+        let matched_line = if !params.new_only {
+            match_output(read.text.lines(), &params.r#match, regex.as_ref())
+        } else if let Some(initial) = &baseline {
+            let new_lines = read.text.lines().skip(initial.overlap(&read.text));
+            match_output(new_lines, &params.r#match, regex.as_ref())
+        } else {
+            baseline = Some(OutputBaseline::new(&read.text));
+            None
+        };
         if matched_line.is_some() {
             let revision = read.revision;
             crate::logging::api_wait_completed(&request_id, &params.pane_id, "matched");
@@ -851,6 +899,28 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_output_searches_lines_after_the_longest_initial_overlap() {
+        for (initial, current, expected) in [
+            ("", "", vec![]),
+            ("", "new\n", vec!["new"]),
+            ("old\n", "", vec![]),
+            ("old\r\n\r\n", "old\n\n", vec![]),
+            ("old\n", "old\n\n", vec![""]),
+            ("A\nB", "A\nB\nC", vec!["C"]),
+            ("A\nB\nC", "B\nC", vec![]),
+            ("A\nB\nC", "B\nC\nD", vec!["D"]),
+            ("A\nB", "X\nY", vec!["X", "Y"]),
+            ("A\nB\nA\nB", "A\nB\nA\nB\nA", vec!["A"]),
+            ("A\nB\nA\nB", "A\nB\nC", vec!["C"]),
+            ("same\nsame", "same\nsame\nsame", vec!["same"]),
+        ] {
+            let baseline = OutputBaseline::new(initial);
+            let tail: Vec<_> = current.lines().skip(baseline.overlap(current)).collect();
+            assert_eq!(tail, expected, "{initial:?} -> {current:?}");
+        }
+    }
 
     #[test]
     fn matched_wait_preserves_password_requests() {

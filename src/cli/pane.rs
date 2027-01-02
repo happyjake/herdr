@@ -1096,6 +1096,18 @@ mod tests {
     }
 
     #[test]
+    fn pane_wait_output_projects_new_only_when_requested() {
+        let args = ["pane", "--regex", "^MARKER$"];
+        let default = serde_json::to_value(request("wait-output", &args).unwrap()).unwrap();
+        assert!(default["params"].get("new_only").is_none());
+
+        let mut args = args.to_vec();
+        args.push("--new");
+        let new = serde_json::to_value(request("wait-output", &args).unwrap()).unwrap();
+        assert_eq!(new["params"]["new_only"], true);
+    }
+
+    #[test]
     fn pane_projection_wait_preserves_matcher_and_defaults() {
         let Method::PaneWaitForOutput(params) = request(
             "wait-output",

@@ -397,6 +397,7 @@ pub(crate) fn destination() -> Field<PaneMoveDestination> {
 cli_projection! { pub(crate) PaneWaitProjection for PaneWaitForOutputParams {
     pane_id => Field::new(String::new()).input(pane_id()),
     source => Field::new(ReadSource::Recent).input(read_source(false)),
+    new_only => Field::new(false).input(boolean("new", true).help("Ignore matches already in the initial snapshot")),
     lines => Field::new(None).input(lines().help("Restrict the searched snapshot to N lines")),
     r#match => matcher(),
     timeout_ms => Field::new(None).input(number("timeout", "MS").help("Fail after this many milliseconds")),
@@ -431,7 +432,7 @@ impl Leaf {
             "move" => command.group(clap::ArgGroup::new("destination").args(["tab", "new-tab", "new-workspace"]).required(true)),
             "send-text" => command.after_help("next: herdr pane run <PANE_ID> <COMMAND> sends text and Enter in one call"),
             "send-keys" => command.after_help("Use esc as the canonical Escape key name; escape is also accepted."),
-            "wait-output" => command.after_help("The selected snapshot is searched immediately, including existing output, then polled. Without --timeout, this waits indefinitely."),
+            "wait-output" => command.after_help("By default the selected snapshot is searched immediately, including existing output, then polled. With --new, lines already present in the initial snapshot are skipped. Use --regex '^MARKER$' to match a marker on its own line and avoid matching an echoed command containing MARKER. Without --timeout, this waits indefinitely."),
             _ => command,
         }
     }

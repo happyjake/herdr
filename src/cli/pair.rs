@@ -2,6 +2,8 @@
 //! payload (endpoint URL + token + server name) as a terminal QR code and as
 //! plaintext.
 //!
+//! With `--show`, the command prints and verifies the stored token without reloading.
+//!
 //! The token is stored in `[websocket_api].token` in config.toml, so the
 //! server honors it across restarts. Re-running the command mints a fresh
 //! token and replaces the stored one; the server that reads that config file
@@ -82,8 +84,14 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_FRAME_BUDGET: usize = 8;
 
 pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
-    match args.first().map(String::as_str) {
-        None => {}
+    let show = match args.first().map(String::as_str) {
+        None => false,
+        Some("--show") if args.len() == 1 => true,
+        Some("--show") => {
+            eprintln!("unexpected argument: {}", args[1]);
+            print_pair_help();
+            return Ok(2);
+        }
         Some("help" | "--help" | "-h") => {
             print_pair_help();
             return Ok(0);
@@ -93,7 +101,7 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
             print_pair_help();
             return Ok(2);
         }
-    }
+    };
 
     let config_path = crate::config::config_path();
     let content = if config_path.exists() {
@@ -115,6 +123,28 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
             eprintln!("Fix it before pairing; the server ignores an unparseable config and starts without the websocket listener.");
             return Ok(1);
         }
+    };
+
+    let previous_token = config
+        .websocket_api
+        .token
+        .as_deref()
+        .filter(|token| !token.is_empty());
+    let show_token = if show {
+        let Some(token) = previous_token else {
+            eprintln!("error: no websocket api bearer token is stored in {}; run 'herdr pair' to mint one", config_path.display());
+            return Ok(1);
+        };
+        if !crate::api::valid_websocket_token_chars(token) {
+            eprintln!(
+                "error: the websocket api bearer token stored in {} contains invalid characters",
+                config_path.display()
+            );
+            return Ok(1);
+        }
+        Some(token)
+    } else {
+        None
     };
 
     // The advertised endpoint is resolved first because it decides how much
@@ -145,6 +175,20 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
 
     let name = crate::api::resolve_server_name(&config.websocket_api);
 
+    let check = plan_token_check(&endpoint, advertised_was_declared, local_listener);
+    if let Some(token) = show_token {
+        let payload = PairingPayload {
+            endpoint,
+            token: token.to_owned(),
+            name,
+        };
+        payload.print();
+        let (report, exit_code) =
+            stored_token_report(probe_token(&check.dial, token), &check.scope);
+        println!("{report}");
+        return Ok(exit_code);
+    }
+
     let token = mint_token()?;
     if !crate::api::valid_websocket_token_chars(&token) {
         return Err(std::io::Error::other(
@@ -165,15 +209,6 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
     }
     std::fs::write(&config_path, updated)?;
 
-    let previous_token = config
-        .websocket_api
-        .token
-        .as_deref()
-        .filter(|token| !token.is_empty());
-    let previous_token_existed = previous_token.is_some();
-    // The proof exercises the url the operator is handed, so it is planned
-    // from the payload endpoint rather than from the bind address.
-    let check = plan_token_check(&endpoint, advertised_was_declared, local_listener);
     let activation = apply_token_to_running_server(&config_path, &check, &token, previous_token);
 
     let payload = PairingPayload {
@@ -181,24 +216,11 @@ pub(super) fn run_pair_command(args: &[String]) -> std::io::Result<i32> {
         token,
         name,
     };
-    match qr_code_text(&payload.url()) {
-        Ok(qr) => {
-            println!("Scan with the herdr mobile client:");
-            println!();
-            println!("{qr}");
-        }
-        Err(err) => eprintln!("warning: {err}; use the plaintext payload below"),
-    }
-    println!("  endpoint  {}", payload.endpoint);
-    println!("  name      {}", payload.name);
-    println!("  token     {}", payload.token);
-    println!();
-    println!("  {}", payload.url());
-    println!();
+    payload.print();
 
     let (report, exit_code) = activation_report(
         &activation,
-        previous_token_existed,
+        previous_token.is_some(),
         &check.scope,
         &config_path,
     );
@@ -222,6 +244,23 @@ struct PairingPayload {
 }
 
 impl PairingPayload {
+    fn print(&self) {
+        match qr_code_text(&self.url()) {
+            Ok(qr) => {
+                println!("Scan with the herdr mobile client:");
+                println!();
+                println!("{qr}");
+            }
+            Err(err) => eprintln!("warning: {err}; use the plaintext payload below"),
+        }
+        println!("  endpoint  {}", self.endpoint);
+        println!("  name      {}", self.name);
+        println!("  token     {}", self.token);
+        println!();
+        println!("  {}", self.url());
+        println!();
+    }
+
     fn url(&self) -> String {
         // The token charset is URL-unreserved by construction, so the query
         // form needs no percent-encoding; the free-form name does.
@@ -736,6 +775,35 @@ enum TokenProof {
     NotHerdr(String),
     /// Neither accepted nor refused: the reason names what stopped it.
     Inconclusive(String),
+}
+
+fn stored_token_report(proof: TokenProof, scope: &ProofScope) -> (String, i32) {
+    let dialed = &scope.dialed;
+    let (mut report, exit_code) = match proof {
+        TokenProof::Accepted => (
+            format!("A peer on {dialed} answered as herdr and accepted the stored token."),
+            0,
+        ),
+        TokenProof::RefusedWithoutIdentifying { status } => (
+            format!("The handshake on {dialed} with the stored token was refused (HTTP {status})."),
+            1,
+        ),
+        TokenProof::NoListener => (format!("Nothing is listening on {dialed}."), 1),
+        TokenProof::NotHerdr(reason) => (
+            format!("The peer on {dialed} did not answer as herdr: {reason}."),
+            1,
+        ),
+        TokenProof::Inconclusive(reason) => (
+            format!("Verification on {dialed} was inconclusive: {reason}."),
+            1,
+        ),
+    };
+    if let Some(url) = &scope.unexercised_printed_url {
+        report.push_str(&format!(
+            "\nOnly the backend listener was checked. The printed TLS URL {url} was not dialed."
+        ));
+    }
+    (report, exit_code)
 }
 
 /// Resolve a host to the addresses a client would try, bounded in time. An
@@ -1289,12 +1357,13 @@ fn reload_clause(reload: &ConfigReload) -> String {
 }
 
 fn print_pair_help() {
-    eprintln!("usage: herdr pair");
+    eprintln!("usage: herdr pair [--show]");
     eprintln!();
     eprintln!("Mint the websocket api bearer token and print the pairing payload");
     eprintln!("(endpoint + token) as a QR code and as plaintext. Requires");
     eprintln!("[websocket_api].bind to be configured. Re-running rotates the token");
     eprintln!("and invalidates the previous one.");
+    eprintln!("With --show, print and verify the stored token without rotating it or reloading the server.");
     eprintln!();
     eprintln!("When something else fronts the listener (a TLS terminating proxy,");
     eprintln!("for instance), set [websocket_api].advertised_endpoint to the url");
@@ -1316,6 +1385,82 @@ mod tests {
 
     fn addr(value: &str) -> SocketAddr {
         value.parse().unwrap()
+    }
+
+    #[test]
+    fn pair_show_proves_only_the_stored_token_and_preserves_the_config() {
+        const CHILD: &str = "HERDR_TEST_PAIR_SHOW";
+        if std::env::var_os(CHILD).is_some() {
+            std::process::exit(run_pair_command(&["--show".into()]).unwrap());
+        }
+
+        let dir = PathBuf::from("target").join(format!("pair-show-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let show = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", "cli::pair::tests::pair_show_proves_only_the_stored_token_and_preserves_the_config"])
+                .current_dir(&dir)
+                .env(CHILD, "1")
+                .env("HERDR_CONFIG_PATH", "config.toml")
+                .env("HERDR_SOCKET_PATH", "herdr.sock")
+                .env_remove("HERDR_SESSION")
+                .output()
+                .unwrap()
+        };
+        for content in [
+            None,
+            Some("[websocket_api]\n"),
+            Some("[websocket_api]\ntoken = ''\n"),
+        ] {
+            if let Some(content) = content {
+                std::fs::write(&path, content).unwrap();
+            }
+            let output = show();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains(
+                "error: no websocket api bearer token is stored in config.toml; run 'herdr pair' to mint one"
+            ));
+            assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), content);
+        }
+
+        let listener = start_listener_holding("stored-token");
+        let addr = listener.handle.local_addr();
+        #[cfg(unix)]
+        let control = std::os::unix::net::UnixListener::bind(dir.join("herdr.sock")).unwrap();
+        for (token, status, message) in [
+            ("stored-token", 0, "accepted"),
+            ("stale-token", 1, "refused"),
+            ("bad token", 1, "invalid"),
+        ] {
+            let content = format!("# retained comment\r\n[websocket_api]\r\nbind = '{addr}'\r\nname = 'Test Server'\r\ntoken = '{token}'\r\n");
+            std::fs::write(&path, &content).unwrap();
+            let output = show();
+            assert_eq!(output.status.code(), Some(status));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            if token == "bad token" {
+                assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+                assert!(!stdout.contains("  endpoint  "));
+            } else {
+                assert!(stdout.contains(message));
+                assert!(stdout.contains("Scan with the herdr mobile client:"));
+                assert!(stdout.contains(&format!("  endpoint  ws://{addr}")));
+                assert!(stdout.contains("  name      Test Server"));
+                assert!(stdout.contains(&format!("  token     {token}")));
+                assert!(stdout.contains(&format!("ws://{addr}/?token={token}&name=Test%20Server")));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
+        }
+        #[cfg(unix)]
+        {
+            control.set_nonblocking(true).unwrap();
+            assert_eq!(
+                control.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            drop(control);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

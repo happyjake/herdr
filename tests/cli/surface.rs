@@ -303,6 +303,7 @@ fn root_and_command_group_help_point_agents_to_plain_text_docs() {
 #[test]
 fn subcommand_help_explains_automation_semantics_without_a_server() {
     let cases: &[(&[&str], &str)] = &[
+        (&["pair", "--help"], "--show"),
         (&["agent", "wait", "--help"], "Without --until"),
         (
             &["agent", "prompt", "--help"],
@@ -317,6 +318,7 @@ fn subcommand_help_explains_automation_semantics_without_a_server() {
             &["pane", "wait-output", "--help"],
             "including existing output",
         ),
+        (&["pane", "wait-output", "--help"], "--regex '^MARKER$'"),
         (
             &["pane", "send-keys", "--help"],
             "canonical Escape key name",
