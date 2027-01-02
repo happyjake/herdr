@@ -116,6 +116,7 @@ impl TreeState {
                         NamedAt::printed(read_at, &mark.parts),
                     )?,
                     parts: mark.parts,
+                    space_at_break: mark.space_at_break,
                     at: None,
                 })
             })

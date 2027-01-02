@@ -224,6 +224,7 @@ fn prompt_picture_mark_scan_cost() {
                 (0..128)
                     .map(|line| crate::api::schema::NamedFileMark {
                         id: "f".into(),
+                        space_at_break: false,
                         at: None,
                         parts: vec![crate::api::schema::NamedFilePart {
                             line: line * 4 + 2,

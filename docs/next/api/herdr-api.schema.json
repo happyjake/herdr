@@ -9882,6 +9882,10 @@
                 "$ref": "#/schemas/subscription_event/$defs/NamedFilePart"
               },
               "type": "array"
+            },
+            "space_at_break": {
+              "description": "The path has a space between its two parts, on neither of their rows.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -13995,6 +13999,10 @@
                 "$ref": "#/schemas/success_response/$defs/NamedFilePart"
               },
               "type": "array"
+            },
+            "space_at_break": {
+              "description": "The path has a space between its two parts, on neither of their rows.",
+              "type": "boolean"
             }
           },
           "required": [

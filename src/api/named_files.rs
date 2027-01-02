@@ -487,6 +487,7 @@ impl Listing {
 struct ConfirmedMark {
     file: Arc<ListedFile>,
     parts: Vec<NamedFilePart>,
+    space_at_break: bool,
     at: Option<NamedFileLocation>,
     printed: Arc<str>,
 }
@@ -556,13 +557,26 @@ fn find_wraps(
         let left = layouts[line - 1];
         let right = layouts[line];
         let at_edge = edges[line - 1];
-        if !right.can_continue() || !(at_edge || left.continues_suffix_near_edge(right, cols)) {
+        if !right.can_continue() {
             continue;
         }
-        match confirm_wrap(&rows[line - 1], &rows[line], line, !at_edge, answer) {
-            Ok(Some(mark)) => wraps.push(mark),
-            Ok(None) => {}
-            Err(BudgetExhausted) => break,
+        let (first, second) = (&rows[line - 1], &rows[line]);
+        let suffix_only = !at_edge;
+        let inside = at_edge || left.continues_suffix_near_edge(right, cols);
+        let between = left.breaks_between_words(&second.head.text, cols);
+        let breaks = [
+            (inside, finder::Break::InsideWord, suffix_only),
+            (between, finder::Break::BetweenWords, false),
+        ];
+        for (_, at, suffix_only) in breaks.into_iter().filter(|(possible, ..)| *possible) {
+            match confirm_wrap(first, second, line, at, suffix_only, answer) {
+                Ok(Some(mark)) => {
+                    wraps.push(mark);
+                    break;
+                }
+                Ok(None) => {}
+                Err(BudgetExhausted) => return wraps,
+            }
         }
     }
     wraps
@@ -599,7 +613,7 @@ fn find_single_marks<'a>(
                 {
                     continue;
                 }
-                let file = match answer(candidate.path) {
+                let file = match answer(&candidate.path) {
                     Ok(Some(file)) => file,
                     Ok(None) => continue,
                     Err(BudgetExhausted) => {
@@ -634,8 +648,9 @@ fn find_single_marks<'a>(
             found.push(ConfirmedMark {
                 file,
                 parts: vec![part],
+                space_at_break: false,
                 at,
-                printed: candidate.path.into(),
+                printed: candidate.path.as_ref().into(),
             });
         }
         if exhausted || found.len() == MAX_MARKS {
@@ -652,10 +667,11 @@ fn confirm_wrap(
     first: &finder::RowBoundary<'_>,
     second: &finder::RowBoundary<'_>,
     line: usize,
+    at: finder::Break,
     suffix_only: bool,
     answer: &mut impl FnMut(&str) -> Result<Option<Arc<ListedFile>>, BudgetExhausted>,
 ) -> Result<Option<ConfirmedMark>, BudgetExhausted> {
-    let Some(joined) = finder::wrapped_text(first, second) else {
+    let Some(joined) = finder::wrapped_text(first, second, at) else {
         return Ok(None);
     };
     let part = |line, boundary: &finder::BoundaryPart<'_>, bytes: std::ops::Range<usize>| {
@@ -681,12 +697,13 @@ fn confirm_wrap(
         )
     });
     for (candidate, a, b) in candidates {
-        if let Some(file) = answer(candidate.path)? {
+        if let Some(file) = answer(&candidate.path)? {
             return Ok(Some(ConfirmedMark {
                 file,
                 parts: vec![part(line - 1, first, a), part(line, second, b)],
+                space_at_break: at == finder::Break::BetweenWords,
                 at: candidate.at,
-                printed: candidate.path.into(),
+                printed: candidate.path.as_ref().into(),
             }));
         }
     }
@@ -1080,6 +1097,7 @@ impl PaneFiles {
                 |ConfirmedMark {
                      file,
                      parts,
+                     space_at_break,
                      at,
                      printed,
                  }| {
@@ -1094,6 +1112,7 @@ impl PaneFiles {
                             NamedAt::printed(read_at, &parts),
                         )?,
                         parts,
+                        space_at_break,
                         at,
                     })
                 },
@@ -1478,6 +1497,7 @@ mod tests {
                 end,
                 text,
             }],
+            space_at_break: false,
             at: None,
         }
     }
@@ -1994,7 +2014,7 @@ mod tests {
             let plain = plain_row(raw, format, strip);
             for group in finder::alternatives(&plain).into_iter().rev() {
                 for candidate in group.candidates() {
-                    let file = match answer(candidate.path) {
+                    let file = match answer(&candidate.path) {
                         Ok(Some(file)) => file,
                         Ok(None) => continue,
                         Err(BudgetExhausted) => break 'rows,
@@ -2010,8 +2030,9 @@ mod tests {
                     found.push(ConfirmedMark {
                         file,
                         parts: vec![part],
+                        space_at_break: false,
                         at: candidate.at,
-                        printed: candidate.path.into(),
+                        printed: candidate.path.as_ref().into(),
                     });
                     if found.len() == MAX_MARKS {
                         break 'rows;
@@ -2369,6 +2390,94 @@ mod tests {
             let expected = parts.map(|(line, start, text)| (line, start, start + text.len(), text));
             assert_eq!(actual, expected, "{shape}");
         }
+    }
+
+    #[test]
+    fn named_files_marks_unquoted_paths_with_spaces() {
+        let store = "~/Library/Application Support/dejavu/store/";
+        let note = "/Users/jake/Library/Application Support/dejavu/store/global/a.md";
+        let files = [store, note, "/a/b", "c/d.md", "/a/My Files/x.md", "/a/My"];
+        let parts = |rows: &str, cols| {
+            list_fixture(rows, cols, &files)
+                .iter()
+                .map(|mark| {
+                    mark.parts
+                        .iter()
+                        .map(|part| part.text.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (rows, expected) in [
+            (
+                format!("clickable as file link. {store}"),
+                vec![vec![store]],
+            ),
+            (format!("The store {store} is open"), vec![vec![store]]),
+            (format!("⏺ Read({note})"), vec![vec![note]]),
+            (format!("  ⎿  {note}\n     {note}"), vec![vec![note]; 2]),
+            // A longer spelling that is not on disk gives way to its words.
+            ("/a/b and c/d.md".into(), vec![vec!["/a/b"], vec!["c/d.md"]]),
+            // Both are on disk, and the longer one is what the row says.
+            ("/a/My Files/x.md".into(), vec![vec!["/a/My Files/x.md"]]),
+        ] {
+            assert_eq!(parts(&rows, 200), expected, "{rows}");
+        }
+        // The same path, broken after each of its characters. A root alone at
+        // the edge does not show that a path begins there.
+        for cut in 2..note.len() {
+            let (left, right) = note.split_at(cut);
+            let first = at_pane_edge(left.trim_end(), 80);
+            let right = right.trim_start();
+            // "a.m" is a whole name too, so a word after it may be prose.
+            let tails = ["", " and then it ended."];
+            for tail in &tails[..if left.ends_with(".m") { 1 } else { 2 }] {
+                assert_eq!(
+                    parts(&format!("{first}\n  {right}{tail}"), 80),
+                    [[left.trim_end(), right]],
+                    "{cut}{tail}"
+                );
+            }
+        }
+        // A word wrap leaves the first row short of the edge.
+        let (left, right) = note.split_once(' ').unwrap();
+        for (cols, joined) in [(70, true), (200, false)] {
+            for quote in ["", "\"", "`"] {
+                let rows = format!("Saved {quote}{left}\n  {right}{quote} today");
+                let marks = parts(&rows, cols);
+                assert_eq!(marks == [[left, right]], joined, "{cols} {rows}: {marks:?}");
+            }
+        }
+        // Only the mark knows that the break took a space with it.
+        for (rows, space) in [
+            (format!("Saved {left}\n  {right}"), true),
+            (
+                format!(
+                    "{}\n  rt/dejavu/store/",
+                    at_pane_edge("~/Library/Application Suppo", 70)
+                ),
+                false,
+            ),
+        ] {
+            let marks = list_fixture(&rows, 70, &files);
+            assert_eq!(marks.len(), 1, "{rows}");
+            assert_eq!(marks[0].space_at_break, space, "{rows}");
+        }
+    }
+
+    #[test]
+    fn named_files_spaced_paths_leave_lookups_for_older_rows() {
+        let count = |text: &str| {
+            let mut asked = HashSet::new();
+            find_marks(text, ReadFormat::Text, Some(200), |path| {
+                asked.insert(path.to_owned());
+                Ok(None)
+            });
+            asked.len()
+        };
+        let words = "/a/b c/d ".to_owned() + &"e/f ".repeat(200);
+        assert!(count(&words) <= 8, "{}", count(&words));
+        assert_eq!(count("ran /a/b and then it stopped for a while"), 1);
     }
 
     #[test]

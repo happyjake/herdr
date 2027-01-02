@@ -2534,6 +2534,9 @@ pub struct PromptPicture {
 pub struct NamedFileMark {
     pub id: String,
     pub parts: Vec<NamedFilePart>,
+    /// The path has a space between its two parts, on neither of their rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_at_break: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<NamedFileLocation>,
 }

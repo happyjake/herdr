@@ -10,7 +10,8 @@ use crate::api::schema::NamedFileLocation;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Candidate<'a> {
     pub bytes: Range<usize>,
-    pub path: &'a str,
+    /// The printed spelling, but for a shell's backslashes before spaces.
+    pub path: Cow<'a, str>,
     pub at: Option<NamedFileLocation>,
 }
 
@@ -70,10 +71,17 @@ pub(super) fn bounded_row(row: &str) -> &str {
     &row[..row.floor_char_boundary(MAX_ROW_BYTES)]
 }
 
+// A path with spaces is rarely longer than this many words, and each of its
+// possible ends costs a disk lookup.
+const MAX_SPACED_WORDS: usize = 12;
+const MAX_SPACED_ENDS: usize = 4;
+
 // Painted boxes can leave up to four cells of padding after a wrapped word.
 const RAIL_PADDING: usize = 4;
 const REFLOWED_MARGIN: usize = 2;
 const MIN_REFLOWED_WIDTH: usize = 20;
+// Agents wrap prose a few cells short of the pane's edge.
+const WORD_WRAP_MARGIN: usize = 8;
 const SIDE_RAILS: &[char] = &['│', '┃', '║', '┆', '┊', '╎', '╏', '|'];
 const CORNERS: &[char] = &[
     '├', '└', '┌', '┬', '╰', '╭', '┣', '┗', '┏', '╠', '╚', '╔', '⎿',
@@ -206,6 +214,17 @@ impl RowLayout {
             && self.width != 0
             && Some(self.width + 1) == cols.map(usize::from)
             && next.numeric_head == NumericHead::Suffix
+    }
+
+    /// Whether a word wrap explains the break before `next`, whose first word
+    /// did not fit on this row.
+    pub(super) fn breaks_between_words(self, next: &str, cols: Option<u16>) -> bool {
+        let word = next.split_whitespace().next().unwrap_or_default();
+        self.rail_edge.is_none()
+            && self.width != 0
+            && cols.is_some_and(|cols| {
+                self.width + 1 + word.width() + WORD_WRAP_MARGIN > usize::from(cols)
+            })
     }
 
     pub(super) fn uncertain_suffix_end(
@@ -348,6 +367,7 @@ impl<'a> RowBoundary<'a> {
 pub(super) struct WrappedText<'a> {
     text: String,
     split: usize,
+    second_start: usize,
     first_start: usize,
     second: &'a str,
     cut_right: bool,
@@ -363,56 +383,113 @@ impl WrappedText<'_> {
             .filter_map(|candidate| {
                 let Range { start, end } = candidate.bytes;
                 (start < self.split
-                    && self.split < end
-                    && continues_candidate(&self.text[start..self.split], &candidate, self.second))
+                    && self.second_start < end
+                    && continues_candidate(
+                        &self.text[start..self.split],
+                        &candidate,
+                        self.second,
+                        end - self.second_start,
+                    ))
                 .then(|| {
                     let first = start + self.first_start..self.split + self.first_start;
-                    let second = 0..end - self.split;
+                    let second = 0..end - self.second_start;
                     (candidate, first, second)
                 })
             })
     }
 }
 
+/// Where a row break fell in the text it split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Break {
+    InsideWord,
+    /// The space at the break is on neither row.
+    BetweenWords,
+}
+
 pub(super) fn wrapped_text<'a>(
     first: &RowBoundary<'_>,
     second: &'a RowBoundary<'_>,
+    at: Break,
 ) -> Option<WrappedText<'a>> {
     let left = first.tail().text.as_ref();
     if left.is_empty() {
         return None;
     }
     let right = second.head.text.as_ref();
-    let (tail_start, head_end) = boundary_group(left, right);
+    // Only these two forms of a path may hold spaces.
+    let spaced = quoted_group(left, right)
+        .or_else(|| spaced_tail(left).map(|start| (start, spaced_head(right))));
+    let (tail_start, head_end) = match at {
+        Break::InsideWord => spaced.unwrap_or_else(|| boundary_words(left, right)),
+        Break::BetweenWords => spaced?,
+    };
     let tail = &left[tail_start..];
-    let mut text = String::with_capacity(tail.len() + head_end);
+    let mut text = String::with_capacity(tail.len() + 1 + head_end);
     text.push_str(tail);
+    if at == Break::BetweenWords {
+        text.push(' ');
+    }
+    let second_start = text.len();
     text.push_str(&right[..head_end]);
     Some(WrappedText {
         text,
         split: tail.len(),
+        second_start,
         first_start: tail_start,
         second: right,
         cut_right: head_end == right.len() && second.head_cut,
     })
 }
 
-fn boundary_group(left: &str, right: &str) -> (usize, usize) {
-    if left.contains(QUOTE_MARKERS) {
-        let mut open = None;
-        for (index, marker) in quote_markers(left) {
-            match open {
-                Some((_, closer)) if closer == marker => open = None,
-                None => open = quote_pair(marker).map(|(_, closer)| (index, closer)),
-                _ => {}
-            }
-        }
-        if let Some((start, closer)) = open {
-            if let Some((end, _)) = quote_markers(right).find(|&(_, marker)| marker == closer) {
-                return (start, end + closer.len_utf8());
-            }
+fn quoted_group(left: &str, right: &str) -> Option<(usize, usize)> {
+    if !left.contains(QUOTE_MARKERS) {
+        return None;
+    }
+    let mut open = None;
+    for (index, marker) in quote_markers(left) {
+        match open {
+            Some((_, closer)) if closer == marker => open = None,
+            None => open = quote_pair(marker).map(|(_, closer)| (index, closer)),
+            _ => {}
         }
     }
+    let (start, closer) = open?;
+    let (end, _) = quote_markers(right).find(|&(_, marker)| marker == closer)?;
+    Some((start, end + closer.len_utf8()))
+}
+
+/// The start of the last word of `left` that begins a rooted path, if the path
+/// may run on past the end of `left`.
+fn spaced_tail(left: &str) -> Option<usize> {
+    let mut end = left.len();
+    for _ in 0..MAX_SPACED_WORDS {
+        let start = left[..end].rfind(' ').map_or(0, |space| space + 1);
+        let word = &left[start..end];
+        if word.is_empty() || word.contains(QUOTE_MARKERS) || word.contains(char::is_whitespace) {
+            return None;
+        }
+        if root_in(word).is_some() {
+            return Some(start);
+        }
+        end = start.checked_sub(1)?;
+    }
+    None
+}
+
+/// The words of `right` that could belong to a path begun on the row above.
+fn spaced_head(right: &str) -> usize {
+    let mut end = 0;
+    for (index, word) in right.split(' ').take(MAX_SPACED_WORDS).enumerate() {
+        if word.is_empty() || index > 0 && root_in(word).is_some() {
+            break;
+        }
+        end += word.len() + usize::from(index > 0);
+    }
+    end
+}
+
+fn boundary_words(left: &str, right: &str) -> (usize, usize) {
     let last_word = left.split_whitespace().next_back().unwrap_or_default();
     let first_word = right.split_whitespace().next().unwrap_or_default();
     (left.len() - last_word.len(), first_word.len())
@@ -438,8 +515,17 @@ fn in_word_apostrophe(text: &str, token: regex::Match<'_>, ch: char) -> bool {
             .is_some_and(char::is_alphanumeric)
 }
 
-fn continues_candidate(left: &str, joined: &Candidate<'_>, second: &str) -> bool {
+fn continues_candidate(
+    left: &str,
+    joined: &Candidate<'_>,
+    second: &str,
+    second_end: usize,
+) -> bool {
     let word = second.split_whitespace().next().unwrap_or_default();
+    // A path that goes on past the first word does not end in prose there.
+    if second_end > word.len() {
+        return true;
+    }
     let rest = &second[word.len()..];
     if joined.at.is_some() && numeric_head(word, rest) == NumericHead::Statement {
         return false;
@@ -468,20 +554,30 @@ fn continues_candidate(left: &str, joined: &Candidate<'_>, second: &str) -> bool
 pub(super) struct Alternatives<'a> {
     text: &'a str,
     start: usize,
-    quoted: bool,
+    kind: Kind,
+}
+
+enum Kind {
+    Word,
+    Quoted,
+    /// Words that may form one path, and where in them it could lie.
+    Spaced(Vec<Range<usize>>),
 }
 
 impl<'a> Alternatives<'a> {
     pub(super) fn candidates(self) -> impl Iterator<Item = Candidate<'a>> {
-        let Self {
-            text,
-            start,
-            quoted,
-        } = self;
-        let whole = candidate(text, start, quoted);
+        let Self { text, start, kind } = self;
+        let (whole, several, spans) = match kind {
+            Kind::Word => (candidate(text, start, false), false, Vec::new()),
+            Kind::Quoted => (candidate(text, start, true), true, spaced_spans(text)),
+            Kind::Spaced(spans) => (None, true, spans),
+        };
         let whole_bytes = whole.as_ref().map(|candidate| candidate.bytes.clone());
+        let spaced = spans
+            .into_iter()
+            .filter_map(move |span| spaced_candidate(&text[span.clone()], start + span.start));
         let words = TOKENS
-            .find_iter(if quoted { text } else { "" })
+            .find_iter(if several { text } else { "" })
             .flat_map(move |token| {
                 let word = token.as_str();
                 let offset = start + token.start();
@@ -489,13 +585,138 @@ impl<'a> Alternatives<'a> {
                     .into_iter()
                     .chain(bracket_pieces(word, offset))
             });
-        let pieces = bracket_pieces(if quoted { "" } else { text }, start);
+        let pieces = bracket_pieces(if several { "" } else { text }, start);
         whole.into_iter().chain(
-            words
+            spaced
+                .chain(words)
                 .chain(pieces)
                 .filter(move |candidate| Some(&candidate.bytes) != whole_bytes.as_ref()),
         )
     }
+}
+
+fn is_separator(ch: char) -> bool {
+    ch == '/' || cfg!(windows) && ch == '\\'
+}
+
+/// Where a path from the root or the home folder begins in a word, which can
+/// open with a bracket or a call such as `Read(`.
+fn root_in(word: &str) -> Option<usize> {
+    let rooted = |text: &str| {
+        let name = text.strip_prefix("~/").or_else(|| text.strip_prefix('/'));
+        name.is_some_and(|name| !name.is_empty() && !name.starts_with('/'))
+            || cfg!(windows) && has_drive_prefix(text)
+    };
+    if rooted(word) {
+        return Some(0);
+    }
+    let (open, _) = word
+        .match_indices(['(', '['])
+        .find(|(open, _)| rooted(&word[open + 1..]))?;
+    (!URL_START.is_match(word) && !EMBEDDED_URL.is_match(word)).then_some(open + 1)
+}
+
+/// A rooted path whose names hold single spaces, as agents print one without
+/// quotes. Only the disk can tell where it ends, so the run offers each word
+/// that looks like the end of a path, the longest first. Both fields count
+/// from the start of the run's first word.
+struct SpacedRun {
+    spans: Vec<Range<usize>>,
+    end: usize,
+}
+
+/// The run that begins with the first `word` bytes of `text`.
+fn spaced_run(text: &str, word: usize, cut_right: bool) -> Option<SpacedRun> {
+    let root = root_in(&text[..word])?;
+    let escaped_space = |end: usize| !cfg!(windows) && text[..end].ends_with('\\');
+    let escaped = escaped_space(word);
+    let mut ends = Vec::new();
+    let mut run_end = word;
+    let mut depth = 0_usize;
+    let mut next = 0..word;
+    for count in 0..=MAX_SPACED_WORDS {
+        let from = next.start.max(root);
+        let mut end = next.end;
+        for (index, ch) in text[from..next.end].char_indices() {
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' if depth == 0 => {
+                    end = from + index;
+                    break;
+                }
+                ')' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        let closed = end < next.end;
+        let more = escaped_space(end);
+        if count > 0 {
+            let part = &text[from..end];
+            let could_end = if escaped {
+                !more
+            } else {
+                part.contains(is_separator) || candidate(part, 0, false).is_some()
+            };
+            if could_end {
+                ends.push(end);
+                run_end = next.end;
+            }
+        }
+        // In a shell the first bare space ends the path. In prose, so does
+        // punctuation.
+        if closed || more != escaped || text[..end].ends_with(['.', ',', ':', ';', '!', '?']) {
+            break;
+        }
+        let Some(token) = text[end..]
+            .starts_with(' ')
+            .then(|| TOKENS.find_at(text, end + 1))
+            .flatten()
+            .filter(|token| token.start() == end + 1 && !(cut_right && token.end() == text.len()))
+        else {
+            break;
+        };
+        let word = token.as_str();
+        if word.starts_with(QUOTE_MARKERS) || URL_START.is_match(word) || root_in(word).is_some() {
+            break;
+        }
+        next = token.range();
+    }
+    let spans: Vec<_> = ends
+        .into_iter()
+        .take(MAX_SPACED_ENDS)
+        .rev()
+        .map(|end| root..end)
+        .collect();
+    (!spans.is_empty()).then_some(SpacedRun {
+        spans,
+        end: run_end,
+    })
+}
+
+fn spaced_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut resume = 0;
+    while let Some(token) = TOKENS.find_at(text, resume) {
+        resume = token.end();
+        let start = token.start();
+        if let Some(run) = spaced_run(&text[start..], token.len(), false) {
+            spans.extend(
+                run.spans
+                    .into_iter()
+                    .map(|span| start + span.start..start + span.end),
+            );
+            resume = start + run.end;
+        }
+    }
+    spans
+}
+
+fn spaced_candidate(text: &str, start: usize) -> Option<Candidate<'_>> {
+    let mut found = candidate(text, start, true)?;
+    if !cfg!(windows) && found.path.contains("\\ ") {
+        found.path = Cow::Owned(found.path.replace("\\ ", " "));
+    }
+    Some(found)
 }
 
 fn bracket_pieces(text: &str, start: usize) -> impl Iterator<Item = Candidate<'_>> {
@@ -537,7 +758,11 @@ fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
     }
     let mut groups = Vec::new();
     let mut quote = None;
+    let mut resume = 0;
     for token in TOKENS.find_iter(text) {
+        if token.start() < resume {
+            continue;
+        }
         // Ignore a token split by the cap. The omitted bytes might be
         // part of the name or a quote's closing delimiter.
         if cut_right && token.end() == text.len() {
@@ -555,7 +780,7 @@ fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
                     groups.push(Alternatives {
                         text: &text[start..token.start()],
                         start,
-                        quoted: true,
+                        kind: Kind::Quoted,
                     });
                     quote = None;
                     continue;
@@ -571,10 +796,21 @@ fn alternatives_in(text: &str, cut_right: bool) -> Vec<Alternatives<'_>> {
                 continue;
             }
         }
-        groups.push(Alternatives {
-            text: word,
-            start: token.start(),
-            quoted: false,
+        let start = token.start();
+        groups.push(match spaced_run(&text[start..], token.len(), cut_right) {
+            Some(run) => {
+                resume = start + run.end;
+                Alternatives {
+                    text: &text[start..resume],
+                    start,
+                    kind: Kind::Spaced(run.spans),
+                }
+            }
+            None => Alternatives {
+                text: word,
+                start,
+                kind: Kind::Word,
+            },
         });
     }
     groups
@@ -591,7 +827,7 @@ fn candidate(text: &str, start: usize, quoted: bool) -> Option<Candidate<'_>> {
     let (path, at) = split_suffix(text)?;
     is_path(path, quoted).then_some(Candidate {
         bytes: start..start + text.len(),
-        path,
+        path: Cow::Borrowed(path),
         at,
     })
 }
@@ -816,7 +1052,7 @@ mod tests {
         let layouts = vec![layout; 1000];
         assert!(RowLayout::wrap_edges(&layouts, Some(4080))[0]);
         let boundary = RowBoundary::new(Cow::Borrowed(&row), layout);
-        let joined = wrapped_text(&boundary, &boundary).unwrap();
+        let joined = wrapped_text(&boundary, &boundary, Break::InsideWord).unwrap();
         assert_eq!(joined.text.len(), "a/ba/b".len());
         let (candidate, first, second) = joined.candidates().next().unwrap();
         assert_eq!(candidate.path, "a/ba/b");
@@ -904,6 +1140,62 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    fn offered(row: &str) -> Vec<String> {
+        alternatives(row)
+            .into_iter()
+            .flat_map(Alternatives::candidates)
+            .map(|entry| entry.path.into_owned())
+            .filter(|path| path.contains(' '))
+            .collect()
+    }
+
+    #[test]
+    fn named_files_finder_offers_rooted_paths_with_spaces_longest_first() {
+        let cases: &[(&str, &[&str])] = &[
+            ("Store: ~/My Files/store", &["~/My Files/store"]),
+            ("Store: ~/My Files/store/ is open", &["~/My Files/store/"]),
+            ("⏺ Read(/a/My Files/b.md) and c/d.md", &["/a/My Files/b.md"]),
+            ("(see /a/My Files/b.md:12)", &["/a/My Files/b.md"]),
+            ("/a/Report (final).pdf", &["/a/Report (final).pdf"]),
+            ("\"in /a/My Files/b.md now\"", &["/a/My Files/b.md"]),
+            ("/a/b and c/d.md", &["/a/b and c/d.md"]),
+            (
+                "/a/My Files/b c/d.md",
+                &["/a/My Files/b c/d.md", "/a/My Files/b"],
+            ),
+            // A new path, a URL, punctuation, a column gap or a quote ends it.
+            ("/a/b /c/d.md ~/e f.md", &["~/e f.md"]),
+            ("/a/b https://example.invalid/c.md", &[]),
+            ("See /a/b. Then c/d.md", &[]),
+            ("/a/b, c/d.md", &[]),
+            ("/a/b  c/d.md", &[]),
+            ("/a/b \"c/d.md\"", &[]),
+            // Nothing that looks like the end of a path follows.
+            ("Wrote /a/b.md (42 lines) and then stopped", &[]),
+            ("docs/My Files/b.md", &[]),
+            ("a / b/c.md", &[]),
+            ("//host/My Files/b.md", &[]),
+            ("https://example.invalid/(/a/b c/d.md)", &[]),
+        ];
+        for (row, expected) in cases {
+            assert_eq!(&offered(row), expected, "{row}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn named_files_finder_reads_a_shells_escaped_spaces() {
+        let row = r"ls ~/My\ Files/store\ one docs/x.md";
+        let found: Vec<_> = alternatives(row)
+            .into_iter()
+            .flat_map(Alternatives::candidates)
+            .filter(|entry| entry.path.contains(' '))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, "~/My Files/store one");
+        assert_eq!(&row[found[0].bytes.clone()], r"~/My\ Files/store\ one");
     }
 
     #[test]

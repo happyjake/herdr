@@ -497,6 +497,72 @@ fn named_files_marks_a_soft_wrapped_path_in_utf16() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn named_files_marks_an_unquoted_path_with_spaces() {
+    let _lock = test_lock();
+    let fixture =
+        NamedFileServer::start_with(unique_test_dir(), "[server]\nheadless_cols = 61\n", &[]);
+    let store = fixture
+        .home
+        .join("Library/Application Support/dejavu/store");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join("a.md"), b"fixture").unwrap();
+    let secret = fixture.home.join("Library/Application Support/Signal");
+    fs::create_dir_all(&secret).unwrap();
+    fs::write(secret.join("a.md"), b"fixture").unwrap();
+    let pane = fixture.pane();
+    fixture.print(
+        &pane,
+        concat!(
+            "\x1b[2J\x1b[H",
+            "See ~/Library/Application Support/dejavu/store/ for it\n\n",
+            "ls ~/Library/Application\\ Support/dejavu/store/a.md\n\n",
+            "The note is in this file: ~/Library/Application\n",
+            "  Support/dejavu/store/a.md\n\n",
+            "~/Library/Application Support/Signal/a.md\n",
+            "~/Library/Application Support/dejavu/store/gone.md\n",
+            "rows ready\n",
+        ),
+    );
+    let result = fixture.request(
+        "pane.read",
+        json!({
+            "pane_id":pane, "source":"recent", "named_files":true, "named_folders":true
+        }),
+    );
+    let read = &result["result"]["read"];
+    let texts = |kind: &str| {
+        read[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mark| {
+                mark["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| part["text"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts("files"),
+        [
+            vec!["~/Library/Application\\ Support/dejavu/store/a.md"],
+            vec!["~/Library/Application", "Support/dejavu/store/a.md"],
+        ],
+        "{read}"
+    );
+    assert_eq!(
+        texts("folders"),
+        [["~/Library/Application Support/dejavu/store/"]],
+        "{read}"
+    );
+    assert_eq!(read["files"][0]["id"], read["files"][1]["id"]);
+}
+
 #[test]
 fn named_files_uses_wrap_evidence_on_logical_rows() {
     let _lock = test_lock();

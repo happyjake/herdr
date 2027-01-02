@@ -519,7 +519,7 @@ fn scan(
                         }) {
                             continue;
                         }
-                        mark(candidate.bytes, candidate.path, candidate.at)?;
+                        mark(candidate.bytes, &candidate.path, candidate.at)?;
                     }
                 }
                 Ok::<_, BudgetExhausted>(())

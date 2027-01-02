@@ -1984,6 +1984,13 @@ escapes removed, and the exact `text` at that range. The part covers the
 path and any line suffix. When a suffix is present, `at` gives a one-based
 `line` and an optional `col` or `end_line`.
 
+A path may hold spaces when it is quoted, or when it starts at the
+filesystem root or with `~/`. The server then tries the words that follow,
+and the longest path on disk gets the mark. A shell's backslash before a
+space is not part of the name. When a path was broken over two rows at one
+of its spaces, neither part holds that space and the mark has
+`space_at_break: true`.
+
 The server confirms regular files in its home and temporary directories,
 plus any configured roots. With `capabilities.named_files.reach: true`, a
 pane also reaches the project containing its live working folder on any

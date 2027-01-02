@@ -1195,6 +1195,7 @@ mod tests {
                         end: name.len(),
                         text: name.clone(),
                     }],
+                    space_at_break: false,
                     at: None,
                     printed: name.into(),
                 }
